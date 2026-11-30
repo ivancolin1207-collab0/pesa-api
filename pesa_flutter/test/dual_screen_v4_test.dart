@@ -157,10 +157,17 @@ void main() {
         modoPreviewSinFirma: true,
       );
       final txtConSust = extractPdfText(bytesConSust);
+      expect(txtConSust.contains('REPETIBILIDAD'), isTrue);
+      expect(txtConSust.contains('LINEALIDAD'), isTrue,
+          reason: 'v4.0.6: Debe incluir barra superior oscura LINEALIDAD alineada a REPETIBILIDAD');
       expect(txtConSust.contains('AGUA + PESAS'), isTrue,
           reason: 'Debe imprimir tabla de sustitución cuando aplica_cargas_sustitucion == true');
       expect(txtConSust.contains('PESAS'), isTrue);
       expect(txtConSust.contains('AGUA'), isTrue);
+      expect(txtConSust.contains('REGRESO'), isTrue);
+      expect(txtConSust.contains('ERROR'), isTrue);
+      expect(txtConSust.contains('Tanque - pesaje de carga'), isTrue);
+      expect(txtConSust.contains('\u2014'), isFalse, reason: 'No debe contener glifos em-dash rotos en PDF');
     });
 
     test('v4.0.4 calcularErrorSustitucion evalua INDICACION-(AGUA+PESAS) y REGRESO-AGUA (Fila 3=-5, Fila 5=5/-9000)', () {
@@ -615,6 +622,28 @@ void main() {
           ),
         );
         expect(find.text('Vista Previa para Revisión del Cliente — OS-26-880'), findsOneWidget);
+      });
+
+      testWidgets('v4.0.6 Dark Mode NuevoDocScreen sin tarjetas blancas en ${entry.key}', (tester) async {
+        ApiService.instance.injectToken('eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.sig');
+        await verifyDarkNoOverflowAtSize(tester, entry.value, const NuevoDocScreen());
+        await tester.pump(const Duration(milliseconds: 250));
+        // Verificar 0 tarjetas/contenedores blancos hardcoded en NuevoDocScreen en Modo Oscuro
+        final whiteContainers = find.byWidgetPredicate((w) {
+          if (w is Container && w.decoration is BoxDecoration) {
+            final c = (w.decoration as BoxDecoration).color;
+            return c == const Color(0xFFFFFFFF) || c == const Color(0xFFF5F5F7) || c == const Color(0xFFF8FAFC);
+          }
+          if (w is Card) {
+            return w.color == const Color(0xFFFFFFFF) || w.color == const Color(0xFFF5F5F7);
+          }
+          return false;
+        });
+        expect(
+          whiteContainers.evaluate(),
+          isEmpty,
+          reason: 'v4.0.6: NuevoDocScreen no debe renderizar ninguna tarjeta blanca en Dark Mode',
+        );
       });
     }
   });

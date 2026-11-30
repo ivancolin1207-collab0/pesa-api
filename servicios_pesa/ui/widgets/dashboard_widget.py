@@ -889,6 +889,8 @@ class KPICard(QFrame):
         self._filter_key = filter_key
         self._active = False
         self.setObjectName("kpi_card")
+        self.setProperty("kpiCard", True)
+        self.setProperty("active", False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"Filtrar tabla por: {title}")
 
@@ -911,64 +913,34 @@ class KPICard(QFrame):
 
         lbl_title = QLabel(title.upper())
         lbl_title.setObjectName("kpi_title")
-        lbl_title.setStyleSheet(
-            "font-size: 10.5px; font-weight: 700; color: #6B7280; "
-            "letter-spacing: 0.6px; background: transparent; border: none;"
-        )
         head_row.addWidget(lbl_title)
         head_row.addStretch()
 
         self._lbl_active_tag = QLabel("Activo")
-        self._lbl_active_tag.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #C8102E; background: transparent; border: none;"
-        )
+        self._lbl_active_tag.setProperty("role", "errorText")
         self._lbl_active_tag.setVisible(False)
         head_row.addWidget(self._lbl_active_tag)
         lay.addLayout(head_row)
 
         self.lbl_value = QLabel(value)
         self.lbl_value.setObjectName("kpi_value")
-        self.lbl_value.setStyleSheet(
-            f"font-size: 28px; font-weight: 700; color: {value_color}; "
-            "letter-spacing: -0.5px; background: transparent; border: none;"
-        )
         lay.addWidget(self.lbl_value)
 
         if subtitle:
             lbl_sub = QLabel(subtitle)
             lbl_sub.setObjectName("kpi_subtitle")
-            lbl_sub.setStyleSheet(
-                "font-size: 11px; color: #9CA3AF; font-weight: 400; background: transparent; border: none;"
-            )
             lay.addWidget(lbl_sub)
 
         lay.addStretch()
         self._apply_card_style()
 
     def _apply_card_style(self) -> None:
-        if self._active:
-            self.setStyleSheet("""
-                QFrame#kpi_card {
-                    background: #FFFFFF;
-                    border: 1.5px solid #C8102E;
-                    border-radius: 12px;
-                }
-                QFrame#kpi_card:hover {
-                    background: #F5F5F7;
-                }
-            """)
-        else:
-            self.setStyleSheet("""
-                QFrame#kpi_card {
-                    background: #FFFFFF;
-                    border: 1px solid #E5E7EB;
-                    border-radius: 12px;
-                }
-                QFrame#kpi_card:hover {
-                    background: #F5F5F7;
-                    border-color: #D2D2D7;
-                }
-            """)
+        self.setProperty("active", bool(self._active))
+        try:
+            from ui.theme import repolish_widget
+            repolish_widget(self)
+        except Exception:
+            pass
         if hasattr(self, "_lbl_active_tag"):
             self._lbl_active_tag.setVisible(self._active and self._filter_key not in ("", "all"))
 
@@ -1470,27 +1442,13 @@ class EditarActividadDialog(QDialog):
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(16)
 
-        _STYLE_INPUT = (
-            "QLineEdit, QDateEdit, QTimeEdit, QComboBox {"
-            "  background: #F5F5F7; border: 1.5px solid #D1D1D6;"
-            "  border-radius: 8px; padding: 7px 12px;"
-            "  font-size: 12px; color: #1D1D1F; min-height: 34px;"
-            "}"
-            "QLineEdit:focus, QDateEdit:focus, QTimeEdit:focus, QComboBox:focus {"
-            "  border-color: #C8102E; background: #FFFFFF;"
-            "}"
-        )
-
         title = QLabel(f"Actividad — {self._folio}")
-        title.setStyleSheet(
-            "font-size: 15px; font-weight: 700; color: #1D1D1F;"
-            " background: transparent;"
-        )
+        title.setProperty("role", "sectionTitle")
         lay.addWidget(title)
 
         # Separador
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("color: #E5E5EA;")
+        sep.setProperty("role", "separator")
         lay.addWidget(sep)
 
         form = QGridLayout()
@@ -1503,7 +1461,6 @@ class EditarActividadDialog(QDialog):
         self._dte_fecha.setCalendarPopup(True)
         self._dte_fecha.setDate(QDate.currentDate())
         self._dte_fecha.setDisplayFormat("dd / MM / yyyy")
-        self._dte_fecha.setStyleSheet(_STYLE_INPUT)
         form.addWidget(self._dte_fecha, 0, 1)
 
         # Hora compromiso
@@ -1511,28 +1468,24 @@ class EditarActividadDialog(QDialog):
         self._dte_hora = QTimeEdit()
         self._dte_hora.setDisplayFormat("HH:mm")
         self._dte_hora.setTime(QTime(8, 0))
-        self._dte_hora.setStyleSheet(_STYLE_INPUT)
         form.addWidget(self._dte_hora, 1, 1)
 
         # Técnico asignado
         form.addWidget(QLabel("Técnico asignado:"), 2, 0)
         self._cmb_tecnico = QComboBox()
         self._cmb_tecnico.setEditable(False)
-        self._cmb_tecnico.setStyleSheet(_STYLE_INPUT)
         form.addWidget(self._cmb_tecnico, 2, 1)
 
         # Unidad / Vehículo
         form.addWidget(QLabel("Unidad / Vehículo:"), 3, 0)
         self._inp_unidad = QLineEdit()
         self._inp_unidad.setPlaceholderText("Ej: Suburban Blanca — Placa ABC-123")
-        self._inp_unidad.setStyleSheet(_STYLE_INPUT)
         form.addWidget(self._inp_unidad, 3, 1)
 
         # Notas de ruta
         form.addWidget(QLabel("Notas de ruta:"), 4, 0)
         self._inp_notas = QLineEdit()
         self._inp_notas.setPlaceholderText("Instrucciones adicionales para el técnico…")
-        self._inp_notas.setStyleSheet(_STYLE_INPUT)
         form.addWidget(self._inp_notas, 4, 1)
 
         lay.addLayout(form)
@@ -1543,21 +1496,13 @@ class EditarActividadDialog(QDialog):
 
         btn_cancel = QPushButton("Cancelar")
         btn_cancel.setFixedHeight(36)
-        btn_cancel.setStyleSheet(
-            "QPushButton { background:#F2F2F7; color:#1D1D1F; border:1px solid #D1D1D6;"
-            " border-radius:7px; font-size:11px; padding:0 18px; }"
-            "QPushButton:hover { background:#E5E5EA; }"
-        )
+        btn_cancel.setProperty("variant", "secondary")
         btn_cancel.clicked.connect(self.reject)
         btn_row.addWidget(btn_cancel)
 
         self._btn_save = QPushButton("Guardar Actividad")
         self._btn_save.setFixedHeight(36)
-        self._btn_save.setStyleSheet(
-            "QPushButton { background:#C8102E; color:#FFFFFF; border:none;"
-            " border-radius:7px; font-size:11px; font-weight:700; padding:0 20px; }"
-            "QPushButton:hover { background:#A80D25; }"
-        )
+        self._btn_save.setProperty("variant", "primary")
         self._btn_save.clicked.connect(self._on_save)
         btn_row.addWidget(self._btn_save)
 
@@ -1801,27 +1746,19 @@ class DashboardWidget(QWidget):
     solicitar_nuevo_formato = pyqtSignal(str)
     navegar_a               = pyqtSignal(str)
 
-    # ── Estilos de botones de acción — constantes de clase para no recrear por fila ──
-    _BTN_PDF_STYLE = (
-        "QPushButton{background:#F2F2F7;color:#1D1D1F;border:1px solid #D1D1D6;"
-        "border-radius:4px;font-size:9pt;font-weight:500;padding:0 8px;min-height:26px;}"
-        "QPushButton:hover{background:#E5E5EA;}QPushButton:pressed{background:#D1D1D6;}"
-    )
+    # ── Estilos de botones de acción — heredados del QSS global Apple Light / Dark ──
+    _BTN_PDF_STYLE = ""
     _BTN_CAPTURAR_STYLE = (
         "QPushButton{background:#C8102E;color:#FFFFFF;border:1px solid #C8102E;border-radius:6px;"
         "font-size:8.5pt;font-weight:700;padding:0 10px;min-height:26px;}"
         "QPushButton:hover{background:#A60D26;border-color:#A60D26;}"
     )
     _BTN_PDF_FINAL_STYLE = (
-        "QPushButton{background:#111827;color:#FFFFFF;border:1px solid #111827;border-radius:6px;"
+        "QPushButton{background:#2C2C2E;color:#FFFFFF;border:1px solid #38383A;border-radius:6px;"
         "font-size:8.5pt;font-weight:700;padding:0 10px;min-height:26px;}"
-        "QPushButton:hover{background:#1F2937;border-color:#1F2937;}"
+        "QPushButton:hover{background:#3A3A3E;border-color:#52525B;}"
     )
-    _BTN_DESCARGAR_STYLE = (
-        "QPushButton{background:#FFFFFF;color:#111827;border:1px solid #D2D2D7;"
-        "border-radius:6px;font-size:8.5pt;font-weight:700;padding:0 8px;min-height:26px;}"
-        "QPushButton:hover{background:#F5F5F7;border-color:#9CA3AF;}QPushButton:pressed{background:#F3F4F6;}"
-    )
+    _BTN_DESCARGAR_STYLE = ""
 
     # -- Indices de columna de la QTableWidget (0-based) ----------------------
     # Col 0: Folio
@@ -1884,7 +1821,7 @@ class DashboardWidget(QWidget):
     # =========================================================================
 
     def _build_ui(self) -> None:
-        self.setStyleSheet(f"background: {_BG};")
+        self.setProperty("canvas", True)
 
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -1898,11 +1835,10 @@ class DashboardWidget(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("background: transparent; border: none;")
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
-        inner.setStyleSheet(f"background: {_BG};")
+        inner.setProperty("canvas", True)
         scroll.setWidget(inner)
 
         self._inner_lay = QVBoxLayout(inner)
@@ -2027,10 +1963,7 @@ class DashboardWidget(QWidget):
         col.setSpacing(2)
 
         lbl_title = QLabel("Resumen Operativo de Servicios")
-        lbl_title.setStyleSheet(
-            "font-size: 20px; font-weight: 700; color: #1D1D1F; "
-            "letter-spacing: -0.3px; background: transparent;"
-        )
+        lbl_title.setProperty("role", "pageTitle")
         col.addWidget(lbl_title)
 
         sub_text = "Órdenes de Servicio, Remisiones, Revisiones y Levantamientos"
@@ -2056,19 +1989,7 @@ class DashboardWidget(QWidget):
         btn_refresh_header.setObjectName("btn_refresh_header")
         btn_refresh_header.setFixedHeight(36)
         btn_refresh_header.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_refresh_header.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #1D1D1F;
-                border: 1px solid #D1D1D6;
-                border-radius: 8px;
-                font-size: 13px;
-                font-weight: 500;
-                padding: 0 14px;
-            }
-            QPushButton:hover { background: #F2F2F7; border-color: #86868B; }
-            QPushButton:pressed { background: #E5E5EA; }
-        """)
+        btn_refresh_header.setProperty("variant", "secondary")
         btn_refresh_header.clicked.connect(self._on_refresh_clicked)
         lay.addWidget(btn_refresh_header)
 
@@ -2079,19 +2000,7 @@ class DashboardWidget(QWidget):
         self.btn_sync = btn_sync_header
         btn_sync_header.setFixedHeight(36)
         btn_sync_header.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_sync_header.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #1D1D1F;
-                border: 1px solid #D1D1D6;
-                border-radius: 8px;
-                font-size: 13px;
-                font-weight: 500;
-                padding: 0 16px;
-            }
-            QPushButton:hover { background: #F2F2F7; border-color: #86868B; }
-            QPushButton:pressed { background: #E5E5EA; }
-        """)
+        btn_sync_header.setProperty("variant", "secondary")
         btn_sync_header.clicked.connect(self._on_sync_clicked)
         lay.addWidget(btn_sync_header)
 
@@ -2100,37 +2009,8 @@ class DashboardWidget(QWidget):
             self.btn_nueva_os = QPushButton("+ Nuevo Documento")
             self.btn_nueva_os.setFixedHeight(36)
             self.btn_nueva_os.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.btn_nueva_os.setStyleSheet("""
-                QPushButton {
-                    background: #C8102E;
-                    color: #FFFFFF;
-                    border: none;
-                    border-radius: 8px;
-                    font-size: 13px;
-                    font-weight: 700;
-                    padding: 0 18px;
-                }
-                QPushButton:hover { background: #A50D26; }
-                QPushButton:pressed { background: #880B20; }
-                QPushButton::menu-indicator { image: none; width: 0px; }
-            """)
+            self.btn_nueva_os.setProperty("variant", "primary")
             menu = QMenu(self.btn_nueva_os)
-            menu.setStyleSheet("""
-                QMenu {
-                    background: #FFFFFF;
-                    border: 1px solid #E5E5EA;
-                    border-radius: 8px;
-                    padding: 4px;
-                    font-size: 13px;
-                }
-                QMenu::item {
-                    padding: 8px 16px;
-                    border-radius: 5px;
-                    color: #1D1D1F;
-                }
-                QMenu::item:selected { background: #F5F5F7; }
-                QMenu::separator { height: 1px; background: #E5E5EA; margin: 3px 8px; }
-            """)
             act_os    = menu.addAction("Orden de Servicio (OS)")
             act_rma   = menu.addAction("Remisión (RMA)")
             act_re    = menu.addAction("Revisión (RE)")
@@ -2157,13 +2037,6 @@ class DashboardWidget(QWidget):
         bar = QFrame()
         bar.setObjectName("filter_bar")
         bar.setProperty("card", True)
-        bar.setStyleSheet("""
-            QFrame#filter_bar {
-                background: #FFFFFF;
-                border: 1px solid #E5E5EA;
-                border-radius: 14px;
-            }
-        """)
         sh = QGraphicsDropShadowEffect(bar)
         sh.setBlurRadius(8)
         sh.setOffset(0, 1)
@@ -2177,9 +2050,7 @@ class DashboardWidget(QWidget):
         # -- Segmented Control de periodos (Píldoras Apple) ------------
         seg = QFrame()
         seg.setObjectName("segmented_control")
-        seg.setStyleSheet(
-            "background: #F2F2F7; border-radius: 10px; border: 1px solid #E5E5EA; padding: 2px;"
-        )
+        seg.setProperty("segmented", True)
         seg_lay = QHBoxLayout(seg)
         seg_lay.setContentsMargins(2, 2, 2, 2)
         seg_lay.setSpacing(3)
@@ -2190,31 +2061,12 @@ class DashboardWidget(QWidget):
         _presets = [("Hoy", "hoy"), ("Esta Semana", "semana"),
                     ("Este Mes", "mes"), ("Todo", "todo")]
 
-        _seg_btn_style = """
-            QPushButton {
-                background: transparent;
-                color: #6E6E73;
-                border: none;
-                border-radius: 8px;
-                font-size: 12px;
-                font-weight: 600;
-                padding: 0 12px;
-                min-height: 28px;
-            }
-            QPushButton:checked {
-                background: #C8102E;
-                color: #FFFFFF;
-                font-weight: 700;
-            }
-            QPushButton:hover:!checked { background: #E5E5EA; color: #1D1D1F; }
-        """
-
         for lbl_txt, key in _presets:
             b = QPushButton(lbl_txt)
             b.setObjectName("seg_btn")
+            b.setProperty("segmentBtn", True)
             b.setCheckable(True)
             b.setFixedHeight(28)
-            b.setStyleSheet(_seg_btn_style)
             if key == "mes":
                 b.setChecked(True)
             b.clicked.connect(lambda _, k=key: self._on_preset_clicked(k))
@@ -2230,16 +2082,11 @@ class DashboardWidget(QWidget):
         cd.setContentsMargins(0, 0, 0, 0)
         cd.setSpacing(4)
 
-        _dte_style = (
-            "background: #FFFFFF; border: 1px solid #D1D1D6; "
-            "border-radius: 8px; padding: 0 8px; font-size: 12px; color: #1D1D1F;"
-        )
         self._dte_desde = QDateEdit()
         self._dte_desde.setCalendarPopup(True)
         self._dte_desde.setDate(QDate.currentDate().addDays(-30))
         self._dte_desde.setDisplayFormat("dd/MM/yy")
         self._dte_desde.setFixedHeight(36)
-        self._dte_desde.setStyleSheet(_dte_style)
         self._dte_desde.dateChanged.connect(lambda _: self._on_filter_changed())
 
         self._dte_hasta = QDateEdit()
@@ -2247,13 +2094,12 @@ class DashboardWidget(QWidget):
         self._dte_hasta.setDate(QDate.currentDate())
         self._dte_hasta.setDisplayFormat("dd/MM/yy")
         self._dte_hasta.setFixedHeight(36)
-        self._dte_hasta.setStyleSheet(_dte_style)
         self._dte_hasta.dateChanged.connect(lambda _: self._on_filter_changed())
 
         lbl_de = QLabel("De:")
-        lbl_de.setStyleSheet("font-size: 12px; color: #86868B; background: transparent;")
+        lbl_de.setProperty("role", "muted")
         lbl_a  = QLabel("a:")
-        lbl_a.setStyleSheet("font-size: 12px; color: #86868B; background: transparent;")
+        lbl_a.setProperty("role", "muted")
 
         cd.addWidget(lbl_de)
         cd.addWidget(self._dte_desde)
@@ -2265,21 +2111,14 @@ class DashboardWidget(QWidget):
         # ── Separador vertical ─────────────────────────────────────────────
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("background: #E5E5EA; border: none; max-width: 1px;")
+        sep.setProperty("role", "separator")
         lay.addWidget(sep)
-
-        # -- Filtro de Tecnicos -----------------------------------------------
-        _combo_style = (
-            "background: #FFFFFF; border: 1px solid #D1D1D6; border-radius: 8px; "
-            "padding-left: 10px; font-size: 13px; color: #1D1D1F; min-height: 36px;"
-        )
 
         # ── Filtro de Modalidad (NUEVO) — Todas / Solo Digitales / Solo Físicos ──
         self._combo_modal_bar = QComboBox()
         self._combo_modal_bar.setFixedHeight(36)
         self._combo_modal_bar.setMinimumWidth(165)
         self._combo_modal_bar.setToolTip("")
-        self._combo_modal_bar.setStyleSheet(_combo_style)
         for texto, valor in [
             ("Todas las Modalidades", ""),
             ("Solo Digitales",        "Digital"),
@@ -2294,7 +2133,6 @@ class DashboardWidget(QWidget):
         self._combo_tec_bar.setFixedHeight(36)
         self._combo_tec_bar.setMinimumWidth(160)
         self._combo_tec_bar.setToolTip("")
-        self._combo_tec_bar.setStyleSheet(_combo_style)
         self._combo_tec_bar.currentIndexChanged.connect(self._on_filter_changed)
         lay.addWidget(self._combo_tec_bar)
 
@@ -2311,7 +2149,6 @@ class DashboardWidget(QWidget):
         self._combo_estado_global.setFixedHeight(36)
         self._combo_estado_global.setMinimumWidth(150)
         self._combo_estado_global.setToolTip("")
-        self._combo_estado_global.setStyleSheet(_combo_style)
         for texto, valor in [
             ("Todos los Estados", ""),
             ("En Proceso",        "PROCESO"),
@@ -2328,7 +2165,6 @@ class DashboardWidget(QWidget):
         self._combo_tipo_servicio_bar.setFixedHeight(36)
         self._combo_tipo_servicio_bar.setMinimumWidth(175)
         self._combo_tipo_servicio_bar.setToolTip("Filtrar por Tipo de Servicio / Formato")
-        self._combo_tipo_servicio_bar.setStyleSheet(_combo_style)
         for texto, valor in [
             ("Todos los Servicios", ""),
             ("Orden de Servicio (OS)", "OS"),
@@ -2348,23 +2184,6 @@ class DashboardWidget(QWidget):
             "Buscar por folio, cliente, sucursal, técnico, marca, modelo, serie, ID, CCA o DVE..."
         )
         self._search_global.setFixedHeight(38)
-        self._search_global.setStyleSheet("""
-            QLineEdit {
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 0 12px;
-                font-size: 13px;
-                color: #1D1D1F;
-            }
-            QLineEdit:focus {
-                background: #FFFFFF;
-                border: 1.5px solid #C8102E;
-            }
-            QLineEdit::placeholder {
-                color: #8E8E93;
-            }
-        """)
         self._search_global.textChanged.connect(self._on_search_changed)
         lay.addWidget(self._search_global, stretch=1)
 
@@ -2377,13 +2196,7 @@ class DashboardWidget(QWidget):
         """Barra compacta de estado de conexion y controles de sync."""
         bar = QFrame()
         bar.setObjectName("sync_bar")
-        bar.setStyleSheet("""
-            QFrame#sync_bar {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 10px;
-            }
-        """)
+        bar.setProperty("card", True)
 
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(14, 7, 14, 7)
@@ -2391,29 +2204,23 @@ class DashboardWidget(QWidget):
 
         self._sync_conn_dot = QLabel()
         self._sync_conn_dot.setFixedSize(6, 6)
-        self._sync_conn_dot.setStyleSheet("background-color: #16A34A; border-radius: 3px;")
+        self._sync_conn_dot.setStyleSheet("background-color: #30D158; border-radius: 3px;")
         lay.addWidget(self._sync_conn_dot)
 
         self._lbl_conn_mode = QLabel()
         self._lbl_conn_mode.setFixedHeight(20)
-        self._lbl_conn_mode.setStyleSheet(
-            "font-size: 12px; font-weight: 600; color: #111827; background: transparent;"
-        )
+        self._lbl_conn_mode.setProperty("role", "subSectionTitle")
         self._update_conn_badge()
         lay.addWidget(self._lbl_conn_mode)
 
         self._lbl_pending_count = QLabel()
-        self._lbl_pending_count.setStyleSheet(
-            "font-size: 12px; color: #D97706; font-weight: 600; background: transparent;"
-        )
+        self._lbl_pending_count.setProperty("role", "warningText")
         lay.addWidget(self._lbl_pending_count)
         self._refresh_pending_count()
 
         # ── Indicador de carga asíncrona ────────────────────────────────────
         self._lbl_loading = QLabel("Actualizando datos…")
-        self._lbl_loading.setStyleSheet(
-            "font-size: 12px; color: #6B7280; background: transparent;"
-        )
+        self._lbl_loading.setProperty("role", "muted")
         self._lbl_loading.setVisible(False)
         lay.addWidget(self._lbl_loading)
 
@@ -2427,13 +2234,7 @@ class DashboardWidget(QWidget):
         """Panel con cabecera de tabla y QTreeWidget expandible por lotes."""
         panel = QFrame()
         panel.setObjectName("table_panel")
-        panel.setStyleSheet("""
-            QFrame#table_panel {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }
-        """)
+        panel.setProperty("card", True)
 
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -2441,19 +2242,13 @@ class DashboardWidget(QWidget):
 
         # -- Cabecera del panel -----------------------------------------------
         thead = QWidget()
-        thead.setStyleSheet(
-            "background: #FFFFFF; border-radius: 10px 10px 0 0; "
-            "border-bottom: 1px solid #E5E5EA;"
-        )
+        thead.setProperty("tableHeaderBar", True)
         thead_lay = QHBoxLayout(thead)
         thead_lay.setContentsMargins(20, 12, 16, 12)
         thead_lay.setSpacing(10)
 
         lbl_tit = QLabel("Registros del Periodo")
-        lbl_tit.setStyleSheet(
-            "font-size: 12pt; font-weight: 600; color: #1D1D1F; "
-            "background: transparent; letter-spacing: -0.2px;"
-        )
+        lbl_tit.setProperty("role", "sectionTitle")
         thead_lay.addWidget(lbl_tit)
         thead_lay.addStretch()
 
@@ -2462,26 +2257,7 @@ class DashboardWidget(QWidget):
         self._btn_descargar_zip.setFixedHeight(28)
         self._btn_descargar_zip.setEnabled(False)
         self._btn_descargar_zip.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_descargar_zip.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #0F172A;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                font-size: 9pt;
-                font-weight: 600;
-                padding: 0 12px;
-            }
-            QPushButton:enabled:hover {
-                background: #F2F2F7;
-                border-color: #94A3B8;
-            }
-            QPushButton:disabled {
-                background: #F5F5F7;
-                color: #94A3B8;
-                border: 1px solid #E2E8F0;
-            }
-        """)
+        self._btn_descargar_zip.setProperty("variant", "tableBtn")
         self._btn_descargar_zip.clicked.connect(self._on_descargar_seleccion_zip)
         thead_lay.addWidget(self._btn_descargar_zip)
 
@@ -2489,34 +2265,14 @@ class DashboardWidget(QWidget):
         self._btn_eliminar_sel = QPushButton("Eliminar seleccionados")
         self._btn_eliminar_sel.setVisible(False)
         self._btn_eliminar_sel.setFixedHeight(28)
-        self._btn_eliminar_sel.setStyleSheet(f"""
-            QPushButton {{
-                background: {_RED};
-                color: white;
-                border: none;
-                border-radius: 6px;
-                font-size: 9pt;
-                font-weight: 600;
-                padding: 0 12px;
-            }}
-            QPushButton:hover {{ background: {_RED2}; }}
-        """)
+        self._btn_eliminar_sel.setProperty("variant", "primary")
         self._btn_eliminar_sel.clicked.connect(self._on_delete_selected)
         if self._is_admin():
             thead_lay.addWidget(self._btn_eliminar_sel)
 
         btn_ver_todas = QPushButton("Ver todas")
-        btn_ver_todas.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #C8102E;
-                border: none;
-                font-size: 9.5pt;
-                font-weight: 600;
-                padding: 0 8px;
-            }
-            QPushButton:hover { color: #A50D26; }
-        """)
+        btn_ver_todas.setProperty("variant", "link")
+        btn_ver_todas.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ver_todas.clicked.connect(lambda: self._navigate_to("buscar_os"))
 
         self._show_all_rows = False
@@ -2525,36 +2281,14 @@ class DashboardWidget(QWidget):
         self._btn_cargar_mas.setVisible(False)
         self._btn_cargar_mas.setFixedHeight(28)
         self._btn_cargar_mas.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_cargar_mas.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                font-size: 9pt;
-                font-weight: 600;
-                padding: 0 12px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        self._btn_cargar_mas.setProperty("variant", "tableBtn")
         self._btn_cargar_mas.clicked.connect(self._on_cargar_mas_clicked)
 
         self._btn_mostrar_todos = QPushButton("Mostrar todos")
         self._btn_mostrar_todos.setVisible(False)
         self._btn_mostrar_todos.setFixedHeight(28)
         self._btn_mostrar_todos.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_mostrar_todos.setStyleSheet("""
-            QPushButton {
-                background: #F5F5F7;
-                color: #0F172A;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                font-size: 9pt;
-                font-weight: 600;
-                padding: 0 12px;
-            }
-            QPushButton:hover { background: #F2F2F7; border-color: #D2D2D7; }
-        """)
+        self._btn_mostrar_todos.setProperty("variant", "tableBtn")
         self._btn_mostrar_todos.clicked.connect(self._on_mostrar_todos_clicked)
         thead_lay.addWidget(self._btn_cargar_mas)
         thead_lay.addWidget(self._btn_mostrar_todos)
@@ -2668,51 +2402,8 @@ class DashboardWidget(QWidget):
         # Colocar el checkbox maestro dentro de la cabecera col 0
         QTimer.singleShot(0, lambda: self._place_header_checkbox(table))
 
-        # Estilo corporativo minimalista Básculas PESA v3.2 (cabecera #F9FAFB, divisores #F3F4F6, hover #F5F5F7)
-        table.setStyleSheet("""
-            QTreeWidget {
-                background: #FFFFFF;
-                border: none;
-                border-radius: 0 0 12px 12px;
-                font-size: 13px;
-                color: #111827;
-                outline: none;
-                selection-background-color: #F5F5F7;
-                selection-color: #111827;
-            }
-            QTreeWidget::item {
-                padding: 4px 10px;
-                border-bottom: 1px solid #F3F4F6;
-                min-height: 50px;
-                font-size: 12.5px;
-                font-weight: 400;
-                color: #111827;
-            }
-            QTreeWidget::item:hover {
-                background: #F5F5F7;
-            }
-            QTreeWidget::item:selected {
-                background: #F5F5F7;
-                color: #111827;
-            }
-            QHeaderView::section {
-                background: #F9FAFB;
-                color: #6B7280;
-                font-size: 11px;
-                font-weight: 700;
-                text-transform: uppercase;
-                letter-spacing: 0.6px;
-                padding: 0 10px;
-                border: none;
-                border-bottom: 1px solid #E5E7EB;
-                height: 40px;
-                min-height: 40px;
-            }
-            QHeaderView::section:hover {
-                background: #F3F4F6;
-                color: #111827;
-            }
-        """)
+        # Estilo heredado del QSS global Apple Light / Dark
+        table.setProperty("borderless", True)
 
 
     # =========================================================================
@@ -2844,12 +2535,12 @@ class DashboardWidget(QWidget):
         if is_on:
             self._lbl_conn_mode.setText("Conectado · PostgreSQL")
             self._lbl_conn_mode.setStyleSheet(
-                "font-size: 12px; font-weight: 600; color: #111827; background: transparent;"
+                "font-size: 12px; font-weight: 600; background: transparent;"
             )
         else:
             self._lbl_conn_mode.setText("Modo Offline · SQLite Local")
             self._lbl_conn_mode.setStyleSheet(
-                "font-size: 12px; font-weight: 600; color: #6B7280; background: transparent;"
+                "font-size: 12px; font-weight: 600; color: #8E8E93; background: transparent;"
             )
 
     def _refresh_pending_count(self) -> None:
@@ -3610,11 +3301,6 @@ class DashboardWidget(QWidget):
         chk_lay.setContentsMargins(0, 0, 0, 0)
         chk_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         chk = QCheckBox()
-        chk.setStyleSheet("""
-            QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; }
-            QCheckBox::indicator:unchecked { border: 2px solid #C7C7CC; background: white; }
-            QCheckBox::indicator:checked   { border: 2px solid #C8102E; background: #C8102E; }
-        """)
         chk.setProperty("folio", folios[0] if folios else "")
         chk.setProperty("os_id", os_ids[0] if os_ids else None)
         chk.setProperty("all_folios", folios)
@@ -3826,32 +3512,20 @@ class DashboardWidget(QWidget):
         top_lay.setContentsMargins(0, 0, 0, 0)
         top_lay.setSpacing(5)
 
-        _SOBER_BADGE_STYLE = (
-            "background-color: #F5F5F7; color: #0F172A; border: 1px solid #D2D2D7; "
-            "border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: 600;"
-        )
-
         lbl_folio = QLabel(folio_base)
-        lbl_folio.setStyleSheet(
-            "font-weight: 600; font-size: 12px; color: #8E8E93; background: transparent; border: none;"
-            if is_cancelled
-            else "font-weight: 700; font-size: 12px; color: #0F172A; background: transparent; border: none;"
-        )
+        lbl_folio.setProperty("role", "muted" if is_cancelled else "subSectionTitle")
         lbl_folio.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         top_lay.addWidget(lbl_folio)
 
         if is_cancelled:
             lbl_canc = QLabel("Cancelada")
-            lbl_canc.setStyleSheet(
-                "background-color: #F5F5F7; color: #6E6E73; border: 1px solid #D2D2D7; "
-                "border-radius: 4px; padding: 2px 7px; font-size: 10.5px; font-weight: 600;"
-            )
+            lbl_canc.setProperty("role", "chip")
             lbl_canc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             top_lay.addWidget(lbl_canc)
 
         if is_batch_parent and (badge_lote_custom or total_lote > 1):
             lbl_cnt = QLabel(badge_lote_custom or f"{total_lote} OS")
-            lbl_cnt.setStyleSheet(_SOBER_BADGE_STYLE)
+            lbl_cnt.setProperty("role", "chip")
             lbl_cnt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             top_lay.addWidget(lbl_cnt)
 
@@ -3859,7 +3533,7 @@ class DashboardWidget(QWidget):
         if numero_cca:
             cca_txt = numero_cca if numero_cca.upper().startswith("CCA") else f"CCA {numero_cca}"
             lbl_cca = QLabel(cca_txt)
-            lbl_cca.setStyleSheet(_SOBER_BADGE_STYLE)
+            lbl_cca.setProperty("role", "chip")
             lbl_cca.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             top_lay.addWidget(lbl_cca)
 
@@ -3867,7 +3541,7 @@ class DashboardWidget(QWidget):
         if numero_dve:
             dve_txt = numero_dve if numero_dve.upper().startswith("DVE") else f"DVE {numero_dve}"
             lbl_dve = QLabel(dve_txt)
-            lbl_dve.setStyleSheet(_SOBER_BADGE_STYLE)
+            lbl_dve.setProperty("role", "chip")
             lbl_dve.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             top_lay.addWidget(lbl_dve)
 
@@ -3880,9 +3554,7 @@ class DashboardWidget(QWidget):
             lbl_datos.setWordWrap(True)
             lbl_datos.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             lbl_datos.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            lbl_datos.setStyleSheet(
-                "color: #475569; font-size: 11px; background: transparent; border: none;"
-            )
+            lbl_datos.setProperty("role", "muted")
             lbl_datos.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             v_lay.addWidget(lbl_datos)
 
@@ -3892,11 +3564,7 @@ class DashboardWidget(QWidget):
             lbl_correo.setWordWrap(True)
             lbl_correo.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             lbl_correo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            lbl_correo.setStyleSheet(
-                "background-color: #F5F5F7; color: #334155; border: 1px solid #E2E8F0; "
-                "border-left: 3px solid #0F172A; border-radius: 3px; padding: 3px 8px; "
-                "font-size: 10.5px; font-weight: 600;"
-            )
+            lbl_correo.setProperty("role", "chip")
             lbl_correo.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             v_lay.addWidget(lbl_correo)
 
@@ -4261,17 +3929,11 @@ class DashboardWidget(QWidget):
                 else:
                     singles.extend(_lrows)
 
-            _CHK_STYLE = """
-                QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; }
-                QCheckBox::indicator:unchecked { border: 2px solid #C7C7CC; background: white; }
-                QCheckBox::indicator:checked   { border: 2px solid #C8102E; background: #C8102E; }
-            """
-
             def _make_chk(folios, os_ids, is_batch=False, pdf_flags=None):
                 w = QWidget(); w.setStyleSheet("background: transparent;")
                 hl = QHBoxLayout(w); hl.setContentsMargins(0,0,0,0)
                 hl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                c = QCheckBox(); c.setStyleSheet(_CHK_STYLE)
+                c = QCheckBox()
                 c.setProperty("folio",       folios[0] if folios else "")
                 c.setProperty("os_id",       os_ids[0] if os_ids else None)
                 c.setProperty("all_folios",  folios)
@@ -4648,37 +4310,10 @@ class DashboardWidget(QWidget):
         lay.setContentsMargins(6, 0, 4, 0)
         lay.setSpacing(6)
 
-        _btn_sec_lote = _BTN_TBL_SEC_QSS or """
-            QPushButton {
-                background-color: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                font-size: 11.5px;
-                font-weight: 600;
-                padding: 0 10px;
-                min-height: 28px;
-            }
-            QPushButton:hover { background-color: #F5F5F7; border-color: #9CA3AF; }
-            QPushButton::menu-indicator { image: none; width: 0; }
-        """
-        _menu_style = _THEME_MENU_QSS or """
-            QMenu {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 12.5px;
-            }
-            QMenu::item { padding: 7px 14px; border-radius: 6px; color: #111827; }
-            QMenu::item:selected { background: #F5F5F7; }
-            QMenu::separator { height: 1px; background: #F3F4F6; margin: 4px 8px; }
-        """
-
         # 1. Acción primaria 1: [ PDF ]
         btn_pdf_lote = QPushButton("PDF")
         btn_pdf_lote.setObjectName("btn_action_pdf")
-        btn_pdf_lote.setStyleSheet(_btn_sec_lote)
+        btn_pdf_lote.setProperty("variant", "tableBtn")
         btn_pdf_lote.setFixedSize(56, 28)
         btn_pdf_lote.setCursor(Qt.CursorShape.PointingHandCursor)
         fi = folio_inicio or (all_folios[0] if all_folios else "")
@@ -4706,9 +4341,9 @@ class DashboardWidget(QWidget):
 
         btn_mail_lote = QPushButton("Lote Enviado" if lote_email_enviado else "Enviar Lote")
         btn_mail_lote.setObjectName("btn_action_mail_lote")
+        btn_mail_lote.setProperty("variant", "tableBtn")
         btn_mail_lote.setFixedSize(112, 28)
         btn_mail_lote.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_mail_lote.setStyleSheet(_btn_sec_lote)
         if lote_email_enviado:
             tt_lote = (
                 f"{info_lote_tt}\n(Clic para reenviar lote)"
@@ -4732,7 +4367,6 @@ class DashboardWidget(QWidget):
         btn_more.setFixedSize(30, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(btn_more)
-        menu_more.setStyleSheet(_menu_style)
 
         is_digital = (str(modalidad).upper() == "DIGITAL")
         act_resend = QAction(
@@ -5022,71 +4656,19 @@ class DashboardWidget(QWidget):
         is_osob_folio = str(folio or "").strip().upper().startswith(("OSOB-", "OSOCC-")) and not is_canc_row
         modalidad_row = str(row_data[6] or "FISICO").strip().upper() if row_data and len(row_data) > 6 else "FISICO"
 
-        _BTN_SEC_STYLE = _BTN_TBL_SEC_QSS or """
-            QPushButton {
-                background-color: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                font-size: 11.5px;
-                font-weight: 600;
-                padding: 0 8px;
-                min-height: 28px;
-            }
-            QPushButton:hover { background-color: #F5F5F7; border-color: #9CA3AF; }
-        """
-        _BTN_PRI_STYLE = _BTN_TBL_PRI_QSS or """
-            QPushButton {
-                background-color: #C8102E;
-                color: #FFFFFF;
-                border: 1px solid #C8102E;
-                border-radius: 6px;
-                font-size: 11.5px;
-                font-weight: 600;
-                padding: 0 10px;
-                min-height: 28px;
-            }
-            QPushButton:hover { background-color: #A60D26; border-color: #A60D26; }
-        """
-        _BTN_DISABLED_STYLE = """
-            QPushButton {
-                background-color: #F5F5F7;
-                color: #9CA3AF;
-                border: 1px solid #E5E7EB;
-                border-radius: 6px;
-                font-size: 11.5px;
-                font-weight: 500;
-                padding: 0 8px;
-                min-height: 28px;
-            }
-        """
-        _menu_style = _THEME_MENU_QSS or """
-            QMenu {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 12.5px;
-            }
-            QMenu::item { padding: 7px 14px; border-radius: 6px; color: #111827; }
-            QMenu::item:selected { background: #F5F5F7; }
-            QMenu::separator { height: 1px; background: #F3F4F6; margin: 4px 8px; }
-        """
-
         # ── Acción 1: [ PDF ] ─────────────────────────────────────────────────
         btn_pdf = QPushButton("PDF")
         btn_pdf.setFixedSize(56, 28)
+        btn_pdf.setProperty("variant", "tableBtn")
         if has_real_pdf or is_osob_folio:
             btn_pdf.setObjectName("btn_action_pdf")
             btn_pdf.setEnabled(True)
             btn_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_pdf.setStyleSheet(_BTN_SEC_STYLE)
             btn_pdf.setToolTip(f"Visualizar PDF de {folio}")
             btn_pdf.clicked.connect(lambda _, fl=str(folio): self._open_pdf(fl))
         else:
             btn_pdf.setObjectName("btn_action_pdf_disabled")
             btn_pdf.setEnabled(False)
-            btn_pdf.setStyleSheet(_BTN_DISABLED_STYLE)
             btn_pdf.setToolTip(f"PDF aún no disponible para {folio}")
         lay.addWidget(btn_pdf)
 
@@ -5095,23 +4677,22 @@ class DashboardWidget(QWidget):
             btn_canc_st = QPushButton("Reactivar" if self._is_admin() else "No usada")
             btn_canc_st.setObjectName("btn_action_reactivar" if self._is_admin() else "btn_action_cancelled")
             btn_canc_st.setFixedSize(92, 28)
+            btn_canc_st.setProperty("variant", "tableBtn")
             if self._is_admin():
                 btn_canc_st.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_canc_st.setStyleSheet(_BTN_SEC_STYLE)
                 btn_canc_st.setToolTip(f"Reactivar orden {folio} a EN_PROCESO")
                 btn_canc_st.clicked.connect(
                     lambda _, fid=os_id, fl=folio: self._reactivar_orden_os(fid, fl)
                 )
             else:
                 btn_canc_st.setEnabled(False)
-                btn_canc_st.setStyleSheet(_BTN_DISABLED_STYLE)
             lay.addWidget(btn_canc_st)
         elif has_real_pdf:
             btn_dl = QPushButton("Descargar")
             btn_dl.setObjectName("btn_action_download")
+            btn_dl.setProperty("variant", "tableBtn")
             btn_dl.setFixedSize(92, 28)
             btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_dl.setStyleSheet(_BTN_SEC_STYLE)
             btn_dl.setToolTip(f"Descargar PDF de {folio} al disco")
             btn_dl.clicked.connect(
                 lambda _, fid=os_id, fl=folio, rd=row_data: self._descargar_pdf_os(fid, fl, row_data=rd)
@@ -5120,9 +4701,9 @@ class DashboardWidget(QWidget):
         else:
             btn_cap = QPushButton("Capturar")
             btn_cap.setObjectName("btn_action_capturar")
+            btn_cap.setProperty("variant", "primary")
             btn_cap.setFixedSize(92, 28)
             btn_cap.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_cap.setStyleSheet(_BTN_PRI_STYLE)
             btn_cap.setToolTip(f"Capturar datos metrológicos de {folio}")
             btn_cap.clicked.connect(
                 lambda _, fid=os_id, fl=folio, rd=row_data: self._abrir_captura_digital(fid, fl, rd)
@@ -5141,7 +4722,6 @@ class DashboardWidget(QWidget):
         btn_more.setFixedSize(30, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(btn_more)
-        menu_more.setStyleSheet(_menu_style)
 
         if is_canc_row:
             if self._is_admin():
@@ -5471,18 +5051,8 @@ class DashboardWidget(QWidget):
             if btn_widget:
                 btn_widget.setEnabled(True)
                 btn_widget.setText("Correo Enviado")
-                btn_widget.setStyleSheet("""
-                    QPushButton {
-                        background-color: #FFFFFF;
-                        color: #0F172A;
-                        border: 1px solid #D2D2D7;
-                        border-radius: 5px;
-                        font-size: 11px;
-                        font-weight: 600;
-                        padding: 2px 4px;
-                    }
-                    QPushButton:hover { background-color: #F2F2F7; border-color: #94A3B8; }
-                """)
+                btn_widget.setStyleSheet("")
+                btn_widget.setProperty("variant", "tableBtn")
                 btn_widget.setToolTip(f"{info_vivo}\n(Clic para reenviar)")
 
             # Actualizar en vivo el Nivel 3 de la celda FOLIO OS (orden individual o hija de lote)
@@ -5532,18 +5102,8 @@ class DashboardWidget(QWidget):
             if btn_widget:
                 btn_widget.setEnabled(True)
                 btn_widget.setText("Reintentar")
-                btn_widget.setStyleSheet("""
-                    QPushButton {
-                        background-color: #FFFFFF;
-                        color: #C8102E;
-                        border: 1px solid #C8102E;
-                        border-radius: 5px;
-                        font-size: 11px;
-                        font-weight: 600;
-                        padding: 2px 4px;
-                    }
-                    QPushButton:hover { background-color: #F5F5F7; color: #A50D26; border-color: #A50D26; }
-                """)
+                btn_widget.setStyleSheet("")
+                btn_widget.setProperty("variant", "tableDanger")
                 btn_widget.setToolTip(f"Error al enviar orden: {err_msg}\nClic para reintentar envío")
             QMessageBox.critical(
                 self, "Error al Enviar Correo",
@@ -5566,19 +5126,8 @@ class DashboardWidget(QWidget):
             if btn_widget:
                 btn_widget.setEnabled(True)
                 btn_widget.setText("Lote Enviado")
-                btn_widget.setStyleSheet("""
-                    QPushButton {
-                        background-color: #FFFFFF;
-                        color: #0F172A;
-                        border: 1px solid #D2D2D7;
-                        border-radius: 5px;
-                        font-size: 8.5pt;
-                        font-weight: 600;
-                        padding: 0 6px;
-                        min-height: 26px;
-                    }
-                    QPushButton:hover { background-color: #F2F2F7; border-color: #94A3B8; }
-                """)
+                btn_widget.setStyleSheet("")
+                btn_widget.setProperty("variant", "tableBtn")
                 btn_widget.setToolTip(f"{info_vivo}\n(Clic para reenviar lote)")
 
             # Actualizar visualmente la cabecera del lote y las órdenes hijas
@@ -5594,18 +5143,8 @@ class DashboardWidget(QWidget):
                             if "mail" in btn.objectName() or "Correo" in btn.text():
                                 btn.setEnabled(True)
                                 btn.setText("Correo Enviado")
-                                btn.setStyleSheet("""
-                                    QPushButton {
-                                        background-color: #FFFFFF;
-                                        color: #0F172A;
-                                        border: 1px solid #D2D2D7;
-                                        border-radius: 5px;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        padding: 2px 4px;
-                                    }
-                                    QPushButton:hover { background-color: #F2F2F7; border-color: #94A3B8; }
-                                """)
+                                btn.setStyleSheet("")
+                                btn.setProperty("variant", "tableBtn")
                                 btn.setToolTip(f"{info_vivo}\n(Clic para reenviar)")
                 self._recalcular_alturas_filas()
 
@@ -5620,19 +5159,8 @@ class DashboardWidget(QWidget):
             if btn_widget:
                 btn_widget.setEnabled(True)
                 btn_widget.setText("Reintentar")
-                btn_widget.setStyleSheet("""
-                    QPushButton {
-                        background-color: #FFFFFF;
-                        color: #C8102E;
-                        border: 1px solid #C8102E;
-                        border-radius: 5px;
-                        font-size: 8.5pt;
-                        font-weight: 600;
-                        padding: 0 6px;
-                        min-height: 26px;
-                    }
-                    QPushButton:hover { background-color: #F5F5F7; color: #A50D26; border-color: #A50D26; }
-                """)
+                btn_widget.setStyleSheet("")
+                btn_widget.setProperty("variant", "tableDanger")
                 btn_widget.setToolTip(f"Error al enviar lote: {err_msg}\nClic para reintentar envío")
             QMessageBox.critical(
                 self, "Error al Enviar Lote",
@@ -8170,17 +7698,6 @@ class DashboardWidget(QWidget):
             return
 
         menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background: #FFFFFF;
-                border: 1px solid #E5E5EA;
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 9pt;
-            }
-            QMenu::item { padding: 7px 16px; border-radius: 4px; color: #1D1D1F; }
-            QMenu::item:selected { background: #F5F5F7; }
-        """)
         if self._is_admin_or_logistica():
             act_edit = QAction("Editar registro", self)
             act_edit.triggered.connect(lambda: self._quick_edit_os(os_id))

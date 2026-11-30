@@ -172,14 +172,7 @@ class NumericKeypad(QDialog):
 
         card = QFrame()
         card.setObjectName("td_keypad_card")
-        card.setStyleSheet(f"""
-            QFrame#td_keypad_card {{
-                background: {_WHITE};
-                border-radius: 16px;
-                border: 1px solid #E5E7EB;
-            }}
-            QFrame#td_keypad_card QLabel {{ border: none; background: transparent; }}
-        """)
+        card.setProperty("card", True)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(12)
@@ -188,17 +181,7 @@ class NumericKeypad(QDialog):
         self._display = QLineEdit(self._current)
         self._display.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._display.setReadOnly(True)
-        self._display.setStyleSheet(f"""
-            QLineEdit {{
-                font-size: 32px;
-                font-weight: 700;
-                color: {_DARK};
-                background: #F2F2F7;
-                border: none;
-                border-radius: 12px;
-                padding: 12px 16px;
-            }}
-        """)
+        self._display.setStyleSheet("font-size: 32px; font-weight: 700; padding: 12px 16px;")
         self._display.setMinimumHeight(64)
         lay.addWidget(self._display)
 
@@ -298,14 +281,7 @@ class TouchTableWidget(QFrame):
 
     def _build(self) -> None:
         self.setObjectName("td_touch_table")
-        self.setStyleSheet(f"""
-            QFrame#td_touch_table {{
-                background: {_WHITE};
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#td_touch_table QLabel {{ border: none; background: transparent; }}
-        """)
+        self.setProperty("card", True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -332,33 +308,6 @@ class TouchTableWidget(QFrame):
         self._table.setAlternatingRowColors(True)
         self._table.verticalHeader().setDefaultSectionSize(_TOUCH_ROW_H)
         self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self._table.setStyleSheet(f"""
-            QTableWidget {{
-                background: {_WHITE};
-                alternate-background-color: #F8F9FB;
-                border: none;
-                font-size: {_TOUCH_FONT}px;
-                gridline-color: #E5E7EB;
-                outline: none;
-            }}
-            QTableWidget::item {{
-                padding: 6px 10px;
-                border-bottom: 1px solid #F0F0F5;
-            }}
-            QTableWidget::item:selected {{
-                background: rgba(0,122,255,0.10);
-                color: {_DARK};
-            }}
-            QHeaderView::section {{
-                background: #F7F8FA;
-                color: #6B7280;
-                font-size: 12px;
-                font-weight: 600;
-                padding: 8px;
-                border: none;
-                border-bottom: 1.5px solid #E5E7EB;
-            }}
-        """)
 
         # Poblar celdas con ítems editables
         for r in range(self._rows):
@@ -710,14 +659,7 @@ class EnlacesSustitucionWidget(QFrame):
 
     def _build(self) -> None:
         self.setObjectName("td_touch_table")
-        self.setStyleSheet(f"""
-            QFrame#td_touch_table {{
-                background: {_WHITE};
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#td_touch_table QLabel {{ border: none; background: transparent; }}
-        """)
+        self.setProperty("card", True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -742,8 +684,8 @@ class EnlacesSustitucionWidget(QFrame):
             "Las filas verdes son para la lectura tras añadir agua/auxiliar."
         )
         lbl_hint.setStyleSheet(
-            f"font-size: 11px; color: {_GRAY}; background: #F8F9FB; "
-            "padding: 6px 16px; border-bottom: 1px solid #E5E7EB;"
+            f"font-size: 11px; color: {_GRAY}; background: rgba(128,128,136,0.08); "
+            "padding: 6px 16px; border-bottom: 1px solid rgba(128,128,136,0.22);"
         )
         lbl_hint.setWordWrap(True)
         lay.addWidget(lbl_hint)
@@ -842,20 +784,7 @@ class EnlacesSustitucionWidget(QFrame):
             le.setPlaceholderText(placeholder)
             le.setMinimumHeight(_TOUCH_BTN_H)
             le.setEnabled(enabled)
-            le.setStyleSheet(f"""
-                QLineEdit {{
-                    font-size: {_TOUCH_FONT}px;
-                    background: {'white' if enabled else '#F0F0F5'};
-                    border: 1.5px solid {'#E5E7EB' if enabled else '#D0D0D5'};
-                    border-radius: 8px;
-                    padding: 0 10px;
-                    color: {_DARK};
-                }}
-                QLineEdit:focus {{
-                    background: white;
-                    border-color: {border};
-                }}
-            """)
+            le.setStyleSheet(f"QLineEdit {{ font-size: {_TOUCH_FONT}px; padding: 0 10px; }}")
             return le
 
         # Campo Valor Nominal (solo patrón lo tiene editable)
@@ -972,7 +901,7 @@ class TomDigitalDialog(QDialog):
 
         self.setWindowTitle(f"Formulario Táctil — {folio_os}")
         self.setWindowState(Qt.WindowState.WindowMaximized)
-        self.setStyleSheet(f"background: {_BG};")
+        self.setProperty("canvas", True)
 
         self._build_ui()
         self._load_os_data()
@@ -1010,24 +939,6 @@ class TomDigitalDialog(QDialog):
 
         # ── Pestañas horizontales principales ────────────────────────────────
         self._tabs = QTabWidget()
-        self._tabs.setStyleSheet("""
-            QTabWidget::pane { border: none; background: #F0F2F5; }
-            QTabBar::tab {
-                background: #E5E5EA;
-                padding: 14px 28px;
-                font-size: 15px;
-                font-weight: 600;
-                color: #6E6E73;
-                border-radius: 8px 8px 0 0;
-                margin-right: 4px;
-                margin-top: 10px;
-                min-height: 48px;
-            }
-            QTabBar::tab:selected {
-                background: #FFFFFF;
-                color: #1D1D1F;
-            }
-        """)
 
         # PESTAÑA 1: INSTRUMENTO
         w_inst = QWidget()
@@ -1240,14 +1151,7 @@ class TomDigitalDialog(QDialog):
         """Bloque de datos del instrumento (táctil, campos grandes)."""
         frame = QFrame()
         frame.setObjectName("td_equipo_block")
-        frame.setStyleSheet(f"""
-            QFrame#td_equipo_block {{
-                background: {_WHITE};
-                border-radius: 12px;
-                border: 1px solid #E5E7EB;
-            }}
-            QFrame#td_equipo_block QLabel {{ border: none; background: transparent; }}
-        """)
+        frame.setProperty("card", True)
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(12)
@@ -1259,49 +1163,24 @@ class TomDigitalDialog(QDialog):
 
         def _field(label: str, col: int, row: int, attr: str, placeholder: str = "") -> None:
             lbl = QLabel(label)
-            lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #6B7280; background: transparent;")
+            lbl.setProperty("role", "fieldLabel")
             grid.addWidget(lbl, row * 2, col)
 
             le = QLineEdit()
             le.setPlaceholderText(placeholder)
             le.setMinimumHeight(_TOUCH_BTN_H)
-            le.setStyleSheet(f"""
-                QLineEdit {{
-                    font-size: {_TOUCH_FONT}px;
-                    background: #F7F8FA;
-                    border: 1.5px solid #E5E7EB;
-                    border-radius: 10px;
-                    padding: 0 14px;
-                    color: {_DARK};
-                }}
-                QLineEdit:focus {{
-                    background: {_WHITE};
-                    border: 1.5px solid {_BLUE};
-                }}
-            """)
             setattr(self, attr, le)
             grid.addWidget(le, row * 2 + 1, col)
             
         def _combo_field(label: str, col: int, row: int, attr: str, items: list[str]) -> None:
             from PyQt6.QtWidgets import QComboBox
             lbl = QLabel(label)
-            lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #6B7280; background: transparent;")
+            lbl.setProperty("role", "fieldLabel")
             grid.addWidget(lbl, row * 2, col)
 
             cb = QComboBox()
             cb.addItems(items)
             cb.setMinimumHeight(_TOUCH_BTN_H)
-            cb.setStyleSheet(f"""
-                QComboBox {{
-                    font-size: {_TOUCH_FONT}px;
-                    background: #F7F8FA;
-                    border: 1.5px solid #E5E7EB;
-                    border-radius: 10px;
-                    padding: 0 14px;
-                    color: {_DARK};
-                }}
-                QComboBox::drop-down {{ border: none; }}
-            """)
             setattr(self, attr, cb)
             grid.addWidget(cb, row * 2 + 1, col)
 
@@ -1332,22 +1211,13 @@ class TomDigitalDialog(QDialog):
         # Visible SOLO cuando el servicio incluye Calibración (NOM-010-SCFI-2020)
         self._frame_calib = QFrame()
         self._frame_calib.setObjectName("td_calib_frame")
-        self._frame_calib.setStyleSheet("""
-            QFrame#td_calib_frame {
-                background: #FFF5F6;
-                border: 1px solid #C8102E;
-                border-radius: 10px;
-            }
-            QFrame#td_calib_frame QLabel { border: none; background: transparent; }
-        """)
+        self._frame_calib.setProperty("subCard", True)
         _calib_lay = QVBoxLayout(self._frame_calib)
         _calib_lay.setContentsMargins(14, 10, 14, 10)
         _calib_lay.setSpacing(8)
 
         _lbl_calib_hdr = QLabel("Datos de Calibración  (NOM-010-SCFI-2020)")
-        _lbl_calib_hdr.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #C8102E; background: transparent;"
-        )
+        _lbl_calib_hdr.setProperty("role", "errorText")
         _calib_lay.addWidget(_lbl_calib_hdr)
 
         _calib_row = QHBoxLayout()
@@ -1356,7 +1226,7 @@ class TomDigitalDialog(QDialog):
         # Inicial del Calibrador — toggles J / I / A (touch-friendly, 52×52 px)
         _ini_col = QVBoxLayout(); _ini_col.setSpacing(6)
         _lbl_ini = QLabel("Inicial del Calibrador:")
-        _lbl_ini.setStyleSheet("font-size: 12px; font-weight: 600; color: #6B7280; background: transparent;")
+        _lbl_ini.setProperty("role", "fieldLabel")
         _ini_col.addWidget(_lbl_ini)
 
         _ini_row = QHBoxLayout(); _ini_row.setSpacing(8)
@@ -1366,17 +1236,7 @@ class TomDigitalDialog(QDialog):
         for _btn in (self._btn_ini_j, self._btn_ini_i, self._btn_ini_a):
             _btn.setCheckable(True)
             _btn.setFixedSize(52, 52)
-            _btn.setStyleSheet("""
-                QPushButton {
-                    background: #F2F2F7; color: #1D1D1F;
-                    border: 2px solid #D1D5DB; border-radius: 10px;
-                    font-size: 18px; font-weight: 700;
-                }
-                QPushButton:checked {
-                    background: #C8102E; color: white;
-                    border-color: #A00020;
-                }
-            """)
+            _btn.setProperty("segmentBtn", True)
         from PyQt6.QtWidgets import QButtonGroup as _BG
         _ini_grp = _BG(self)
         _ini_grp.setExclusive(True)
@@ -1393,7 +1253,7 @@ class TomDigitalDialog(QDialog):
         # Número de Certificado CCA
         _cca_col = QVBoxLayout(); _cca_col.setSpacing(6)
         _lbl_cca = QLabel("Número de Certificado CCA:")
-        _lbl_cca.setStyleSheet("font-size: 12px; font-weight: 600; color: #6B7280; background: transparent;")
+        _lbl_cca.setProperty("role", "fieldLabel")
         _cca_col.addWidget(_lbl_cca)
         import datetime
         _anio = str(datetime.datetime.now().year)[-2:]
@@ -1402,19 +1262,6 @@ class TomDigitalDialog(QDialog):
         if not self._inp_cca.text():
             self._inp_cca.setText(f"CCA.{_anio}.")
         self._inp_cca.setMinimumHeight(_TOUCH_BTN_H)
-        self._inp_cca.setStyleSheet(f"""
-            QLineEdit {{
-                font-size: {_TOUCH_FONT}px;
-                background: #FFF5F7;
-                border: 1.5px solid rgba(200,16,46,0.35);
-                border-radius: 10px;
-                padding: 0 14px; color: {_DARK};
-            }}
-            QLineEdit:focus {{
-                background: white;
-                border-color: #C8102E;
-            }}
-        """)
         _cca_col.addWidget(self._inp_cca)
         _calib_row.addLayout(_cca_col, stretch=1)
 
@@ -1429,14 +1276,7 @@ class TomDigitalDialog(QDialog):
         """Bloque de observaciones con teclado virtual hint."""
         frame = QFrame()
         frame.setObjectName("td_equipo_block")
-        frame.setStyleSheet(f"""
-            QFrame#td_equipo_block {{
-                background: {_WHITE};
-                border-radius: 12px;
-                border: 1px solid #E5E7EB;
-            }}
-            QFrame#td_equipo_block QLabel {{ border: none; background: transparent; }}
-        """)
+        frame.setProperty("card", True)
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(10)
@@ -1449,20 +1289,6 @@ class TomDigitalDialog(QDialog):
             "anomalías encontradas o cualquier observación relevante del servicio..."
         )
         self._txt_obs.setMinimumHeight(120)
-        self._txt_obs.setStyleSheet(f"""
-            QTextEdit {{
-                font-size: {_TOUCH_FONT}px;
-                background: #F7F8FA;
-                border: 1.5px solid #E5E7EB;
-                border-radius: 10px;
-                padding: 12px;
-                color: {_DARK};
-            }}
-            QTextEdit:focus {{
-                background: {_WHITE};
-                border: 1.5px solid {_BLUE};
-            }}
-        """)
         lay.addWidget(self._txt_obs)
         return frame
 
@@ -1470,14 +1296,7 @@ class TomDigitalDialog(QDialog):
         """Bloque de firmas táctiles dobles (técnico + cliente)."""
         frame = QFrame()
         frame.setObjectName("td_equipo_block")
-        frame.setStyleSheet(f"""
-            QFrame#td_equipo_block {{
-                background: {_WHITE};
-                border-radius: 12px;
-                border: 1px solid #E5E7EB;
-            }}
-            QFrame#td_equipo_block QLabel {{ border: none; background: transparent; }}
-        """)
+        frame.setProperty("card", True)
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(14)
@@ -1496,56 +1315,26 @@ class TomDigitalDialog(QDialog):
 
             # Nombre
             lbl_n = QLabel(f"{title}:")
-            lbl_n.setStyleSheet(
-                f"font-size: 13px; font-weight: 700; color: {color}; background: transparent;"
-            )
+            lbl_n.setProperty("role", "subSectionTitle")
             col.addWidget(lbl_n)
 
             name_le = QLineEdit()
             name_le.setPlaceholderText("Nombre completo...")
             name_le.setMinimumHeight(_TOUCH_BTN_H)
-            name_le.setStyleSheet(f"""
-                QLineEdit {{
-                    font-size: {_TOUCH_FONT}px;
-                    background: #F7F8FA;
-                    border: 1.5px solid #E5E7EB;
-                    border-radius: 10px;
-                    padding: 0 14px;
-                    color: {_DARK};
-                }}
-                QLineEdit:focus {{
-                    background: {_WHITE};
-                    border: 1.5px solid {color};
-                }}
-            """)
             setattr(self, name_attr, name_le)
             col.addWidget(name_le)
 
-            # Canvas de firma
+            # Canvas de firma (blindado siempre fondo blanco)
             canvas = DrawingCanvas(f"Firme aquí — {title}", self)
             canvas.setMinimumHeight(150)
-            canvas.setStyleSheet(f"""
-                background: #FCFCFC;
-                border: 2px solid {color};
-                border-radius: 10px;
-            """)
+            canvas.setProperty("pesa_force_light", True)
             setattr(self, attr, canvas)
             col.addWidget(canvas, stretch=1)
 
             # Botón limpiar
             btn_clear = QPushButton("Limpiar firma")
             btn_clear.setFixedHeight(44)
-            btn_clear.setStyleSheet(f"""
-                QPushButton {{
-                    background: rgba(255,59,48,0.08);
-                    color: #FF3B30;
-                    border: 1px solid rgba(255,59,48,0.20);
-                    border-radius: 10px;
-                    font-size: 13px;
-                    font-weight: 600;
-                }}
-                QPushButton:hover {{ background: rgba(255,59,48,0.14); }}
-            """)
+            btn_clear.setProperty("variant", "danger")
             btn_clear.clicked.connect(canvas.clear)
             col.addWidget(btn_clear)
 
@@ -1558,23 +1347,15 @@ class TomDigitalDialog(QDialog):
         """Barra inferior fija con el botón principal de guardado."""
         bar = QFrame()
         bar.setObjectName("td_bottom_bar")
+        bar.setProperty("stickyFooter", True)
         bar.setFixedHeight(80)
-        bar.setStyleSheet(f"""
-            QFrame#td_bottom_bar {{
-                background: {_WHITE};
-                border-top: 1px solid #E5E7EB;
-            }}
-            QFrame#td_bottom_bar QLabel {{ border: none; background: transparent; }}
-        """)
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(20, 12, 20, 12)
         lay.setSpacing(12)
 
         # Indicador de guardado local
         self._lbl_save_status = QLabel("  Los datos se guardan localmente hasta sincronizar")
-        self._lbl_save_status.setStyleSheet(
-            "font-size: 12px; color: #86868B; background: transparent;"
-        )
+        self._lbl_save_status.setProperty("role", "muted")
         lay.addWidget(self._lbl_save_status)
         lay.addStretch()
 
@@ -1582,18 +1363,7 @@ class TomDigitalDialog(QDialog):
         btn_preview = QPushButton("Vista Previa sin Firma")
         btn_preview.setFixedHeight(_TOUCH_BTN_H + 4)
         btn_preview.setMinimumWidth(190)
-        btn_preview.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #1D1D1F;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                font-size: 14px;
-                font-weight: 600;
-                padding: 0 18px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        btn_preview.setProperty("variant", "secondary")
         btn_preview.clicked.connect(self._on_vista_previa_sin_firma)
         lay.addWidget(btn_preview)
 
@@ -1601,18 +1371,7 @@ class TomDigitalDialog(QDialog):
         btn_draft = QPushButton("Guardar Borrador")
         btn_draft.setFixedHeight(_TOUCH_BTN_H + 4)
         btn_draft.setMinimumWidth(180)
-        btn_draft.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                font-size: 14px;
-                font-weight: 600;
-                padding: 0 20px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        btn_draft.setProperty("variant", "secondary")
         btn_draft.clicked.connect(lambda: self._on_guardar(draft=True))
         lay.addWidget(btn_draft)
 

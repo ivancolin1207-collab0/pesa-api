@@ -390,21 +390,33 @@ class LoginDialog(QDialog):
     # ── Estilos QSS ──────────────────────────────────────────────────────────
 
     def _apply_styles(self) -> None:
+        from ui.theme import PALETTE as _P, theme_manager as _tm
+        is_dark = _tm.is_dark
+        card_bg = _P["surface"]
+        field_bg = _P["surface_elevated"] if is_dark else _P["surface"]
+        brd = _P["border"]
+        brd_strong = _P["border_strong"]
+        txt = _P["text_primary"]
+        txt_sec = _P["text_secondary"]
+        txt_mut = _P["text_tertiary"]
+        hov = _P["surface_hover"]
+        dis_bg = _P["canvas"]
+        acc_focus = _P["brand_accent"]
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: transparent;
             }}
 
             QFrame#login_card {{
-                background-color: {_CARD_BG};
+                background-color: {card_bg};
                 border-radius: 16px;
-                border: 1px solid #E5E5EA;
+                border: 1px solid {brd};
             }}
 
             QLabel#login_subtitle {{
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                 font-size: 11px;
-                color: {_GRAY};
+                color: {txt_sec};
                 background: transparent;
                 padding-top: 2px;
             }}
@@ -413,34 +425,34 @@ class LoginDialog(QDialog):
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                 font-size: 10px;
                 font-weight: 600;
-                color: {_GRAY};
+                color: {txt_sec};
                 background: transparent;
                 letter-spacing: 1.2px;
             }}
 
             QLineEdit#login_input {{
-                background-color: {_FIELD_BG};
-                color: {_DARK2};
-                border: 1px solid {_BORDER};
+                background-color: {field_bg};
+                color: {txt};
+                border: 1px solid {brd_strong};
                 border-radius: 8px;
                 padding: 0px 14px;
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                 font-size: 14px;
-                selection-background-color: #E5E5EA;
-                selection-color: #1D1D1F;
+                selection-background-color: {hov};
+                selection-color: {txt};
             }}
             QLineEdit#login_input:focus {{
-                border: 1.5px solid {_RED};
-                background-color: {_WHITE};
-                color: {_DARK2};
+                border: 1.5px solid {acc_focus};
+                background-color: {field_bg};
+                color: {txt};
             }}
             QLineEdit#login_input:disabled {{
-                background-color: #F5F5F7;
-                color: {_LGRAY};
-                border-color: {_BORDER};
+                background-color: {dis_bg};
+                color: {txt_mut};
+                border-color: {brd};
             }}
             QLineEdit#login_input::placeholder {{
-                color: {_LGRAY};
+                color: {txt_mut};
             }}
 
             QLabel#login_status {{
@@ -453,7 +465,7 @@ class LoginDialog(QDialog):
             QProgressBar#login_progress {{
                 border: none;
                 border-radius: 1px;
-                background-color: #E5E5EA;
+                background-color: {brd};
             }}
             QProgressBar#login_progress::chunk {{
                 background-color: {_RED};
@@ -462,7 +474,7 @@ class LoginDialog(QDialog):
 
             QPushButton#btn_login {{
                 background-color: {_RED};
-                color: {_WHITE};
+                color: #FFFFFF;
                 border: none;
                 border-radius: 8px;
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
@@ -474,35 +486,39 @@ class LoginDialog(QDialog):
             QPushButton#btn_login:hover   {{ background-color: {_RED_H}; }}
             QPushButton#btn_login:pressed {{ background-color: {_RED_P}; }}
             QPushButton#btn_login:disabled {{
-                background-color: #C7C7CC;
-                color: #FFFFFF;
+                background-color: {brd};
+                color: {txt_mut};
             }}
 
             QPushButton#btn_salir {{
                 background: transparent;
-                color: {_GRAY};
-                border: 1px solid #E5E5EA;
+                color: {txt_sec};
+                border: 1px solid {brd};
                 border-radius: 8px;
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                 font-size: 12px;
                 font-weight: 500;
             }}
             QPushButton#btn_salir:hover {{
-                background: #F5F5F7;
-                color: {_DARK2};
-                border-color: #D1D1D6;
+                background: {hov};
+                color: {txt};
+                border-color: {brd_strong};
             }}
             QPushButton#btn_salir:pressed {{
-                background: #E5E5EA;
+                background: {brd};
             }}
 
             QLabel#login_version {{
                 font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                 font-size: 9px;
-                color: {_GRAY};
+                color: {txt_sec};
                 background: transparent;
             }}
         """)
+
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        self._apply_styles()
+        self.update()
 
     def paintEvent(self, event) -> None:
         """Dibuja el fondo neutro estilo macOS adaptado al tema activo."""

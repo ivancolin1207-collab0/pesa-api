@@ -336,14 +336,7 @@ class MetrologicalTable(QFrame):
 
     def _build(self) -> None:
         self.setObjectName("ds_metro_table")
-        self.setStyleSheet(f"""
-            QFrame#ds_metro_table {{
-                background: {_WHITE};
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#ds_metro_table QLabel {{ border: none; background: transparent; }}
-        """)
+        self.setProperty("card", True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -421,58 +414,6 @@ class MetrologicalTable(QFrame):
         for c in range(len(self._columns)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
 
-        self._table.setStyleSheet(f"""
-            QTableWidget {{
-                background: {_WHITE};
-                alternate-background-color: #FAFBFC;
-                border: none;
-                border-radius: 0 0 11px 11px;
-                font-size: 13px;
-                gridline-color: #E5E7EB;
-                selection-background-color: rgba(0,122,255,0.10);
-                selection-color: {_DARK};
-                outline: none;
-            }}
-            QTableWidget::item {{
-                padding: 8px 10px;
-                border-bottom: 1px solid rgba(0,0,0,0.04);
-            }}
-            QTableWidget::item:selected {{
-                background: rgba(0,122,255,0.10);
-                color: {_DARK};
-            }}
-            QHeaderView::section {{
-                background: #F3F4F6;
-                color: #374151;
-                font-size: 11px;
-                font-weight: 700;
-                padding: 8px 10px;
-                border: none;
-                border-bottom: 1px solid #E5E7EB;
-                border-right: 1px solid #E5E7EB;
-                letter-spacing: 0.3px;
-            }}
-            QScrollBar:vertical {{
-                width: 8px;
-                background: transparent;
-            }}
-            QScrollBar::handle:vertical {{
-                background: #D1D5DB;
-                border-radius: 4px;
-                min-height: 20px;
-            }}
-        """)
-        # Estilo del header vertical (numeración)
-        self._table.verticalHeader().setStyleSheet("""
-            QHeaderView::section {
-                background: #F3F4F6;
-                color: #9CA3AF;
-                font-size: 10px;
-                border: none;
-                border-bottom: 1px solid #E5E7EB;
-                border-right: 1px solid #E5E7EB;
-            }
-        """)
         # Altura de filas cómoda para tablet
         self._table.verticalHeader().setDefaultSectionSize(42)
 
@@ -544,10 +485,7 @@ class SectionTitle(QWidget):
         lay.addWidget(lbl_icon)
 
         lbl_text = QLabel(title)
-        lbl_text.setStyleSheet(
-            f"font-size: 17px; font-weight: 700; color: {_DARK}; "
-            f"letter-spacing: -0.3px; background: transparent;"
-        )
+        lbl_text.setProperty("role", "sectionTitle")
         lay.addWidget(lbl_text, stretch=1)
 
         # Línea separadora
@@ -621,11 +559,10 @@ class DigitalServiceDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet(f"background: {_BG}; border: none;")
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         content = QWidget()
-        content.setStyleSheet(f"background: {_BG};")
+        content.setProperty("canvas", True)
         self._content_lay = QVBoxLayout(content)
         self._content_lay.setContentsMargins(40, 28, 40, 32)
         self._content_lay.setSpacing(28)
@@ -763,13 +700,6 @@ class DigitalServiceDialog(QDialog):
         lay.addLayout(search_row, 1, 0, 1, 3)
 
         # ── Campos editables (se autocompletan con búsqueda, pero editables) ──
-        _inp_style = (
-            f"QLineEdit {{ background: {_SURFACE}; border: 1.5px solid {_LGRAY}; "
-            f"border-radius: 8px; padding: 7px 12px; font-size: 13px; color: {_DARK}; "
-            f"min-height: 36px; }}"
-            f"QLineEdit:focus {{ border-color: {_RED}; background: #FFFFFF; }}"
-        )
-
         campos = [
             ("Marca",             "_inp_eq_marca",    0, 0, "Ej: METTLER TOLEDO"),
             ("Modelo",            "_inp_eq_modelo",   0, 1, "Ej: IND560"),
@@ -785,7 +715,6 @@ class DigitalServiceDialog(QDialog):
             inp.setObjectName("input_field")
             inp.setPlaceholderText(placeholder)
             inp.setFixedHeight(40)
-            inp.setStyleSheet(_inp_style)
             setattr(self, attr, inp)
             lay.addWidget(inp, row_base + 1, grid_c)
 
@@ -808,32 +737,6 @@ class DigitalServiceDialog(QDialog):
             # ── Widget completo usando QTabWidget para evitar colapso horizontal ──
             tabs = QTabWidget()
             tabs.setDocumentMode(True)
-            tabs.setStyleSheet(f"""
-                QTabWidget::pane {{
-                    border: 1px solid rgba(0,0,0,0.08);
-                    border-radius: 0 12px 12px 12px;
-                    background: {_WHITE};
-                }}
-                QTabBar::tab {{
-                    background: #F3F4F6;
-                    color: {_GRAY};
-                    border: none;
-                    padding: 10px 22px;
-                    font-size: 13px;
-                    font-weight: 600;
-                    margin-right: 2px;
-                    border-radius: 8px 8px 0 0;
-                    min-width: 120px;
-                }}
-                QTabBar::tab:selected {{
-                    background: {_WHITE};
-                    color: {_DARK};
-                    border-bottom: 2px solid {_RED};
-                }}
-                QTabBar::tab:hover:!selected {{
-                    background: #EAECEF;
-                }}
-            """)
 
             # Importar sub-widgets individuales
             try:
@@ -847,7 +750,7 @@ class DigitalServiceDialog(QDialog):
                 self._w_repetibilidad = RepetibilidadWidget()
                 self._w_repetibilidad.clear()      # elimina valores -9999998.xxx
                 wrap_rep = QWidget()
-                wrap_rep.setStyleSheet(f"background: {_WHITE};")
+                wrap_rep.setStyleSheet("background: transparent;")
                 l_rep = QVBoxLayout(wrap_rep)
                 l_rep.setContentsMargins(16, 16, 16, 16)
                 l_rep.addWidget(self._w_repetibilidad)
@@ -857,7 +760,7 @@ class DigitalServiceDialog(QDialog):
                 self._w_excentricidad = ExcentricidadCondicionalWidget()
                 self._w_excentricidad.clear()
                 wrap_exc = QWidget()
-                wrap_exc.setStyleSheet(f"background: {_WHITE};")
+                wrap_exc.setStyleSheet("background: transparent;")
                 l_exc = QVBoxLayout(wrap_exc)
                 l_exc.setContentsMargins(16, 16, 16, 16)
                 l_exc.addWidget(self._w_excentricidad)
@@ -867,7 +770,7 @@ class DigitalServiceDialog(QDialog):
                 self._w_exactitud = ExactitudWidget()
                 self._w_exactitud.clear()
                 wrap_exac = QWidget()
-                wrap_exac.setStyleSheet(f"background: {_WHITE};")
+                wrap_exac.setStyleSheet("background: transparent;")
                 l_exac = QVBoxLayout(wrap_exac)
                 l_exac.setContentsMargins(16, 16, 16, 16)
                 l_exac.addWidget(self._w_exactitud)
@@ -886,7 +789,7 @@ class DigitalServiceDialog(QDialog):
                 self._pruebas_tabs   = None
                 self._uses_tab_mode  = False
                 wrap_all = QWidget()
-                wrap_all.setStyleSheet(f"background: {_WHITE};")
+                wrap_all.setStyleSheet("background: transparent;")
                 l_all = QVBoxLayout(wrap_all)
                 l_all.setContentsMargins(16, 16, 16, 16)
                 l_all.addWidget(self._pruebas_widget)
@@ -1006,9 +909,7 @@ class DigitalServiceDialog(QDialog):
         col_info = QVBoxLayout()
         col_info.setSpacing(1)
         lbl_title = QLabel(title)
-        lbl_title.setStyleSheet(
-            f"font-size: 14px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl_title.setProperty("role", "subSectionTitle")
         lbl_sub = QLabel(subtitle)
         lbl_sub.setStyleSheet(f"font-size: 11px; color: {_GRAY}; background: transparent;")
         col_info.addWidget(lbl_title)
@@ -1035,11 +936,6 @@ class DigitalServiceDialog(QDialog):
         inp_name.setObjectName("input_field")
         inp_name.setPlaceholderText(f"Ingrese {name_label.lower()}…")
         inp_name.setFixedHeight(38)
-        inp_name.setStyleSheet(
-            f"QLineEdit {{ background: {_SURFACE}; border: 1.5px solid {_LGRAY}; "
-            f"border-radius: 8px; padding: 6px 12px; font-size: 13px; color: {_DARK}; }}"
-            f"QLineEdit:focus {{ border-color: {color}; background: #FFFFFF; }}"
-        )
         setattr(self, name_attr, inp_name)
         lay.addWidget(inp_name)
 
@@ -1089,9 +985,7 @@ class DigitalServiceDialog(QDialog):
         col_info = QVBoxLayout()
         col_info.setSpacing(1)
         lbl_saving = QLabel(f"OS  {self._folio_os}")
-        lbl_saving.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl_saving.setProperty("role", "subSectionTitle")
         lbl_hint = QLabel("Al guardar se cambiará el estado a COMPLETADA_DIGITAL y se generará el PDF final.")
         lbl_hint.setStyleSheet(f"font-size: 11px; color: {_GRAY}; background: transparent;")
         col_info.addWidget(lbl_saving)
@@ -1131,34 +1025,28 @@ class DigitalServiceDialog(QDialog):
     # ══════════════════════════════════════════════════════════════════════════
 
     def _apply_styles(self) -> None:
+        from ui.theme import PALETTE as _P
         self.setStyleSheet(f"""
-            QDialog {{
-                background: {_BG};
-            }}
-            QLabel {{
-                border: none;
-                background: transparent;
-            }}
             QFrame#topbar {{
-                background: {_WHITE};
-                border-bottom: 1px solid #E5E5EA;
+                background: {_P['surface']};
+                border-bottom: 1px solid {_P['border']};
             }}
             QLabel#topbar_folio {{
                 font-size: 16px;
                 font-weight: 700;
-                color: {_DARK};
+                color: {_P['text_primary']};
                 letter-spacing: -0.3px;
                 background: transparent;
             }}
             QLabel#topbar_sub {{
                 font-size: 11px;
-                color: {_GRAY};
+                color: {_P['text_secondary']};
                 background: transparent;
             }}
             QLabel#badge_estado {{
-                background: #F2F2F7;
-                color: {_DARK};
-                border: 1px solid #E5E5EA;
+                background: {_P['surface_elevated']};
+                color: {_P['text_primary']};
+                border: 1px solid {_P['border']};
                 font-size: 11px;
                 font-weight: 600;
                 border-radius: 8px;
@@ -1166,125 +1054,37 @@ class DigitalServiceDialog(QDialog):
                 letter-spacing: 0.4px;
             }}
             QPushButton#btn_topbar_close {{
-                background: #F2F2F7;
-                color: {_GRAY};
+                background: {_P['surface_elevated']};
+                color: {_P['text_secondary']};
                 border: none;
                 border-radius: 16px;
                 font-size: 15px;
                 font-weight: 600;
             }}
             QPushButton#btn_topbar_close:hover {{
-                background: #E5E5EA;
-                color: {_DARK};
+                background: {_P['surface_hover']};
+                color: {_P['text_primary']};
             }}
             QFrame#bottombar {{
-                background: {_WHITE};
-                border-top: 1px solid #E5E5EA;
+                background: {_P['surface']};
+                border-top: 1px solid {_P['border']};
             }}
             QLabel#folio_display {{
                 font-size: 22px;
                 font-weight: 800;
-                color: {_RED};
+                color: {_P['brand_accent']};
                 letter-spacing: -0.5px;
                 background: transparent;
             }}
-            QLabel#readonly_field {{
+            QLabel#readonly_field, QLabel#readonly_field_filled {{
                 font-size: 13.5px;
-                font-weight: 500;
-                color: {_DARK};
-                background: #F5F5F7;
-                border: 1px solid #E5E5EA;
+                font-weight: 600;
+                color: {_P['text_primary']};
+                background: {_P['surface_elevated']};
+                border: 1px solid {_P['border']};
                 border-radius: 10px;
                 padding: 8px 12px;
                 min-height: 20px;
-            }}
-            QLabel#readonly_field_filled {{
-                font-size: 13.5px;
-                font-weight: 600;
-                color: {_DARK};
-                background: #F2F2F7;
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 8px 12px;
-                min-height: 20px;
-            }}
-            QLineEdit#input_field {{
-                background: {_WHITE};
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 0 12px;
-                font-size: 13.5px;
-                color: {_DARK};
-                selection-background-color: #E5E5EA;
-                selection-color: #1D1D1F;
-            }}
-            QLineEdit#input_field:focus {{
-                border: 1.5px solid {_RED};
-                background: #FFFFFF;
-            }}
-            QDateEdit#date_field {{
-                background: {_WHITE};
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 0 12px;
-                font-size: 13.5px;
-                color: {_DARK};
-            }}
-            QDateEdit#date_field:focus {{
-                border: 1.5px solid {_RED};
-            }}
-            QDateEdit::drop-down {{
-                border: none;
-                width: 24px;
-            }}
-            QTextEdit#txt_observaciones {{
-                background: {_WHITE};
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 12px;
-                font-size: 13.5px;
-                color: {_DARK};
-            }}
-            QTextEdit#txt_observaciones:focus {{
-                border: 1.5px solid {_RED};
-            }}
-            QPushButton#btn_secondary {{
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                color: {_DARK};
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0 16px;
-            }}
-            QPushButton#btn_secondary:hover {{
-                background: #F2F2F7;
-                border-color: #8E8E93;
-            }}
-            QPushButton#btn_clear_sig {{
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                color: {_GRAY};
-                font-size: 11px;
-                padding: 0 10px;
-            }}
-            QPushButton#btn_clear_sig:hover {{
-                background: #F2F2F7;
-                border-color: {_RED};
-                color: {_RED};
-            }}
-            QPushButton#btn_cancel {{
-                background: {_WHITE};
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                color: {_DARK};
-                font-size: 13px;
-            }}
-            QPushButton#btn_cancel:hover {{
-                background: #F2F2F7;
-                border-color: #8E8E93;
-                color: {_DARK};
             }}
             QPushButton#btn_save {{
                 background: #C8102E;
@@ -1293,19 +1093,13 @@ class DigitalServiceDialog(QDialog):
                 border-radius: 10px;
                 font-size: 13.5px;
                 font-weight: 600;
-                letter-spacing: -0.2px;
             }}
-            QPushButton#btn_save:hover {{
-                background: #A60D26;
-            }}
-            QPushButton#btn_save:pressed {{
-                background: #880B20;
-            }}
-            QPushButton#btn_save:disabled {{
-                background: #D1D5DB;
-                color: {_GRAY};
-            }}
+            QPushButton#btn_save:hover {{ background: #A60D26; }}
+            QPushButton#btn_save:pressed {{ background: #880B20; }}
         """)
+
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        self._apply_styles()
 
     # ══════════════════════════════════════════════════════════════════════════
     # HELPERS
@@ -1315,23 +1109,13 @@ class DigitalServiceDialog(QDialog):
     def _make_card() -> QFrame:
         card = QFrame()
         card.setObjectName("ds_section_card")
-        card.setStyleSheet(f"""
-            QFrame#ds_section_card {{
-                background: {_WHITE};
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#ds_section_card QLabel {{ border: none; background: transparent; }}
-        """)
+        card.setProperty("card", True)
         return card
 
     @staticmethod
     def _field_label(text: str) -> QLabel:
         lbl = QLabel(text.upper())
-        lbl.setStyleSheet(
-            f"font-size: 10px; font-weight: 700; color: {_GRAY}; "
-            f"letter-spacing: 0.5px; background: transparent;"
-        )
+        lbl.setProperty("role", "fieldLabel")
         return lbl
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -1471,8 +1255,8 @@ class DigitalServiceDialog(QDialog):
                             lbl_no.setAlignment(Qt.AlignmentFlag.AlignCenter)
                             lbl_no.setStyleSheet(
                                 "font-size: 14px; font-weight: 700; color: #C8102E; "
-                                "padding: 32px; background: #FFF0F0; border-radius: 12px; "
-                                "border: 2px solid #FFCCCC;"
+                                "padding: 32px; background: rgba(200, 16, 46, 0.10); border-radius: 12px; "
+                                "border: 1.5px solid rgba(200, 16, 46, 0.35);"
                             )
                             lbl_no.setWordWrap(True)
                             tab_widget.layout().insertWidget(0, lbl_no)

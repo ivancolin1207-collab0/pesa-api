@@ -18,14 +18,7 @@ from PyQt6.QtGui import QFont, QColor
 
 logger = logging.getLogger(__name__)
 
-_MINI_BTN = """
-QPushButton {
-    background:#FFFFFF; color:#86868B; border:1px solid #D1D1D6;
-    border-radius:4px; font-size:11px; font-weight:600; padding:3px 10px;
-}
-QPushButton:hover  { background:#D1D1D6; color:#1D1D1F; }
-QPushButton:pressed{ background:#F2F2F7; }
-"""
+_MINI_BTN = ""
 
 
 class RMAFormWidget(QWidget):
@@ -55,12 +48,12 @@ class RMAFormWidget(QWidget):
 
         # Título
         header = QWidget()
+        header.setObjectName("content_header")
         header.setFixedHeight(56)
-        header.setStyleSheet("background:#FFFFFF; border-bottom:1px solid #E5E5EA;")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(24, 0, 24, 0)
         t = QLabel("Remisiones de Material — RMA")
-        t.setStyleSheet("font-size:18px; font-weight:700; color:#1D1D1F; letter-spacing:-0.3px;")
+        t.setProperty("role", "pageTitle")
         hl.addWidget(t)
         hl.addStretch()
         root.addWidget(header)
@@ -92,11 +85,9 @@ class RMAFormWidget(QWidget):
         top.setSpacing(20)
 
         # Folio panel
-        folio_panel = QWidget()
+        folio_panel = QFrame()
+        folio_panel.setProperty("card", True)
         folio_panel.setFixedSize(200, 72)
-        folio_panel.setStyleSheet(
-            "background:#FFFFFF; border:2px solid #FF9F0A; border-radius:8px;"
-        )
         fp = QVBoxLayout(folio_panel)
         fp.setContentsMargins(10, 6, 10, 6)
         fp.setSpacing(1)
@@ -125,7 +116,7 @@ class RMAFormWidget(QWidget):
 
         # ── Cliente + Técnico ─────────────────────────────────────────────────
         ct_grp = QFrame()
-        ct_grp.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:8px;")
+        ct_grp.setProperty("card", True)
         ct_layout = QHBoxLayout(ct_grp)
         ct_layout.setContentsMargins(16, 12, 16, 12)
         ct_layout.setSpacing(24)
@@ -144,7 +135,7 @@ class RMAFormWidget(QWidget):
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("background:#D1D1D6;")
+        sep.setProperty("role", "separator")
         ct_layout.addWidget(sep)
 
         # Sucursal / Planta
@@ -167,7 +158,7 @@ class RMAFormWidget(QWidget):
 
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.VLine)
-        sep2.setStyleSheet("background:#D1D1D6;")
+        sep2.setProperty("role", "separator")
         ct_layout.addWidget(sep2)
 
         # Técnico
@@ -244,8 +235,8 @@ class RMAFormWidget(QWidget):
 
     def _build_action_bar(self) -> QWidget:
         bar = QWidget()
+        bar.setProperty("stickyFooter", True)
         bar.setFixedHeight(52)
-        bar.setStyleSheet("background:#F2F2F7; border-top:1px solid #D1D1D6;")
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(24, 8, 24, 8)
         layout.setSpacing(10)
@@ -316,8 +307,8 @@ class RMAFormWidget(QWidget):
         sb.setFrame(False)
         sb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sb.setStyleSheet(
-            "QDoubleSpinBox { background:transparent; border:none; color:#1D1D1F; }"
-            "QDoubleSpinBox:focus { background:#FAFAFC; border-bottom:1px solid #E63946; }"
+            "QDoubleSpinBox { background:transparent; border:none; }"
+            "QDoubleSpinBox:focus { border-bottom:1px solid #E63946; }"
         )
         self._items_table.setCellWidget(row, 2, sb)
 

@@ -280,19 +280,7 @@ class ConfiguracionWidget(QWidget):
 
         btn_reconectar = QPushButton("Reconectar")
         btn_reconectar.setFixedHeight(32)
-        btn_reconectar.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 7px;
-                font-size: 12px;
-                font-weight: 600;
-                padding: 0 14px;
-                min-height: 30px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        btn_reconectar.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_reconectar.clicked.connect(self._check_connection)
         row.addWidget(btn_reconectar)
 
@@ -354,17 +342,7 @@ class ConfiguracionWidget(QWidget):
         """
         card = QFrame()
         card.setObjectName("cfg_admin_zone")
-        card.setStyleSheet("""
-            QFrame#cfg_admin_zone {
-                background: #FFFFFF;
-                border: 1.5px solid #C8102E;
-                border-radius: 12px;
-            }
-            QFrame#cfg_admin_zone QLabel {
-                border: none;
-                background: transparent;
-            }
-        """)
+        card.setProperty("card", True)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(14)
@@ -372,11 +350,7 @@ class ConfiguracionWidget(QWidget):
         # Encabezado
         header_row = QHBoxLayout()
         badge = QLabel("ZONA DE ADMINISTRADOR")
-        badge.setStyleSheet("""
-            font-size: 11px; font-weight: 700;
-            color: #C8102E; background: #FFF5F6; border: 1px solid #C8102E;
-            border-radius: 6px; padding: 4px 10px;
-        """)
+        badge.setProperty("role", "errorText")
         header_row.addWidget(badge)
         header_row.addStretch()
         lay.addLayout(header_row)
@@ -389,16 +363,14 @@ class ConfiguracionWidget(QWidget):
             "Úsalas únicamente en entorno de desarrollo y pruebas."
         )
         lbl_desc.setWordWrap(True)
-        lbl_desc.setStyleSheet(f"font-size: 12px; color: {_GRAY}; background: transparent;")
+        lbl_desc.setProperty("role", "muted")
         lay.addWidget(lbl_desc)
 
         # ── Sección: Gestión de Secuencia de Folios ────────────────────────────────
         lay.addWidget(_sep())
 
         lbl_seq_title = QLabel("Gestión de Secuencia de Folios")
-        lbl_seq_title.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl_seq_title.setProperty("role", "subSectionTitle")
         lay.addWidget(lbl_seq_title)
 
         anio_corto = str(datetime.datetime.now().year)[2:]
@@ -407,22 +379,8 @@ class ConfiguracionWidget(QWidget):
             f"El próximo folio generado será el número siguiente al que ingreses."
         )
         lbl_seq_desc.setWordWrap(True)
-        lbl_seq_desc.setStyleSheet(f"font-size: 11px; color: {_GRAY}; background: transparent;")
+        lbl_seq_desc.setProperty("role", "muted")
         lay.addWidget(lbl_seq_desc)
-
-        _spn_style = f"""
-            QSpinBox {{
-                border: 1.5px solid rgba(0,0,0,0.15);
-                border-radius: 8px;
-                font-size: 14px;
-                font-weight: 700;
-                padding: 0 8px;
-                color: {_DARK};
-                background: #FAFAFA;
-            }}
-            QSpinBox:focus {{ border-color: {_BLUE}; }}
-            QSpinBox:disabled {{ color: #C7C7CC; background: #F5F5F7; }}
-        """
 
         grid_row = QHBoxLayout()
         grid_row.setSpacing(24)
@@ -433,11 +391,12 @@ class ConfiguracionWidget(QWidget):
             ("Folio RMA", "_spin_consec_rma"),
         ]:
             col = QVBoxLayout(); col.setSpacing(4)
-            col.addWidget(QLabel(lbl_txt))
+            lbl_f = QLabel(lbl_txt)
+            lbl_f.setProperty("role", "fieldLabel")
+            col.addWidget(lbl_f)
             spn = QSpinBox()
             spn.setRange(0, 99999); spn.setValue(0)
             spn.setFixedWidth(110); spn.setFixedHeight(36)
-            spn.setStyleSheet(_spn_style)
             setattr(self, attr, spn)
             col.addWidget(spn)
             grid_row.addLayout(col)
@@ -454,9 +413,7 @@ class ConfiguracionWidget(QWidget):
         lay.addWidget(btn_save_seq, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self._lbl_seq_result = QLabel("")
-        self._lbl_seq_result.setStyleSheet(
-            f"font-size: 11px; background: transparent; color: {_GREEN};"
-        )
+        self._lbl_seq_result.setProperty("role", "successText")
         lay.addWidget(self._lbl_seq_result)
 
         # ── Acción: Reset de Folios y Pruebas ─────────────────────────────────
@@ -466,18 +423,14 @@ class ConfiguracionWidget(QWidget):
 
         col_desc = QVBoxLayout()
         lbl_action_title = QLabel("Reiniciar Folios y Datos de Prueba")
-        lbl_action_title.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl_action_title.setProperty("role", "subSectionTitle")
         lbl_action_sub = QLabel(
             "Elimina todas las OS, RMA, RE y sus detalles. "
             "Resetea los consecutivos de folios a 0 para el año actual.\n"
             "El próximo folio generado será OS-26-1."
         )
         lbl_action_sub.setWordWrap(True)
-        lbl_action_sub.setStyleSheet(
-            f"font-size: 11px; color: {_GRAY}; background: transparent;"
-        )
+        lbl_action_sub.setProperty("role", "muted")
         col_desc.addWidget(lbl_action_title)
         col_desc.addWidget(lbl_action_sub)
         action_row.addLayout(col_desc, stretch=1)
@@ -486,29 +439,7 @@ class ConfiguracionWidget(QWidget):
         self.btn_reset.setFixedHeight(40)
         self.btn_reset.setFixedWidth(230)
         self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_reset.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #C8102E;
-                border: 1.5px solid #C8102E;
-                border-radius: 8px;
-                font-size: 13px;
-                font-weight: 700;
-                padding: 0 16px;
-            }
-            QPushButton:hover {
-                background: #FFF5F6;
-                border-color: #A60D26;
-            }
-            QPushButton:pressed {
-                background: #F3F4F6;
-            }
-            QPushButton:disabled {
-                color: #9CA3AF;
-                border-color: #E5E7EB;
-                background: #F5F5F7;
-            }
-        """)
+        self.btn_reset.setProperty("variant", "danger")
         self.btn_reset.clicked.connect(self._on_reset_clicked)
         action_row.addWidget(self.btn_reset)
 
@@ -517,17 +448,11 @@ class ConfiguracionWidget(QWidget):
         self._reset_progress.setRange(0, 0)
         self._reset_progress.setFixedHeight(3)
         self._reset_progress.setVisible(False)
-        self._reset_progress.setStyleSheet("""
-            QProgressBar { border: none; background: #E5E7EB; border-radius: 2px; }
-            QProgressBar::chunk { background: #C8102E; border-radius: 2px; }
-        """)
         lay.addWidget(self._reset_progress)
 
         # Label de resultado del último reset
         self._lbl_reset_result = QLabel("")
-        self._lbl_reset_result.setStyleSheet(
-            f"font-size: 11px; background: transparent; color: {_GREEN};"
-        )
+        self._lbl_reset_result.setProperty("role", "successText")
         lay.addWidget(self._lbl_reset_result)
 
         # Cargar consecutivos actuales desde la BD

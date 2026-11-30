@@ -45,38 +45,17 @@ except ImportError:
     _HAS_SESSION = False
     session = None
 
-# ─── Paleta Apple Minimalist (macOS Sequoia v3.3.1) — Básculas PESA ──────────
-_BG    = "#F5F5F7"
-_WHITE = "#FFFFFF"
-_DARK  = "#1D1D1F"
-_GRAY  = "#6E6E73"
-_RED   = "#C8102E"
-_BLUE  = "#1D1D1F"
-_GREEN = "#1D1D1F"
-_AMBER = "#6E6E73"
+# ─── Paleta dinámica (lee tokens vivos de ui.theme) ──────────────────────────
+from ui.theme import PALETTE, theme_manager, repolish_widget
 
-# (Sin datos hardcoded — los catálogos se cargan exclusivamente desde PostgreSQL)
+_RED   = "#C8102E"
+_AMBER = "#D97706"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # EquipoCard — Tarjeta de datos del instrumento por índice de equipo
 # ══════════════════════════════════════════════════════════════════════════════
-_EQUIPO_FIELD_STYLE = """
-    QLineEdit {
-        background: #FFFFFF;
-        border: 1px solid #D2D2D7;
-        border-radius: 10px;
-        padding: 7px 12px;
-        font-size: 13px;
-        color: #1D1D1F;
-        min-height: 36px;
-    }
-    QLineEdit:focus {
-        border: 1.5px solid #C8102E;
-        background: #FFFFFF;
-    }
-    QLineEdit::placeholder { color: #8E8E93; }
-"""
+_EQUIPO_FIELD_STYLE = ""  # Heredado 100% del QSS global Apple Light / Dark
 
 class EquipoCard(QFrame):
     """
@@ -244,17 +223,7 @@ class EquipoCard(QFrame):
     def _build(self) -> None:
         card_id = f"equipo_card_{self._index}"
         self.setObjectName(card_id)
-        self.setStyleSheet(f"""
-            QFrame#{card_id} {{
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#{card_id} QLabel {{
-                border: none;
-                background: transparent;
-            }}
-        """)
+        self.setProperty("equipoCard", True)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(10)
@@ -266,25 +235,16 @@ class EquipoCard(QFrame):
         badge = QLabel(str(self._index))
         badge.setFixedSize(22, 22)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(
-            f"background: {_RED}; color: #FFFFFF; border-radius: 11px; "
-            f"font-size: 11px; font-weight: 700;"
-        )
+        badge.setProperty("role", "equipoBadge")
         header.addWidget(badge)
 
         lbl = QLabel(f"Instrumento {self._index}  ·  (datos opcionales)")
-        lbl.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl.setProperty("role", "subSectionTitle")
         header.addWidget(lbl, stretch=1)
 
         self._btn_toggle = QPushButton("−")
         self._btn_toggle.setFixedSize(24, 24)
-        self._btn_toggle.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {_GRAY}; border: none; "
-            f"font-size: 16px; font-weight: 700; }}"
-            f"QPushButton:hover {{ color: {_DARK}; }}"
-        )
+        self._btn_toggle.setProperty("variant", "ghost")
         self._btn_toggle.clicked.connect(self._toggle)
         header.addWidget(self._btn_toggle)
         root.addLayout(header)
@@ -318,14 +278,10 @@ class EquipoCard(QFrame):
         _dve_col.setContentsMargins(0, 0, 0, 0)
         _dve_col.setSpacing(4)
         _lbl_dve = QLabel("DVE")
-        _lbl_dve.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #86868B; "
-            "letter-spacing: 0.3px; background: transparent;"
-        )
+        _lbl_dve.setProperty("role", "fieldLabel")
         _dve_col.addWidget(_lbl_dve)
         self._inp_dve = QLineEdit()
         self._inp_dve.setPlaceholderText("DVE (ej: 10 kg)")
-        self._inp_dve.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._inp_dve.setFixedHeight(38)
         _dve_col.addWidget(self._inp_dve)
         self._wgt_dve.setVisible(False)   # oculto hasta que el servicio incluya inspección
@@ -403,16 +359,16 @@ class EquipoCard(QFrame):
 
         # ── Fila 2: Tipo de Instrumento y Calibración ──────────────────────────────
         self._fields_row2 = QWidget()
+        self._fields_row2.setStyleSheet("background: transparent;")
         row2 = QHBoxLayout(self._fields_row2)
         row2.setContentsMargins(0,0,0,0)
         row2.setSpacing(12)
 
         _col_tipo = QVBoxLayout(); _col_tipo.setSpacing(4)
         _lbl_tipo = QLabel("Tipo de Instrumento")
-        _lbl_tipo.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        _lbl_tipo.setProperty("role", "fieldLabel")
         _col_tipo.addWidget(_lbl_tipo)
         self._cmb_tipo_inst = QComboBox()
-        self._cmb_tipo_inst.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._cmb_tipo_inst.setFixedHeight(38)
         if hasattr(self, '_tipos_inst') and self._tipos_inst:
             self.set_tipos_instrumento(self._tipos_inst)
@@ -429,24 +385,22 @@ class EquipoCard(QFrame):
 
         _col_ini = QVBoxLayout(); _col_ini.setSpacing(4)
         self._lbl_ini = QLabel("Inicial Calibrador")
-        self._lbl_ini.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        self._lbl_ini.setProperty("role", "fieldLabel")
         _col_ini.addWidget(self._lbl_ini)
         self._cmb_inicial = QComboBox()
         self._cmb_inicial.addItems(["Ninguna", "J", "I", "A"])
-        self._cmb_inicial.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._cmb_inicial.setFixedHeight(38)
         _col_ini.addWidget(self._cmb_inicial)
         _calib_lay.addLayout(_col_ini, stretch=1)
 
         _col_cca = QVBoxLayout(); _col_cca.setSpacing(4)
         self._lbl_cca = QLabel("Número CCA (Opcional)")
-        self._lbl_cca.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        self._lbl_cca.setProperty("role", "fieldLabel")
         _col_cca.addWidget(self._lbl_cca)
         import datetime
         _anio = str(datetime.datetime.now().year)[-2:]
         self._inp_cca = QLineEdit()
         self._inp_cca.setPlaceholderText(f"CCA.{_anio}.XXXX")
-        self._inp_cca.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._inp_cca.setFixedHeight(38)
         _col_cca.addWidget(self._inp_cca)
         _calib_lay.addLayout(_col_cca, stretch=2)
@@ -460,11 +414,10 @@ class EquipoCard(QFrame):
         _dve_num_lay.setContentsMargins(0, 0, 0, 0)
         _dve_num_lay.setSpacing(4)
         self._lbl_numero_dve = QLabel("Número DVE (Opcional)")
-        self._lbl_numero_dve.setStyleSheet("font-size: 11px; font-weight: 600; color: #6B7280; background: transparent; border: none;")
+        self._lbl_numero_dve.setProperty("role", "fieldLabel")
         _dve_num_lay.addWidget(self._lbl_numero_dve)
         self._inp_numero_dve = QLineEdit()
         self._inp_numero_dve.setPlaceholderText(f"DVE.{_anio}.XXXX")
-        self._inp_numero_dve.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._inp_numero_dve.setFixedHeight(38)
         _dve_num_lay.addWidget(self._inp_numero_dve)
         self._widget_numero_dve.setVisible(False)
@@ -474,17 +427,17 @@ class EquipoCard(QFrame):
 
         # Fila 3: Excentricidad + Puntos de Exactitud
         self._fields_row3 = QWidget()
+        self._fields_row3.setStyleSheet("background: transparent;")
         row3 = QHBoxLayout(self._fields_row3)
         row3.setContentsMargins(0,0,0,0)
         row3.setSpacing(12)
 
         _col_aplica = QVBoxLayout(); _col_aplica.setSpacing(4)
         _lbl_ap = QLabel("¿Aplica Excentricidad?")
-        _lbl_ap.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        _lbl_ap.setProperty("role", "fieldLabel")
         _col_aplica.addWidget(_lbl_ap)
         self._cmb_aplica_exc = QComboBox()
         self._cmb_aplica_exc.addItems(["SÍ", "NO"])
-        self._cmb_aplica_exc.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._cmb_aplica_exc.setFixedHeight(38)
         self._cmb_aplica_exc.currentIndexChanged.connect(self._on_aplica_exc_changed)
         _col_aplica.addWidget(self._cmb_aplica_exc)
@@ -497,7 +450,7 @@ class EquipoCard(QFrame):
         _col_filas_exc.setContentsMargins(0, 0, 0, 0)
         _col_filas_exc.setSpacing(4)
         _lbl_filas_exc = QLabel("Puntos / Filas Exc.")
-        _lbl_filas_exc.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        _lbl_filas_exc.setProperty("role", "fieldLabel")
         _col_filas_exc.addWidget(_lbl_filas_exc)
         self._spin_filas_exc = QSpinBox()
         self._spin_filas_exc.setRange(1, 10)
@@ -515,7 +468,7 @@ class EquipoCard(QFrame):
         # Puntos de Exactitud: selector compacto por instrumento
         _col_pts = QVBoxLayout(); _col_pts.setSpacing(4)
         _lbl_pts = QLabel("Pts. Exactitud")
-        _lbl_pts.setStyleSheet("font-size: 11px; font-weight: 600; color: #6B7280; border: none; background: transparent;")
+        _lbl_pts.setProperty("role", "fieldLabel")
         _col_pts.addWidget(_lbl_pts)
         self._spin_pts_exact = QSpinBox()
         self._spin_pts_exact.setRange(1, 15)
@@ -531,12 +484,13 @@ class EquipoCard(QFrame):
         row3.addLayout(_col_pts)
 
         self._wgt_geo = QWidget()
+        self._wgt_geo.setStyleSheet("background: transparent;")
         _lay_geo = QHBoxLayout(self._wgt_geo)
         _lay_geo.setContentsMargins(0,0,0,0)
         _lay_geo.setSpacing(12)
         _col_geo = QVBoxLayout(); _col_geo.setSpacing(4)
         _lbl_geo = QLabel("Geometría / Puntos")
-        _lbl_geo.setStyleSheet("font-size: 11px; font-weight: 600; color: #6B7280; border: none; background: transparent;")
+        _lbl_geo.setProperty("role", "fieldLabel")
         _col_geo.addWidget(_lbl_geo)
         self._cmb_geo = QComboBox()
         self._cmb_geo.addItems(["Libre", "Plataforma Cuadrada", "Plataforma Circular", "Camionera"])
@@ -550,7 +504,7 @@ class EquipoCard(QFrame):
         _col_sec.setContentsMargins(0,0,0,0)
         _col_sec.setSpacing(4)
         _lbl_sec = QLabel("Secciones")
-        _lbl_sec.setStyleSheet("font-size: 11px; font-weight: 600; color: #6B7280; border: none; background: transparent;")
+        _lbl_sec.setProperty("role", "fieldLabel")
         _col_sec.addWidget(_lbl_sec)
         self._spin_sec = QSpinBox()
         self._spin_sec.setRange(2,8)
@@ -564,12 +518,13 @@ class EquipoCard(QFrame):
         self._cmb_geo.currentIndexChanged.connect(self._actualizar_visibilidad_secciones)
 
         self._wgt_no = QWidget()
+        self._wgt_no.setStyleSheet("background: transparent;")
         _lay_no = QHBoxLayout(self._wgt_no)
         _lay_no.setContentsMargins(0,0,0,0)
         _lay_no.setSpacing(12)
         _col_no = QVBoxLayout(); _col_no.setSpacing(4)
         _lbl_no = QLabel("Motivo No Aplica")
-        _lbl_no.setStyleSheet("font-size: 11px; font-weight: 700; color: #86868B;")
+        _lbl_no.setProperty("role", "fieldLabel")
         _col_no.addWidget(_lbl_no)
         self._cmb_no = QComboBox()
         self._cmb_no.addItems([
@@ -579,7 +534,6 @@ class EquipoCard(QFrame):
             "Tolva",
             "Silo",
         ])
-        self._cmb_no.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._cmb_no.setFixedHeight(38)
         self._cmb_no.currentIndexChanged.connect(self._on_motivo_no_changed)
         _col_no.addWidget(self._cmb_no)
@@ -595,13 +549,7 @@ class EquipoCard(QFrame):
         # ────────────────────────────────────────────────────────────
         self._wgt_enlaces = QFrame()
         self._wgt_enlaces.setObjectName("wgt_enlaces_sustitucion")
-        self._wgt_enlaces.setStyleSheet("""
-            QFrame#wgt_enlaces_sustitucion {
-                background: #F5F5F7;
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-            }
-        """)
+        self._wgt_enlaces.setProperty("subCard", True)
         _enl_root = QVBoxLayout(self._wgt_enlaces)
         _enl_root.setContentsMargins(14, 10, 14, 10)
         _enl_root.setSpacing(8)
@@ -610,9 +558,7 @@ class EquipoCard(QFrame):
         _enl_hdr_row = QHBoxLayout()
         _enl_hdr_row.setSpacing(8)
         _lbl_enl_title = QLabel("Calibración por Enlaces de Sustitución  —  NOM-010-SCFI / OIML R 76")
-        _lbl_enl_title.setStyleSheet(
-            "font-size: 11.5px; font-weight: 700; color: #111827; background: transparent;"
-        )
+        _lbl_enl_title.setProperty("role", "subSectionTitle")
         _enl_hdr_row.addWidget(_lbl_enl_title, stretch=1)
         _enl_root.addLayout(_enl_hdr_row)
 
@@ -623,14 +569,11 @@ class EquipoCard(QFrame):
         # Combo: ¿Aplica Enlaces de Sustitución?
         _col_usa_enl = QVBoxLayout(); _col_usa_enl.setSpacing(4)
         _lbl_usa_enl = QLabel("¿Aplica Enlaces de Sustitución?")
-        _lbl_usa_enl.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #86868B; background: transparent;"
-        )
+        _lbl_usa_enl.setProperty("role", "fieldLabel")
         _col_usa_enl.addWidget(_lbl_usa_enl)
         self._cmb_usa_enlaces = QComboBox()
         self._cmb_usa_enlaces.addItems(["NO", "SÍ"])
         self._cmb_usa_enlaces.setCurrentText("SÍ")
-        self._cmb_usa_enlaces.setStyleSheet(_EQUIPO_FIELD_STYLE)
         self._cmb_usa_enlaces.setFixedHeight(38)
         self._cmb_usa_enlaces.setMinimumWidth(120)
         self._cmb_usa_enlaces.currentIndexChanged.connect(self._on_usa_enlaces_changed)
@@ -640,9 +583,7 @@ class EquipoCard(QFrame):
         # Spinbox: ¿Cuántos Enlaces son? (solo visible si SÍ)
         _col_n_enl = QVBoxLayout(); _col_n_enl.setSpacing(4)
         _lbl_n_enl = QLabel("¿Cuántos Enlaces son?")
-        _lbl_n_enl.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #86868B; background: transparent;"
-        )
+        _lbl_n_enl.setProperty("role", "fieldLabel")
         _col_n_enl.addWidget(_lbl_n_enl)
         self._spin_enlaces = QSpinBox()
         self._spin_enlaces.setRange(1, 20)
@@ -662,9 +603,7 @@ class EquipoCard(QFrame):
         _lbl_enl_nota = QLabel(
             "La carga de pesas patrón la determina el técnico en campo — no se fija aquí."
         )
-        _lbl_enl_nota.setStyleSheet(
-            "font-size: 10px; color: #6B7280; background: transparent;"
-        )
+        _lbl_enl_nota.setProperty("role", "hint")
         _lbl_enl_nota.setWordWrap(True)
         _enl_controls_row.addWidget(_lbl_enl_nota, stretch=1)
 
@@ -720,14 +659,10 @@ class EquipoCard(QFrame):
         col = QVBoxLayout()
         col.setSpacing(4)
         lbl = QLabel(label_txt)
-        lbl.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #86868B; "
-            "letter-spacing: 0.3px; background: transparent;"
-        )
+        lbl.setProperty("role", "fieldLabel")
         col.addWidget(lbl)
         inp = QLineEdit()
         inp.setPlaceholderText(placeholder)
-        inp.setStyleSheet(_EQUIPO_FIELD_STYLE)
         inp.setFixedHeight(38)
         col.addWidget(inp)
         layout.addLayout(col, stretch=1)
@@ -1194,14 +1129,17 @@ class EquipoCard(QFrame):
 # ══════════════════════════════════════════════════════════════════════════════
 class SelectCard(QPushButton):
     """
-    Tarjeta seleccionable corporativa Básculas PESA (cero emojis, cero colores pastel/IA).
-    Muestra etiqueta de código sobria + título + descripción con cálculo real de altura.
+    Tarjeta seleccionable corporativa Básculas PESA (cero emojis, cero estilos hardcoded).
+    Gobernada 100% por propiedades dinámicas Qt (`cardOption`, `selected`, `role`) en theme.py.
     """
     def __init__(self, code: str, title: str, desc: str,
                  accent: str = _RED, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
-        self._accent = _RED  # Único acento corporativo Básculas PESA
+        self._accent = _RED
         self._selected = False
+        self.setObjectName("select_card")
+        self.setProperty("cardOption", True)
+        self.setProperty("selected", False)
         self.setCheckable(True)
         self.setMinimumHeight(88)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
@@ -1216,25 +1154,22 @@ class SelectCard(QPushButton):
         self._top_lay.setSpacing(6)
 
         self._lbl_badge = QLabel(code)
+        self._lbl_badge.setProperty("role", "cardBadge")
         self._lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._lbl_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._top_lay.addWidget(self._lbl_badge)
 
         self._lbl_title = QLabel(title)
+        self._lbl_title.setProperty("role", "cardTitle")
         self._lbl_title.setWordWrap(True)
-        self._lbl_title.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #1D1D1F; background: transparent; border: none;"
-        )
         self._lbl_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._top_lay.addWidget(self._lbl_title, stretch=1)
         lay.addLayout(self._top_lay)
 
         self._lbl_desc = QLabel(desc)
+        self._lbl_desc.setProperty("role", "cardDesc")
         self._lbl_desc.setWordWrap(True)
-        self._lbl_desc.setStyleSheet(
-            "font-size: 11.5px; color: #6E6E73; background: transparent; border: none;"
-        )
         self._lbl_desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(self._lbl_desc)
 
@@ -1285,60 +1220,14 @@ class SelectCard(QPushButton):
         return QSize(200, self.heightForWidth(w))
 
     def _apply_style(self, checked: bool) -> None:
-        self._selected = checked
-        self.setObjectName("select_card")
-        if checked:
-            self.setStyleSheet("""
-                QPushButton#select_card {
-                    background-color: #FFFFFF;
-                    border: 2px solid #C8102E;
-                    border-radius: 14px;
-                    min-height: 88px;
-                    padding: 0px;
-                    text-align: left;
-                }
-                QPushButton#select_card QLabel {
-                    border: none;
-                    background: transparent;
-                }
-            """)
-            self._lbl_badge.setStyleSheet(
-                "background-color: #C8102E; color: #FFFFFF; border: none; "
-                "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 700;"
-            )
-            self._lbl_title.setStyleSheet(
-                "font-size: 13px; font-weight: 700; color: #C8102E; background: transparent; border: none;"
-            )
-        else:
-            self.setStyleSheet("""
-                QPushButton#select_card {
-                    background-color: #FFFFFF;
-                    border: 1px solid #E5E5EA;
-                    border-radius: 14px;
-                    min-height: 88px;
-                    padding: 0px;
-                    text-align: left;
-                }
-                QPushButton#select_card:hover {
-                    border-color: #D2D2D7;
-                    background-color: #F2F2F7;
-                }
-                QPushButton#select_card QLabel {
-                    border: none;
-                    background: transparent;
-                }
-            """)
-            self._lbl_badge.setStyleSheet(
-                "background-color: #F2F2F7; color: #6E6E73; border: 1px solid #E5E5EA; "
-                "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 700;"
-            )
-            self._lbl_title.setStyleSheet(
-                "font-size: 13px; font-weight: 700; color: #1D1D1F; background: transparent; border: none;"
-            )
+        self._selected = bool(checked)
+        self.setProperty("selected", self._selected)
+        for w in (self, self._lbl_badge, self._lbl_title, self._lbl_desc):
+            repolish_widget(w)
 
 
 class StepHeader(QWidget):
-    """Cabecera limpia de paso numerado (sin emojis informales)."""
+    """Cabecera limpia de paso numerado (gobernada por tokens globales Claro/Oscuro)."""
     def __init__(self, step: int, icon: str, title: str, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setStyleSheet("background: transparent;")
@@ -1349,17 +1238,11 @@ class StepHeader(QWidget):
         badge = QLabel(str(step))
         badge.setFixedSize(26, 26)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet("""
-            background: #C8102E; color: #FFFFFF;
-            border-radius: 13px; border: none;
-            font-size: 12px; font-weight: 700;
-        """)
+        badge.setProperty("role", "stepBadge")
         lay.addWidget(badge)
 
         lbl = QLabel(str(title))
-        lbl.setStyleSheet(
-            "font-size: 14px; font-weight: 700; color: #111827; background: transparent; border: none;"
-        )
+        lbl.setProperty("role", "sectionTitle")
         lay.addWidget(lbl)
         lay.addStretch()
 
@@ -1367,7 +1250,7 @@ class StepHeader(QWidget):
 def _sep() -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.HLine)
-    f.setStyleSheet("background: #F2F2F7; border: none; margin: 2px 0;")
+    f.setProperty("role", "separator")
     f.setFixedHeight(1)
     return f
 
@@ -1376,17 +1259,6 @@ def _section_card() -> tuple[QFrame, QVBoxLayout]:
     card = QFrame()
     card.setObjectName("section_card")
     card.setProperty("card", True)
-    card.setStyleSheet("""
-        QFrame#section_card {
-            background: #FFFFFF;
-            border: 1px solid #E5E5EA;
-            border-radius: 14px;
-        }
-        QFrame#section_card QLabel {
-            border: none;
-            background: transparent;
-        }
-    """)
     lay = QVBoxLayout(card)
     lay.setContentsMargins(20, 18, 20, 18)
     lay.setSpacing(14)
@@ -1394,139 +1266,16 @@ def _section_card() -> tuple[QFrame, QVBoxLayout]:
 
 
 def _field_label(text: str, required: bool = False) -> QLabel:
-    suffix = "  <span style='color:#C8102E'>*</span>" if required else ""
+    suffix = "  <span style='color:#F03E55'>*</span>" if required else ""
     lbl = QLabel(f"{text}{suffix}")
     lbl.setTextFormat(Qt.TextFormat.RichText)
-    lbl.setStyleSheet(
-        "font-size: 11.5px; font-weight: 600; color: #6E6E73; "
-        "letter-spacing: 0.2px; background: transparent; border: none;"
-    )
+    lbl.setProperty("role", "fieldLabel")
     return lbl
 
 
 def _input_style() -> str:
-    import os as _os
-    import sys as _sys
-    base = getattr(_sys, "_MEIPASS", _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))))
-    def _icon(name: str) -> str:
-        cand = _os.path.join(base, "ui", "assets", "icons", name).replace("\\", "/")
-        return cand if _os.path.exists(cand) else ""
-
-    chevron_path = _icon("chevron_down.svg")
-    arrow_up_path = _icon("arrow_up.svg")
-    arrow_down_path = _icon("arrow_down.svg")
-    arrow_rule = (
-        f"image: url({chevron_path}); width: 12px; height: 12px; border: none;"
-        if chevron_path
-        else "border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid #6B7280;"
-    )
-    up_arrow_rule = f"image: url({arrow_up_path}); width: 10px; height: 10px;" if arrow_up_path else ""
-    down_arrow_rule = f"image: url({arrow_down_path}); width: 10px; height: 10px;" if arrow_down_path else ""
-    return f"""
-        QComboBox {{
-            background-color: #FFFFFF;
-            border: 1px solid #D2D2D7;
-            border-radius: 10px;
-            padding: 0px 30px 0px 12px;
-            color: #1D1D1F;
-            font-size: 13px;
-            min-height: 36px;
-            max-height: 38px;
-        }}
-        QComboBox:hover {{
-            border-color: #8E8E93;
-        }}
-        QComboBox:focus {{
-            border: 1.5px solid #C8102E;
-            background-color: #FFFFFF;
-        }}
-        QComboBox::drop-down {{
-            border: none;
-            subcontrol-origin: padding;
-            subcontrol-position: top right;
-            width: 28px;
-            background: transparent;
-        }}
-        QComboBox::down-arrow {{
-            {arrow_rule}
-        }}
-        QComboBox QAbstractItemView {{
-            background-color: #FFFFFF;
-            border: 1px solid #E5E5EA;
-            border-radius: 10px;
-            selection-background-color: #F2F2F7;
-            selection-color: #1D1D1F;
-            color: #1D1D1F;
-            outline: none;
-            padding: 4px;
-        }}
-        QComboBox QAbstractItemView::item {{
-            min-height: 30px;
-            padding: 4px 10px;
-            color: #1D1D1F;
-            background-color: #FFFFFF;
-            border-radius: 8px;
-        }}
-        QComboBox QAbstractItemView::item:selected {{
-            background-color: #F2F2F7;
-            color: #1D1D1F;
-            font-weight: 600;
-        }}
-        QComboBox QAbstractItemView::item:hover {{
-            background-color: #F2F2F7;
-            color: #1D1D1F;
-        }}
-        QComboBox QLineEdit {{
-            color: #1D1D1F;
-            background: transparent;
-            border: none;
-            padding: 0px 2px;
-            margin: 0px;
-            min-height: 0px;
-            max-height: 36px;
-            font-size: 13px;
-        }}
-        QSpinBox, QDateEdit {{
-            background-color: #FFFFFF;
-            border: 1px solid #D2D2D7;
-            border-radius: 10px;
-            padding: 0px 26px 0px 10px;
-            color: #1D1D1F;
-            font-size: 13px;
-            min-width: 112px;
-            min-height: 36px;
-            max-height: 38px;
-        }}
-        QSpinBox::up-button {{
-            subcontrol-origin: border;
-            subcontrol-position: top right;
-            width: 24px;
-            border-left: 1px solid #E5E5EA;
-            border-bottom: 1px solid #E5E5EA;
-            border-top-right-radius: 10px;
-            background-color: #F2F2F7;
-        }}
-        QSpinBox::down-button {{
-            subcontrol-origin: border;
-            subcontrol-position: bottom right;
-            width: 24px;
-            border-left: 1px solid #E5E5EA;
-            border-bottom-right-radius: 10px;
-            background-color: #F2F2F7;
-        }}
-        QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
-            background-color: #E5E5EA;
-        }}
-        QSpinBox::up-arrow {{ {up_arrow_rule} }}
-        QSpinBox::down-arrow {{ {down_arrow_rule} }}
-        QSpinBox:hover, QDateEdit:hover {{
-            border-color: #8E8E93;
-        }}
-        QSpinBox:focus, QDateEdit:focus {{
-            border: 1.5px solid #C8102E;
-            background-color: #FFFFFF;
-        }}
-    """
+    """Conservado por compatibilidad; todos los inputs heredan el QSS global Claro/Oscuro."""
+    return ""
 
 
 # =============================================================================
@@ -1768,8 +1517,15 @@ class BatchGeneratorWidget(QWidget):
         self._catalog_loader: Optional[_CatalogLoader] = None
 
         self._build_ui()
+        theme_manager.subscribe(self.apply_theme)
         # Lanzar precarga asíncrona de catálogos (no bloquea la UI)
         QTimer.singleShot(150, self._launch_catalog_loader)
+
+    def apply_theme(self, is_dark: bool) -> None:
+        """Refresca propiedades dinámicas y repinta tarjetas al cambiar entre Claro y Oscuro."""
+        repolish_widget(self)
+        for child in self.findChildren(QWidget):
+            repolish_widget(child)
 
     @property
     def cards_instrumentos(self) -> list:
@@ -1779,7 +1535,7 @@ class BatchGeneratorWidget(QWidget):
     # BUILD UI
     # ══════════════════════════════════════════════════════════════════════════
     def _build_ui(self) -> None:
-        self.setStyleSheet(f"background: {_BG};")
+        self.setProperty("canvas", True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1789,11 +1545,10 @@ class BatchGeneratorWidget(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("background: transparent; border: none;")
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
-        inner.setStyleSheet(f"background: {_BG};")
+        inner.setProperty("canvas", True)
         self._main_lay = QVBoxLayout(inner)
         self._main_lay.setContentsMargins(28, 24, 28, 40)
         self._main_lay.setSpacing(20)
@@ -1802,14 +1557,11 @@ class BatchGeneratorWidget(QWidget):
 
         # ── Título de página ──────────────────────────────────────────────────
         self._lbl_title = QLabel("Asistente de Generación de Formatos")
-        self._lbl_title.setStyleSheet(
-            f"font-size: 20px; font-weight: 700; color: {_DARK}; "
-            f"letter-spacing: -0.3px; background: transparent;"
-        )
+        self._lbl_title.setProperty("role", "pageTitle")
         self._main_lay.addWidget(self._lbl_title)
 
         self._lbl_sub = QLabel("Completa los pasos guiados para reservar folios y generar o asignar los documentos.")
-        self._lbl_sub.setStyleSheet(f"font-size: 13px; color: {_GRAY}; background: transparent;")
+        self._lbl_sub.setProperty("role", "muted")
         self._main_lay.addWidget(self._lbl_sub)
 
         # ── PASO 1: Modalidad ─────────────────────────────────────────────────
@@ -1823,11 +1575,6 @@ class BatchGeneratorWidget(QWidget):
         step2_lay.addWidget(self._card_step2_content)
         self._main_lay.addWidget(self._card_step2)
         self._card_step2.setEnabled(False)
-        self._card_step2.setStyleSheet("""
-            QFrame#section_card { background: #F9FAFB; border: 1px solid #E5E7EB;
-                     border-radius: 12px; }
-            QFrame#section_card QLabel { border: none; background: transparent; }
-        """)
 
         # ── PASO 3: Parámetros ────────────────────────────────────────────────
         self._card_step3, step3_lay = _section_card()
@@ -1837,11 +1584,6 @@ class BatchGeneratorWidget(QWidget):
         step3_lay.addWidget(self._card_step3_content)
         self._main_lay.addWidget(self._card_step3)
         self._card_step3.setEnabled(False)
-        self._card_step3.setStyleSheet("""
-            QFrame#section_card { background: #F9FAFB; border: 1px solid #E5E7EB;
-                     border-radius: 12px; }
-            QFrame#section_card QLabel { border: none; background: transparent; }
-        """)
 
         # ── PASO 4: Resumen + acción ──────────────────────────────────────────
         self._card_step4, step4_lay = _section_card()
@@ -1851,11 +1593,6 @@ class BatchGeneratorWidget(QWidget):
         step4_lay.addWidget(self._step4_content)
         self._main_lay.addWidget(self._card_step4)
         self._card_step4.setEnabled(False)
-        self._card_step4.setStyleSheet("""
-            QFrame#section_card { background: #F9FAFB; border: 1px solid #E5E7EB;
-                     border-radius: 12px; }
-            QFrame#section_card QLabel { border: none; background: transparent; }
-        """)
 
         self._main_lay.addStretch()
 
@@ -1983,7 +1720,7 @@ class BatchGeneratorWidget(QWidget):
     def _build_step3_content(self) -> QWidget:
         w = QWidget()
         w.setObjectName("batch_step3_content")
-        w.setStyleSheet(_input_style() + "QWidget#batch_step3_content { background: transparent; } QLabel { border: none; background: transparent; }")
+        w.setStyleSheet("QWidget#batch_step3_content { background: transparent; }")
 
         grid = QVBoxLayout(w)
         grid.setSpacing(14)
@@ -2034,13 +1771,7 @@ class BatchGeneratorWidget(QWidget):
         # ── Fila Correo del Cliente (opcional en oficina — se precarga automáticamente en la tablet) ──
         self._frame_correo_cliente = QFrame()
         self._frame_correo_cliente.setObjectName("frame_correo_cliente")
-        self._frame_correo_cliente.setStyleSheet("""
-            QFrame#frame_correo_cliente {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 10px;
-            }
-        """)
+        self._frame_correo_cliente.setProperty("subCard", True)
         _correo_vlay = QVBoxLayout(self._frame_correo_cliente)
         _correo_vlay.setContentsMargins(14, 10, 14, 10)
         _correo_vlay.setSpacing(6)
@@ -2050,7 +1781,7 @@ class BatchGeneratorWidget(QWidget):
         _correo_top.setSpacing(12)
         _correo_top.addWidget(_field_label("Correo del Cliente (se precargará en la tablet)"))
         _lbl_correo_sub = QLabel("Opcional en oficina · Obligatorio en tablet antes de firmar")
-        _lbl_correo_sub.setStyleSheet("font-size: 11px; color: #6E6E73; background: transparent; border: none;")
+        _lbl_correo_sub.setProperty("role", "hint")
         _correo_top.addStretch()
         _correo_top.addWidget(_lbl_correo_sub)
         _correo_vlay.addLayout(_correo_top)
@@ -2077,13 +1808,7 @@ class BatchGeneratorWidget(QWidget):
         # ── Bloque condicional OSOCC: Destino de la Celda (Cliente o Stock / Taller Interno) ──
         self._frame_osocc_destino = QFrame()
         self._frame_osocc_destino.setObjectName("frame_osocc_destino")
-        self._frame_osocc_destino.setStyleSheet("""
-            QFrame#frame_osocc_destino {
-                background: #F5F5F7;
-                border: 1px solid #E5E7EB;
-                border-radius: 10px;
-            }
-        """)
+        self._frame_osocc_destino.setProperty("subCard", True)
         _osocc_dest_lay = QHBoxLayout(self._frame_osocc_destino)
         _osocc_dest_lay.setContentsMargins(14, 10, 14, 10)
         _osocc_dest_lay.setSpacing(16)
@@ -2170,21 +1895,13 @@ class BatchGeneratorWidget(QWidget):
         # ── Bloque condicional: Tipo de Estructura para Revisión de Báscula (RE) ────
         self._frame_re_estructura = QFrame()
         self._frame_re_estructura.setObjectName("frame_re_estructura")
-        self._frame_re_estructura.setStyleSheet("""
-            QFrame#frame_re_estructura {
-                background: #F5F5F7;
-                border: 1px solid #E5E7EB;
-                border-radius: 10px;
-            }
-        """)
+        self._frame_re_estructura.setProperty("subCard", True)
         _re_vlay = QVBoxLayout(self._frame_re_estructura)
         _re_vlay.setContentsMargins(14, 12, 14, 12)
         _re_vlay.setSpacing(10)
 
         _lbl_re_sec = QLabel("Información de Estructura (Revisión de Báscula)")
-        _lbl_re_sec.setStyleSheet(
-            "font-size: 12.5px; font-weight: 700; color: #111827; background: transparent; border: none;"
-        )
+        _lbl_re_sec.setProperty("role", "subSectionTitle")
         _re_vlay.addWidget(_lbl_re_sec)
 
         _re_row = QHBoxLayout()
@@ -2258,12 +1975,9 @@ class BatchGeneratorWidget(QWidget):
         _re_vlay.addLayout(_ub_row)
 
         # ── Sub-bloque 2: Indicador e Instrumento ────────────────────────────────
+        _re_vlay.addWidget(_sep())
         _lbl_sep2 = QLabel("Indicador e Instrumento")
-        _lbl_sep2.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #0F172A; "
-            "border-top: 1px solid #E2E8F0; "
-            "padding-top: 6px; background: transparent;"
-        )
+        _lbl_sep2.setProperty("role", "subSectionTitle")
         _re_vlay.addWidget(_lbl_sep2)
 
         _ind_row1 = QHBoxLayout(); _ind_row1.setSpacing(12)
@@ -2295,12 +2009,9 @@ class BatchGeneratorWidget(QWidget):
         _re_vlay.addLayout(_ind_row2)
 
         # ── Sub-bloque 3: Configuración de Celdas de Carga ─────────────────────
+        _re_vlay.addWidget(_sep())
         _lbl_sep3 = QLabel("Celdas de Carga")
-        _lbl_sep3.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #0F172A; "
-            "border-top: 1px solid #E2E8F0; "
-            "padding-top: 6px; background: transparent;"
-        )
+        _lbl_sep3.setProperty("role", "subSectionTitle")
         _re_vlay.addWidget(_lbl_sep3)
 
         _row_homo = QHBoxLayout(); _row_homo.setSpacing(12)
@@ -2316,9 +2027,7 @@ class BatchGeneratorWidget(QWidget):
 
         # Grupo A — siempre visible
         _lbl_ga = QLabel("Grupo A — Celdas")
-        _lbl_ga.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #111827; background: transparent; border: none;"
-        )
+        _lbl_ga.setProperty("role", "subSectionTitle")
         _re_vlay.addWidget(_lbl_ga)
         _row_ga = QHBoxLayout(); _row_ga.setSpacing(12)
         for _attr, _lbl, _w in [
@@ -2344,9 +2053,7 @@ class BatchGeneratorWidget(QWidget):
         _gb_vlay = QVBoxLayout(self._widget_grupo_b)
         _gb_vlay.setContentsMargins(0, 0, 0, 0); _gb_vlay.setSpacing(4)
         _lbl_gb = QLabel("Grupo B — Celdas (Mixtas)")
-        _lbl_gb.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #DC2626; background: transparent;"
-        )
+        _lbl_gb.setProperty("role", "errorText")
         _gb_vlay.addWidget(_lbl_gb)
         _row_gb = QHBoxLayout(); _row_gb.setSpacing(12)
         for _attr, _lbl, _w in [
@@ -2399,73 +2106,6 @@ class BatchGeneratorWidget(QWidget):
         self.dte_fecha.setDisplayFormat("dd / MM / yyyy")
         self.dte_fecha.setFixedWidth(180)
         self.dte_fecha.dateChanged.connect(self._on_params_changed)
-        # ── Estilo del QCalendarWidget (tema claro institucional) ──
-        self.dte_fecha.calendarWidget().setStyleSheet("""
-            QCalendarWidget QWidget {
-                background-color: #FFFFFF;
-                color: #1D1D1F;
-                font-size: 12px;
-            }
-            /* Cabecera mes/año y botones de navegación */
-            QCalendarWidget QWidget#qt_calendar_navigationbar {
-                background-color: #E63946;
-                border-radius: 6px 6px 0 0;
-                padding: 4px;
-            }
-            QCalendarWidget QToolButton {
-                color: #FFFFFF;
-                background: transparent;
-                border: none;
-                font-size: 13px;
-                font-weight: 700;
-                padding: 4px 8px;
-            }
-            QCalendarWidget QToolButton:hover {
-                background: rgba(255,255,255,0.20);
-                border-radius: 4px;
-            }
-            QCalendarWidget QMenu {
-                background: #FFFFFF;
-                color: #1D1D1F;
-                border: 1px solid #D1D5DB;
-                border-radius: 6px;
-            }
-            QCalendarWidget QSpinBox {
-                color: #FFFFFF;
-                background: transparent;
-                border: none;
-                font-size: 13px;
-                font-weight: 700;
-            }
-            QCalendarWidget QSpinBox::up-button,
-            QCalendarWidget QSpinBox::down-button { width: 0; }
-            /* Cabecera de días (L M Mi J V S D) */
-            QCalendarWidget QHeaderView::section {
-                background-color: #F5F5F7;
-                color: #86868B;
-                font-size: 10px;
-                font-weight: 700;
-                letter-spacing: 0.5px;
-                border: none;
-                padding: 4px 0;
-            }
-            /* Días del mes */
-            QCalendarWidget QAbstractItemView {
-                background-color: #FFFFFF;
-                color: #1D1D1F;
-                selection-background-color: #E63946;
-                selection-color: #FFFFFF;
-                outline: none;
-                border: none;
-                gridline-color: #F0F0F0;
-            }
-            QCalendarWidget QAbstractItemView:enabled {
-                color: #1D1D1F;
-            }
-            QCalendarWidget QAbstractItemView:disabled {
-                color: #C7C7CC;
-            }
-        """)
         col_fecha.addWidget(self.dte_fecha)
         row2.addLayout(col_fecha)
 
@@ -2479,9 +2119,7 @@ class BatchGeneratorWidget(QWidget):
         obs_header = QHBoxLayout()
         obs_header.addWidget(_field_label("Observaciones del Servicio"))
         lbl_obs_hint = QLabel("(opcional — visible en app del técnico y en BD)")
-        lbl_obs_hint.setStyleSheet(
-            f"font-size: 10px; color: {_GRAY}; background: transparent;"
-        )
+        lbl_obs_hint.setProperty("role", "hint")
         obs_header.addWidget(lbl_obs_hint)
         obs_header.addStretch()
         col_obs.addLayout(obs_header)
@@ -2493,20 +2131,6 @@ class BatchGeneratorWidget(QWidget):
         )
         self.txt_observaciones.setMinimumHeight(80)
         self.txt_observaciones.setMaximumHeight(120)
-        self.txt_observaciones.setStyleSheet("""
-            QTextEdit {
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                padding: 8px 12px;
-                font-size: 13px;
-                color: #111827;
-            }
-            QTextEdit:focus {
-                border: 1.5px solid #C8102E;
-                background: #FFFFFF;
-            }
-        """)
         col_obs.addWidget(self.txt_observaciones)
         grid.addLayout(col_obs)
 
@@ -2522,7 +2146,7 @@ class BatchGeneratorWidget(QWidget):
         lbl_equipo_sec = _field_label("Datos del Instrumento por Equipo")
         equipo_header.addWidget(lbl_equipo_sec)
         lbl_equipo_hint = QLabel("(todos los campos son opcionales — el técnico puede completarlos en campo)")
-        lbl_equipo_hint.setStyleSheet(f"font-size: 10px; color: {_GRAY}; background: transparent;")
+        lbl_equipo_hint.setProperty("role", "hint")
         equipo_header.addWidget(lbl_equipo_hint)
         equipo_header.addStretch()
         _eq_vlay.addLayout(equipo_header)
@@ -2543,21 +2167,13 @@ class BatchGeneratorWidget(QWidget):
         # ── Bloque exclusivo RMA: Tabla de ítems (Refacciones / Materiales) ────────
         self._frame_rma_items = QFrame()
         self._frame_rma_items.setObjectName("frame_rma_items")
-        self._frame_rma_items.setStyleSheet("""
-            QFrame#frame_rma_items {
-                background: #F5F5F7;
-                border: 1px solid #E5E7EB;
-                border-radius: 10px;
-            }
-        """)
+        self._frame_rma_items.setProperty("subCard", True)
         _rma_vlay = QVBoxLayout(self._frame_rma_items)
         _rma_vlay.setContentsMargins(14, 12, 14, 12)
         _rma_vlay.setSpacing(10)
 
         _lbl_rma_sec = QLabel("Partidas / Refacciones a Entregar")
-        _lbl_rma_sec.setStyleSheet(
-            "font-size: 12.5px; font-weight: 700; color: #111827; background: transparent; border: none;"
-        )
+        _lbl_rma_sec.setProperty("role", "subSectionTitle")
         _rma_vlay.addWidget(_lbl_rma_sec)
 
         # Cabecera de la tabla de ítems
@@ -2588,19 +2204,7 @@ class BatchGeneratorWidget(QWidget):
         # Botón agregar fila
         _btn_add_item = QPushButton("+  Agregar Refacción")
         _btn_add_item.setFixedHeight(32)
-        _btn_add_item.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                font-size: 12px;
-                font-weight: 600;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                padding: 0 14px;
-                min-height: 30px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        _btn_add_item.setCursor(Qt.CursorShape.PointingHandCursor)
         _btn_add_item.clicked.connect(self._rma_add_item_row)
         _rma_vlay.addWidget(_btn_add_item)
 
@@ -2615,28 +2219,20 @@ class BatchGeneratorWidget(QWidget):
         # ── Bloque exclusivo LV: N Básculas + Logística de Pesas Patrón ─────────────
         self._frame_lv_basculas = QFrame()
         self._frame_lv_basculas.setObjectName("frame_lv_basculas")
-        self._frame_lv_basculas.setStyleSheet("""
-            QFrame#frame_lv_basculas {
-                background: #F5F5F7;
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-            }
-        """)
+        self._frame_lv_basculas.setProperty("subCard", True)
         _lv_vlay = QVBoxLayout(self._frame_lv_basculas)
         _lv_vlay.setContentsMargins(16, 12, 16, 12)
         _lv_vlay.setSpacing(10)
 
         _lbl_lv_title = QLabel("B\u00e1sculas e Instrumentos a Levantar")
-        _lbl_lv_title.setStyleSheet(
-            "font-size: 13px; font-weight: 700; color: #111827; background: transparent;"
-        )
+        _lbl_lv_title.setProperty("role", "subSectionTitle")
         _lv_vlay.addWidget(_lbl_lv_title)
 
         # Fila de control: spin + botón agregar
         _lv_ctrl = QHBoxLayout()
         _lv_ctrl.setSpacing(12)
         _lbl_cant_basc = QLabel("Cantidad de B\u00e1sculas a Levantar:")
-        _lbl_cant_basc.setStyleSheet("font-size: 12px; color: #6B7280; background: transparent;")
+        _lbl_cant_basc.setProperty("role", "fieldLabel")
         _lv_ctrl.addWidget(_lbl_cant_basc)
         self.spn_lv_basculas = QSpinBox()
         self.spn_lv_basculas.setRange(1, 20)
@@ -2646,26 +2242,15 @@ class BatchGeneratorWidget(QWidget):
         _lv_ctrl.addWidget(self.spn_lv_basculas)
         _btn_add_basc = QPushButton("+  Agregar B\u00e1scula")
         _btn_add_basc.setFixedHeight(32)
-        _btn_add_basc.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                font-size: 11.5px; font-weight: 600;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                padding: 0 12px;
-                min-height: 30px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        _btn_add_basc.setCursor(Qt.CursorShape.PointingHandCursor)
         _btn_add_basc.clicked.connect(self._lv_add_bascula_row)
         _lv_ctrl.addWidget(_btn_add_basc)
         _lv_ctrl.addStretch()
         _lv_vlay.addLayout(_lv_ctrl)
 
         # Cabecera de tabla de básculas
-        _lv_hdr = QWidget()
-        _lv_hdr.setStyleSheet("background: #F2F2F7; border: 1px solid #E5E7EB; border-radius: 6px;")
+        _lv_hdr = QFrame()
+        _lv_hdr.setProperty("subCard", True)
         _lv_hdr_lay = QHBoxLayout(_lv_hdr)
         _lv_hdr_lay.setContentsMargins(8, 6, 8, 6)
         _lv_hdr_lay.setSpacing(0)
@@ -2676,9 +2261,7 @@ class BatchGeneratorWidget(QWidget):
             ("Div. M\u00edn.", 1), ("Ubicaci\u00f3n en Planta", 2),
         ]:
             _hl = QLabel(_htxt)
-            _hl.setStyleSheet(
-                "color: #6B7280; font-size: 10px; font-weight: 700; background: transparent;"
-            )
+            _hl.setProperty("role", "fieldLabel")
             _hl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             _lv_hdr_lay.addWidget(_hl, stretch=_hstretch)
         _lv_vlay.addWidget(_lv_hdr)
@@ -2696,15 +2279,10 @@ class BatchGeneratorWidget(QWidget):
         self.spn_lv_basculas.valueChanged.connect(self._lv_sync_bascula_rows)
 
         # ── Sección Logística de Pesas Patrón ────────────────────────────────────
-        _sep = QFrame()
-        _sep.setFrameShape(QFrame.Shape.HLine)
-        _sep.setStyleSheet("color: rgba(230,126,34,0.4);")
-        _lv_vlay.addWidget(_sep)
+        _lv_vlay.addWidget(_sep())
 
         _lbl_log = QLabel("Log\u00edstica de Pesas Patr\u00f3n y Maniobras")
-        _lbl_log.setStyleSheet(
-            "font-size: 12px; font-weight: 700; color: #111827; background: transparent;"
-        )
+        _lbl_log.setProperty("role", "subSectionTitle")
         _lv_vlay.addWidget(_lbl_log)
 
         _log_row = QHBoxLayout()
@@ -2712,7 +2290,7 @@ class BatchGeneratorWidget(QWidget):
 
         _col_pesas = QVBoxLayout(); _col_pesas.setSpacing(4)
         _lbl_pesas = QLabel("Pesas Patr\u00f3n a Llevar (cantidad / tipo):")
-        _lbl_pesas.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #6B7280; background: transparent; border: none;")
+        _lbl_pesas.setProperty("role", "fieldLabel")
         _col_pesas.addWidget(_lbl_pesas)
         self.txt_lv_pesas = QTextEdit()
         self.txt_lv_pesas.setPlaceholderText(
@@ -2721,22 +2299,12 @@ class BatchGeneratorWidget(QWidget):
         )
         self.txt_lv_pesas.setMinimumHeight(70)
         self.txt_lv_pesas.setMaximumHeight(100)
-        self.txt_lv_pesas.setStyleSheet("""
-            QTextEdit {
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                padding: 6px 10px;
-                font-size: 12.5px; color: #111827;
-            }
-            QTextEdit:focus { border: 1.5px solid #C8102E; }
-        """)
         _col_pesas.addWidget(self.txt_lv_pesas)
         _log_row.addLayout(_col_pesas, stretch=1)
 
         _col_maniobra = QVBoxLayout(); _col_maniobra.setSpacing(4)
         _lbl_maniobra = QLabel("Acomodo, Maniobras y Condiciones de Montaje:")
-        _lbl_maniobra.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #6B7280; background: transparent; border: none;")
+        _lbl_maniobra.setProperty("role", "fieldLabel")
         _col_maniobra.addWidget(_lbl_maniobra)
         self.txt_lv_maniobra = QTextEdit()
         self.txt_lv_maniobra.setPlaceholderText(
@@ -2745,16 +2313,6 @@ class BatchGeneratorWidget(QWidget):
         )
         self.txt_lv_maniobra.setMinimumHeight(70)
         self.txt_lv_maniobra.setMaximumHeight(100)
-        self.txt_lv_maniobra.setStyleSheet("""
-            QTextEdit {
-                background: #FFFFFF;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                padding: 6px 10px;
-                font-size: 12.5px; color: #111827;
-            }
-            QTextEdit:focus { border: 1.5px solid #C8102E; }
-        """)
         _col_maniobra.addWidget(self.txt_lv_maniobra)
         _log_row.addLayout(_col_maniobra, stretch=1)
 
@@ -2776,9 +2334,7 @@ class BatchGeneratorWidget(QWidget):
         self._lbl_resumen = QLabel("")
         self._lbl_resumen.setWordWrap(True)
         self._lbl_resumen.setTextFormat(Qt.TextFormat.RichText)
-        self._lbl_resumen.setStyleSheet(
-            f"font-size: 13px; color: {_DARK}; background: transparent; line-height: 1.7;"
-        )
+        self._lbl_resumen.setStyleSheet("font-size: 13px; background: transparent; line-height: 1.7;")
         lay.addWidget(self._lbl_resumen)
 
         # Lista de folios y campo editable de folio
@@ -2786,7 +2342,7 @@ class BatchGeneratorWidget(QWidget):
         folios_row.setSpacing(16)
         
         lbl_folio_title = QLabel("Folio Inicial (Consecutivo) *")
-        lbl_folio_title.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {_DARK}; background: transparent;")
+        lbl_folio_title.setProperty("role", "fieldLabel")
         folios_row.addWidget(lbl_folio_title)
 
         self.input_folio_inicial = QLineEdit()
@@ -2798,9 +2354,7 @@ class BatchGeneratorWidget(QWidget):
         folios_row.addWidget(self.input_folio_inicial)
         
         self.lbl_folio_preview = QLabel("")
-        self.lbl_folio_preview.setStyleSheet(
-            f"font-size: 12px; color: {_BLUE}; background: transparent; font-weight: 600;"
-        )
+        self.lbl_folio_preview.setProperty("role", "subSectionTitle")
         folios_row.addWidget(self.lbl_folio_preview, stretch=1)
 
         lay.addLayout(folios_row)
@@ -2814,15 +2368,10 @@ class BatchGeneratorWidget(QWidget):
 
     # ── Barra de acción inferior (sticky footer corporativo) ──────────────────
     def _build_action_bar(self) -> QWidget:
-        bar = QWidget()
+        bar = QFrame()
         bar.setObjectName("batch_action_bar")
+        bar.setProperty("stickyFooter", True)
         bar.setFixedHeight(64)
-        bar.setStyleSheet("""
-            QWidget#batch_action_bar {
-                background: #FFFFFF;
-                border-top: 1px solid #E5E7EB;
-            }
-        """)
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(28, 0, 28, 0)
         lay.setSpacing(12)
@@ -2831,26 +2380,13 @@ class BatchGeneratorWidget(QWidget):
         self.btn_reiniciar = QPushButton("Reiniciar")
         self.btn_reiniciar.setFixedHeight(38)
         self.btn_reiniciar.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_reiniciar.setStyleSheet("""
-            QPushButton {
-                background: #FFFFFF;
-                color: #111827;
-                border: 1px solid #D2D2D7;
-                border-radius: 8px;
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0 16px;
-            }
-            QPushButton:hover { background: #F5F5F7; border-color: #9CA3AF; }
-        """)
+        self.btn_reiniciar.setProperty("variant", "secondary")
         self.btn_reiniciar.clicked.connect(self.reiniciar_formulario)
         lay.addWidget(self.btn_reiniciar)
 
         # Mensaje inline de validación en el footer
         self._lbl_validation_hint = QLabel("")
-        self._lbl_validation_hint.setStyleSheet(
-            "font-size: 12px; color: #6B7280; background: transparent; border: none;"
-        )
+        self._lbl_validation_hint.setProperty("role", "muted")
         lay.addWidget(self._lbl_validation_hint)
         lay.addStretch()
 
@@ -2860,10 +2396,6 @@ class BatchGeneratorWidget(QWidget):
         self._progress.setFixedWidth(120)
         self._progress.setFixedHeight(4)
         self._progress.setVisible(False)
-        self._progress.setStyleSheet("""
-            QProgressBar { border: none; border-radius: 2px; background: #E5E7EB; }
-            QProgressBar::chunk { background: #C8102E; border-radius: 2px; }
-        """)
         lay.addWidget(self._progress)
 
         # Botón de acción principal (cambia según modalidad)
@@ -2871,23 +2403,7 @@ class BatchGeneratorWidget(QWidget):
         self.btn_ejecutar.setFixedHeight(40)
         self.btn_ejecutar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ejecutar.setEnabled(True)
-        self.btn_ejecutar.setStyleSheet("""
-            QPushButton {
-                background-color: #C8102E;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 8px;
-                font-size: 13.5px;
-                font-weight: 700;
-                padding: 0 24px;
-            }
-            QPushButton:hover   { background-color: #A60D26; }
-            QPushButton:pressed { background-color: #880B20; }
-            QPushButton:disabled {
-                background-color: #E5E7EB;
-                color: #9CA3AF;
-            }
-        """)
+        self.btn_ejecutar.setProperty("variant", "primary")
         self.btn_ejecutar.clicked.connect(self._ejecutar)
         lay.addWidget(self.btn_ejecutar)
         
@@ -2901,19 +2417,8 @@ class BatchGeneratorWidget(QWidget):
         self.btn_llenar_digital = QPushButton("Llenar Formulario Digital")
         self.btn_llenar_digital.setFixedHeight(40)
         self.btn_llenar_digital.setVisible(False)
-        self.btn_llenar_digital.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                color: #0F172A;
-                border: 1px solid #D2D2D7;
-                border-radius: 6px;
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0 20px;
-            }
-            QPushButton:hover   { background-color: #F2F2F7; border-color: #94A3B8; }
-            QPushButton:pressed { background-color: #E2E8F0; }
-        """)
+        self.btn_llenar_digital.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_llenar_digital.setProperty("variant", "secondary")
         self.btn_llenar_digital.clicked.connect(self._abrir_formulario_digital)
         lay.addWidget(self.btn_llenar_digital)
 
@@ -3070,27 +2575,13 @@ class BatchGeneratorWidget(QWidget):
             return
 
         lbl_frec = QLabel("Frecuentes:")
-        lbl_frec.setStyleSheet("font-size: 11px; font-weight: 600; color: #6E6E73; background: transparent; border: none;")
+        lbl_frec.setProperty("role", "fieldLabel")
         self._correos_chips_lay.addWidget(lbl_frec)
 
         for em in sugerencias[:5]:
             btn_chip = QPushButton(em)
             btn_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_chip.setStyleSheet("""
-                QPushButton {
-                    background-color: #F5F5F7;
-                    color: #0F172A;
-                    border: 1px solid #D2D2D7;
-                    border-radius: 6px;
-                    padding: 3px 9px;
-                    font-size: 11.5px;
-                    font-weight: 600;
-                }
-                QPushButton:hover {
-                    background-color: #F2F2F7;
-                    border-color: #0F172A;
-                }
-            """)
+            btn_chip.setProperty("variant", "chip")
             btn_chip.clicked.connect(lambda _c=False, addr=em: self.le_correo_cliente.setText(addr))
             self._correos_chips_lay.addWidget(btn_chip)
 
@@ -3171,18 +2662,17 @@ class BatchGeneratorWidget(QWidget):
         if hasattr(self, '_lbl_validation_hint'):
             if not getattr(self, '_modalidad', None):
                 self._lbl_validation_hint.setText("Selecciona la modalidad para comenzar.")
+                self._lbl_validation_hint.setProperty("role", "muted")
             elif not getattr(self, '_tipo_doc', None):
                 self._lbl_validation_hint.setText("Selecciona el tipo de documento.")
+                self._lbl_validation_hint.setProperty("role", "muted")
             elif faltantes:
                 self._lbl_validation_hint.setText(f"Falta completar: {', '.join(faltantes)}")
-                self._lbl_validation_hint.setStyleSheet(
-                    "font-size: 12px; font-weight: 600; color: #C8102E; background: transparent; border: none;"
-                )
+                self._lbl_validation_hint.setProperty("role", "errorText")
             else:
                 self._lbl_validation_hint.setText("Listo para generar y asignar folios.")
-                self._lbl_validation_hint.setStyleSheet(
-                    "font-size: 12px; font-weight: 600; color: #16A34A; background: transparent; border: none;"
-                )
+                self._lbl_validation_hint.setProperty("role", "successText")
+            repolish_widget(self._lbl_validation_hint)
         if hasattr(self, 'btn_ejecutar'):
             self.btn_ejecutar.setEnabled(valido)
 
@@ -3561,39 +3051,14 @@ class BatchGeneratorWidget(QWidget):
         # Actualizar botón de acción según modalidad
         if modalidad == "DIGITAL":
             self.btn_ejecutar.setText("Asignar y Sincronizar a Tablet")
-            self.btn_ejecutar.setStyleSheet(self.btn_ejecutar.styleSheet()
-                                            .replace("#E63946", _BLUE)
-                                            .replace("#D90429", "#0062CC")
-                                            .replace("#B70020", "#004A99"))
+            self.btn_ejecutar.setProperty("variant", "primary")
         elif modalidad == "HIBRIDO":
             self.btn_ejecutar.setText("Generar Híbrido (PDF + Tablet)")
-            self.btn_ejecutar.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {_AMBER};
-                    color: #FFFFFF; border: none;
-                    border-radius: 9px;
-                    font-size: 14px; font-weight: 700;
-                    padding: 0 24px;
-                }}
-                QPushButton:hover   {{ background-color: #E68900; }}
-                QPushButton:pressed {{ background-color: #CC7700; }}
-                QPushButton:disabled {{ background-color: #C7C7CC; color: #FFFFFF; }}
-            """)
+            self.btn_ejecutar.setProperty("variant", "amber")
         else:
             self.btn_ejecutar.setText("Generar e Imprimir PDF")
-            # Restaurar rojo
-            self.btn_ejecutar.setStyleSheet("""
-                QPushButton {
-                    background-color: #E63946;
-                    color: #FFFFFF; border: none;
-                    border-radius: 9px;
-                    font-size: 14px; font-weight: 700;
-                    padding: 0 24px;
-                }
-                QPushButton:hover   { background-color: #D90429; }
-                QPushButton:pressed { background-color: #B70020; }
-                QPushButton:disabled { background-color: #C7C7CC; color: #FFFFFF; }
-            """)
+            self.btn_ejecutar.setProperty("variant", "primary")
+        repolish_widget(self.btn_ejecutar)
 
         self._update_title()
         self.btn_ejecutar.setEnabled(True)
@@ -3615,27 +3080,10 @@ class BatchGeneratorWidget(QWidget):
         le_desc   = QLineEdit(); le_desc.setPlaceholderText("Descripción del material"); le_desc.setMinimumHeight(34)
         le_serie  = QLineEdit(); le_serie.setPlaceholderText("N° Serie (opcional)");  le_serie.setMinimumHeight(34)
 
-        for _le in (le_cant, le_parte, le_desc, le_serie):
-            _le.setStyleSheet("""
-                QLineEdit {
-                    background: #FFFFFF; border: 1px solid #D1D5DB;
-                    border-radius: 6px; padding: 4px 8px;
-                    min-height: 34px; max-height: 38px;
-                    font-size: 12px; color: #111827;
-                }
-                QLineEdit:focus { border: 1.5px solid #C8102E; }
-            """)
-
         btn_del = QPushButton("×")
         btn_del.setFixedSize(28, 28)
         btn_del.setToolTip("Quitar fila")
-        btn_del.setStyleSheet("""
-            QPushButton {
-                background: transparent; color: #9CA3AF;
-                border: none; font-size: 14px; font-weight: 700; min-height: 26px; padding: 0;
-            }
-            QPushButton:hover { color: #C8102E; background: #F5F5F7; border-radius: 6px; }
-        """)
+        btn_del.setProperty("variant", "ghostDanger")
 
         row_lay.addWidget(le_cant,  stretch=1)
         row_lay.addSpacing(4)
@@ -3664,12 +3112,7 @@ class BatchGeneratorWidget(QWidget):
         btn_del.clicked.connect(_remove)
 
     # ─── Helpers para el panel LV de básculas ────────────────────────────────
-    _LE_STYLE = (
-        "QLineEdit { background: #FFFFFF; border: 1px solid #D1D5DB; "
-        "border-radius: 6px; padding: 4px 8px; min-height: 34px; max-height: 38px; "
-        "font-size: 11.5px; color: #111827; } "
-        "QLineEdit:focus { border: 1.5px solid #C8102E; }"
-    )
+    _LE_STYLE = ""
     _TIPOS_BASCULA = [
         "", "Camionera", "Plataforma", "Tolva / Tanque",
         "Analítica", "Conteo", "Colgante / Grúa", "Banco",
@@ -3687,12 +3130,11 @@ class BatchGeneratorWidget(QWidget):
         # Número de báscula (etiqueta)
         lbl_n = QLabel(f"{idx}.")
         lbl_n.setFixedWidth(20)
-        lbl_n.setStyleSheet("font-size: 11px; font-weight: 700; color: #111827; background: transparent;")
+        lbl_n.setProperty("role", "subSectionTitle")
         row_lay.addWidget(lbl_n)
 
         # Tag / ID
         le_tag = QLineEdit(); le_tag.setPlaceholderText("Tag/ID"); le_tag.setMinimumHeight(34)
-        le_tag.setStyleSheet(self._LE_STYLE)
         # Tipo de instrumento (combo)
         cmb_tipo = QComboBox()
         if hasattr(self, '_tipos_inst') and self._tipos_inst:
@@ -3704,31 +3146,22 @@ class BatchGeneratorWidget(QWidget):
         cmb_tipo.setMinimumHeight(34); cmb_tipo.setMinimumWidth(130)
         # Marca
         le_marca = QLineEdit(); le_marca.setPlaceholderText("Marca"); le_marca.setMinimumHeight(34)
-        le_marca.setStyleSheet(self._LE_STYLE)
         # Modelo
         le_modelo = QLineEdit(); le_modelo.setPlaceholderText("Modelo"); le_modelo.setMinimumHeight(34)
-        le_modelo.setStyleSheet(self._LE_STYLE)
         # N° Serie
         le_serie = QLineEdit(); le_serie.setPlaceholderText("Serie"); le_serie.setMinimumHeight(34)
-        le_serie.setStyleSheet(self._LE_STYLE)
         # Cap. Máx.
         le_cap = QLineEdit(); le_cap.setPlaceholderText("Cap. Máx."); le_cap.setMinimumHeight(34)
-        le_cap.setStyleSheet(self._LE_STYLE)
         # Div. Mín.
         le_div = QLineEdit(); le_div.setPlaceholderText("Div. Mín."); le_div.setMinimumHeight(34)
-        le_div.setStyleSheet(self._LE_STYLE)
         # Ubicación
         le_ubic = QLineEdit(); le_ubic.setPlaceholderText("Ubicación en Planta"); le_ubic.setMinimumHeight(34)
-        le_ubic.setStyleSheet(self._LE_STYLE)
 
         # Botón eliminar
         btn_del = QPushButton("×")
         btn_del.setFixedSize(26, 26)
         btn_del.setToolTip("Quitar báscula")
-        btn_del.setStyleSheet(
-            "QPushButton { background: transparent; color: #9CA3AF; border: none; font-size: 13px; font-weight: 700; min-height: 24px; padding: 0; } "
-            "QPushButton:hover { color: #C8102E; background: #F5F5F7; border-radius: 6px; }"
-        )
+        btn_del.setProperty("variant", "ghostDanger")
 
         for _w, _stretch in [
             (le_tag,    1), (cmb_tipo, 2), (le_marca,  1), (le_modelo, 1),
@@ -5829,17 +5262,8 @@ class BatchGeneratorWidget(QWidget):
     # ══════════════════════════════════════════════════════════════════════════
     def _enable_card(self, card: QFrame) -> None:
         card.setEnabled(True)
-        card.setStyleSheet("""
-            QFrame#section_card {
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }
-            QFrame#section_card QLabel {
-                border: none;
-                background: transparent;
-            }
-        """)
+        card.setProperty("card", True)
+        repolish_widget(card)
 
     def _set_loading(self, loading: bool) -> None:
         self._progress.setVisible(loading)

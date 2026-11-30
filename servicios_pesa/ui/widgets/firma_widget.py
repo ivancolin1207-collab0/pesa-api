@@ -342,22 +342,18 @@ class PesaSignatureDialog(QDialog):
         self.setModal(True)
         self.setMinimumSize(560, 390)
         self.setObjectName("pesa_signature_dialog")
-        self.setStyleSheet(
-            "QDialog#pesa_signature_dialog { background: #FFFFFF; } "
-            "QLabel { border: none; background: transparent; }"
-        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 22, 24, 22)
         root.setSpacing(14)
 
         lbl_title = QLabel(title)
-        lbl_title.setStyleSheet("font-size: 17px; font-weight: 700; color: #111827;")
+        lbl_title.setProperty("role", "pageTitle")
         root.addWidget(lbl_title)
 
         lbl_sub = QLabel(subtitle)
         lbl_sub.setWordWrap(True)
-        lbl_sub.setStyleSheet("font-size: 12.5px; color: #6B7280;")
+        lbl_sub.setProperty("role", "muted")
         root.addWidget(lbl_sub)
 
         self._canvas = DrawingCanvas(parent=self)
@@ -366,7 +362,7 @@ class PesaSignatureDialog(QDialog):
 
         self._lbl_error = QLabel("")
         self._lbl_error.setWordWrap(True)
-        self._lbl_error.setStyleSheet("font-size: 12px; font-weight: 600; color: #C8102E;")
+        self._lbl_error.setProperty("role", "errorText")
         self._lbl_error.hide()
         root.addWidget(self._lbl_error)
 
@@ -384,12 +380,7 @@ class PesaSignatureDialog(QDialog):
         self._btn_guardar = QPushButton("Guardar Firma")
         self._btn_guardar.setFixedHeight(38)
         self._btn_guardar.setEnabled(False)
-        self._btn_guardar.setStyleSheet(
-            "QPushButton { background: #C8102E; color: #FFFFFF; border: 1px solid #C8102E; "
-            "border-radius: 8px; padding: 0 20px; font-size: 13px; font-weight: 600; } "
-            "QPushButton:hover { background: #A60D26; } "
-            "QPushButton:disabled { background: #E5E7EB; color: #9CA3AF; border-color: #E5E7EB; }"
-        )
+        self._btn_guardar.setProperty("variant", "primary")
         self._btn_guardar.clicked.connect(self._on_guardar)
 
         btn_row.addWidget(self._btn_limpiar)
@@ -485,17 +476,14 @@ class FirmaWidget(QWidget):
 
     def _setup_ui(self):
         self.setObjectName("firma_widget_root")
-        self.setStyleSheet(
-            "QWidget#firma_widget_root { background: #F5F5F7; } "
-            "QLabel { border: none; background: transparent; }"
-        )
+        self.setProperty("canvas", True)
 
         main_lay = QVBoxLayout(self)
         main_lay.setContentsMargins(32, 28, 32, 32)
         main_lay.setSpacing(18)
 
         hdr = QLabel("Mi Firma Digital")
-        hdr.setStyleSheet("font-size: 20px; font-weight: 700; color: #1D1D1F;")
+        hdr.setProperty("role", "pageTitle")
         main_lay.addWidget(hdr)
 
         sub = QLabel(
@@ -503,16 +491,12 @@ class FirmaWidget(QWidget):
             "en tus Órdenes de Servicio, formatos de campo y certificados PDF."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("font-size: 13px; color: #6E6E73;")
+        sub.setProperty("role", "muted")
         main_lay.addWidget(sub)
 
         card = QFrame()
         card.setObjectName("firma_profile_card")
         card.setProperty("card", True)
-        card.setStyleSheet(
-            "QFrame#firma_profile_card { "
-            "background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 14px; }"
-        )
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(24, 22, 24, 22)
         card_lay.setSpacing(14)
@@ -524,7 +508,7 @@ class FirmaWidget(QWidget):
         status_row.addWidget(self._status_dot)
 
         self._lbl_status = QLabel("Consultando perfil de firma...")
-        self._lbl_status.setStyleSheet("font-size: 13px; font-weight: 600; color: #6E6E73;")
+        self._lbl_status.setProperty("role", "muted")
         status_row.addWidget(self._lbl_status)
         status_row.addStretch()
         card_lay.addLayout(status_row)
@@ -574,12 +558,7 @@ class FirmaWidget(QWidget):
         self._btn_guardar = QPushButton("Guardar y Sincronizar Firma")
         self._btn_guardar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_guardar.setFixedHeight(38)
-        self._btn_guardar.setStyleSheet(
-            "QPushButton { background: #C8102E; color: #FFFFFF; border: 1px solid #C8102E; "
-            "border-radius: 8px; font-size: 13px; font-weight: 600; padding: 0 20px; } "
-            "QPushButton:hover { background: #A60D26; } "
-            "QPushButton:disabled { background: #E5E7EB; color: #9CA3AF; border-color: #E5E7EB; }"
-        )
+        self._btn_guardar.setProperty("variant", "primary")
         self._btn_guardar.clicked.connect(self._on_guardar_clicked)
         self._btn_guardar.hide()
 

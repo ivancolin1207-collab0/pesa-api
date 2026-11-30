@@ -23,7 +23,7 @@ from typing import Optional
 
 from PyQt6.QtCore    import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout,
+    QDialog, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QFrame,
     QButtonGroup, QRadioButton, QGroupBox,
     QDialogButtonBox, QSizePolicy, QSpacerItem,
@@ -224,166 +224,56 @@ class ModoFormatoDialog(QDialog):
         return card
 
     def _apply_styles(self) -> None:
-        self.setStyleSheet(f"""
-            QDialog {{
-                background: {_WHITE};
-                border-radius: 14px;
-                border: 1px solid #E5E5EA;
-            }}
-            QLabel {{
-                border: none;
-                background: transparent;
-            }}
-            QFrame#dlg_header {{
+        self.setStyleSheet("""
+            QFrame#dlg_header {
                 background: #1D1D1F;
                 border-top-left-radius: 14px;
                 border-top-right-radius: 14px;
                 border-bottom: 1px solid #2C2C2E;
-            }}
-            QLabel#h1 {{
+            }
+            QLabel#h1 {
                 color: #FFFFFF;
                 font-size: 17px;
                 font-weight: 700;
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QLabel#h2 {{
+            }
+            QLabel#h2 {
                 color: #AEAEB2;
                 font-size: 12px;
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QFrame#dlg_body {{
-                background: {_WHITE};
-            }}
-            QLabel#section_label {{
-                font-size: 12.5px;
-                font-weight: 600;
-                color: {_DARK};
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QLabel#card_tag {{
-                font-size: 10px;
-                font-weight: 700;
-                letter-spacing: 0.6px;
-                color: {_RED};
-                background: #F2F2F7;
-                border-radius: 6px;
-                padding: 3px 8px;
-            }}
-            QLabel#card_title {{
-                font-size: 14px;
-                font-weight: 700;
-                color: {_DARK};
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QLabel#card_desc {{
-                font-size: 11px;
-                color: {_GRAY};
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QFrame#separator {{
-                color: #E5E5EA;
-                background: #E5E5EA;
-                max-height: 1px;
-            }}
-            QComboBox#cmb_tecnico {{
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                padding: 6px 12px;
-                font-size: 13px;
-                color: {_DARK};
-                background: {_WHITE};
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QComboBox#cmb_tecnico:focus {{
-                border: 1.5px solid {_RED};
-            }}
-            QComboBox#cmb_tecnico::drop-down {{
-                border: none;
-                width: 28px;
-            }}
-            QLabel#lbl_tec_info {{
-                font-size: 11px;
-                color: {_GRAY};
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QLabel#lbl_nota {{
-                font-size: 11.5px;
-                color: {_DARK};
-                background: #F5F5F7;
-                border: 1px solid #E5E5EA;
-                border-radius: 10px;
-                padding: 10px 12px;
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QPushButton#btn_cancel {{
-                border: 1px solid #D2D2D7;
-                border-radius: 10px;
-                background: {_WHITE};
-                color: {_DARK};
-                font-size: 13px;
-                font-weight: 500;
-                padding: 0 16px;
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QPushButton#btn_cancel:hover {{
-                background: #F2F2F7;
-                border-color: #8E8E93;
-            }}
-            QPushButton#btn_confirm {{
-                background: {_RED};
-                color: #FFFFFF;
-                border: none;
-                border-radius: 10px;
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0 18px;
-                font-family: "Segoe UI Variable", "Segoe UI", Arial, sans-serif;
-            }}
-            QPushButton#btn_confirm:hover {{
-                background: #A60D26;
-            }}
-            QPushButton#btn_confirm:disabled {{
-                background: #E5E5EA;
-                color: #8E8E93;
-            }}
+            }
         """)
+        for name, prop, val in [
+            ("lbl_nota", "role", "muted"),
+            ("lbl_tec_info", "role", "hint"),
+            ("section_label", "role", "subSectionTitle"),
+            ("card_title", "role", "subSectionTitle"),
+            ("card_desc", "role", "hint"),
+            ("separator", "role", "separator"),
+        ]:
+            for w in self.findChildren(QWidget, name):
+                w.setProperty(prop, val)
+        for btn_name, var in [("btn_cancel", "secondary"), ("btn_confirm", "primary")]:
+            btn = self.findChild(QPushButton, btn_name)
+            if btn is not None:
+                btn.setProperty("variant", var)
 
     # ── Lógica ────────────────────────────────────────────────────────────────
 
     def _select_mode(self, mode: str) -> None:
         """Cambia la tarjeta activa y actualiza la nota informativa."""
+        from ui.theme import repolish_widget
         self._selected_mode = mode
 
-        # Resetear estilos de ambas tarjetas (Apple Minimalist — sin rosados pastel)
         for card, m in [(self.card_fisico, "FISICO"), (self.card_digital, "DIGITAL")]:
             cid = f"modo_card_{m.lower()}"
             card.setObjectName(cid)
-            if m == mode:
-                card.setStyleSheet(f"""
-                    QFrame#{cid} {{
-                        border: 2px solid {_RED};
-                        border-radius: 12px;
-                        background: #FFFFFF;
-                    }}
-                    QFrame#{cid} QLabel {{ border: none; background: transparent; }}
-                    QFrame#{cid} QLabel#card_tag {{ background: #F2F2F7; color: {_RED}; border-radius: 6px; padding: 3px 8px; }}
-                """)
-            else:
-                card.setStyleSheet(f"""
-                    QFrame#{cid} {{
-                        border: 1px solid #E5E5EA;
-                        border-radius: 12px;
-                        background: #F5F5F7;
-                    }}
-                    QFrame#{cid}:hover {{
-                        border-color: #8E8E93;
-                        background: #FFFFFF;
-                    }}
-                    QFrame#{cid} QLabel {{ border: none; background: transparent; }}
-                    QFrame#{cid} QLabel#card_tag {{ background: #E5E5EA; color: #6E6E73; border-radius: 6px; padding: 3px 8px; }}
-                """)
+            card.setProperty("cardOption", True)
+            card.setProperty("selected", m == mode)
+            repolish_widget(card)
+            for child in card.findChildren(QWidget):
+                repolish_widget(child)
 
-        self.lbl_nota.setStyleSheet("")
+        self.lbl_nota.setProperty("role", "muted")
+        repolish_widget(self.lbl_nota)
         if mode == "FISICO":
             self.lbl_nota.setText(
                 "Se generará e imprimirá el PDF en papel calca. "
@@ -451,13 +341,12 @@ class ModoFormatoDialog(QDialog):
 
         # Validación: para DIGITAL el técnico es obligatorio
         if mode == "DIGITAL" and id_tecnico is None:
+            from ui.theme import repolish_widget
             self.lbl_nota.setText(
                 "Para el modo DIGITAL debes seleccionar un técnico asignado."
             )
-            self.lbl_nota.setStyleSheet(
-                "color: #C8102E; background: #F5F5F7; border: 1px solid #C8102E; "
-                "border-radius: 10px; padding: 10px 12px; font-size: 11.5px; font-weight: 600;"
-            )
+            self.lbl_nota.setProperty("role", "errorText")
+            repolish_widget(self.lbl_nota)
             return
 
         self._resultado = {

@@ -882,16 +882,6 @@ class MainWindow(QMainWindow):
         header = QWidget()
         header.setObjectName("content_header")
         header.setFixedHeight(56)
-        header.setStyleSheet("""
-            QWidget#content_header {
-                background-color: #FFFFFF;
-                border-bottom: 1px solid #E5E5EA;
-            }
-            QWidget#content_header QLabel {
-                border: none;
-                background-color: transparent;
-            }
-        """)
 
         lay = QHBoxLayout(header)
         lay.setContentsMargins(24, 0, 24, 0)
@@ -900,9 +890,7 @@ class MainWindow(QMainWindow):
         # Título / Breadcrumb de la vista activa
         self._lbl_breadcrumb = QLabel("Dashboard")
         self._lbl_breadcrumb.setObjectName("breadcrumb")
-        self._lbl_breadcrumb.setStyleSheet(
-            "color: #1D1D1F; font-size: 15px; font-weight: 700; letter-spacing: -0.2px; background: transparent;"
-        )
+        self._lbl_breadcrumb.setProperty("role", "sectionTitle")
         lay.addWidget(self._lbl_breadcrumb)
         lay.addStretch()
 
@@ -918,16 +906,7 @@ class MainWindow(QMainWindow):
         self._header_role_chip = QLabel("")
         self._header_role_chip.setFixedHeight(28)
         self._header_role_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._header_role_chip.setStyleSheet("""
-            background-color: #F2F2F7;
-            color: #1D1D1F;
-            border: 1px solid #E5E5EA;
-            font-size: 10.5px;
-            font-weight: 700;
-            border-radius: 8px;
-            padding: 0 12px;
-            letter-spacing: 0.5px;
-        """)
+        self._header_role_chip.setProperty("role", "chip")
         self._header_role_chip.setVisible(False)
         lay.addWidget(self._header_role_chip, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -935,19 +914,7 @@ class MainWindow(QMainWindow):
         self._btn_header_nuevo = QPushButton("+ Nuevo Documento")
         self._btn_header_nuevo.setFixedHeight(34)
         self._btn_header_nuevo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_header_nuevo.setStyleSheet("""
-            QPushButton {
-                background-color: #C8102E;
-                color: #FFFFFF;
-                border: 1px solid #C8102E;
-                border-radius: 10px;
-                font-size: 12.5px;
-                font-weight: 600;
-                padding: 0 14px;
-            }
-            QPushButton:hover { background-color: #A60D26; border-color: #A60D26; }
-            QPushButton:pressed { background-color: #880B20; }
-        """)
+        self._btn_header_nuevo.setProperty("variant", "primary")
         self._btn_header_nuevo.clicked.connect(lambda: self.ir_a_generar_formato("OS"))
         self._btn_header_nuevo.setVisible(False)
         lay.addWidget(self._btn_header_nuevo, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -959,21 +926,11 @@ class MainWindow(QMainWindow):
         f = QFrame()
         f.setFrameShape(QFrame.Shape.HLine)
         f.setFixedHeight(1)
-        f.setStyleSheet("background: rgba(0,0,0,0.07); border: none; margin: 0 12px;")
+        f.setProperty("role", "separator")
         return f
 
     def _setup_statusbar(self) -> None:
         sb = QStatusBar()
-        sb.setStyleSheet("""
-            QStatusBar {
-                background-color: rgba(245,245,247,0.95);
-                color: #86868B;
-                font-size: 11px;
-                border-top: 1px solid rgba(0,0,0,0.06);
-                padding: 0 12px;
-                min-height: 24px;
-            }
-        """)
         self.setStatusBar(sb)
         sb.showMessage("Listo")
 
@@ -1070,6 +1027,11 @@ class MainWindow(QMainWindow):
             if widget:
                 self._pages[key] = widget
                 self._stack.addWidget(widget)
+                try:
+                    from ui.theme import theme_manager, retheme_widget_tree
+                    retheme_widget_tree(widget, theme_manager.is_dark)
+                except Exception:
+                    pass
 
         if key in self._pages:
             page = self._pages[key]
@@ -1220,7 +1182,7 @@ class MainWindow(QMainWindow):
     def _build_placeholder(self, key: str, error: str = "", wip: bool = False) -> QWidget:
         """Página de marcador cuando el módulo no está disponible."""
         w = QWidget()
-        w.setStyleSheet("background-color: #F5F5F7;")
+        w.setProperty("canvas", True)
         lay = QVBoxLayout(w)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.setSpacing(14)
@@ -1228,21 +1190,16 @@ class MainWindow(QMainWindow):
         icon_char = "!" if (error or wip) else "i"
         lbl_icon = QLabel(icon_char)
         lbl_icon.setObjectName("placeholder_icon")
+        lbl_icon.setProperty("role", "chip")
         lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_icon.setFixedSize(48, 48)
-        lbl_icon.setStyleSheet(
-            "font-size: 20px; font-weight: 700; color: #6B7280; "
-            "background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 24px;"
-        )
         lay.addWidget(lbl_icon, alignment=Qt.AlignmentFlag.AlignCenter)
 
         title = key.replace("_", " ").title() if not wip else "Próximamente"
         lbl_title = QLabel(title)
         lbl_title.setObjectName("placeholder_title")
+        lbl_title.setProperty("role", "pageTitle")
         lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_title.setStyleSheet(
-            "font-size: 17px; font-weight: 600; color: #1D1D1F; background: transparent;"
-        )
         lay.addWidget(lbl_title)
 
         msg_text = f"Error de importación:\n{error}" if error else (
@@ -1251,9 +1208,9 @@ class MainWindow(QMainWindow):
         )
         lbl_msg = QLabel(msg_text)
         lbl_msg.setObjectName("placeholder_sub")
+        lbl_msg.setProperty("role", "muted")
         lbl_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_msg.setWordWrap(True)
-        lbl_msg.setStyleSheet("font-size: 13px; color: #86868B; background: transparent;")
         lay.addWidget(lbl_msg)
         return w
 

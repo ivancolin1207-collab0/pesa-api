@@ -143,7 +143,7 @@ class OSFormWidget(QWidget):
         left.setSpacing(10)
 
         title_lbl = QLabel("TOMA DE DATOS / ORDEN DE SERVICIO")
-        title_lbl.setStyleSheet("font-size:18px; font-weight:900; color:#1D1D1F; letter-spacing:1px;")
+        title_lbl.setProperty("role", "pageTitle")
         left.addWidget(title_lbl)
 
         sub_lbl = QLabel("Básculas PESA — Pesaje Sistemas y Automatización")
@@ -175,11 +175,9 @@ class OSFormWidget(QWidget):
         layout.addLayout(left, stretch=1)
 
         # Derecha: Panel de Folio
-        folio_panel = QWidget()
+        folio_panel = QFrame()
+        folio_panel.setProperty("card", True)
         folio_panel.setFixedSize(200, 80)
-        folio_panel.setStyleSheet(
-            "background:#FFFFFF; border:2px solid #E63946; border-radius:8px;"
-        )
         fp_layout = QVBoxLayout(folio_panel)
         fp_layout.setContentsMargins(12, 8, 12, 8)
         fp_layout.setSpacing(2)
@@ -223,9 +221,6 @@ class OSFormWidget(QWidget):
         self._txt_direccion = QLineEdit()
         self._txt_direccion.setPlaceholderText("Dirección (se autocompleta al elegir planta)")
         self._txt_direccion.setReadOnly(True)
-        self._txt_direccion.setStyleSheet(
-            "QLineEdit { background:#F5F5F7; color:#86868B; }"
-        )
         layout.addRow("Dirección:", self._txt_direccion)
 
         return grp
@@ -242,7 +237,7 @@ class OSFormWidget(QWidget):
         top_row.setSpacing(12)
         
         lbl_cat = QLabel("Báscula Registrada:")
-        lbl_cat.setStyleSheet("color:#1D1D1F; font-size:12px; font-weight:700;")
+        lbl_cat.setStyleSheet("font-size:12px; font-weight:700; background:transparent;")
         top_row.addWidget(lbl_cat)
         
         self._combo_equipo_cat = QComboBox()
@@ -290,7 +285,6 @@ class OSFormWidget(QWidget):
             sb.setSpecialValueText(" ")
             sb.setValue(0)
             sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            sb.setStyleSheet("QDoubleSpinBox { background:#F5F5F7; border:1px solid #D1D5DB; border-radius:6px; padding:6px; }")
             return sb
 
         # Instanciar inputs
@@ -312,10 +306,6 @@ class OSFormWidget(QWidget):
         self._txt_id_equipo.setCompleter(self._id_equipo_completer)
         # Señal: al activar un ítem del desplegable → autocompletar otros campos
         self._txt_id_equipo.activated.connect(self._on_id_equipo_changed)
-        self._txt_id_equipo.setStyleSheet(
-            "QComboBox { background:#F5F5F7; border:1px solid #D1D5DB;"
-            " border-radius:6px; padding:6px; }"
-        )
         self._txt_marca           = _make_line_edit("Ej. Rice Lake", 100)
         self._txt_modelo          = _make_line_edit("Ej. IQ355", 100)
         
@@ -324,7 +314,6 @@ class OSFormWidget(QWidget):
         self._spin_div_minima     = make_spin(4)
         
         self._combo_tipo_instrumento = QComboBox()
-        self._combo_tipo_instrumento.setStyleSheet("QComboBox { background:#F5F5F7; border:1px solid #D1D5DB; border-radius:6px; padding:6px; }")
         self._txt_ubicacion       = _make_line_edit("Ej. Almacén 2", 200)
         self._spin_div_verificacion = make_spin(4)
 
@@ -477,8 +466,8 @@ class OSFormWidget(QWidget):
     # ── Barra de Acciones ─────────────────────────────────────────────────────
     def _build_action_bar(self) -> QWidget:
         bar = QWidget()
+        bar.setProperty("stickyFooter", True)
         bar.setFixedHeight(56)
-        bar.setStyleSheet("background:#F2F2F7; border-top:1px solid #D1D1D6;")
 
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(24, 8, 24, 8)

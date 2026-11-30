@@ -174,9 +174,7 @@ class LoteEditDialog(QDialog):
 
         # ── Título ────────────────────────────────────────────────────────────
         title = QLabel("Lote de Recepción")
-        title.setStyleSheet(
-            "font-size: 18px; font-weight: 700; color: #1D1D1F;"
-        )
+        title.setProperty("role", "pageTitle")
         root.addWidget(title)
 
         # ── PARTE 1: Asignación Inicial ───────────────────────────────────────
@@ -264,8 +262,8 @@ class LoteEditDialog(QDialog):
             "con firmas físicas y datos completos. Una OS no puede marcarse\n"
             "COMPLETADA hasta que se confirme la entrega de la copia impresa."
         )
-        aviso.setStyleSheet("font-size: 12px; color: #111827; background: #FFF5F6; border: 1px solid #C8102E; "
-                            "padding: 10px; border-radius: 6px; line-height: 1.5;")
+        aviso.setStyleSheet("font-size: 12px; color: #C8102E; background: rgba(200, 16, 46, 0.10); border: 1px solid rgba(200, 16, 46, 0.35); "
+                            "padding: 10px; border-radius: 6px;")
         aviso.setWordWrap(True)
         lay3.addWidget(aviso)
 
@@ -374,54 +372,26 @@ class LoteEditDialog(QDialog):
     # ── Estilos ───────────────────────────────────────────────────────────────
     @staticmethod
     def _group_style(color: str) -> str:
-        return f"""
-            QGroupBox {{
-                font-size: 12px; font-weight: 700; color: {color};
-                border: 1.5px solid {color}44;
-                border-radius: 10px; margin-top: 8px; padding-top: 6px;
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin; left: 12px; padding: 0 6px;
-                background: white;
-            }}
-        """
+        return ""
 
     @staticmethod
     def _btn_primary_style() -> str:
         return """
             QPushButton {
-                background: #007AFF; color: white;
+                background: #C8102E; color: #FFFFFF;
                 border: none; border-radius: 8px;
                 font-size: 13px; font-weight: 600;
             }
-            QPushButton:hover { background: #0056CC; }
-            QPushButton:pressed { background: #003D99; }
+            QPushButton:hover { background: #A60D26; }
+            QPushButton:pressed { background: #880B20; }
         """
 
     @staticmethod
     def _btn_secondary_style() -> str:
-        return """
-            QPushButton {
-                background: #F3F4F6; color: #374151;
-                border: 1px solid #D1D5DB; border-radius: 8px;
-                font-size: 13px;
-            }
-            QPushButton:hover { background: #E5E7EB; }
-        """
+        return ""
 
     def _apply_field_styles(self):
-        field_style = """
-            QLineEdit, QTextEdit, QSpinBox, QComboBox, QDateEdit {
-                background: #F5F5F7; border: 1.5px solid #D1D5DB;
-                border-radius: 8px; padding: 6px 10px;
-                font-size: 13px; color: #1D1D1F; min-height: 32px;
-            }
-            QLineEdit:focus, QTextEdit:focus, QSpinBox:focus,
-            QComboBox:focus, QDateEdit:focus {
-                border-color: #007AFF; background: #FFFFFF;
-            }
-        """
-        self.setStyleSheet(field_style)
+        pass
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -448,14 +418,7 @@ class BloqueFecha(QFrame):
     def _build(self):
         bid = f"bloque_{self._fecha}"
         self.setObjectName(bid)
-        self.setStyleSheet(f"""
-            QFrame#{bid} {{
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#{bid} QLabel {{ border: none; background: transparent; }}
-        """)
+        self.setProperty("card", True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         root = QVBoxLayout(self)
@@ -693,35 +656,7 @@ class BloqueFecha(QFrame):
     # ── Estilos ───────────────────────────────────────────────────────────────
     @staticmethod
     def _table_style() -> str:
-        return """
-            QTableWidget {
-                background: #FFFFFF;
-                gridline-color: rgba(0,0,0,0.07);
-                border: none;
-                font-size: 12px;
-                color: #1D1D1F;
-            }
-            QTableWidget::item {
-                padding: 4px 8px;
-            }
-            QTableWidget::item:selected {
-                background: #F5F5F7;
-                color: #111827;
-            }
-            QTableWidget::item:alternate {
-                background: #F5F5F7;
-            }
-            QHeaderView::section {
-                background: #F2F2F7;
-                color: #374151;
-                font-size: 11px;
-                font-weight: 700;
-                padding: 6px 8px;
-                border: none;
-                border-right: 1px solid rgba(0,0,0,0.07);
-                border-bottom: 1.5px solid rgba(0,0,0,0.10);
-            }
-        """
+        return ""
 
     @staticmethod
     def _btn_icon_style(color: str) -> str:
@@ -739,9 +674,9 @@ class BloqueFecha(QFrame):
                 border-color: {color};
             }}
             QPushButton:disabled {{
-                background: #F3F4F6;
-                color: #9CA3AF;
-                border-color: #E5E7EB;
+                background: transparent;
+                color: #8E8E93;
+                border-color: #38383A;
             }}
         """
 
@@ -775,14 +710,8 @@ class ResumenKPIBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setObjectName("kpi_bar")
+        self.setProperty("card", True)
         self.setFixedHeight(80)
-        self.setStyleSheet("""
-            QFrame#kpi_bar {
-                background: #FFFFFF;
-                border: 1px solid rgba(0,0,0,0.08);
-                border-radius: 12px;
-            }
-        """)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(24, 0, 24, 0)
         lay.setSpacing(0)
@@ -900,15 +829,7 @@ class RecepcionWidget(QWidget):
         # ── ScrollArea con bloques ────────────────────────────────────────────
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
-        self._scroll.setStyleSheet("""
-            QScrollArea { border: none; background: transparent; }
-            QScrollBar:vertical {
-                background: #F2F2F7; width: 8px; border-radius: 4px;
-            }
-            QScrollBar::handle:vertical {
-                background: #D2D2D7; border-radius: 4px; min-height: 20px;
-            }
-        """)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         self._scroll_content = QWidget()
         self._scroll_content.setStyleSheet("background: transparent;")
@@ -941,9 +862,7 @@ class RecepcionWidget(QWidget):
 
         title_col = QVBoxLayout()
         lbl_title = QLabel("Recepción / Entrega Semanal de OS")
-        lbl_title.setStyleSheet(
-            "font-size: 20px; font-weight: 800; color: #1D1D1F; background: transparent;"
-        )
+        lbl_title.setProperty("role", "pageTitle")
         lbl_sub = QLabel("Control de asignación, cierre y entrega de Órdenes de Servicio por fecha")
         lbl_sub.setStyleSheet(
             "font-size: 12px; color: #86868B; background: transparent;"
@@ -973,22 +892,16 @@ class RecepcionWidget(QWidget):
         return header
 
     def _build_filter_bar(self) -> QWidget:
-        bar = QWidget()
+        bar = QFrame()
         bar.setObjectName("filter_bar")
+        bar.setProperty("card", True)
         bar.setFixedHeight(52)
-        bar.setStyleSheet("""
-            QWidget#filter_bar {
-                background: #FFFFFF;
-                border: 1px solid rgba(0,0,0,0.08);
-                border-radius: 10px;
-            }
-        """)
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(16, 0, 16, 0)
         lay.setSpacing(12)
 
         lbl_desde = QLabel("Desde:")
-        lbl_desde.setStyleSheet("font-size: 12px; color: #374151; font-weight: 600;")
+        lbl_desde.setProperty("role", "fieldLabel")
         lay.addWidget(lbl_desde)
 
         self._dt_desde = QDateEdit()
@@ -996,11 +909,10 @@ class RecepcionWidget(QWidget):
         self._dt_desde.setDate(QDate.currentDate().addDays(-14))
         self._dt_desde.setDisplayFormat("dd/MM/yyyy")
         self._dt_desde.setFixedWidth(130)
-        self._dt_desde.setStyleSheet(self._date_field_style())
         lay.addWidget(self._dt_desde)
 
         lbl_hasta = QLabel("Hasta:")
-        lbl_hasta.setStyleSheet("font-size: 12px; color: #374151; font-weight: 600;")
+        lbl_hasta.setProperty("role", "fieldLabel")
         lay.addWidget(lbl_hasta)
 
         self._dt_hasta = QDateEdit()
@@ -1008,7 +920,6 @@ class RecepcionWidget(QWidget):
         self._dt_hasta.setDate(QDate.currentDate())
         self._dt_hasta.setDisplayFormat("dd/MM/yyyy")
         self._dt_hasta.setFixedWidth(130)
-        self._dt_hasta.setStyleSheet(self._date_field_style())
         lay.addWidget(self._dt_hasta)
 
         lay.addStretch()
@@ -1017,7 +928,7 @@ class RecepcionWidget(QWidget):
         btn_semana = QPushButton("Semana actual")
         btn_semana.setFixedHeight(32)
         btn_semana.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_semana.setStyleSheet(self._btn_filter_style())
+        btn_semana.setProperty("variant", "secondary")
         btn_semana.clicked.connect(self._set_semana_actual)
         lay.addWidget(btn_semana)
 
@@ -1025,7 +936,7 @@ class RecepcionWidget(QWidget):
         btn_mes = QPushButton("Mes actual")
         btn_mes.setFixedHeight(32)
         btn_mes.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_mes.setStyleSheet(self._btn_filter_style())
+        btn_mes.setProperty("variant", "secondary")
         btn_mes.clicked.connect(self._set_mes_actual)
         lay.addWidget(btn_mes)
 
@@ -1033,15 +944,7 @@ class RecepcionWidget(QWidget):
         self._btn_refresh = QPushButton("Actualizar")
         self._btn_refresh.setFixedHeight(32)
         self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_refresh.setStyleSheet("""
-            QPushButton {
-                background: #007AFF; color: white;
-                border: none; border-radius: 7px;
-                font-size: 12px; font-weight: 600;
-                padding: 0 14px;
-            }
-            QPushButton:hover { background: #0056CC; }
-        """)
+        self._btn_refresh.setProperty("variant", "primary")
         self._btn_refresh.clicked.connect(self.refresh)
         lay.addWidget(self._btn_refresh)
 
@@ -1050,14 +953,7 @@ class RecepcionWidget(QWidget):
     def _build_aviso_regla(self) -> QWidget:
         aviso = QFrame()
         aviso.setObjectName("recepcion_aviso")
-        aviso.setStyleSheet("""
-            QFrame#recepcion_aviso {
-                background: #F5F5F7;
-                border: 1px solid #C8102E;
-                border-radius: 8px;
-            }
-            QFrame#recepcion_aviso QLabel { border: none; background: transparent; color: #111827; }
-        """)
+        aviso.setProperty("subCard", True)
         aviso.setFixedHeight(44)
         lay = QHBoxLayout(aviso)
         lay.setContentsMargins(14, 0, 14, 0)
@@ -1358,7 +1254,7 @@ class RecepcionWidget(QWidget):
         lay.setSpacing(10)
         lay.addWidget(QLabel(icon))
         t = QLabel(title)
-        t.setStyleSheet("font-size: 17px; font-weight: 600; color: #1D1D1F;")
+        t.setProperty("role", "sectionTitle")
         lay.addWidget(t)
         m = QLabel(msg)
         m.setStyleSheet("font-size: 13px; color: #86868B;")
@@ -1374,22 +1270,8 @@ class RecepcionWidget(QWidget):
     # ── Estilos auxiliares ────────────────────────────────────────────────────
     @staticmethod
     def _date_field_style() -> str:
-        return """
-            QDateEdit {
-                background: #F5F5F7; border: 1.5px solid #D1D5DB;
-                border-radius: 7px; padding: 4px 8px;
-                font-size: 12px; color: #1D1D1F; min-height: 28px;
-            }
-            QDateEdit:focus { border-color: #007AFF; background: #FFFFFF; }
-        """
+        return ""
 
     @staticmethod
     def _btn_filter_style() -> str:
-        return """
-            QPushButton {
-                background: #F3F4F6; color: #374151;
-                border: 1px solid #D1D5DB; border-radius: 7px;
-                font-size: 12px; padding: 0 12px;
-            }
-            QPushButton:hover { background: #E5E7EB; }
-        """
+        return ""

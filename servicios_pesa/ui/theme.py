@@ -136,25 +136,43 @@ _BG_LIGHT_MAP = {
     "#fbfbfd": "#1C1C1E",
     "#fcfcfc": "#1C1C1E",
     "#fafafa": "#2C2C2E",
+    "#fafafc": "#2C2C2E",
+    "#fafbfc": "#242426",
+    "#f9f9fb": "#2C2C2E",
+    "#f7f8fa": "#242426",
+    "#f8f9fb": "#242426",
     "#f5f5f7": "#121214",
     "#f0f2f5": "#121214",
-    "#f9fafb": "#121214",
+    "#f0f0f5": "#242426",
+    "#f9fafb": "#18181A",
     "#f8fafc": "#1C1C1E",
     "#f2f2f7": "#2C2C2E",
     "#f3f4f6": "#2C2C2E",
     "#f1f5f9": "#2C2C2E",
     "#efeff4": "#2C2C2E",
+    "#eaecef": "#323236",
     "#e5e5ea": "#323236",
     "#e5e7eb": "#323236",
     "#e2e8f0": "#323236",
     "#fff5f6": "#2C2C2E",
+    "#fff5f5": "#2C2C2E",
     "#fef2f2": "#2C2C2E",
     "#fff1f2": "#2C2C2E",
+    "#ffe5e5": "#2A181C",
     "#f0fdf4": "#2C2C2E",
+    "#f0fff4": "#2C2C2E",
+    "#f0f7e8": "#2C2C2E",
     "#ecfdf5": "#2C2C2E",
+    "#d4f5da": "#1E3024",
     "#fffbeb": "#2C2C2E",
+    "#fff6e5": "#2E261A",
     "#fef3c7": "#2C2C2E",
     "#eff6ff": "#2C2C2E",
+    "#f0f4ff": "#2C2C2E",
+    "#f0f9ff": "#2C2C2E",
+    "#ebf8ff": "#2C2C2E",
+    "#ebf5ff": "#2C2C2E",
+    "#e5f0ff": "#1F2937",
     "#dbeafe": "#2C2C2E",
 }
 
@@ -312,8 +330,38 @@ def _adapt_single_widget(w: QWidget, is_dark: bool) -> None:
         w.setProperty("_pesa_last_qss", cur_qss)
 
 
+_DYNAMIC_THEME_PROPS = (
+    "card", "cardOption", "subCard", "equipoCard", "selected",
+    "role", "stickyFooter", "variant", "class", "canvas",
+)
+
+
+def repolish_widget(w: QWidget) -> None:
+    """Fuerza reevaluación de selectores QSS basados en propiedades dinámicas."""
+    if w is None:
+        return
+    try:
+        st = w.style()
+        if st is not None:
+            st.unpolish(w)
+            st.polish(w)
+        w.update()
+    except Exception:
+        pass
+
+
+def _has_dynamic_theme_prop(w: QWidget) -> bool:
+    for prop in _DYNAMIC_THEME_PROPS:
+        try:
+            if w.property(prop) is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def retheme_widget_tree(root: QWidget, is_dark: bool) -> None:
-    """Reaplica el tema en vivo a todo el árbol de widgets y repinta QPainters."""
+    """Reaplica el tema en vivo a todo el árbol de widgets, propiedades dinámicas y QPainters."""
     if root is None:
         return
     widgets = [root] + list(root.findChildren(QWidget))
@@ -323,40 +371,61 @@ def retheme_widget_tree(root: QWidget, is_dark: bool) -> None:
         if hasattr(w, "apply_theme") and callable(getattr(w, "apply_theme")):
             try:
                 w.apply_theme(is_dark)
-                continue
             except Exception as exc:
                 logger.debug("apply_theme error en %s: %s", type(w).__name__, exc)
         _adapt_single_widget(w, is_dark)
-        try:
-            w.update()
-        except Exception:
-            pass
+        if _has_dynamic_theme_prop(w):
+            repolish_widget(w)
+        else:
+            try:
+                w.update()
+            except Exception:
+                pass
 
 
 class _ThemeAutoAdaptFilter(QObject):
-    """Event filter global que adapta automáticamente diálogos, pestañas lazy y menús al mostrarse."""
+    """Event filter global que adapta automáticamente diálogos, pestañas lazy, menús y widgets dinámicos."""
 
     def __init__(self, manager: "ThemeManager", parent: Optional[QObject] = None):
         super().__init__(parent)
         self._manager = manager
+        self._adapting: set[int] = set()
+
+    def _safe_adapt(self, w: QWidget, walk_children: bool) -> None:
+        wid = id(w)
+        if wid in self._adapting or _is_shielded_widget(w):
+            return
+        self._adapting.add(wid)
+        try:
+            if hasattr(w, "apply_theme") and callable(getattr(w, "apply_theme")):
+                w.apply_theme(True)
+            _adapt_single_widget(w, True)
+            if _has_dynamic_theme_prop(w):
+                repolish_widget(w)
+            if walk_children:
+                for child in w.findChildren(QWidget):
+                    cid = id(child)
+                    if cid in self._adapting or _is_shielded_widget(child):
+                        continue
+                    self._adapting.add(cid)
+                    try:
+                        if hasattr(child, "apply_theme") and callable(getattr(child, "apply_theme")):
+                            child.apply_theme(True)
+                        _adapt_single_widget(child, True)
+                        if _has_dynamic_theme_prop(child):
+                            repolish_widget(child)
+                    finally:
+                        self._adapting.discard(cid)
+        except Exception:
+            pass
+        finally:
+            self._adapting.discard(wid)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Show and isinstance(obj, QWidget):
+        etype = event.type()
+        if etype in (QEvent.Type.Show, QEvent.Type.StyleChange) and isinstance(obj, QWidget):
             if self._manager.is_dark and not _is_shielded_widget(obj):
-                try:
-                    if hasattr(obj, "apply_theme") and callable(getattr(obj, "apply_theme")):
-                        obj.apply_theme(True)
-                    else:
-                        _adapt_single_widget(obj, True)
-                        if obj.isWindow():
-                            for child in obj.findChildren(QWidget):
-                                if not _is_shielded_widget(child):
-                                    if hasattr(child, "apply_theme") and callable(getattr(child, "apply_theme")):
-                                        child.apply_theme(True)
-                                    else:
-                                        _adapt_single_widget(child, True)
-                except Exception:
-                    pass
+                self._safe_adapt(obj, walk_children=(etype == QEvent.Type.Show))
         return False
 
 
@@ -578,49 +647,9 @@ BTN_TABLE_PRIMARY_QSS = """
     QPushButton::menu-indicator { image: none; width: 0px; }
 """
 
-BTN_TABLE_SECONDARY_QSS = """
-    QPushButton {
-        background-color: #FFFFFF;
-        color: #1D1D1F;
-        border: 1px solid #D2D2D7;
-        border-radius: 8px;
-        padding: 0 10px;
-        font-size: 11.5px;
-        font-weight: 600;
-        min-height: 28px;
-    }
-    QPushButton:hover { background-color: #F2F2F7; border-color: #8E8E93; }
-    QPushButton:pressed { background-color: #E5E5EA; }
-    QPushButton:disabled { background-color: #F2F2F7; color: #8E8E93; border-color: #E5E5EA; }
-    QPushButton::menu-indicator { image: none; width: 0px; }
-"""
+BTN_TABLE_SECONDARY_QSS = ""
 
-MENU_QSS = """
-    QMenu {
-        background-color: #FFFFFF;
-        border: 1px solid #E5E5EA;
-        border-radius: 10px;
-        padding: 4px;
-        font-size: 12.5px;
-    }
-    QMenu::item {
-        padding: 7px 14px;
-        border-radius: 8px;
-        color: #1D1D1F;
-    }
-    QMenu::item:selected {
-        background-color: #F2F2F7;
-        color: #1D1D1F;
-    }
-    QMenu::item:disabled {
-        color: #8E8E93;
-    }
-    QMenu::separator {
-        height: 1px;
-        background-color: #F2F2F7;
-        margin: 4px 8px;
-    }
-"""
+MENU_QSS = ""
 
 
 # ──────────────────────────────────────────────────────────────────────────────

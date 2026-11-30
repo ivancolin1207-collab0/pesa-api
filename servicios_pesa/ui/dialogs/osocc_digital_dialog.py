@@ -96,7 +96,7 @@ class OsoccDigitalDialog(QDialog):
             | Qt.WindowType.WindowCloseButtonHint
             | Qt.WindowType.WindowMinMaxButtonsHint
         )
-        self.setStyleSheet("QDialog { background: #F5F5F7; }")
+        self.setProperty("canvas", True)
         self._load_db_data()
         self._setup_ui()
         self._populate_initial_values()
@@ -365,23 +365,16 @@ class OsoccDigitalDialog(QDialog):
         # Barra inferior
         ftr = QFrame()
         ftr.setObjectName("osocc_ftr")
-        ftr.setStyleSheet("QFrame#osocc_ftr { background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 10px 18px; } QFrame#osocc_ftr QLabel { border: none; background: transparent; }")
+        ftr.setProperty("stickyFooter", True)
         fl = QHBoxLayout(ftr)
+        fl.setContentsMargins(18, 10, 18, 10)
         btn_preview = QPushButton("Vista Previa sin Firma")
-        btn_preview.setStyleSheet(
-            "QPushButton { background: #FFFFFF; color: #1D1D1F; font-weight: 600; "
-            "border: 1px solid #D2D2D7; padding: 10px 18px; border-radius: 10px; font-size: 13px; }"
-            "QPushButton:hover { background: #F5F5F7; }"
-        )
+        btn_preview.setProperty("variant", "secondary")
         btn_preview.clicked.connect(self._on_vista_previa_sin_firma)
         btn_cancel = QPushButton("Cancelar")
         btn_cancel.clicked.connect(self.reject)
         btn_save = QPushButton("Finalizar y Generar PDF Oficial (OSOCC)")
-        btn_save.setStyleSheet(
-            "QPushButton { background: #C8102E; color: #FFFFFF; font-weight: 600; "
-            "padding: 10px 24px; border-radius: 10px; font-size: 13px; border: none; }"
-            "QPushButton:hover { background: #A60D26; }"
-        )
+        btn_save.setProperty("variant", "primary")
         btn_save.clicked.connect(self._on_guardar)
         fl.addStretch(1)
         fl.addWidget(btn_preview)

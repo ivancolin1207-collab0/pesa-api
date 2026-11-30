@@ -65,19 +65,12 @@ except Exception as _pruebas_import_err:
 
 _BTN_PRIMARY = """
 QPushButton {
-    background: #1A7F64; color: white; border: none; border-radius: 8px;
+    background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px;
     font-size: 10pt; font-weight: 700; padding: 10px 28px; min-height: 38px;
 }
-QPushButton:hover { background: #145C48; }
+QPushButton:hover { background: #A60D26; }
 """
-_BTN_SECONDARY = """
-QPushButton {
-    background: #F2F2F7; color: #1D1D1F; border: 1px solid #D1D1D6;
-    border-radius: 8px; font-size: 10pt; font-weight: 500;
-    padding: 10px 20px; min-height: 38px;
-}
-QPushButton:hover { background: #E5E5EA; }
-"""
+_BTN_SECONDARY = ""
 
 
 class CapturaDigitalDialog(QDialog):
@@ -108,7 +101,7 @@ class CapturaDigitalDialog(QDialog):
             Qt.WindowType.WindowCloseButtonHint |
             Qt.WindowType.WindowMinMaxButtonsHint
         )
-        self.setStyleSheet("QDialog { background: #F9FAFB; }")
+        self.setProperty("canvas", True)
         self._setup_ui()
         QTimer.singleShot(0, self._load_os_data)
 
@@ -146,15 +139,6 @@ class CapturaDigitalDialog(QDialog):
 
         # ── Pestañas horizontales ──
         self._tabs = QTabWidget()
-        self._tabs.setStyleSheet("""
-            QTabWidget::pane { border: none; background: #F0F2F5; }
-            QTabBar::tab {
-                background: #E5E5EA; padding: 14px 28px; font-size: 14px; font-weight: 600;
-                color: #6E6E73; border-radius: 8px 8px 0 0; margin-right: 4px; margin-top: 10px;
-                min-height: 48px;
-            }
-            QTabBar::tab:selected { background: #FFFFFF; color: #1D1D1F; }
-        """)
 
         # PESTAÑA 1: INSTRUMENTO
         self._w_inst = QWidget()
@@ -220,28 +204,15 @@ class CapturaDigitalDialog(QDialog):
     def _ro_field(self, text: str) -> QLineEdit:
         le = QLineEdit(text)
         le.setReadOnly(True)
-        le.setStyleSheet(
-            "background: #F5F5F7; color: #86868B; border: 1px solid #E5E5EA;"
-            "border-radius: 6px; padding: 4px 8px; font-size: 9pt;"
-        )
         return le
 
     def _input_field(self, placeholder: str = "") -> QLineEdit:
         le = QLineEdit()
         le.setPlaceholderText(placeholder)
-        le.setStyleSheet(
-            "background: #FFFFFF; color: #1D1D1F; border: 1px solid #D1D1D6;"
-            "border-radius: 6px; padding: 4px 8px; font-size: 9pt;"
-        )
         return le
 
     def _build_header_section(self) -> QGroupBox:
         grp = QGroupBox("INFORMACION DE LA ORDEN")
-        grp.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E5E5EA;"
-            "border-radius: 10px; padding: 14px; margin-top: 8px;"
-            "font-size: 9pt; font-weight: 700; color: #C8102E; }"
-        )
         form = QFormLayout(grp)
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -265,20 +236,12 @@ class CapturaDigitalDialog(QDialog):
             ("Tipo de equipo:", self._lbl_tipo_ins),
         ]:
             lbl = QLabel(label)
-            lbl.setStyleSheet("color: #1D1D1F; font-size: 9pt;")
+            lbl.setProperty("role", "fieldLabel")
             form.addRow(lbl, widget)
         return grp
 
     def _build_instrumento_section(self) -> QGroupBox:
         grp = QGroupBox("DATOS DEL INSTRUMENTO / BÁSCULA")
-        grp.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E5E7EB;"
-            "border-radius: 8px; padding: 14px; margin-top: 8px;"
-            "font-size: 13px; font-weight: 600; color: #C8102E; }"
-            "QLabel { color: #374151; font-weight: 600; font-size: 13px; }"
-            "QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #D1D5DB; padding: 6px 10px; border-radius: 4px; }"
-            "QLineEdit:focus, QComboBox:focus { border: 1px solid #C8102E; }"
-        )
         lay = QVBoxLayout(grp)
         lay.setSpacing(10)
 
@@ -337,11 +300,6 @@ class CapturaDigitalDialog(QDialog):
         self._cmb_unidad.addItems(["kg", "g", "t", "lb"])
         self._cmb_unidad.setCurrentText(self._os_data.get("unidad_medida", "kg") or "kg")
         self._cmb_unidad.setFixedWidth(70)
-        self._cmb_unidad.setStyleSheet(
-            f"QComboBox {{ background: #FFFFFF; border: 1px solid #D1D5DB; "
-            f"padding: 5px 8px; border-radius: 4px; font-weight: 700; color: #C8102E; }}"
-            f"QComboBox::drop-down {{ border: none; }}"
-        )
         self._cmb_unidad.currentTextChanged.connect(self._on_unidad_changed)
 
         self._le_ubicacion = QLineEdit()
@@ -420,10 +378,6 @@ class CapturaDigitalDialog(QDialog):
         self._spn_puntos_apoyo = QSpinBox()
         self._spn_puntos_apoyo.setRange(1, 12)
         self._spn_puntos_apoyo.setValue(5)  # Por default 5 para plataforma / piso
-        self._spn_puntos_apoyo.setStyleSheet(
-            "background: #FFFFFF; border: 1px solid #D1D5DB;"
-            "padding: 6px 10px; border-radius: 4px;"
-        )
 
         v6 = QVBoxLayout(); v6.addWidget(QLabel("¿Aplica Excentricidad?")); v6.addWidget(self._cmb_excentricidad); row4.addLayout(v6)
         v7 = QVBoxLayout(); v7.addWidget(QLabel("Tipo de Receptor:")); v7.addWidget(self._cmb_receptor); row4.addLayout(v7)
@@ -514,11 +468,6 @@ class CapturaDigitalDialog(QDialog):
 
     def _build_pruebas_section(self) -> QGroupBox:
         grp = QGroupBox("PRUEBAS METROLOGICAS")
-        grp.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E5E5EA;"
-            "border-radius: 10px; padding: 14px; margin-top: 8px;"
-            "font-size: 9pt; font-weight: 700; color: #C8102E; }"
-        )
         lay = QVBoxLayout(grp)
         lay.setSpacing(8)
         if _PRUEBAS_OK and _PruebasMetrologicasWidget is not None:
@@ -529,22 +478,17 @@ class CapturaDigitalDialog(QDialog):
                 "No se pudo cargar el widget de pruebas metrológicas.\n"
                 "Reinicia la aplicación o contacta a soporte PESA."
             )
-            lbl_err.setStyleSheet("color: #C8102E; font-size: 9pt;")
+            lbl_err.setProperty("role", "errorText")
             lbl_err.setWordWrap(True)
             lay.addWidget(lbl_err)
         return grp
 
     def _build_obs_section(self) -> QGroupBox:
         grp = QGroupBox("OBSERVACIONES Y DICTAMEN")
-        grp.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E5E5EA;"
-            "border-radius: 10px; padding: 14px; margin-top: 8px;"
-            "font-size: 9pt; font-weight: 700; color: #C8102E; }"
-        )
         lay = QVBoxLayout(grp)
         lay.setSpacing(8)
         lbl_obs = QLabel("Observaciones del técnico:")
-        lbl_obs.setStyleSheet("color: #1D1D1F; font-size: 9pt;")
+        lbl_obs.setProperty("role", "fieldLabel")
         lay.addWidget(lbl_obs)
         self._txt_obs = QTextEdit()
         self._txt_obs.setPlaceholderText(
@@ -552,20 +496,11 @@ class CapturaDigitalDialog(QDialog):
         )
         self._txt_obs.setMinimumHeight(80)
         self._txt_obs.setMaximumHeight(120)
-        self._txt_obs.setStyleSheet(
-            "background: #FFFFFF; border: 1px solid #D1D1D6;"
-            "border-radius: 6px; padding: 4px 8px; font-size: 9pt;"
-        )
         lay.addWidget(self._txt_obs)
         return grp
 
     def _build_firma_section(self) -> QGroupBox:
         grp = QGroupBox("CONFIRMACION DEL TECNICO Y CLIENTE")
-        grp.setStyleSheet(
-            "QGroupBox { background: #FFFFFF; border: 1px solid #E5E5EA;"
-            "border-radius: 10px; padding: 14px; margin-top: 8px;"
-            "font-size: 9pt; font-weight: 700; color: #C8102E; }"
-        )
         form = QFormLayout(grp)
         form.setSpacing(8)
         self._le_tecnico_exec = self._input_field(
@@ -573,13 +508,8 @@ class CapturaDigitalDialog(QDialog):
         )
         # Campo de solo lectura: se auto-rellena del usuario de sesion
         self._le_tecnico_exec.setReadOnly(True)
-        self._le_tecnico_exec.setStyleSheet(
-            "background: #F3F4F6; color: #374151;"
-            "border: 1px solid #D1D5DB; border-radius: 6px;"
-            "padding: 6px 10px; font-size: 9pt;"
-        )
         lbl = QLabel("Tecnico ejecutor:")
-        lbl.setStyleSheet("color: #1D1D1F; font-size: 9pt;")
+        lbl.setProperty("role", "fieldLabel")
         form.addRow(lbl, self._le_tecnico_exec)
 
         # ── Campo obligatorio: Nombre de quien recibe / Conforme Cliente ──────
@@ -587,43 +517,29 @@ class CapturaDigitalDialog(QDialog):
         self._le_cliente_firma.setPlaceholderText(
             "Nombre completo del responsable que recibe / firma de conformidad"
         )
-        self._le_cliente_firma.setStyleSheet(
-            "background: #FFFFFF; color: #1D1D1F; border: 1.5px solid #C8102E;"
-            "border-radius: 6px; padding: 6px 10px; font-size: 9pt;"
-        )
         lbl_cli = QLabel("Recibe / Conforme Cliente: *")
-        lbl_cli.setStyleSheet("color: #C8102E; font-size: 9pt; font-weight: 700;")
+        lbl_cli.setProperty("role", "errorText")
         form.addRow(lbl_cli, self._le_cliente_firma)
         return grp
 
     def _build_button_bar(self) -> QWidget:
-        bar = QWidget()
-        bar.setStyleSheet(
-            "background: #FFFFFF; border-top: 1px solid #E5E5EA; padding: 4px;"
-        )
+        bar = QFrame()
+        bar.setProperty("stickyFooter", True)
         lay = QHBoxLayout(bar)
-        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
         btn_cancel = QPushButton("Cancelar")
-        btn_cancel.setStyleSheet(_BTN_SECONDARY)
+        btn_cancel.setProperty("variant", "secondary")
         btn_cancel.clicked.connect(self.reject)
 
         # Botón Reiniciar Captura
         btn_reset = QPushButton("Reiniciar Captura")
-        btn_reset.setStyleSheet(
-            "QPushButton {"
-            "  background: #FFFFFF; color: #C8102E;"
-            "  border: 1px solid #D2D2D7;"
-            "  border-radius: 10px; font-size: 10pt; font-weight: 600;"
-            "  padding: 8px 18px;"
-            "}"
-            "QPushButton:hover { background: #F2F2F7; border-color: #C8102E; }"
-        )
+        btn_reset.setProperty("variant", "danger")
         btn_reset.clicked.connect(self._on_reiniciar_captura)
 
         self._btn_preview = QPushButton("Vista Previa sin Firma")
-        self._btn_preview.setStyleSheet(_BTN_SECONDARY)
+        self._btn_preview.setProperty("variant", "secondary")
         self._btn_preview.setToolTip(
             "Genera una vista previa temporal del PDF con pruebas y firma del técnico "
             "para revisión del cliente antes de emitir el PDF final."
@@ -631,20 +547,11 @@ class CapturaDigitalDialog(QDialog):
         self._btn_preview.clicked.connect(self._on_vista_previa_sin_firma)
 
         self._btn_borrador = QPushButton("Guardar Borrador")
-        self._btn_borrador.setStyleSheet(
-            "QPushButton {"
-            "  background: #FFFFFF; color: #1D1D1F;"
-            "  border: 1px solid #D2D2D7;"
-            "  border-radius: 10px; font-size: 10.5pt; font-weight: 600;"
-            "  padding: 8px 18px;"
-            "}"
-            "QPushButton:hover { background: #F2F2F7; border-color: #8E8E93; }"
-            "QPushButton:disabled { color: #8E8E93; background: #F5F5F7; }"
-        )
+        self._btn_borrador.setProperty("variant", "secondary")
         self._btn_borrador.clicked.connect(self._on_guardar_borrador)
 
-        self._btn_guardar = QPushButton("\U0001f5a8  Guardar y Generar PDF Final")
-        self._btn_guardar.setStyleSheet(_BTN_PRIMARY)
+        self._btn_guardar = QPushButton("Guardar y Generar PDF Final")
+        self._btn_guardar.setProperty("variant", "primary")
         self._btn_guardar.clicked.connect(self._on_guardar)
 
         lay.addWidget(btn_cancel)
@@ -790,10 +697,7 @@ class CapturaDigitalDialog(QDialog):
 
             print(f"DEBUG SUCURSAL FINAL: '{sucursal}' — os_id={self._os_id}")
             self._lbl_sucursal.setText(sucursal.strip() if sucursal else '')
-            self._lbl_sucursal.setStyleSheet(
-                "background: #F5F5F7; color: #1D1D1F; border: 1px solid #E5E5EA;"
-                "border-radius: 6px; padding: 4px 8px; font-size: 9pt;"
-            )
+            self._lbl_sucursal.setProperty("role", "chip")
             self._lbl_tecnico.setText(tecnico or "—")
             self._lbl_tipo_srv.setText(tipo_srv or "—")
             self._le_tecnico_exec.setText(tecnico_nombre or "")

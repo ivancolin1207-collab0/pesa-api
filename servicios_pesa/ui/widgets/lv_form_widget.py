@@ -35,38 +35,8 @@ _BLUE  = "#C8102E"
 _BG    = "#F5F5F7"
 _WHITE = "#FFFFFF"
 
-_GRP_STYLE = """
-    QGroupBox {
-        font-weight: bold;
-        border: 1px solid #E5E5EA;
-        border-radius: 14px;
-        margin-top: 10px;
-        background: #FFFFFF;
-    }
-    QGroupBox::title {
-        subcontrol-origin: margin;
-        left: 12px;
-        padding: 0 6px;
-        color: #1D1D1F;
-    }
-"""
-
-_FIELD_STYLE = """
-    QLineEdit, QComboBox, QTextEdit, QDateEdit, QSpinBox {
-        background: #FFFFFF;
-        border: 1px solid #D2D2D7;
-        border-radius: 10px;
-        padding: 6px 10px;
-        font-size: 13px;
-        color: #1D1D1F;
-        min-height: 36px;
-    }
-    QLineEdit:focus, QComboBox:focus, QTextEdit:focus, QDateEdit:focus, QSpinBox:focus {
-        border: 1.5px solid #C8102E;
-        background: #FFFFFF;
-    }
-    QComboBox::drop-down { border: none; width: 24px; }
-"""
+_GRP_STYLE = ""
+_FIELD_STYLE = ""
 
 _TIPOS_INSTRUMENTO = [
     "Báscula Camionera",
@@ -117,14 +87,7 @@ class BasculaCard(QFrame):
     def _build(self) -> None:
         card_id = f"bascula_card_{self._index}"
         self.setObjectName(card_id)
-        self.setStyleSheet(f"""
-            QFrame#{card_id} {{
-                background: #FFFFFF;
-                border: 1px solid #E5E7EB;
-                border-radius: 12px;
-            }}
-            QFrame#{card_id} QLabel {{ border: none; background: transparent; }}
-        """)
+        self.setProperty("equipoCard", True)
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 14)
         root.setSpacing(10)
@@ -143,9 +106,7 @@ class BasculaCard(QFrame):
         header.addWidget(badge)
 
         lbl = QLabel(f"Báscula {self._index}")
-        lbl.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {_DARK}; background: transparent;"
-        )
+        lbl.setProperty("role", "subSectionTitle")
         header.addWidget(lbl, stretch=1)
 
         self._btn_toggle = QPushButton("−")
@@ -153,7 +114,7 @@ class BasculaCard(QFrame):
         self._btn_toggle.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {_GRAY}; border: none; "
             "font-size: 16px; font-weight: 700; }}"
-            f"QPushButton:hover {{ color: {_DARK}; }}"
+            "QPushButton:hover { color: #C8102E; }"
         )
         self._btn_toggle.clicked.connect(self._toggle)
         header.addWidget(self._btn_toggle)
@@ -318,11 +279,10 @@ class LVFormWidget(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet(f"QScrollArea {{ background-color: {_BG}; }}")
         root.addWidget(scroll)
 
         content = QWidget()
-        content.setStyleSheet(f"QWidget {{ background-color: {_BG}; }}")
+        content.setProperty("canvas", True)
         scroll.setWidget(content)
 
         main_lay = QVBoxLayout(content)
@@ -332,21 +292,16 @@ class LVFormWidget(QWidget):
         # ── Encabezado ────────────────────────────────────────────────────────
         hdr = QHBoxLayout()
         title = QLabel("Levantamiento Metrológico y Logística de Pesas (LV)")
-        title.setStyleSheet(
-            "font-size: 22px; font-weight: 700; color: #1D1D1F; letter-spacing: -0.5px;"
-        )
+        title.setProperty("role", "pageTitle")
         hdr.addWidget(title)
         hdr.addStretch()
         self._lbl_folio = QLabel("NUEVO LV")
-        self._lbl_folio.setStyleSheet(
-            "font-size: 15px; font-weight: 700; color: #C8102E; "
-            "padding: 4px 10px; background: #FFE5E5; border-radius: 6px;"
-        )
+        self._lbl_folio.setProperty("role", "chip")
         hdr.addWidget(self._lbl_folio)
         main_lay.addLayout(hdr)
 
         sub = QLabel("Pre-Visita · Identificación de Instrumentos · Planeación Logística")
-        sub.setStyleSheet(f"font-size: 12px; color: {_GRAY};")
+        sub.setProperty("role", "muted")
         main_lay.addWidget(sub)
 
         # ── Bloque 1: Datos del Cliente ───────────────────────────────────────
@@ -355,7 +310,6 @@ class LVFormWidget(QWidget):
         form_cli = QFormLayout(gb_cli)
         form_cli.setSpacing(10)
         form_cli.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form_cli.setStyleSheet(_FIELD_STYLE)
 
         self._cmb_cliente = QComboBox()
         self._cmb_cliente.currentIndexChanged.connect(self._on_cliente_changed)
@@ -393,7 +347,7 @@ class LVFormWidget(QWidget):
         # Contador de básculas
         row_cnt = QHBoxLayout()
         lbl_cnt = QLabel("Cantidad de básculas a levantar:")
-        lbl_cnt.setStyleSheet(f"font-weight: 700; color: {_DARK};")
+        lbl_cnt.setStyleSheet("font-weight: 700; background: transparent;")
         row_cnt.addWidget(lbl_cnt)
 
         self._spn_cantidad = QSpinBox()
@@ -412,10 +366,7 @@ class LVFormWidget(QWidget):
         row_cnt.addWidget(btn_set)
 
         btn_add = QPushButton("＋ Agregar Báscula")
-        btn_add.setStyleSheet(
-            "background: #F0F4FF; color: #007AFF; font-weight: 700; "
-            "padding: 7px 14px; border-radius: 7px; border: 1.5px solid #007AFF;"
-        )
+        btn_add.setProperty("variant", "secondary")
         btn_add.clicked.connect(lambda: self._add_bascula_card())
         row_cnt.addWidget(btn_add)
         row_cnt.addStretch()
@@ -423,7 +374,7 @@ class LVFormWidget(QWidget):
 
         # Contenedor scroll de tarjetas
         self._cards_container = QWidget()
-        self._cards_container.setStyleSheet(f"background: {_BG};")
+        self._cards_container.setStyleSheet("background: transparent;")
         self._cards_layout = QVBoxLayout(self._cards_container)
         self._cards_layout.setContentsMargins(0, 0, 0, 0)
         self._cards_layout.setSpacing(10)
@@ -448,7 +399,6 @@ class LVFormWidget(QWidget):
         form_log = QFormLayout(gb_log)
         form_log.setSpacing(12)
         form_log.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form_log.setStyleSheet(_FIELD_STYLE)
 
         self._le_pesas = QLineEdit()
         self._le_pesas.setPlaceholderText(
@@ -480,31 +430,22 @@ class LVFormWidget(QWidget):
 
         # ── Barra de acciones inferior ────────────────────────────────────────
         bottom_bar = QFrame()
-        bottom_bar.setStyleSheet("background: white; border-top: 1px solid #E5E5EA;")
+        bottom_bar.setProperty("stickyFooter", True)
         bot_lay = QHBoxLayout(bottom_bar)
         bot_lay.setContentsMargins(20, 12, 20, 12)
         bot_lay.setSpacing(12)
 
         self._btn_cancel = QPushButton("Cancelar")
-        self._btn_cancel.setStyleSheet(
-            "padding: 8px 16px; border-radius: 7px; border: 1px solid #D1D1D6; "
-            "background: white; color: #1D1D1F;"
-        )
+        self._btn_cancel.setProperty("variant", "secondary")
         self._btn_cancel.clicked.connect(self._on_cancel)
 
         self._btn_pdf = QPushButton("Generar PDF")
-        self._btn_pdf.setStyleSheet(
-            "background: #E5E5EA; color: #1D1D1F; font-weight: 700; "
-            "padding: 8px 18px; border-radius: 7px; border: none;"
-        )
+        self._btn_pdf.setProperty("variant", "secondary")
         self._btn_pdf.clicked.connect(self._generate_pdf)
         self._btn_pdf.setEnabled(self._is_edit)
 
         self._btn_save = QPushButton("Guardar LV")
-        self._btn_save.setStyleSheet(
-            f"background: {_RED}; color: white; font-weight: 700; "
-            "padding: 8px 20px; border-radius: 7px; border: none;"
-        )
+        self._btn_save.setProperty("variant", "primary")
         self._btn_save.clicked.connect(self._on_save)
 
         bot_lay.addStretch()

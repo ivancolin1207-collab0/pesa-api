@@ -63,20 +63,14 @@ _TIPOS_BASCULA = [
     "Otro",
 ]
 
-# ─── Estilos Apple Minimalist (macOS Sequoia v3.3.1) ─────────────────────────
-_SECTION_HDR = """
-QWidget#section_hdr {
-    background: #F2F2F7;
-    border: 1px solid #E5E5EA;
-    border-radius: 10px;
-}
-"""
-_CUMPLE_BTN_ON  = "QPushButton { background:#1D1D1F; color:#FFFFFF; border:1px solid #1D1D1F; border-radius:8px; font-size:11px; font-weight:700; padding:3px 8px; }"
-_CUMPLE_BTN_OFF = "QPushButton { background:#FFFFFF; color:#6E6E73; border:1px solid #D2D2D7; border-radius:8px; font-size:11px; padding:3px 8px; }"
+# ─── Estilos Apple Minimalist (dinámicos Light/Dark vía QSS global) ──────────
+_SECTION_HDR = ""
+_CUMPLE_BTN_ON  = "QPushButton { background:#34C759; color:#FFFFFF; border:1px solid #34C759; border-radius:8px; font-size:11px; font-weight:700; padding:3px 8px; }"
+_CUMPLE_BTN_OFF = "QPushButton { background:transparent; border:1px solid rgba(128,128,136,0.40); border-radius:8px; font-size:11px; padding:3px 8px; }"
 _NOCUMPLE_BTN_ON  = "QPushButton { background:#C8102E; color:#FFFFFF; border:1px solid #C8102E; border-radius:8px; font-size:11px; font-weight:700; padding:3px 8px; }"
-_NOCUMPLE_BTN_OFF = "QPushButton { background:#FFFFFF; color:#6E6E73; border:1px solid #D2D2D7; border-radius:8px; font-size:11px; padding:3px 8px; }"
-_FIELD_STYLE = "QLineEdit { background:#FFFFFF; color:#1D1D1F; border:1px solid #D2D2D7; border-radius:10px; padding:4px 10px; font-size:12px; } QLineEdit:focus { border:1.5px solid #C8102E; }"
-_SB_STYLE = "QDoubleSpinBox { background:transparent; border:none; color:#1D1D1F; font-size:11px; } QDoubleSpinBox:focus { border-bottom:1px solid #C8102E; }"
+_NOCUMPLE_BTN_OFF = "QPushButton { background:transparent; border:1px solid rgba(128,128,136,0.40); border-radius:8px; font-size:11px; padding:3px 8px; }"
+_FIELD_STYLE = ""
+_SB_STYLE = "QDoubleSpinBox { background:transparent; border:none; font-size:11px; } QDoubleSpinBox:focus { border-bottom:1px solid #C8102E; }"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -84,10 +78,10 @@ _SB_STYLE = "QDoubleSpinBox { background:transparent; border:none; color:#1D1D1F
 # ══════════════════════════════════════════════════════════════════════════════
 
 def make_section_header(num: int, title: str) -> QWidget:
-    """Barra de sección numerada con fondo oscuro y acento rojo."""
-    w = QWidget()
+    """Barra de sección numerada dinámica (Light/Dark)."""
+    w = QFrame()
     w.setObjectName("section_hdr")
-    w.setStyleSheet(_SECTION_HDR)
+    w.setProperty("subCard", True)
     w.setFixedHeight(36)
     layout = QHBoxLayout(w)
     layout.setContentsMargins(10, 0, 10, 0)
@@ -104,7 +98,7 @@ def make_section_header(num: int, title: str) -> QWidget:
     layout.addWidget(num_lbl)
 
     title_lbl = QLabel(title.upper())
-    title_lbl.setStyleSheet("color:#1D1D1F; font-size:11px; font-weight:800; letter-spacing:1px;")
+    title_lbl.setProperty("role", "subSectionTitle")
     layout.addWidget(title_lbl)
     layout.addStretch()
     return w
@@ -112,9 +106,8 @@ def make_section_header(num: int, title: str) -> QWidget:
 
 def make_field(label: str, width: int = 180) -> tuple[QLabel, QLineEdit]:
     lbl = QLabel(label)
-    lbl.setStyleSheet("color:#86868B; font-size:10px; font-weight:700; letter-spacing:0.5px;")
+    lbl.setProperty("role", "fieldLabel")
     fld = QLineEdit()
-    fld.setStyleSheet(_FIELD_STYLE)
     fld.setFixedWidth(width)
     fld.setFixedHeight(32)
     return lbl, fld
@@ -139,7 +132,7 @@ class CumpleRow(QWidget):
 
         # Descripción
         d = QLabel(desc)
-        d.setStyleSheet("color:#1D1D1F; font-size:11px;")
+        d.setStyleSheet("font-size:11px; background:transparent;")
         d.setFixedWidth(220)
         layout.addWidget(d)
 
@@ -198,7 +191,7 @@ class PeriferalRow(QWidget):
         layout.setSpacing(6)
 
         d = QLabel(desc)
-        d.setStyleSheet("color:#1D1D1F; font-size:11px;")
+        d.setStyleSheet("font-size:11px; background:transparent;")
         d.setFixedWidth(180)
         layout.addWidget(d)
 
@@ -273,12 +266,12 @@ class REFormWidget(QWidget):
 
         # Header
         hdr = QWidget()
+        hdr.setObjectName("content_header")
         hdr.setFixedHeight(54)
-        hdr.setStyleSheet("background:#F2F2F7; border-bottom:1px solid #D1D1D6;")
         hl = QHBoxLayout(hdr)
         hl.setContentsMargins(24, 0, 24, 0)
         t = QLabel("Reporte de Revisión de Básculas — RE")
-        t.setStyleSheet("font-size:18px; font-weight:800; color:#1D1D1F;")
+        t.setProperty("role", "pageTitle")
         hl.addWidget(t)
         hl.addStretch()
         root.addWidget(hdr)
@@ -335,16 +328,16 @@ class REFormWidget(QWidget):
         top.setSpacing(20)
 
         # Panel de folio
-        fp = QWidget()
+        fp = QFrame()
+        fp.setProperty("card", True)
         fp.setFixedSize(200, 72)
-        fp.setStyleSheet("background:#FFFFFF; border:2px solid #34C759; border-radius:8px;")
         fl = QVBoxLayout(fp)
         fl.setContentsMargins(10, 6, 10, 6); fl.setSpacing(1)
         fl.addWidget(QLabel("FOLIO / RE", alignment=Qt.AlignmentFlag.AlignCenter,
-                            styleSheet="color:#86868B; font-size:10px; font-weight:700;"))
+                            styleSheet="color:#86868B; font-size:10px; font-weight:700; background:transparent;"))
         self._lbl_folio = QLabel("— NUEVO —")
         self._lbl_folio.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_folio.setStyleSheet("color:#34C759; font-size:18px; font-weight:900; letter-spacing:2px;")
+        self._lbl_folio.setStyleSheet("color:#34C759; font-size:18px; font-weight:900; letter-spacing:2px; background:transparent;")
         fl.addWidget(self._lbl_folio)
         top.addWidget(fp)
 
@@ -383,15 +376,15 @@ class REFormWidget(QWidget):
     # ── Sección 1: Datos del Cliente ─────────────────────────────────────────
     def _build_sec1_cliente(self) -> None:
         self._form_layout.addWidget(make_section_header(1, "Datos del Cliente"))
-        grp = QWidget()
-        grp.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:6px;")
+        grp = QFrame()
+        grp.setProperty("card", True)
         gl = QGridLayout(grp)
         gl.setContentsMargins(16, 12, 16, 12)
         gl.setHorizontalSpacing(16); gl.setVerticalSpacing(8)
 
         # ── Cliente ──
         lbl_c = QLabel("RAZÓN SOCIAL / CLIENTE")
-        lbl_c.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        lbl_c.setProperty("role", "fieldLabel")
         self._combo_cliente = QComboBox()
         self._combo_cliente.setEditable(True)
         self._combo_cliente.setMinimumWidth(380)
@@ -401,7 +394,7 @@ class REFormWidget(QWidget):
 
         # ── Sucursal / Planta ──
         lbl_s = QLabel("SUCURSAL / PLANTA")
-        lbl_s.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        lbl_s.setProperty("role", "fieldLabel")
         self._combo_sucursal = QComboBox()
         self._combo_sucursal.setMinimumWidth(380)
         self._combo_sucursal.setFixedHeight(34)
@@ -412,14 +405,10 @@ class REFormWidget(QWidget):
 
         # ── Dirección (sólo lectura — se autocompleta) ──
         lbl_d = QLabel("DIRECCIÓN DE PLANTA")
-        lbl_d.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        lbl_d.setProperty("role", "fieldLabel")
         self._txt_direccion = QLineEdit()
         self._txt_direccion.setReadOnly(True)
         self._txt_direccion.setPlaceholderText("Se autocompleta al seleccionar sucursal...")
-        self._txt_direccion.setStyleSheet(
-            "QLineEdit { background:#F9F9FB; color:#1D1D1F; border:1px solid #D1D1D6; "
-            "border-radius:4px; padding:4px 8px; font-size:12px; }"
-        )
         self._txt_direccion.setFixedHeight(32)
         self._txt_direccion.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         gl.addWidget(lbl_d, 4, 0, 1, 2)
@@ -434,8 +423,8 @@ class REFormWidget(QWidget):
     # ── Sección 2: Datos del Equipo ──────────────────────────────────────────
     def _build_sec2_equipo(self) -> None:
         self._form_layout.addWidget(make_section_header(2, "Datos del Equipo"))
-        grp = QWidget()
-        grp.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:6px;")
+        grp = QFrame()
+        grp.setProperty("card", True)
         gl = QGridLayout(grp)
         gl.setContentsMargins(16, 12, 16, 12)
         gl.setHorizontalSpacing(16); gl.setVerticalSpacing(8)
@@ -510,8 +499,8 @@ class REFormWidget(QWidget):
     # ── Sección 3: Inspección Visual y Funcional ─────────────────────────────
     def _build_sec3_inspeccion(self) -> None:
         self._form_layout.addWidget(make_section_header(3, "Inspección Visual y Funcional"))
-        grp = QWidget()
-        grp.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:6px;")
+        grp = QFrame()
+        grp.setProperty("card", True)
         layout = QVBoxLayout(grp)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(3)
@@ -524,7 +513,7 @@ class REFormWidget(QWidget):
             lbl.setFixedWidth(w) if txt != "OBSERVACIONES" else lbl.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
             )
-            lbl.setStyleSheet("color:#E63946; font-size:9px; font-weight:800; letter-spacing:1px;")
+            lbl.setStyleSheet("color:#E63946; font-size:9px; font-weight:800; letter-spacing:1px; background:transparent;")
             hdr_row.addWidget(lbl)
         layout.addLayout(hdr_row)
 
@@ -536,7 +525,7 @@ class REFormWidget(QWidget):
         for num, desc in _INSPECCION_PUNTOS:
             row = CumpleRow(num, desc)
             row.setStyleSheet(
-                "background:#FAFAFC;" if num % 2 == 0 else "background:transparent;"
+                "background:rgba(128,128,136,0.06); border-radius:4px;" if num % 2 == 0 else "background:transparent;"
             )
             layout.addWidget(row)
             self._inspeccion_rows.append(row)
@@ -613,8 +602,8 @@ class REFormWidget(QWidget):
         hdr = make_section_header(5, "Funcionalidad de Celdas e Indicadores")
         self._sec5_layout.addWidget(hdr)
 
-        body = QWidget()
-        body.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:6px;")
+        body = QFrame()
+        body.setProperty("card", True)
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(12, 12, 12, 12)
         body_layout.setSpacing(16)
@@ -646,7 +635,7 @@ class REFormWidget(QWidget):
         # ── Separador ─────────────────────────────────────────────────────────
         vsep = QFrame()
         vsep.setFrameShape(QFrame.Shape.VLine)
-        vsep.setStyleSheet("background:#D1D1D6;")
+        vsep.setProperty("role", "separator")
 
         # ── Columna derecha: Periféricos ──────────────────────────────────────
         right = QVBoxLayout()
@@ -673,14 +662,14 @@ class REFormWidget(QWidget):
     # ── Sección 6: Observaciones y Firmas ─────────────────────────────────────
     def _build_sec6_observaciones(self) -> None:
         self._form_layout.addWidget(make_section_header(6, "Observaciones Generales y Firmas"))
-        grp = QWidget()
-        grp.setStyleSheet("background:#FFFFFF; border:1px solid #D1D1D6; border-radius:6px;")
+        grp = QFrame()
+        grp.setProperty("card", True)
         layout = QVBoxLayout(grp)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
         lbl = QLabel("OBSERVACIONES GENERALES:")
-        lbl.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        lbl.setProperty("role", "fieldLabel")
         layout.addWidget(lbl)
         self._txt_obs_generales = QTextEdit()
         self._txt_obs_generales.setPlaceholderText("Observaciones finales, estado general, recomendaciones...")
@@ -690,7 +679,7 @@ class REFormWidget(QWidget):
         # Estatus
         estatus_row = QHBoxLayout()
         lbl_est = QLabel("ESTATUS DE LA REVISIÓN:")
-        lbl_est.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        lbl_est.setProperty("role", "fieldLabel")
         estatus_row.addWidget(lbl_est)
 
         self._btn_completa  = QPushButton("REVISIÓN COMPLETA")
@@ -698,9 +687,9 @@ class REFormWidget(QWidget):
         self._btn_parcial   = QPushButton("◑  PARCIAL")
 
         for btn, style in [
-            (self._btn_completa,  "background:#D4F5DA; color:#34C759; border:1px solid #34C759;"),
-            (self._btn_pendiente, "background:#FFF6E5; color:#FF9F0A; border:1px solid #FF9F0A;"),
-            (self._btn_parcial,   "background:#E5F0FF; color:#007AFF; border:1px solid #007AFF;"),
+            (self._btn_completa,  "background:rgba(52,199,89,0.14); color:#34C759; border:1px solid #34C759;"),
+            (self._btn_pendiente, "background:rgba(255,159,10,0.14); color:#FF9F0A; border:1px solid #FF9F0A;"),
+            (self._btn_parcial,   "background:rgba(0,122,255,0.14); color:#007AFF; border:1px solid #007AFF;"),
         ]:
             btn.setStyleSheet(f"QPushButton {{ {style} border-radius:5px; font-size:11px; font-weight:700; padding:5px 14px; }}")
             btn.setCheckable(True)
@@ -730,8 +719,8 @@ class REFormWidget(QWidget):
     # ── Action Bar ────────────────────────────────────────────────────────────
     def _build_action_bar(self) -> QWidget:
         bar = QWidget()
+        bar.setProperty("stickyFooter", True)
         bar.setFixedHeight(52)
-        bar.setStyleSheet("background:#F2F2F7; border-top:1px solid #D1D1D6;")
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(24, 8, 24, 8)
         layout.setSpacing(10)

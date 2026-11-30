@@ -98,35 +98,8 @@ _WHITE  = "#FFFFFF"
 # ──────────────────────────────────────────────────────────────────────────────
 # CONSTANTES DE ESTILO
 # ──────────────────────────────────────────────────────────────────────────────
-_CELL_SB_STYLE = f"""
-QDoubleSpinBox {{
-    background:   {_WHITE};
-    border:       none;
-    color:        {_DARK};
-    font-weight:  600;
-    padding:      3px 6px;
-    font-size:    12px;
-}}
-QDoubleSpinBox:focus {{
-    background:   {_WHITE};
-    color:        #003366;
-    border-bottom: 2px solid {_RED};
-}}
-"""
-
-_MINI_BTN_STYLE = f"""
-QPushButton {{
-    background: {_WHITE};
-    color:      {_GRAY};
-    border:     1px solid {_LGRAY};
-    border-radius: 4px;
-    font-size:  11px;
-    font-weight: 600;
-    padding:    3px 10px;
-}}
-QPushButton:hover  {{ background: {_LGRAY}; color: {_DARK}; }}
-QPushButton:pressed{{ background: #F2F2F7; }}
-"""
+_CELL_SB_STYLE = ""
+_MINI_BTN_STYLE = ""
 
 _SECTION_LABEL_STYLE = (
     f"color: {_RED}; font-size: 11px; font-weight: 800; letter-spacing: 1.2px;"
@@ -134,37 +107,7 @@ _SECTION_LABEL_STYLE = (
 _ERROR_MAX_VALUE_STYLE = f"color: {_RED}; font-size: 14px; font-weight: 900;"
 _ERROR_MAX_OK_STYLE    = f"color: {_GREEN}; font-size: 14px; font-weight: 900;"
 
-_TABLE_STYLE = f"""
-QTableWidget {{
-    background:              {_WHITE};
-    alternate-background-color: #FAFBFC;
-    border:                  none;
-    font-size:               12px;
-    gridline-color:          #E5E7EB;
-    selection-background-color: rgba(0,122,255,0.08);
-    selection-color:         {_DARK};
-    outline:                 none;
-}}
-QTableWidget::item {{
-    padding: 4px 8px;
-    border-bottom: 1px solid rgba(0,0,0,0.04);
-}}
-QTableWidget::item:selected {{
-    background: rgba(0,122,255,0.08);
-    color: {_DARK};
-}}
-QHeaderView::section {{
-    background:    #F3F4F6;
-    color:         #374151;
-    font-size:     10px;
-    font-weight:   700;
-    padding:       6px 8px;
-    border:        none;
-    border-bottom: 1px solid #E5E7EB;
-    border-right:  1px solid #E5E7EB;
-    letter-spacing: 0.3px;
-}}
-"""
+_TABLE_STYLE = ""
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -283,11 +226,7 @@ class MetrologicaTableWidget(QWidget):
             self._spin_valor.setValue(self._spin_valor.minimum())
             self._spin_valor.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             self._spin_valor.setFixedWidth(130)
-            self._spin_valor.setStyleSheet(
-                f"QDoubleSpinBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-                f"border-radius:5px; padding:4px 8px; color:{_DARK}; font-weight:700; }}"
-                f"QDoubleSpinBox:focus {{ border:2px solid {_RED}; }}"
-            )
+            self._spin_valor.setStyleSheet("font-weight: 700;")
             layout.addWidget(self._spin_valor)
             layout.addSpacing(8)
 
@@ -333,19 +272,13 @@ class MetrologicaTableWidget(QWidget):
 
         btn_add = QPushButton("+ Agregar Carga / Fila")
         btn_add.setFixedSize(140, 28)
-        btn_add.setStyleSheet(
-            f"QPushButton {{ background: {_WHITE}; color: {_GRAY}; border: 1px solid {_LGRAY}; border-radius: 4px; font-size: 11px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {_LGRAY}; color: {_DARK}; }}"
-        )
+        btn_add.setProperty("variant", "secondary")
         btn_add.clicked.connect(self.add_row)
         layout.addWidget(btn_add)
 
         btn_del = QPushButton("− Eliminar Fila")
         btn_del.setFixedSize(120, 28)
-        btn_del.setStyleSheet(
-            f"QPushButton {{ background: {_WHITE}; color: {_GRAY}; border: 1px solid {_LGRAY}; border-radius: 4px; font-size: 11px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {_LGRAY}; color: {_DARK}; }}"
-        )
+        btn_del.setProperty("variant", "secondary")
         btn_del.clicked.connect(self.remove_last_row)
         layout.addWidget(btn_del)
 
@@ -777,10 +710,6 @@ class ExcentricidadCondicionalWidget(QWidget):
         self._combo_aplica = QComboBox()
         self._combo_aplica.addItems(["SI", "NO"])
         self._combo_aplica.setFixedWidth(80)
-        self._combo_aplica.setStyleSheet(
-            f"QComboBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-            f"border-radius:5px; padding:3px 8px; font-size:12px; color:{_DARK}; }}"
-        )
         self._combo_aplica.currentIndexChanged.connect(self._on_config_changed)
         fila1.addWidget(self._combo_aplica)
         fila1.addStretch()
@@ -807,10 +736,6 @@ class ExcentricidadCondicionalWidget(QWidget):
             "Plataforma Camionera / FFCC",
         ])
         self._combo_geometria.setFixedWidth(260)
-        self._combo_geometria.setStyleSheet(
-            f"QComboBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-            f"border-radius:5px; padding:3px 8px; font-size:12px; color:{_DARK}; }}"
-        )
         self._combo_geometria.currentIndexChanged.connect(self._on_geometria_changed)
         fila_geo.addWidget(self._combo_geometria)
 
@@ -829,10 +754,6 @@ class ExcentricidadCondicionalWidget(QWidget):
         self._sb_carga.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self._sb_carga.setFrame(True)
         self._sb_carga.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._sb_carga.setStyleSheet(
-            f"QDoubleSpinBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-            f"border-radius:5px; padding:3px 8px; font-size:12px; color:{_DARK}; }}"
-        )
         locale = QLocale(QLocale.Language.English, QLocale.Country.UnitedStates)
         self._sb_carga.setLocale(locale)
         # Recalcular EMT al salir del campo (editingFinished = sin hipersensibilidad)
@@ -851,10 +772,6 @@ class ExcentricidadCondicionalWidget(QWidget):
         self._spin_secciones.setRange(3, 8)
         self._spin_secciones.setValue(4)
         self._spin_secciones.setFixedWidth(70)
-        self._spin_secciones.setStyleSheet(
-            f"QSpinBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-            f"border-radius:5px; padding:3px 8px; font-size:12px; color:{_DARK}; }}"
-        )
         self._spin_secciones.valueChanged.connect(self._on_secciones_changed)
         sec_lay.addWidget(self._spin_secciones)
         self._wgt_secciones.setVisible(False)
@@ -923,10 +840,6 @@ class ExcentricidadCondicionalWidget(QWidget):
             "Silo",
         ])
         self._combo_motivo_no.setFixedWidth(300)
-        self._combo_motivo_no.setStyleSheet(
-            f"QComboBox {{ background:{_WHITE}; border:1px solid {_LGRAY}; "
-            f"border-radius:5px; padding:3px 8px; font-size:12px; color:{_DARK}; }}"
-        )
         self._combo_motivo_no.currentIndexChanged.connect(
             lambda: self.data_changed.emit()
         )
@@ -1335,18 +1248,9 @@ class ExactitudWidget(MetrologicaTableWidget):
     def _build_extra(self, layout) -> None:
         """Bloque condicional para registro de Cargas / Materiales Sustitutos."""
         self._wgt_sustitutos = QGroupBox("CARGAS / MATERIALES SUSTITUTOS (BÁSCULA TIPO TANQUE)")
-        self._wgt_sustitutos.setStyleSheet(f"""
-            QGroupBox {{
-                font-size: 11px;
-                font-weight: 800;
-                color: {_RED};
-                border: 1px solid {_LGRAY};
-                border-radius: 8px;
-                margin-top: 10px;
-                padding-top: 14px;
-                background: {_WHITE};
-            }}
-        """)
+        self._wgt_sustitutos.setStyleSheet(
+            f"QGroupBox {{ font-size: 11px; font-weight: 800; color: {_RED}; margin-top: 10px; padding-top: 14px; }}"
+        )
         sust_lay = QVBoxLayout(self._wgt_sustitutos)
         sust_lay.setContentsMargins(10, 10, 10, 10)
         sust_lay.setSpacing(6)
@@ -1378,7 +1282,7 @@ class ExactitudWidget(MetrologicaTableWidget):
         btn_row.addStretch()
 
         self._lbl_total_sust = QLabel("TOTAL: 0 kg")
-        self._lbl_total_sust.setStyleSheet(f"font-size: 12px; font-weight: 800; color: {_DARK};")
+        self._lbl_total_sust.setStyleSheet("font-size: 12px; font-weight: 800; background: transparent;")
         btn_row.addWidget(self._lbl_total_sust)
         sust_lay.addLayout(btn_row)
 
@@ -1868,12 +1772,6 @@ class PruebasMetrologicasWidget(QWidget):
 
         from PyQt6.QtWidgets import QTabWidget
         self._tabs = QTabWidget()
-        self._tabs.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #E5E7EB; background: #FFFFFF; border-radius: 4px; }"
-            "QTabBar::tab { background: #F3F4F6; color: #374151; font-weight: 600; padding: 10px 20px; border: 1px solid #E5E7EB; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 4px; }"
-            "QTabBar::tab:selected { background: #FFFFFF; color: #C8102E; border-bottom: 1px solid #FFFFFF; }"
-            "QTabBar::tab:hover:!selected { background: #E5E7EB; }"
-        )
 
         self.repetibilidad = RepetibilidadWidget()
         self.repetibilidad_widget = self.repetibilidad

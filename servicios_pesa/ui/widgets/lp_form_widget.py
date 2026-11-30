@@ -62,11 +62,10 @@ class LPFormWidget(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background-color: #F5F5F7; }")
         root.addWidget(scroll)
 
         content = QWidget()
-        content.setStyleSheet("QWidget { background-color: #F5F5F7; }")
+        content.setProperty("canvas", True)
         scroll.setWidget(content)
 
         main_lay = QVBoxLayout(content)
@@ -76,19 +75,18 @@ class LPFormWidget(QWidget):
         # ── Encabezado (ID, Fecha) ──
         header_lay = QHBoxLayout()
         title = QLabel("Levantamiento de Proyecto (LP)")
-        title.setStyleSheet("font-size:24px; font-weight:700; color:#1D1D1F; letter-spacing:-0.5px;")
+        title.setProperty("role", "pageTitle")
         header_lay.addWidget(title)
         header_lay.addStretch()
 
         self._lbl_folio = QLabel("NUEVO LP")
-        self._lbl_folio.setStyleSheet("font-size:15px; font-weight:700; color:#D32F2F; padding:4px 8px; background:#FFE5E5; border-radius:6px;")
+        self._lbl_folio.setProperty("role", "chip")
         header_lay.addWidget(self._lbl_folio)
 
         main_lay.addLayout(header_lay)
 
         # ── Bloque 1: Cliente y Datos Generales ──
         gb_cliente = QGroupBox("1. DATOS DEL CLIENTE Y FECHA")
-        gb_cliente.setStyleSheet("QGroupBox { font-weight:bold; border:1px solid #D1D1D6; border-radius:8px; margin-top:10px; } QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 3px 0 3px; }")
         form_cliente = QFormLayout(gb_cliente)
         
         self._combo_cliente = QComboBox()
@@ -233,7 +231,7 @@ class LPFormWidget(QWidget):
 
         # ── Barra Inferior ──
         bottom_bar = QFrame()
-        bottom_bar.setStyleSheet("background-color:white; border-top:1px solid #E5E5EA;")
+        bottom_bar.setProperty("stickyFooter", True)
         bottom_lay = QHBoxLayout(bottom_bar)
         bottom_lay.setContentsMargins(16, 12, 16, 12)
 
@@ -241,12 +239,12 @@ class LPFormWidget(QWidget):
         self._btn_cancel.clicked.connect(self._on_cancel)
         
         self._btn_pdf = QPushButton("Generar PDF")
-        self._btn_pdf.setStyleSheet("background-color:#E5E5EA; color:#1D1D1F; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        self._btn_pdf.setProperty("variant", "secondary")
         self._btn_pdf.clicked.connect(self._generate_pdf)
         self._btn_pdf.setEnabled(self._is_edit) # Solo activo si ya se guardó
         
         self._btn_save = QPushButton("Guardar LP")
-        self._btn_save.setStyleSheet("background-color:#007AFF; color:white; font-weight:bold; padding:8px 16px; border-radius:6px;")
+        self._btn_save.setProperty("variant", "primary")
         self._btn_save.clicked.connect(self._on_save)
 
         bottom_lay.addStretch()

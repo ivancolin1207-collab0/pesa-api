@@ -134,9 +134,8 @@ class _TecnicoEditDialog(QDialog):
         # ──────────────── Perfiles / Roles (multi-selección) ────────────────────────────────────
         roles_group = QGroupBox("Perfiles / Roles")
         roles_group.setStyleSheet(
-            "QGroupBox { font-weight:600; font-size:12px; border:1px solid #D2D2D7;"
-            " border-radius:6px; margin-top:6px; padding:10px 8px; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color:#374151; }"
+            "QGroupBox { font-weight:600; font-size:12px; margin-top:6px; padding:10px 8px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
         )
         roles_vlay = QVBoxLayout(roles_group)
         roles_vlay.setSpacing(6)
@@ -194,8 +193,8 @@ class _TecnicoEditDialog(QDialog):
         if not is_new:
             note = QLabel("Si dejas la contraseña en blanco, se conserva la actual.")
             note.setStyleSheet(
-                "background:#F0F9FF; color:#1A5276; border:1px solid #AED6F1;"
-                " border-radius:6px; padding:6px 10px; font-size:11px;"
+                "background: rgba(10, 132, 255, 0.12); color: #0A84FF; border: 1px solid rgba(10, 132, 255, 0.30);"
+                " border-radius: 6px; padding: 6px 10px; font-size: 11px;"
             )
             root.addWidget(note)
 
@@ -320,7 +319,7 @@ class _EditDialog(QDialog):
         if nombre_le is not None:
             val = nombre_le.text().strip()
             if not val:
-                nombre_le.setStyleSheet("border: 1.5px solid #FF3B30; border-radius: 4px; background: #FFF5F5;")
+                nombre_le.setStyleSheet("border: 1.5px solid #FF3B30; border-radius: 6px;")
                 nombre_le.setFocus()
                 QMessageBox.warning(self, "Campo requerido", "El campo 'Nombre' es obligatorio.")
                 return
@@ -552,8 +551,8 @@ class _FusionClientesDialog(QDialog):
         )
         lbl_inst.setWordWrap(True)
         lbl_inst.setStyleSheet(
-            "background:#F5F5F7; color:#111827; border:1px solid #D2D2D7;"
-            " border-radius:8px; padding:10px; font-size:12px;"
+            "background: rgba(128, 128, 136, 0.12); border: 1px solid rgba(128, 128, 136, 0.25);"
+            " border-radius: 8px; padding: 10px; font-size: 12px;"
         )
         root.addWidget(lbl_inst)
 
@@ -669,8 +668,8 @@ class _FusionSucursalesDialog(QDialog):
 
         hdr = QLabel(f"Cliente: {self._cliente_nombre}")
         hdr.setStyleSheet(
-            "background:#F0FFF4; color:#1A6134; border:1px solid #9AE6B4;"
-            " border-radius:6px; padding:8px; font-weight:600; font-size:12px;"
+            "background: rgba(48, 209, 88, 0.14); color: #30D158; border: 1px solid rgba(48, 209, 88, 0.32);"
+            " border-radius: 6px; padding: 8px; font-weight: 600; font-size: 12px;"
         )
         root.addWidget(hdr)
 
@@ -757,8 +756,8 @@ class _SucursalEditDialog(QDialog):
         # Encabezado informativo
         hdr = QLabel(f"Cliente: {cliente_nombre}")
         hdr.setStyleSheet(
-            "background:#EBF8FF; color:#1A5276; border:1px solid #AED6F1;"
-            " border-radius:6px; padding:6px 10px; font-size:12px; font-weight:600;"
+            "background: rgba(10, 132, 255, 0.12); color: #0A84FF; border: 1px solid rgba(10, 132, 255, 0.30);"
+            " border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600;"
         )
         root.addWidget(hdr)
 
@@ -846,8 +845,8 @@ class _EquipoEditDialog(QDialog):
 
         hdr = QLabel(f"Planta: {sucursal_nombre}")
         hdr.setStyleSheet(
-            "background:#F0FFF4; color:#1A6134; border:1px solid #9AE6B4;"
-            " border-radius:6px; padding:6px 10px; font-size:12px; font-weight:600;"
+            "background: rgba(48, 209, 88, 0.14); color: #30D158; border: 1px solid rgba(48, 209, 88, 0.32);"
+            " border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600;"
         )
         root.addWidget(hdr)
 
@@ -946,11 +945,6 @@ class ClientesSucursalesTab(QWidget):
 
         # ── Panel Clientes ────────────────────────────────────────────────────
         self._grp_clientes = QGroupBox("Clientes")
-        self._grp_clientes.setStyleSheet(
-            "QGroupBox { font-weight:700; font-size:13px; border:1px solid #E5E5EA;"
-            " border-radius:14px; margin-top:8px; padding:12px 8px; background:#FFFFFF; }"
-            "QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; color:#1D1D1F; }"
-        )
         grp_lay = QVBoxLayout(self._grp_clientes)
         grp_lay.setContentsMargins(12, 12, 12, 12)
         grp_lay.setSpacing(8)
@@ -973,18 +967,11 @@ class ClientesSucursalesTab(QWidget):
         tb_cl.addWidget(self._btn_cl_del)
 
         self._btn_cl_hard_del = QPushButton("Eliminar Definitivo")
-        self._btn_cl_hard_del.setStyleSheet(
-            "background:#FFFFFF; color:#C8102E; border:1px solid #C8102E; border-radius:10px;"
-            " padding:6px 12px; font-weight:700;"
-        )
+        self._btn_cl_hard_del.setProperty("variant", "danger")
         self._btn_cl_hard_del.clicked.connect(self._hard_delete_cliente)
         tb_cl.addWidget(self._btn_cl_hard_del)
 
         self._btn_cl_merge = QPushButton("Fusionar")
-        self._btn_cl_merge.setStyleSheet(
-            "background:#F2F2F7; color:#1D1D1F; border:1px solid #D2D2D7; border-radius:10px;"
-            " padding:6px 12px; font-weight:600;"
-        )
         self._btn_cl_merge.clicked.connect(self._merge_clientes)
         tb_cl.addWidget(self._btn_cl_merge)
         tb_cl.addStretch()
@@ -1021,11 +1008,6 @@ class ClientesSucursalesTab(QWidget):
 
         # ── Panel Sucursales ──────────────────────────────────────────────────
         self._grp_sucursales = QGroupBox("Sucursales / Plantas  —  (selecciona un cliente)")
-        self._grp_sucursales.setStyleSheet(
-            "QGroupBox { font-weight:700; font-size:13px; border:1px solid #E5E5EA;"
-            " border-radius:14px; margin-top:8px; padding:12px 8px; background:#FFFFFF; }"
-            "QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; color:#1D1D1F; }"
-        )
         grp_suc = QVBoxLayout(self._grp_sucursales)
         grp_suc.setContentsMargins(12, 12, 12, 12)
         grp_suc.setSpacing(8)
@@ -1051,19 +1033,12 @@ class ClientesSucursalesTab(QWidget):
 
         self._btn_suc_hard_del = QPushButton("Eliminar Definitivo")
         self._btn_suc_hard_del.setEnabled(False)
-        self._btn_suc_hard_del.setStyleSheet(
-            "background:#FFFFFF; color:#C8102E; border:1px solid #C8102E; border-radius:10px;"
-            " padding:6px 12px; font-weight:700;"
-        )
+        self._btn_suc_hard_del.setProperty("variant", "danger")
         self._btn_suc_hard_del.clicked.connect(self._hard_delete_sucursal)
         tb_suc.addWidget(self._btn_suc_hard_del)
 
         self._btn_suc_merge = QPushButton("Fusionar")
         self._btn_suc_merge.setEnabled(False)
-        self._btn_suc_merge.setStyleSheet(
-            "background:#F2F2F7; color:#1D1D1F; border:1px solid #D2D2D7; border-radius:10px;"
-            " padding:6px 12px; font-weight:600;"
-        )
         self._btn_suc_merge.clicked.connect(self._merge_sucursales)
         tb_suc.addWidget(self._btn_suc_merge)
         tb_suc.addStretch()
@@ -1098,11 +1073,6 @@ class ClientesSucursalesTab(QWidget):
 
         # ── Panel Equipos ─────────────────────────────────────────────────────
         self._grp_equipos = QGroupBox("Equipos / Básculas  —  (selecciona una planta)")
-        self._grp_equipos.setStyleSheet(
-            "QGroupBox { font-weight:700; font-size:13px; border:1px solid #E5E5EA;"
-            " border-radius:14px; margin-top:8px; padding:12px 8px; background:#FFFFFF; }"
-            "QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; color:#1D1D1F; }"
-        )
         grp_eq = QVBoxLayout(self._grp_equipos)
         grp_eq.setContentsMargins(12, 12, 12, 12)
         grp_eq.setSpacing(8)
@@ -1128,10 +1098,7 @@ class ClientesSucursalesTab(QWidget):
 
         self._btn_eq_hard_del = QPushButton("Eliminar Definitivo")
         self._btn_eq_hard_del.setEnabled(False)
-        self._btn_eq_hard_del.setStyleSheet(
-            "background:#FFFFFF; color:#C8102E; border:1px solid #C8102E; border-radius:10px;"
-            " padding:6px 12px; font-weight:700;"
-        )
+        self._btn_eq_hard_del.setProperty("variant", "danger")
         self._btn_eq_hard_del.clicked.connect(self._hard_delete_equipo)
         tb_eq.addWidget(self._btn_eq_hard_del)
         tb_eq.addStretch()
@@ -1902,23 +1869,25 @@ class CatalogosWidget(QWidget):
 
     def _setup_ui(self) -> None:
         self.setObjectName("catalogos_root")
-        self.setStyleSheet("QWidget#catalogos_root { background: #F5F5F7; }")
+        self.setProperty("canvas", True)
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
 
         title = QLabel("Administración de Catálogos")
-        title.setStyleSheet("font-size:20px; font-weight:700; color:#1D1D1F; letter-spacing:-0.3px;")
+        title.setProperty("role", "pageTitle")
         root.addWidget(title)
 
+        note_frame = QFrame()
+        note_frame.setProperty("subCard", True)
+        note_lay = QHBoxLayout(note_frame)
+        note_lay.setContentsMargins(14, 10, 14, 10)
         note = QLabel(
             "Acceso restringido — Los cambios aquí afectan todas las Órdenes de Servicio"
         )
-        note.setStyleSheet(
-            "background:#F2F2F7; color:#1D1D1F; border:1px solid #E5E5EA;"
-            " border-radius:10px; padding:10px 14px; font-size:12.5px;"
-        )
-        root.addWidget(note)
+        note.setProperty("role", "muted")
+        note_lay.addWidget(note)
+        root.addWidget(note_frame)
 
         tabs = QTabWidget()
         root.addWidget(tabs)

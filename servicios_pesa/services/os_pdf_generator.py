@@ -2106,7 +2106,7 @@ class OsPdfGenerator:
         c.setFillColor(_WHITE)
         c.setFont("Helvetica-Bold", 7.5)
         c.drawCentredString(x + w / 2, y - hdr_h + 4,
-                            f"EXACTITUD — {_lbl_clean}")
+                            f"EXACTITUD - {_lbl_clean}")
         y -= hdr_h
 
         _u_exa = str((_od or {}).get("unidad_medida") or "kg").strip() or "kg"
@@ -2398,28 +2398,40 @@ class OsPdfGenerator:
         num_enlaces = len(display_data)
 
         if num_enlaces <= 5:
-            row_h = 16
+            row_h = 15
         elif num_enlaces <= 8:
-            row_h = 13
+            row_h = 12.5
         else:
-            row_h = 11
+            row_h = 10.5
 
         data_font_size = 8 if num_enlaces <= 8 else 7
-        y_offset_text  = 4 if row_h >= 13 else 3
+        y_offset_text  = 4 if row_h >= 12.5 else 3
 
         col_w = [w * (18/342), w * (52/342), w * (52/342), w * (66/342), w * (56/342), w * (50/342), w * (48/342)]
         col_hdrs = ["N", "PESAS", "AGUA", "AGUA + PESAS", "INDICACIÓN", "REGRESO", "ERROR"]
 
+        # Fila 0: Barra de título superior oscura (idéntica en altura y estilo a REPETIBILIDAD)
         c.setFillColor(_DARK_HDR)
-        c.rect(x, y - hdr_h, w, hdr_h, fill=1, stroke=1)
+        c.rect(x, y - hdr_h, w, hdr_h, fill=1, stroke=0)
         c.setFillColor(_WHITE)
-        c.setFont("Helvetica-Bold", 6.5)
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawCentredString(x + w / 2, y - hdr_h + 5, "LINEALIDAD")
+        y -= hdr_h
+
+        # Fila 1: Cabecera de columnas roja corporativa (alineada con REPETIBILIDAD)
+        sub_h = 16
+        c.setFillColor(_TBL_HDR)
+        c.rect(x, y - sub_h, w, sub_h, fill=1, stroke=0)
+        c.setFillColor(_WHITE)
+        c.setFont("Helvetica-Bold", 6.0)
         cx_ = x
         for col_lbl, cw_ in zip(col_hdrs, col_w):
-            c.drawCentredString(cx_ + cw_ / 2, y - hdr_h + 5, col_lbl)
+            c.drawCentredString(cx_ + cw_ / 2, y - sub_h + 5, col_lbl)
             cx_ += cw_
-        self._draw_col_lines(c, x, y, hdr_h, col_w)
-        y -= hdr_h
+        c.setStrokeColor(_TBL_BORDER)
+        c.setLineWidth(0.3)
+        self._draw_col_lines(c, x, y, sub_h, col_w)
+        y -= sub_h
 
         c.setStrokeColor(_TBL_BORDER)
         c.setLineWidth(0.3)
@@ -3262,7 +3274,7 @@ class OsobPdfGenerator:
         folio = str(d.get("folio_os") or d.get("folio") or "OSOB-26-001").strip()
         c.setFillColor(_GRAY_DARK)
         c.setFont("Helvetica", 5.8)
-        c.drawString(self.ML, 7, f"Folio: {folio}  |  BÁSCULAS PESA — Pesaje, Sistemas y Automatización")
+        c.drawString(self.ML, 7, f"Folio: {folio}  |  BÁSCULAS PESA - Pesaje, Sistemas y Automatización")
         if copy_label:
             c.setFont("Helvetica-Bold", 6)
             c.drawRightString(self.ML + self.CW, 7, copy_label)
@@ -3977,7 +3989,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         ("exc_ambos_sig_pos", "9. Resistencia Exc-+ / Sig+", "Ohms", "OK", "Falla"),
         ("exc_ambos_sig_neg", "10. Resistencia Exc-+ / Sig-", "Ohms", "OK", "Falla"),
         ("senal_salida_mv", "11. Señal de Salida (Milivoltaje)", "mV", "OK", "Falla"),
-        ("aislamiento_mohm", "12. Resistencia de Aislamiento", "MΩ", "> 5000 MΩ (OK)", "Fuga"),
+        ("aislamiento_mohm", "12. Resistencia de Aislamiento", "MOhm", "> 5000 MOhm (OK)", "Fuga"),
     ]
 
     DICTAMENES = [
@@ -4026,7 +4038,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
     def _draw_footer(self, c) -> None:
         c.setFillColor(_GRAY_DARK)
         c.setFont("Helvetica", 5.8)
-        c.drawString(self.ML, 10, "BÁSCULAS PESA — Pesaje, Sistemas y Automatización  |  Formato Oficial OSOCC")
+        c.drawString(self.ML, 10, "BÁSCULAS PESA - Pesaje, Sistemas y Automatización  |  Formato Oficial OSOCC")
         c.drawRightString(self.ML + self.CW, 10, "recepcion@basculaspesa.com.mx")
 
     @staticmethod
@@ -4410,7 +4422,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         res_display = f"{res_nominal} Ohms" if res_nominal and "ohm" not in res_nominal.lower() and "Ω" not in res_nominal else res_nominal
         self._draw_labeled_cell(
             c, self.ML, r3_y, cw, row_h,
-            "Resistencia Nominal Entrada / Salida (Ohms — ej. 350 Ω / 700 Ω / 1000 Ω):",
+            "Resistencia Nominal Entrada / Salida (Ohms - ej. 350 Ohm / 700 Ohm / 1000 Ohm):",
             res_display,
         )
 
@@ -4563,7 +4575,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
 
             # Col 4: Estado [ ] OK   [ ] Falla  (o [ ] > 5000 MΩ (OK)  [ ] Fuga)
             est_x0 = self.ML + w_param + w_und + w_val + 8
-            is_ok = est_str in ("OK", "> 5000 MΩ (OK)", ">5000", "BUENO", "CUMPLE")
+            is_ok = est_str in ("OK", "> 5000 MΩ (OK)", "> 5000 MOhm (OK)", ">5000", "BUENO", "CUMPLE")
             is_fail = est_str in ("FALLA", "FUGA", "MALO", "NO CUMPLE")
 
             self._draw_checkbox(c, est_x0, y - 9.4, size=6.0, checked=is_ok)

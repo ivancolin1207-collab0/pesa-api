@@ -730,6 +730,101 @@ class TestDarkModeApplePESA(unittest.TestCase):
         self.assertIn("btn_theme_toggle", mw_src)
         self.assertIn("toggle_light_dark", mw_src)
 
+    def test_v406_zero_white_cards_in_pyqt_ui_and_linealidad_pdf_header(self):
+        """
+        v4.0.6+156:
+        1) Verifica 0 estilos inline con fondo blanco/claro o texto oscuro en servicios_pesa/ui/
+           (excluyendo theme.py, styles/theme.py y pads de firma blindados con pesa_force_light).
+        2) Verifica que el PDF de cargas de sustitución (OS-26-829) incluye barra superior
+           'LINEALIDAD' alineada a 'REPETIBILIDAD', las 7 columnas y 0 glifos rotos.
+        """
+        import re as _re
+        ui_root = SERVICIOS_DIR / "ui"
+        bg_re = _re.compile(
+            r'background(?:-color)?\s*:\s*(?:#(?:fff(?:fff)?|f[0-9a-f]{5}|e[0-9a-f]{5})|white\b|\{_?WHITE\}|\{_?BG\}|\{_?SURFACE\}|\{_?LGRAY\})',
+            _re.IGNORECASE,
+        )
+        dark_txt_re = _re.compile(
+            r'(?<![-\w])color\s*:\s*(?:#(?:1d1d1f|111827|1a1a2e|000000|0f172a|374151|1f2937)|\{_?DARK\})',
+            _re.IGNORECASE,
+        )
+        non_sig_bg = []
+        non_sig_txt = []
+        for pyf in sorted(ui_root.rglob("*.py")):
+            if pyf.name.startswith("._"):
+                continue
+            rel = str(pyf.relative_to(ui_root)).replace("\\", "/")
+            if rel in ("theme.py", "styles/theme.py"):
+                continue
+            lines = pyf.read_text(encoding="utf-8", errors="ignore").splitlines()
+            for idx, line in enumerate(lines, 1):
+                ctx = "\n".join(lines[max(0, idx - 4):min(len(lines), idx + 3)])
+                is_sig = any(
+                    k in ctx for k in ("pesa_signature_canvas", "pesa_signature_preview", "pesa_force_light", "DrawingCanvas")
+                )
+                if bg_re.search(line):
+                    if "#e63946" in line.lower() or "max-height:1px" in line.lower().replace(" ", ""):
+                        continue
+                    if not is_sig:
+                        non_sig_bg.append(f"{rel}:{idx}: {line.strip()}")
+                if dark_txt_re.search(line) and not is_sig:
+                    non_sig_txt.append(f"{rel}:{idx}: {line.strip()}")
+
+        self.assertEqual(non_sig_bg, [], f"Tarjetas/fondos claros inline detectados en UI PyQt6: {non_sig_bg}")
+        self.assertEqual(non_sig_txt, [], f"Textos oscuros hardcoded detectados en UI PyQt6: {non_sig_txt}")
+
+        # Verificar PDF OS-26-829 (Tanque / Silo con cargas de sustitución): LINEALIDAD + sin glifo roto
+        from services.os_pdf_generator import OsPdfGenerator
+        os_829 = {
+            "folio_os": "OS-26-829",
+            "fecha": "2026-11-17",
+            "cliente": "Thor Químicos de México S.A. De C.V.",
+            "direccion": "Autopista de México - Querétaro km 182 S/N, 76700, Pedro Escobedo, Querétaro",
+            "tipo_servicio": "Calibración",
+            "tipo_instrumento": "Tanque / Silo",
+            "marca": "Applied Weighing International",
+            "modelo": "Status 290P",
+            "ns": "0020639",
+            "id_equipo": "R-8104",
+            "alcance_max": "25000 kg",
+            "div_minima": "5 kg",
+            "puntos_apoyo": 4,
+            "ubicacion": "Odin",
+            "numero_cca": "CCA.26.02161",
+            "aplica_excentricidad": False,
+            "motivo_no_excentricidad": "Tanque",
+            "aplica_cargas_sustitucion": True,
+            "aplica_enlaces_sustitucion": True,
+            "cantidad_enlaces": 6,
+            "observaciones": "Se realiza CCA a R8104.",
+        }
+        filas_829 = [
+            {"pesas": 2000, "agua": 0, "agua_pesas": 2000, "indicacion": 2000, "regreso": 0},
+            {"pesas": 2000, "agua": 2000, "agua_pesas": 4000, "indicacion": 4000, "regreso": 2000},
+            {"pesas": 2000, "agua": 3990, "agua_pesas": 5990, "indicacion": 5990, "regreso": 3990},
+            {"pesas": 2000, "agua": 6025, "agua_pesas": 8025, "indicacion": 8025, "regreso": 6025},
+            {"pesas": 2000, "agua": 8005, "agua_pesas": 10005, "indicacion": 10030, "regreso": 8005},
+            {"pesas": 2000, "agua": 9990, "agua_pesas": 11990, "indicacion": 12020, "regreso": 9985},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gen = OsPdfGenerator()
+            pdf_path = gen.generate_os_pdf(
+                os_829,
+                exactitud=filas_829,
+                output_path=str(Path(tmpdir) / "OS-26-829.pdf"),
+                digital=True,
+                force=True,
+            )
+            raw = Path(pdf_path).read_bytes()
+            txt = TestRehacerYVistaPreviaSinFirma._extract_pdf_text_bytes(raw)
+            self.assertIn("REPETIBILIDAD", txt)
+            self.assertIn("LINEALIDAD", txt, "Debe incluir barra superior oscura LINEALIDAD en tabla de sustitución")
+            for col in ("PESAS", "AGUA", "AGUA + PESAS", "INDICACI", "REGRESO", "ERROR"):
+                self.assertIn(col, txt, f"Falta encabezado de columna '{col}' en tabla LINEALIDAD")
+            self.assertIn("Tanque - pesaje de carga est", txt)
+            self.assertNotIn("\u2014", txt, "No debe contener guion largo Unicode (glifo roto en Helvetica)")
+            self.assertNotIn("\u25a0", txt, "No debe contener tofu/glifo roto")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

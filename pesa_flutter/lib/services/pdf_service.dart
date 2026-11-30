@@ -1164,10 +1164,8 @@ class PdfService {
   // ══════════════════════════════════════════════════════════════════════════
   pw.Widget _buildExactitudSustitucionTable(
       List<Map<String, dynamic>> rows, Map<String, dynamic> os, int dec) {
-    const hdrColor = PdfColor.fromInt(0xFF1C1C1C);
     const borderColor = PdfColor.fromInt(0xFF333333);
     const rowH = 14.0;
-    const hdrH = 15.0;
 
     // Renglones con datos capturados por el técnico
     final puntosValidos = rows.where((p) {
@@ -1238,27 +1236,13 @@ class PdfService {
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
       children: [
-        pw.Container(
-          height: hdrH,
-          color: hdrColor,
-          child: pw.Row(
-            children: headers.asMap().entries.map((e) {
-              final w = colWidths[e.key];
-              return pw.Expanded(
-                flex: (w * 100).toInt(),
-                child: pw.Center(
-                  child: pw.Text(
-                    e.value,
-                    style: pw.TextStyle(
-                      fontSize: 6.5,
-                      fontWeight: pw.FontWeight.bold,
-                      color: PdfColors.white,
-                    ),
-                  ),
-                ),
-              );
-            }).toList(),
-          ),
+        // Barra de título superior oscura — idéntica en estilo y alineación a REPETIBILIDAD
+        _tblHeader('LINEALIDAD'),
+        // Sub-header rojo corporativo con las 7 columnas — alineado a REPETIBILIDAD
+        pw.Row(
+          children: headers.asMap().entries.map((e) {
+            return _redHdrCell(e.value, colWidths[e.key]);
+          }).toList(),
         ),
         ...display.asMap().entries.map((e) {
           final idx = e.key;
@@ -1934,11 +1918,11 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final folio = _s(rvData, 'folio_os', _s(rvData, 'folio_re', '—'));
+    final folio = _s(rvData, 'folio_os', _s(rvData, 'folio_re', '-'));
     final doc = pw.Document(
-      title: 'RE — $folio',
+      title: 'RE - $folio',
       author: 'Servicios PESA',
-      subject: 'Ficha Tecnica Diagnostica — Revision de Celdas de Carga y Bascula',
+      subject: 'Ficha Tecnica Diagnostica - Revision de Celdas de Carga y Bascula',
       creator: 'PESA Tablet App v3',
     );
 
@@ -2275,9 +2259,9 @@ class PdfService {
                 child: pw.Row(
                   children: [
                     pw.Expanded(flex: 10, child: pw.Center(child: pw.Text(mixtas ? 'Tipo A' : 'Unico', style: const pw.TextStyle(fontSize: 6.8)))),
-                    pw.Expanded(flex: 26, child: pw.Center(child: pw.Text(celdaAMarca.isNotEmpty ? celdaAMarca : '—', style: const pw.TextStyle(fontSize: 6.8)))),
-                    pw.Expanded(flex: 30, child: pw.Center(child: pw.Text(celdaAModelo.isNotEmpty ? celdaAModelo : '—', style: const pw.TextStyle(fontSize: 6.8)))),
-                    pw.Expanded(flex: 20, child: pw.Center(child: pw.Text(celdaACap.isNotEmpty ? celdaACap : '—', style: const pw.TextStyle(fontSize: 6.8)))),
+                    pw.Expanded(flex: 26, child: pw.Center(child: pw.Text(celdaAMarca.isNotEmpty ? celdaAMarca : '-', style: const pw.TextStyle(fontSize: 6.8)))),
+                    pw.Expanded(flex: 30, child: pw.Center(child: pw.Text(celdaAModelo.isNotEmpty ? celdaAModelo : '-', style: const pw.TextStyle(fontSize: 6.8)))),
+                    pw.Expanded(flex: 20, child: pw.Center(child: pw.Text(celdaACap.isNotEmpty ? celdaACap : '-', style: const pw.TextStyle(fontSize: 6.8)))),
                     pw.Expanded(flex: 14, child: pw.Center(child: pw.Text(celdaACant, style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold)))),
                   ],
                 ),
@@ -2292,10 +2276,10 @@ class PdfService {
                   child: pw.Row(
                     children: [
                       pw.Expanded(flex: 10, child: pw.Center(child: pw.Text('Tipo B', style: const pw.TextStyle(fontSize: 6.8)))),
-                      pw.Expanded(flex: 26, child: pw.Center(child: pw.Text(celdaBMarca.isNotEmpty ? celdaBMarca : '—', style: const pw.TextStyle(fontSize: 6.8)))),
-                      pw.Expanded(flex: 30, child: pw.Center(child: pw.Text(celdaBModelo.isNotEmpty ? celdaBModelo : '—', style: const pw.TextStyle(fontSize: 6.8)))),
-                      pw.Expanded(flex: 20, child: pw.Center(child: pw.Text(celdaBCap.isNotEmpty ? celdaBCap : '—', style: const pw.TextStyle(fontSize: 6.8)))),
-                      pw.Expanded(flex: 14, child: pw.Center(child: pw.Text(celdaBCant.isNotEmpty ? celdaBCant : '—', style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold)))),
+                      pw.Expanded(flex: 26, child: pw.Center(child: pw.Text(celdaBMarca.isNotEmpty ? celdaBMarca : '-', style: const pw.TextStyle(fontSize: 6.8)))),
+                      pw.Expanded(flex: 30, child: pw.Center(child: pw.Text(celdaBModelo.isNotEmpty ? celdaBModelo : '-', style: const pw.TextStyle(fontSize: 6.8)))),
+                      pw.Expanded(flex: 20, child: pw.Center(child: pw.Text(celdaBCap.isNotEmpty ? celdaBCap : '-', style: const pw.TextStyle(fontSize: 6.8)))),
+                      pw.Expanded(flex: 14, child: pw.Center(child: pw.Text(celdaBCant.isNotEmpty ? celdaBCant : '-', style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold)))),
                     ],
                   ),
                 ),
@@ -2318,7 +2302,7 @@ class PdfService {
                       padding: const pw.EdgeInsets.symmetric(horizontal: 4),
                       alignment: pw.Alignment.centerLeft,
                       child: pw.Text(
-                        'DIAGRAMA DE ESTRUCTURA — $estLabel',
+                        'DIAGRAMA DE ESTRUCTURA - $estLabel',
                         style: pw.TextStyle(color: _white, fontSize: 6.5, fontWeight: pw.FontWeight.bold),
                       ),
                     ),
@@ -2492,8 +2476,8 @@ class PdfService {
                 );
               }(),
 
-              // ── SECCIÓN 3: LECTURAS SIN CARGA — N CELDAS (OHMS / MV) ───────
-              buildSectionBar(3, 'LECTURAS SIN CARGA — $n CELDA${n > 1 ? 'S' : ''}  (OHMS / MV)'),
+              // ── SECCIÓN 3: LECTURAS SIN CARGA - N CELDAS (OHMS / MV) ───────
+              buildSectionBar(3, 'LECTURAS SIN CARGA - $n CELDA${n > 1 ? 'S' : ''}  (OHMS / MV)'),
               pw.Container(
                 height: 13,
                 color: darkHdr,
@@ -3589,7 +3573,7 @@ class PdfService {
       {'idx': '9', 'key': 'exc_neg_pos_sig_pos', 'label': 'Resistencia Exc-+ / Sig+', 'und': 'Ohms'},
       {'idx': '10', 'key': 'exc_neg_pos_sig_neg', 'label': 'Resistencia Exc-+ / Sig-', 'und': 'Ohms'},
       {'idx': '11', 'key': 'senal_salida_mv', 'label': 'Señal de Salida (Milivoltaje)', 'und': 'mV'},
-      {'idx': '12', 'key': 'resistencia_aislamiento', 'label': 'Resistencia de Aislamiento', 'und': 'MΩ'},
+      {'idx': '12', 'key': 'resistencia_aislamiento', 'label': 'Resistencia de Aislamiento', 'und': 'MOhm'},
     ];
 
     pw.Widget buildPruebaElecRow(Map<String, String> spec) {
@@ -3605,7 +3589,7 @@ class PdfService {
       final bool isFail = estStr.contains('FALLA') || estStr.contains('FUGA');
       final bool isOk = !isFail && estStr.isNotEmpty;
       final String estadoTxt = idx == 12
-          ? '${markBox(isOk)} > 5000 MΩ (OK)   ${markBox(isFail)} Fuga'
+          ? '${markBox(isOk)} > 5000 MOhm (OK)   ${markBox(isFail)} Fuga'
           : '${markBox(isOk)} OK   ${markBox(isFail)} Falla';
 
       return pw.Container(

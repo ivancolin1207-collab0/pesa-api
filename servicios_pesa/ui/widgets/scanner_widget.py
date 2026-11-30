@@ -44,42 +44,40 @@ class ScannerWidget(QWidget):
 
     def _setup_ui(self) -> None:
         self.setObjectName("scanner_root")
-        self.setStyleSheet(
-            "QWidget#scanner_root { background: #F5F5F7; } "
-            "QLabel { border: none; background: transparent; }"
-        )
+        self.setProperty("canvas", True)
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 28)
         root.setSpacing(18)
 
         # Título
         title = QLabel("Adjuntar Escaneo a Orden de Servicio")
-        title.setStyleSheet("font-size:20px; font-weight:700; color:#1D1D1F; letter-spacing:-0.3px;")
+        title.setProperty("role", "pageTitle")
         root.addWidget(title)
 
         # Instrucciones
+        note_frame = QFrame()
+        note_frame.setProperty("subCard", True)
+        note_lay = QVBoxLayout(note_frame)
+        note_lay.setContentsMargins(16, 12, 16, 12)
         note = QLabel(
             "El archivo será copiado y renombrado automáticamente al servidor central.\n"
             "Formato de nombre: OS-AA-NNN-ESCANEADO.pdf"
         )
-        note.setStyleSheet(
-            "background:#F2F2F7; color:#1D1D1F; border:1px solid #E5E5EA; "
-            "border-radius:10px; padding:12px 16px; font-size:12.5px; line-height:1.5;"
-        )
+        note.setProperty("role", "muted")
         note.setWordWrap(True)
-        root.addWidget(note)
+        note_lay.addWidget(note)
+        root.addWidget(note_frame)
 
         # ── Paso 1: Buscar OS ─────────────────────────────────────────────────
         step1 = QFrame()
         step1.setObjectName("scan_step1")
         step1.setProperty("card", True)
-        step1.setStyleSheet("QFrame#scan_step1 { background:#FFFFFF; border:1px solid #E5E5EA; border-radius:14px; }")
         s1_layout = QVBoxLayout(step1)
         s1_layout.setContentsMargins(20, 16, 20, 16)
         s1_layout.setSpacing(10)
 
         lbl1 = QLabel("PASO 1 — Buscar la Orden de Servicio")
-        lbl1.setStyleSheet("color:#C8102E; font-size:11px; font-weight:700; letter-spacing:0.8px;")
+        lbl1.setProperty("role", "errorText")
         s1_layout.addWidget(lbl1)
 
         search_row = QHBoxLayout()
@@ -98,7 +96,7 @@ class ScannerWidget(QWidget):
 
         # Info de OS encontrada
         self._lbl_os_info = QLabel("—  Sin OS seleccionada")
-        self._lbl_os_info.setStyleSheet("color:#6E6E73; font-size:12px; padding:4px 0;")
+        self._lbl_os_info.setProperty("role", "muted")
         s1_layout.addWidget(self._lbl_os_info)
 
         root.addWidget(step1)
@@ -107,13 +105,12 @@ class ScannerWidget(QWidget):
         step2 = QFrame()
         step2.setObjectName("scan_step2")
         step2.setProperty("card", True)
-        step2.setStyleSheet("QFrame#scan_step2 { background:#FFFFFF; border:1px solid #E5E5EA; border-radius:14px; }")
         s2_layout = QVBoxLayout(step2)
         s2_layout.setContentsMargins(20, 16, 20, 16)
         s2_layout.setSpacing(10)
 
         lbl2 = QLabel("PASO 2 — Seleccionar el archivo escaneado")
-        lbl2.setStyleSheet("color:#C8102E; font-size:11px; font-weight:700; letter-spacing:0.8px;")
+        lbl2.setProperty("role", "errorText")
         s2_layout.addWidget(lbl2)
 
         file_row = QHBoxLayout()
@@ -131,7 +128,7 @@ class ScannerWidget(QWidget):
         s2_layout.addLayout(file_row)
 
         self._lbl_file_info = QLabel("—  Sin archivo seleccionado")
-        self._lbl_file_info.setStyleSheet("color:#6E6E73; font-size:12px; padding:4px 0;")
+        self._lbl_file_info.setProperty("role", "muted")
         s2_layout.addWidget(self._lbl_file_info)
 
         root.addWidget(step2)
@@ -140,13 +137,12 @@ class ScannerWidget(QWidget):
         step3 = QFrame()
         step3.setObjectName("scan_step3")
         step3.setProperty("card", True)
-        step3.setStyleSheet("QFrame#scan_step3 { background:#FFFFFF; border:1px solid #E5E5EA; border-radius:14px; }")
         s3_layout = QVBoxLayout(step3)
         s3_layout.setContentsMargins(20, 16, 20, 16)
         s3_layout.setSpacing(10)
 
         lbl3 = QLabel("PASO 3 — Adjuntar al servidor")
-        lbl3.setStyleSheet("color:#C8102E; font-size:11px; font-weight:700; letter-spacing:0.8px;")
+        lbl3.setProperty("role", "errorText")
         s3_layout.addWidget(lbl3)
 
         self._btn_adjuntar = QPushButton("Adjuntar y Marcar como Escaneada")

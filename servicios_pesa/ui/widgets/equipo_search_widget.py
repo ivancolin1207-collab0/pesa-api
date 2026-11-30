@@ -146,90 +146,47 @@ class EquipoSearchWidget(QWidget):
         self._apply_styles()
 
     def _apply_styles(self) -> None:
+        from ui.theme import PALETTE as _P
         self.setStyleSheet(f"""
-            /* Label */
             QLabel#eq_label {{
                 font-size: 12px;
                 font-weight: 600;
-                color: #374151;
-                font-family: 'Segoe UI', Arial, sans-serif;
+                color: {_P['text_secondary']};
             }}
-
-            /* Campo de texto */
-            QLineEdit#eq_input {{
-                border: 1.5px solid #D1D5DB;
-                border-radius: 8px;
-                padding: 4px 10px;
-                font-size: 13px;
-                color: {_DARK};
-                background: {_BG};
-                font-family: 'Segoe UI', Arial, sans-serif;
-            }}
-            QLineEdit#eq_input:focus {{
-                border-color: {_RED};
-                background: white;
-            }}
-
-            /* Botón buscar */
             QPushButton#btn_buscar_equipo {{
-                background: {_RED};
-                color: white;
+                background: {_P['brand']};
+                color: #FFFFFF;
                 border: none;
                 border-radius: 8px;
                 font-size: 11px;
                 font-weight: 700;
-                font-family: 'Segoe UI', Arial, sans-serif;
             }}
             QPushButton#btn_buscar_equipo:hover {{
-                background: #B91C1C;
+                background: {_P['brand_hover']};
             }}
-
-            /* Botón limpiar */
-            QPushButton#btn_limpiar_equipo {{
-                background: #F3F4F6;
-                border: 1.5px solid #D1D5DB;
-                border-radius: 8px;
-                color: {_GRAY};
-                font-size: 14px;
-            }}
-            QPushButton#btn_limpiar_equipo:hover {{
-                background: #F2F2F7;
-                border-color: {_RED};
-                color: {_RED};
-            }}
-
-            /* Chip del equipo encontrado */
             QFrame#equipo_chip {{
-                background: #F5F5F7;
-                border: 1px solid #E5E5EA;
+                background: {_P['surface_elevated']};
+                border: 1px solid {_P['border']};
                 border-radius: 10px;
             }}
-            QLabel#chip_icon {{
-                font-size: 12px;
-                font-weight: 700;
-                color: #1D1D1F;
-            }}
-            QLabel#chip_text {{
-                font-size: 11px;
-                color: #1D1D1F;
-                font-family: 'Segoe UI Variable', 'Segoe UI', Arial, sans-serif;
+            QLabel#chip_icon, QLabel#chip_text {{
+                font-size: 11.5px;
+                color: {_P['text_primary']};
                 font-weight: 600;
             }}
-
-            /* Chip de error */
             QFrame#equipo_chip_error {{
-                background: #F5F5F7;
-                border: 1px solid #C8102E;
+                background: {_P['surface_elevated']};
+                border: 1px solid {_P['brand_accent']};
                 border-radius: 10px;
             }}
-
-            /* Status */
             QLabel#eq_status {{
                 font-size: 10px;
-                color: {_GRAY};
-                font-family: 'Segoe UI', Arial, sans-serif;
+                color: {_P['text_secondary']};
             }}
         """)
+
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        self._apply_styles()
 
     # ── Carga de IDs para autocompletado ──────────────────────────────────────
 
@@ -352,17 +309,8 @@ class EquipoSearchWidget(QWidget):
         )
 
         self.chip.setObjectName("equipo_chip")
-        self.chip.setStyleSheet("""
-            QFrame#equipo_chip {
-                background: #F5F5F7;
-                border: 1px solid #E5E5EA;
-                border-radius: 10px;
-            }
-            QFrame#equipo_chip QLabel {
-                border: none;
-                background: transparent;
-            }
-        """)
+        self.chip.setProperty("subCard", True)
+        self.chip.setStyleSheet("")
         self.chip.setVisible(True)
 
         self.lbl_status.setVisible(True)
@@ -380,17 +328,8 @@ class EquipoSearchWidget(QWidget):
             f"ID \"{id_eq}\" no encontrado — se creará al guardar esta OS"
         )
         self.chip.setObjectName("equipo_chip")
-        self.chip.setStyleSheet("""
-            QFrame#equipo_chip {
-                background: #F5F5F7;
-                border: 1px solid #E5E5EA;
-                border-radius: 10px;
-            }
-            QFrame#equipo_chip QLabel {
-                border: none;
-                background: transparent;
-            }
-        """)
+        self.chip.setProperty("subCard", True)
+        self.chip.setStyleSheet("")
         self.chip.setVisible(True)
         self.lbl_status.setVisible(False)
 
