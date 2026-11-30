@@ -20,22 +20,24 @@ const _railW      = 72.0;
 
 /// Items del menú lateral — todos los roles
 const _navItemsAll = [
-  _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',          shortLabel: 'Órdenes',   route: '/os'),
-  _NavItem(icon: Icons.add_box_outlined,          label: 'Generar Formatos',   shortLabel: 'Generar',   route: '/nuevo-doc'),
-  _NavItem(icon: Icons.history_outlined,          label: 'Buscar / Historial', shortLabel: 'Historial', route: '/historial'),
-  _NavItem(icon: Icons.document_scanner_outlined, label: 'Adjuntar Escaneo',   shortLabel: 'Escaneo',   route: '/escaneo'),
-  _NavItem(icon: Icons.draw_outlined,             label: 'Mi Firma',           shortLabel: 'Mi Firma',  route: '/mi-firma'),
-  _NavItem(icon: Icons.category_outlined,         label: 'Catálogos',          shortLabel: 'Catálogos', route: '/catalogos'),
-  _NavItem(icon: Icons.settings_outlined,         label: 'Configuración',      shortLabel: 'Ajustes',   route: '/settings'),
+  _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
+  _NavItem(icon: Icons.fact_check_outlined,       label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
+  _NavItem(icon: Icons.add_box_outlined,          label: 'Generar Formatos',     shortLabel: 'Generar',   route: '/nuevo-doc'),
+  _NavItem(icon: Icons.history_outlined,          label: 'Buscar / Historial',   shortLabel: 'Historial', route: '/historial'),
+  _NavItem(icon: Icons.document_scanner_outlined, label: 'Adjuntar Escaneo',     shortLabel: 'Escaneo',   route: '/escaneo'),
+  _NavItem(icon: Icons.draw_outlined,             label: 'Mi Firma',             shortLabel: 'Mi Firma',  route: '/mi-firma'),
+  _NavItem(icon: Icons.category_outlined,         label: 'Catálogos',            shortLabel: 'Catálogos', route: '/catalogos'),
+  _NavItem(icon: Icons.settings_outlined,         label: 'Configuración',        shortLabel: 'Ajustes',   route: '/settings'),
 ];
 
 const _adminOnlyLabels = {'Generar Formatos', 'Generar / Asignar'};
 const _adminOnlyRoutes = {'/catalogos', '/settings', '/nuevo-doc'};
 const _tecnicoOnlyRoutes = {'/mi-firma'};
+const _recepcionAllowedRoutes = {'/os', '/control-recepcion', '/historial', '/escaneo'};
 
 bool _isTecnicoRole(String? role) {
   if (role == null || role.isEmpty) return false;
-  if (UsuarioActual.esRolAdmin(role)) return false;
+  if (UsuarioActual.esRolAdmin(role) || UsuarioActual.esRolRecepcion(role)) return false;
   final r = AuthService.normalizeRole(role);
   return r == 'tecnico' ||
       r == 'servicio' ||
@@ -51,16 +53,24 @@ List<_NavItem> _navItemsForRole(String? role, [String? username]) {
         .where((i) => !_tecnicoOnlyRoutes.contains(i.route))
         .toList();
   }
+  final isRecep = UsuarioActual.esRolRecepcion(role);
+  if (isRecep) {
+    return _navItemsAll
+        .where((i) => _recepcionAllowedRoutes.contains(i.route))
+        .toList();
+  }
   final isTecnico = _isTecnicoRole(role);
   if (isTecnico) {
     return _navItemsAll
         .where((i) =>
+            i.route != '/control-recepcion' &&
             !_adminOnlyRoutes.contains(i.route) &&
             !_adminOnlyLabels.contains(i.label))
         .toList();
   }
+  // Otros roles (ej. logística) tampoco ven Control de Recepción ni Mi Firma
   return _navItemsAll
-      .where((i) => !_tecnicoOnlyRoutes.contains(i.route))
+      .where((i) => i.route != '/control-recepcion' && !_tecnicoOnlyRoutes.contains(i.route))
       .toList();
 }
 
@@ -201,7 +211,7 @@ class _AppShellState extends State<AppShell> {
     }
 
     final auth = context.watch<AuthService>();
-    final bool isTec = !auth.isAdmin && _isTecnicoRole(auth.role);
+    final bool isTec = !auth.isAdmin && !auth.isRecepcion && _isTecnicoRole(auth.role);
     final List<_NavItem> bottomItems = isTec
         ? const [
             _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard', shortLabel: 'Órdenes',   route: '/os'),
@@ -209,12 +219,19 @@ class _AppShellState extends State<AppShell> {
             _NavItem(icon: Icons.document_scanner_outlined, label: 'Escaneo',   shortLabel: 'Escaneo',   route: '/escaneo'),
             _NavItem(icon: Icons.draw_outlined,             label: 'Mi Firma',  shortLabel: 'Mi Firma',  route: '/mi-firma'),
           ]
-        : const [
-            _NavItem(icon: Icons.dashboard_outlined, label: 'Dashboard', shortLabel: 'Órdenes',   route: '/os'),
-            _NavItem(icon: Icons.add_box_outlined,   label: 'Generar',   shortLabel: 'Generar',   route: '/nuevo-doc'),
-            _NavItem(icon: Icons.history_outlined,   label: 'Historial', shortLabel: 'Historial', route: '/historial'),
-            _NavItem(icon: Icons.category_outlined,  label: 'Catálogos', shortLabel: 'Catálogos', route: '/catalogos'),
-          ];
+        : auth.isRecepcion
+            ? const [
+                _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
+                _NavItem(icon: Icons.fact_check_outlined,       label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
+                _NavItem(icon: Icons.history_outlined,          label: 'Historial',            shortLabel: 'Historial', route: '/historial'),
+                _NavItem(icon: Icons.document_scanner_outlined, label: 'Escaneo',              shortLabel: 'Escaneo',   route: '/escaneo'),
+              ]
+            : const [
+                _NavItem(icon: Icons.dashboard_outlined,  label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
+                _NavItem(icon: Icons.fact_check_outlined, label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
+                _NavItem(icon: Icons.add_box_outlined,    label: 'Generar',              shortLabel: 'Generar',   route: '/nuevo-doc'),
+                _NavItem(icon: Icons.history_outlined,    label: 'Historial',            shortLabel: 'Historial', route: '/historial'),
+              ];
     int selectedIdx = bottomItems.indexWhere((i) => widget.currentRoute.startsWith(i.route));
     if (selectedIdx < 0) selectedIdx = 0;
 

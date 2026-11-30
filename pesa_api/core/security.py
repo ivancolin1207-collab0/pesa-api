@@ -169,11 +169,17 @@ _ROL_MAP = {
     "direccion":          "admin",
     "logistica":          "logistica",
     "recepcion":          "recepcion",
+    "recepcionista":      "recepcion",
+    "facturacion":        "recepcion",
 }
 
 
 _ADMIN_ROLES = frozenset({
     "admin", "administrador", "superadmin", "jefe", "gerente", "gerencia", "direccion",
+})
+
+_RECEPCION_ROLES = frozenset({
+    "recepcion", "recepcionista", "facturacion",
 })
 
 
@@ -220,6 +226,54 @@ def es_admin(rol_o_user: Any) -> bool:
 def es_rol_admin(user: Optional[dict]) -> bool:
     """Alias retrocompatible sobre es_admin(user)."""
     return es_admin(user)
+
+
+def es_recepcion(rol_o_user: Any) -> bool:
+    """
+    Helper único RBAC: acepta string de rol o dict de usuario (incluyendo multi-rol `roles`).
+    Retorna True para {'recepcion', 'recepción', 'recepcionista', 'facturacion', 'facturación'}.
+    """
+    if not rol_o_user:
+        return False
+
+    def _is_rec_str(val: Any) -> bool:
+        rol = _normalizar_rol(str(val or ""))
+        if not rol:
+            return False
+        rol_canon = _ROL_MAP.get(rol, rol)
+        return rol in _RECEPCION_ROLES or rol_canon == "recepcion" or "recepcion" in rol or "facturacion" in rol
+
+    if isinstance(rol_o_user, dict):
+        if _is_rec_str(rol_o_user.get("role") or rol_o_user.get("rol") or ""):
+            return True
+        roles_raw = rol_o_user.get("roles")
+        if isinstance(roles_raw, str) and roles_raw.strip():
+            try:
+                import json as _json
+                parsed = _json.loads(roles_raw)
+                roles_raw = parsed if isinstance(parsed, list) else [roles_raw]
+            except Exception:
+                roles_raw = [r.strip() for r in roles_raw.split(",") if r.strip()]
+        if isinstance(roles_raw, (list, tuple, set)):
+            return any(_is_rec_str(r) for r in roles_raw)
+        return False
+
+    return _is_rec_str(rol_o_user)
+
+
+def puede_ver_control_recepcion(rol_o_user: Any) -> bool:
+    """Únicamente ADMIN y RECEPCION pueden consultar y operar Control de Recepción."""
+    return es_admin(rol_o_user) or es_recepcion(rol_o_user)
+
+
+async def require_control_recepcion(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite únicamente ADMIN y RECEPCION; 403 Forbidden para técnicos."""
+    if not puede_ver_control_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Control de Recepción es exclusivo para Administrador y Recepción.",
+        )
+    return current_user
 
 
 def require_roles(*roles: str):

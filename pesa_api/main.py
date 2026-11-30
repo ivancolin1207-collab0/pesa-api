@@ -23,7 +23,7 @@ from pesa_api.core.config  import settings
 from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
-    usuarios_router, errores_router, admin_router,
+    usuarios_router, errores_router, admin_router, control_recepcion,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -124,6 +124,20 @@ async def lifespan(app: FastAPI):
                     modelo VARCHAR(100) NOT NULL,
                     CONSTRAINT uq_marca_modelo UNIQUE (marca, modelo)
                 )""",
+                # v4.1.0: Tabla dedicada de Control de Recepción (reemplazo del Excel manual)
+                """CREATE TABLE IF NOT EXISTS control_recepcion (
+                    grupo_key              TEXT PRIMARY KEY,
+                    factura_estatus        TEXT DEFAULT 'PENDIENTE',
+                    certificado_bs         TEXT,
+                    confirmacion_os        BOOLEAN DEFAULT FALSE,
+                    confirmacion_os_por    TEXT,
+                    confirmacion_os_fecha  TIMESTAMP,
+                    check_escaneada_manual BOOLEAN,
+                    notas_recepcion        TEXT,
+                    updated_at             TIMESTAMP DEFAULT NOW(),
+                    updated_by             TEXT
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_control_recepcion_updated_at ON control_recepcion (updated_at DESC)",
             ]:
                 await conn.execute(ddl)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")
@@ -210,8 +224,11 @@ app.include_router(usuarios_router.router,  prefix="/api/v1/usuarios",     tags=
 app.include_router(usuarios_router.router,  prefix="/api/usuarios",        tags=["Usuarios - Firma Legacy"])
 app.include_router(errores_router.router,   prefix="/api/v1/errores-tecnicos", tags=["Errores Técnicos"])
 # ── Administración y mantenimiento de datos (solo admin) ──────────────
-app.include_router(admin_router.router,     prefix="/api/v1/admin",          tags=["Administración"])
-app.include_router(admin_router.router,     prefix="/api/admin",             tags=["Administración Legacy"])
+app.include_router(admin_router.router,      prefix="/api/v1/admin",          tags=["Administración"])
+app.include_router(admin_router.router,      prefix="/api/admin",             tags=["Administración Legacy"])
+# ── Control de Recepción (exclusivo ADMIN y RECEPCION — v4.1.0) ────────
+app.include_router(control_recepcion.router, prefix="/api/recepcion",         tags=["Control de Recepción"])
+app.include_router(control_recepcion.router, prefix="/api/v1/recepcion",      tags=["Control de Recepción V1"])
 
 # ── Archivos Estáticos (PDFs y adjuntos) ──────────────────────────────────────
 import os

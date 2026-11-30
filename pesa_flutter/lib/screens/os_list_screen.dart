@@ -4336,30 +4336,32 @@ class _MobileOsCard extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: SizedBox(
-                    height: 40,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: c.isDark ? c.surfaceElevated : c.surface,
-                        foregroundColor: c.brandAccent,
-                        elevation: 0,
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(6),
-                          side: BorderSide(color: c.brandAccent),
+                if (!(AuthService.usuarioActual?.isRecepcion == true)) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SizedBox(
+                      height: 40,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: c.isDark ? c.surfaceElevated : c.surface,
+                          foregroundColor: c.brandAccent,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6),
+                            side: BorderSide(color: c.brandAccent),
+                          ),
                         ),
-                      ),
-                      onPressed: () => onEliminarDatos(context, os),
-                      icon: const Icon(Icons.delete_forever_rounded, size: 16),
-                      label: const Text(
-                        'Eliminar',
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                        onPressed: () => onEliminarDatos(context, os),
+                        icon: const Icon(Icons.delete_forever_rounded, size: 16),
+                        label: const Text(
+                          'Eliminar',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                        ),
                       ),
                     ),
                   ),
-                ),
+                ],
               ],
             ),
           ] else ...[
@@ -5646,7 +5648,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                             icon: const Icon(Icons.remove_circle_outline_rounded, size: 17),
                             label: const Text('No se usó'),
                           ),
-                        if (!noIniciada)
+                        if (!noIniciada && !(AuthService.usuarioActual?.isRecepcion == true))
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
                               foregroundColor: c.brandAccent,
@@ -5687,30 +5689,33 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                                 : (estCorreo == 'enviado' ? 'Reenviar Correo' : 'Enviar Correo'),
                           ),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: () => state._mostrarDialogoRehacerToma(context, os),
-                          icon: const Icon(Icons.refresh_rounded, size: 17),
-                          label: const Text('Rehacer'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () => state._mostrarDialogoReasignarOrden(context, os),
-                          icon: const Icon(Icons.swap_horiz_rounded, size: 17),
-                          label: const Text('Reasignar'),
-                        ),
+                        if (!(AuthService.usuarioActual?.isRecepcion == true))
+                          OutlinedButton.icon(
+                            onPressed: () => state._mostrarDialogoRehacerToma(context, os),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            label: const Text('Rehacer'),
+                          ),
+                        if (esAdmin)
+                          OutlinedButton.icon(
+                            onPressed: () => state._mostrarDialogoReasignarOrden(context, os),
+                            icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                            label: const Text('Reasignar'),
+                          ),
                         OutlinedButton.icon(
                           onPressed: () => state._subirPdfManual(context, os),
                           icon: const Icon(Icons.upload_file_rounded, size: 17),
                           label: const Text('Subir PDF'),
                         ),
-                        OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: c.brandAccent,
-                            side: BorderSide(color: c.brandAccent),
+                        if (!(AuthService.usuarioActual?.isRecepcion == true))
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: c.brandAccent,
+                              side: BorderSide(color: c.brandAccent),
+                            ),
+                            onPressed: () => state._mostrarDialogoEliminarDatosDesdeCero(context, os),
+                            icon: const Icon(Icons.delete_forever_rounded, size: 17),
+                            label: const Text('Eliminar'),
                           ),
-                          onPressed: () => state._mostrarDialogoEliminarDatosDesdeCero(context, os),
-                          icon: const Icon(Icons.delete_forever_rounded, size: 17),
-                          label: const Text('Eliminar'),
-                        ),
                       ],
                     ],
                   ),

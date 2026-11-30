@@ -36,8 +36,21 @@ class UsuarioActual {
 
   bool get isAdmin => esRolAdmin(rol, username);
 
+  static bool esRolRecepcion(String? rol) {
+    final r = AuthService.normalizeRole(rol);
+    return r == 'recepcion' || r == 'recepcionista' || r == 'facturacion';
+  }
+
+  static bool puedeVerControlRecepcion(String? rol, [String? username]) {
+    return esRolAdmin(rol, username) || esRolRecepcion(rol);
+  }
+
+  bool get isRecepcion => !isAdmin && esRolRecepcion(rol);
+
+  bool get canVerControlRecepcion => puedeVerControlRecepcion(rol, username);
+
   bool get isTecnico {
-    if (isAdmin) return false;
+    if (isAdmin || isRecepcion) return false;
     final r = AuthService.normalizeRole(rol);
     return r == 'tecnico' ||
            r == 'servicio' ||
@@ -102,7 +115,7 @@ class AuthService extends ChangeNotifier {
       return 'administrador';
     }
     if (r.contains('tec')) return 'tecnico';
-    if (r.contains('recep')) return 'recepcion';
+    if (r.contains('recep') || r.contains('factur')) return 'recepcion';
     if (r.contains('logist')) return 'logistica';
     return r;
   }
@@ -113,9 +126,18 @@ class AuthService extends ChangeNotifier {
         _username ?? usuarioActual?.username,
       );
 
+  /// Indica si el usuario tiene rol de Recepción / Facturación
+  bool get isRecepcion => !isAdmin && UsuarioActual.esRolRecepcion(_role ?? usuarioActual?.rol);
+
+  /// Únicamente ADMIN y RECEPCION pueden ver y operar Control de Recepción
+  bool get puedeVerControlRecepcion => UsuarioActual.puedeVerControlRecepcion(
+        _role ?? usuarioActual?.rol,
+        _username ?? usuarioActual?.username,
+      );
+
   /// Indica si el usuario es técnico de campo
   bool get isTecnico {
-    if (isAdmin) return false;
+    if (isAdmin || isRecepcion) return false;
     if ((_username ?? '').toLowerCase().contains('daikki')) return true;
     final r = normalizeRole(_role);
     return r == 'tecnico' ||

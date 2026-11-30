@@ -17,6 +17,7 @@ import 'package:signature/signature.dart';
 import 'package:pesa_tablet/screens/login_screen.dart';
 import 'package:pesa_tablet/screens/mi_firma_screen.dart';
 import 'package:pesa_tablet/screens/nuevo_doc_screen.dart';
+import 'package:pesa_tablet/screens/control_recepcion_screen.dart';
 import 'package:pesa_tablet/screens/pdf_preview_aprobacion_screen.dart';
 import 'package:pesa_tablet/screens/settings_screen.dart';
 import 'package:pesa_tablet/services/api_service.dart';
@@ -718,5 +719,126 @@ void main() {
       expect(txt.contains('Alessandro Segovia'), isFalse,
           reason: 'El técnico recabador (Alessandro) JAMÁS debe sustituir al técnico responsable en el PDF');
     });
+  });
+
+  group('v4.1.0 Rol RECEPCION y Control de Recepción (Z Fold8 Cover & Unfolded + Dark Mode)', () {
+    test('RBAC helpers distinguen ADMIN, RECEPCION y TECNICO correctamente', () {
+      expect(UsuarioActual.esRolAdmin('Administrador'), isTrue);
+      expect(UsuarioActual.esRolAdmin('Recepción'), isFalse);
+      expect(UsuarioActual.esRolRecepcion('Recepción'), isTrue);
+      expect(UsuarioActual.esRolRecepcion('Facturación'), isTrue);
+      expect(UsuarioActual.esRolRecepcion('Técnico'), isFalse);
+
+      expect(UsuarioActual.puedeVerControlRecepcion('Administrador'), isTrue);
+      expect(UsuarioActual.puedeVerControlRecepcion('Recepción'), isTrue);
+      expect(UsuarioActual.puedeVerControlRecepcion('Facturación'), isTrue);
+      expect(UsuarioActual.puedeVerControlRecepcion('Técnico'), isFalse);
+      expect(UsuarioActual.puedeVerControlRecepcion('Logística'), isFalse);
+    });
+
+    final sampleFilas = <Map<String, dynamic>>[
+      {
+        'grupo_key': 'OS-26-888',
+        'fecha': '2026-11-26',
+        'fecha_corta': '26-nov',
+        'empresa': 'Multimatic',
+        'tipo_servicio': 'Ajuste',
+        'cantidad_asignadas': 1,
+        'folios_asignados': 'OS-26-888 Digital',
+        'responsable': 'Alan T',
+        'factura': 'PENDIENTE',
+        'factura_pendiente': true,
+        'certificado_bs': 'N/A',
+        'certificado_bs_pendiente': false,
+        'confirmacion_os': false,
+        'check_os_escaneada': true,
+        'check_os_escaneada_label': '1/1',
+        'no_os_realizadas': 1,
+        'no_os_en_blanco': 0,
+      },
+      {
+        'grupo_key': 'LOTE-892',
+        'fecha': '2026-11-30',
+        'fecha_corta': '30-nov',
+        'empresa': 'Thor Químicos',
+        'tipo_servicio': 'Ajuste y CCA',
+        'cantidad_asignadas': 2,
+        'folios_asignados': 'OS-26-892 a OS-26-893 Digital',
+        'responsable': 'Alan G',
+        'factura': 'PENDIENTE',
+        'factura_pendiente': true,
+        'certificado_bs': 'PENDIENTE',
+        'certificado_bs_pendiente': true,
+        'confirmacion_os': true,
+        'check_os_escaneada': false,
+        'check_os_escaneada_label': '1/2',
+        'no_os_realizadas': 1,
+        'no_os_en_blanco': 1,
+      },
+    ];
+
+    for (final entry in <String, Size>{
+      'Cover 380x840': const Size(380, 840),
+      'Unfolded 840x920': const Size(840, 920),
+    }.entries) {
+      for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+        testWidgets(
+          'ControlRecepcionScreen sin overflow (${entry.key}, ${mode.name})',
+          (tester) async {
+            final errors = <FlutterErrorDetails>[];
+            final prevOnError = FlutterError.onError;
+            FlutterError.onError = (d) => errors.add(d);
+            try {
+              tester.view.devicePixelRatio = 1.0;
+              tester.view.physicalSize = entry.value;
+              addTearDown(() {
+                tester.view.resetPhysicalSize();
+                tester.view.resetDevicePixelRatio();
+              });
+
+              await tester.pumpWidget(
+                MultiProvider(
+                  providers: [
+                    ChangeNotifierProvider(create: (_) => AuthService()),
+                    ChangeNotifierProvider(create: (_) => SyncService()),
+                  ],
+                  child: MaterialApp(
+                    theme: PesaTheme.lightTheme,
+                    darkTheme: PesaTheme.darkTheme,
+                    themeMode: mode,
+                    home: ControlRecepcionScreen(initialFilas: sampleFilas),
+                  ),
+                ),
+              );
+              await tester.pump(const Duration(milliseconds: 250));
+
+              final overflows = errors.where(
+                (e) => e.exceptionAsString().contains('RenderFlex overflowed'),
+              );
+              expect(overflows, isEmpty, reason: 'Overflow en ${entry.key} (${mode.name}): $overflows');
+              expect(find.text('Control de Recepción'), findsAtLeastNWidgets(1));
+              expect(find.text('Thor Químicos'), findsOneWidget);
+
+              if (mode == ThemeMode.dark) {
+                final whiteContainers = find.byWidgetPredicate((w) {
+                  if (w is Container && w.decoration is BoxDecoration) {
+                    final col = (w.decoration as BoxDecoration).color;
+                    return col == const Color(0xFFFFFFFF) || col == const Color(0xFFF5F5F7);
+                  }
+                  return false;
+                });
+                expect(
+                  whiteContainers.evaluate(),
+                  isEmpty,
+                  reason: 'ControlRecepcionScreen no debe renderizar tarjetas blancas en Dark Mode',
+                );
+              }
+            } finally {
+              FlutterError.onError = prevOnError;
+            }
+          },
+        );
+      }
+    }
   });
 }

@@ -188,6 +188,20 @@ CREATE TABLE IF NOT EXISTS pdf_upload_queue (
     queued_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     attempts    INTEGER DEFAULT 0
 );
+
+-- ── Control de Recepción (seguimiento operativo agrupado por lote/folio) ──
+CREATE TABLE IF NOT EXISTS control_recepcion (
+    grupo_key              TEXT PRIMARY KEY,
+    factura_estatus        TEXT DEFAULT 'PENDIENTE',
+    certificado_bs         TEXT,
+    confirmacion_os        INTEGER DEFAULT 0,
+    confirmacion_os_por    TEXT,
+    confirmacion_os_fecha  TEXT,
+    check_escaneada_manual INTEGER,
+    notas_recepcion        TEXT,
+    updated_at             TEXT,
+    updated_by             TEXT
+);
 """
 
 

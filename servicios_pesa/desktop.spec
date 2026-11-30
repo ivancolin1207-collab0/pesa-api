@@ -2,6 +2,7 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 hidden_reportlab = collect_submodules('reportlab')
 datas_reportlab  = collect_data_files('reportlab')
+hidden_openpyxl  = collect_submodules('openpyxl')
 
 hidden_ui        = collect_submodules('ui')
 hidden_services  = collect_submodules('services')
@@ -10,7 +11,7 @@ hidden_auth      = collect_submodules('auth')
 hidden_models    = collect_submodules('models')
 
 all_hidden = sorted(list(set(
-    hidden_ui + hidden_services + hidden_database + hidden_auth + hidden_models + hidden_reportlab + [
+    hidden_ui + hidden_services + hidden_database + hidden_auth + hidden_models + hidden_reportlab + hidden_openpyxl + [
         'ui',
         'ui.theme',
         'ui.main_window',
@@ -21,6 +22,7 @@ all_hidden = sorted(list(set(
         'ui.widgets.lp_form_widget',
         'ui.widgets.lv_form_widget',
         'ui.widgets.recepcion_widget',
+        'ui.widgets.control_recepcion_tab',
         'ui.widgets.scanner_widget',
         'ui.widgets.catalogos_widget',
         'ui.widgets.configuracion_widget',
@@ -49,6 +51,7 @@ all_hidden = sorted(list(set(
         'services.re_pdf_generator',
         'services.rma_pdf_generator',
         'services.scanner_service',
+        'services.control_recepcion_service',
         'services.tipo_servicio_rules',
         'database',
         'database.connection',
@@ -63,6 +66,7 @@ all_hidden = sorted(list(set(
         'PIL',
         'pypdf',
         'fitz',
+        'openpyxl',
     ]
 )))
 
@@ -83,7 +87,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['sqlalchemy', 'pandas', 'openpyxl', 'numpy', 'scipy', 'matplotlib'],
+    excludes=['sqlalchemy', 'pandas', 'numpy', 'scipy', 'matplotlib'],
     noarchive=False,
     optimize=0,
 )

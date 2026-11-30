@@ -21,6 +21,7 @@ import 'screens/attach_scan_screen.dart';
 import 'screens/catalogos_screen.dart';
 import 'screens/nuevo_doc_screen.dart';
 import 'screens/buscar_historial_screen.dart';
+import 'screens/control_recepcion_screen.dart';
 import 'screens/mi_firma_screen.dart';
 import 'screens/pdf_viewer_screen.dart';
 import 'screens/remision_captura_screen.dart';
@@ -120,6 +121,10 @@ final _router = GoRouter(
     GoRoute(
       path: '/os',
       builder: (ctx, state) => const OsListScreen(),
+    ),
+    GoRoute(
+      path: '/control-recepcion',
+      builder: (ctx, state) => const ControlRecepcionScreen(),
     ),
     GoRoute(
       path: '/captura/:osId',

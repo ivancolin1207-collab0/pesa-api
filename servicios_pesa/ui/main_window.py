@@ -56,6 +56,7 @@ OSFormWidget = None
 LPFormWidget = None
 LVFormWidget = None
 RecepcionWidget = None
+ControlRecepcionTab = None
 ScannerWidget = None
 CatalogosWidget = None
 ConfiguracionWidget = None
@@ -63,14 +64,14 @@ ConfiguracionWidget = None
 
 # ─── Definición del menú corporativo (iconos vectoriales QPainter, sin emojis) ─
 _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
-    ("dashboard",     "dashboard",     "Dashboard",          "Tablero y resumen de actividad",               ["admin", "logistica", "servicio", "recepcion"]),
-    ("mi_firma",      "mi_firma",      "Mi Firma",           "Gestionar firma registrada en servidor",       ["admin", "servicio", "calibrador", "inspector"]),
-    ("lote",          "lote",          "Generar Formatos",   "Asistente de generación de OS, RMA y RE",     ["admin", "logistica"]),
-    ("buscar_os",     "buscar_os",     "Buscar / Historial", "Buscar, editar y consultar órdenes",           ["admin", "logistica", "recepcion", "calibrador", "inspector"]),
-    ("recepcion_os",  "recepcion_os",  "Recepción / Entrega","Control de entrega semanal de OS por fecha",   ["admin", "logistica", "recepcion"]),
-    ("escaneos",      "escaneos",      "Adjuntar Escaneo",   "Adjuntar formato físico escaneado",            ["admin", "logistica", "servicio"]),
-    ("catalogos",     "catalogos",     "Catálogos",          "Clientes, técnicos e instrumentos",            ["admin"]),
-    ("configuracion", "configuracion", "Configuración",      "Conexión a BD y ajustes del sistema",          ["admin"]),
+    ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
+    ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
+    ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "servicio", "calibrador", "inspector"]),
+    ("lote",              "lote",              "Generar Formatos",     "Asistente de generación de OS, RMA y RE",        ["admin", "logistica"]),
+    ("buscar_os",         "buscar_os",         "Buscar / Historial",   "Buscar, editar y consultar órdenes",             ["admin", "logistica", "recepcion", "calibrador", "inspector"]),
+    ("escaneos",          "escaneos",          "Adjuntar Escaneo",     "Adjuntar formato físico escaneado",              ["admin", "logistica", "servicio", "recepcion"]),
+    ("catalogos",         "catalogos",         "Catálogos",            "Clientes, técnicos e instrumentos",              ["admin"]),
+    ("configuracion",     "configuracion",     "Configuración",        "Conexión a BD y ajustes del sistema",            ["admin"]),
 ]
 
 _ICON_MAP: dict[str, str] = {k: k for k, *_ in _NAV_ITEMS}
@@ -127,7 +128,7 @@ class VectorNavIcon(QWidget):
         elif k == "buscar_os":
             p.drawEllipse(QRectF(3.0, 3.0, 10.5, 10.5))
             dl(p, 12.2, 12.2, 16.8, 16.8)
-        elif k == "recepcion_os":
+        elif k in ("recepcion_os", "control_recepcion"):
             p.drawRoundedRect(QRectF(3.0, 3.5, 14.0, 13.0), 2.0, 2.0)
             dl(p, 3.0, 11.5, 7.0, 11.5)
             dl(p, 13.0, 11.5, 17.0, 11.5)
@@ -1141,6 +1142,15 @@ class MainWindow(QMainWindow):
                 # Navegacion desacoplada: senal limpia sin traversal de arbol
                 if hasattr(w, "navegar_a"):
                     w.navegar_a.connect(self._navigate)
+                return w
+
+            elif key == "control_recepcion":
+                _cls = ControlRecepcionTab
+                if _cls is None:
+                    from ui.widgets.control_recepcion_tab import ControlRecepcionTab as _cls
+                w = _cls()
+                if hasattr(w, "goto_escaneos"):
+                    w.goto_escaneos.connect(self._on_goto_escaneos)
                 return w
 
             elif key == "recepcion_os":

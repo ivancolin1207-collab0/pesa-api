@@ -2043,6 +2043,66 @@ class ApiService {
     return null;
   }
 
+  // ── Control de Recepción (exclusivo ADMIN y RECEPCION — v4.1.0) ───────────
+
+  Future<Map<String, dynamic>> getControlRecepcion({
+    String? desde,
+    String? hasta,
+    String? q,
+    bool soloPendientes = false,
+    String? tecnico,
+    String? kpiFilter,
+  }) async {
+    final qp = <String, String>{};
+    if (desde != null && desde.trim().isNotEmpty) qp['desde'] = desde.trim();
+    if (hasta != null && hasta.trim().isNotEmpty) qp['hasta'] = hasta.trim();
+    if (q != null && q.trim().isNotEmpty) qp['q'] = q.trim();
+    if (soloPendientes) qp['solo_pendientes'] = 'true';
+    if (tecnico != null && tecnico.trim().isNotEmpty) qp['tecnico'] = tecnico.trim();
+    if (kpiFilter != null && kpiFilter.trim().isNotEmpty) qp['kpi_filter'] = kpiFilter.trim();
+
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/recepcion/control').replace(queryParameters: qp.isNotEmpty ? qp : null),
+      Uri.parse('$_baseUrl/api/v1/recepcion/control').replace(queryParameters: qp.isNotEmpty ? qp : null),
+    ];
+    http.Response? lastResp;
+    for (final uri in candidates) {
+      lastResp = await _getWithRetry(uri, timeout: _syncTimeout);
+      if (lastResp.statusCode == 200) {
+        return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+      }
+      if (lastResp.statusCode != 404) break;
+    }
+    throw HttpException('getControlRecepcion HTTP ${lastResp?.statusCode}: ${lastResp?.body}');
+  }
+
+  Future<Map<String, dynamic>> patchControlRecepcion(
+    String grupoKey,
+    Map<String, dynamic> updates,
+  ) async {
+    final k = Uri.encodeComponent(grupoKey.trim());
+    final bodyStr = jsonEncode(updates);
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/recepcion/control/$k'),
+      Uri.parse('$_baseUrl/api/v1/recepcion/control/$k'),
+    ];
+    http.Response? lastResp;
+    for (final uri in candidates) {
+      lastResp = await _patchWithRetry(uri, bodyStr, timeout: _connTimeout);
+      if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+        return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+      }
+      if (lastResp.statusCode == 405) {
+        lastResp = await _postWithRetry(uri, bodyStr, timeout: _connTimeout);
+        if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+          return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+        }
+      }
+      if (lastResp.statusCode != 404) break;
+    }
+    throw HttpException('patchControlRecepcion HTTP ${lastResp?.statusCode}: ${lastResp?.body}');
+  }
+
   /// Consulta al servidor si el técnico con [idTecnico] tiene firma registrada en cat_tecnicos.
   Future<bool> verificarFirmaPerfil(int idTecnico) async {
     final path = idTecnico > 0 ? '/api/v1/usuarios/$idTecnico/firma' : '/api/v1/usuarios/me/firma';

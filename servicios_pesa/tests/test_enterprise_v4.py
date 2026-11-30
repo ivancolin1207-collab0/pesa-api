@@ -1060,5 +1060,255 @@ class TestV407DashboardPerformanceAndSignatureCollection(unittest.TestCase):
             self.assertNotIn("Alessandro Segovia", txt, "El técnico que solo recabó la firma NO debe reemplazar al Técnico Responsable en el PDF")
 
 
+class TestV410ControlRecepcionYRolRecepcion(unittest.TestCase):
+    """
+    v4.1.0+158:
+    1) Rol RECEPCION (RBAC): Técnico recibe HTTP 403 en /api/recepcion/control;
+       ADMIN y RECEPCION reciben HTTP 200 con filas agrupadas correctamente.
+    2) Regla Certificado de B&S: 'Ajuste' -> 'N/A', 'Ajuste y CCA' -> 'PENDIENTE'.
+    3) Cálculo en vivo de No. OS realizadas vs. No. OS en blanco (canceladas + sin captura).
+    4) PATCH actualiza factura, certificado B&S y confirmación y persiste en GET posterior.
+    5) Exportación Excel (.xlsx) con las 11 columnas exactas, bloques de fecha y alertas rojas.
+    """
+
+    def test_rbac_helpers_y_session_nav(self):
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from pesa_api.core.security import (
+            es_admin as api_es_admin,
+            es_recepcion as api_es_recepcion,
+            puede_ver_control_recepcion as api_puede_ver,
+        )
+        from auth.session_context import (
+            SessionContext,
+            es_admin,
+            es_recepcion,
+            puede_ver_control_recepcion,
+        )
+
+        for fn_adm, fn_rec, fn_ver in (
+            (api_es_admin, api_es_recepcion, api_puede_ver),
+            (es_admin, es_recepcion, puede_ver_control_recepcion),
+        ):
+            self.assertTrue(fn_adm("Administrador"))
+            self.assertTrue(fn_adm("admin"))
+            self.assertTrue(fn_adm("Gerente"))
+            self.assertFalse(fn_adm("Recepción"))
+            self.assertFalse(fn_adm("Técnico"))
+
+            self.assertTrue(fn_rec("Recepción"))
+            self.assertTrue(fn_rec("recepcion"))
+            self.assertTrue(fn_rec("Recepcionista"))
+            self.assertTrue(fn_rec("Facturación"))
+            self.assertFalse(fn_rec("Técnico"))
+            self.assertFalse(fn_rec("Administrador"))
+
+            self.assertTrue(fn_ver("Administrador"))
+            self.assertTrue(fn_ver("Recepción"))
+            self.assertTrue(fn_ver("Facturación"))
+            self.assertFalse(fn_ver("Técnico"))
+            self.assertFalse(fn_ver("Logística"))
+
+        ctx = SessionContext()
+        ctx.set(user_id=50, username="ana.recep", nombre_completo="Ana Recepción", roles=["Recepción"])
+        nav_rec = ctx.nav_items_allowed()
+        self.assertIn("control_recepcion", nav_rec)
+        self.assertIn("dashboard", nav_rec)
+        self.assertIn("buscar_os", nav_rec)
+        self.assertIn("escaneos", nav_rec)
+        self.assertNotIn("configuracion", nav_rec)
+        self.assertNotIn("catalogos", nav_rec)
+        self.assertNotIn("lote", nav_rec)
+        self.assertFalse(ctx.can("cancelar_os"))
+        self.assertTrue(ctx.can("ver_control_recepcion"))
+        self.assertTrue(ctx.can("exportar_control_recepcion"))
+
+        ctx.set(user_id=9, username="nestor", nombre_completo="Néstor Arias", roles=["Técnico"])
+        self.assertNotIn("control_recepcion", ctx.nav_items_allowed())
+
+    def test_endpoints_control_recepcion_403_200_reglas_bs_y_patch_roundtrip(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from fastapi import HTTPException
+        from pesa_api.routers.control_recepcion import (
+            ControlRecepcionPatchBody,
+            ejecutar_get_control_recepcion,
+            ejecutar_patch_control_recepcion,
+        )
+
+        sample_ordenes = [
+            {
+                "id": 101, "folio_os": "OS-26-888", "fecha": "2026-11-26", "id_lote": None,
+                "modalidad": "Digital", "estado": "CERRADO", "estatus": "Cerrado",
+                "pendiente_firma": False, "id_tecnico": 10, "responsable": "Alan Terrazas",
+                "empresa": "Multimatic", "tipo_servicio": "Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": True, "tiene_adjunto": False,
+                "pdf_path": None, "pdf_url": "/api/v1/os/OS-26-888/pdf",
+            },
+            {
+                "id": 102, "folio_os": "OS-26-889", "fecha": "2026-11-26", "id_lote": None,
+                "modalidad": "Digital", "estado": "CERRADO", "estatus": "Cerrado",
+                "pendiente_firma": False, "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos", "tipo_servicio": "Ajuste y CCA",
+                "numero_cca": "CCA.26.02170", "numero_dve": "", "tiene_pdf": True, "tiene_adjunto": False,
+                "pdf_path": None, "pdf_url": "/api/v1/os/OS-26-889/pdf",
+            },
+            {
+                "id": 103, "folio_os": "OS-26-892", "fecha": "2026-11-30", "id_lote": "LOTE-892",
+                "modalidad": "Digital", "estado": "CERRADO", "estatus": "Cerrado",
+                "pendiente_firma": False, "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": True, "tiene_adjunto": False,
+                "pdf_path": None, "pdf_url": "/api/v1/os/OS-26-892/pdf",
+            },
+            {
+                "id": 104, "folio_os": "OS-26-893", "fecha": "2026-11-30", "id_lote": "LOTE-892",
+                "modalidad": "Digital", "estado": "CANCELADA", "estatus": "CANCELADA",
+                "pendiente_firma": False, "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+                "pdf_path": None, "pdf_url": None,
+            },
+            {
+                "id": 105, "folio_os": "OS-26-894", "fecha": "2026-11-30", "id_lote": "LOTE-892",
+                "modalidad": "Digital", "estado": "PROCESO", "estatus": "Asignada",
+                "pendiente_firma": False, "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+                "pdf_path": None, "pdf_url": None,
+            },
+        ]
+        overrides_store: dict = {}
+
+        class FakeRecepDB:
+            async def execute(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "insert into control_recepcion" in s:
+                    gkey = str(args[0])
+                    overrides_store[gkey] = {
+                        "grupo_key": gkey,
+                        "factura_estatus": args[1],
+                        "certificado_bs": args[2],
+                        "confirmacion_os": args[3],
+                        "confirmacion_os_por": args[4],
+                        "confirmacion_os_fecha": args[5],
+                        "check_escaneada_manual": args[6],
+                        "notas_recepcion": args[7],
+                        "updated_at": args[8],
+                        "updated_by": args[9],
+                    }
+
+            async def fetch(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "from control_recepcion" in s:
+                    return list(overrides_store.values())
+                return list(sample_ordenes)
+
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "from control_recepcion" in s:
+                    return overrides_store.get(str(args[0]))
+                return None
+
+        db = FakeRecepDB()
+        u_tec = {"id": 9, "username": "nestor", "nombre_completo": "Néstor Arias", "role": "TECNICO"}
+        u_adm = {"id": 2, "username": "ivancolin1207", "nombre_completo": "Iván Colín", "role": "ADMIN"}
+        u_rec = {"id": 50, "username": "ana.recep", "nombre_completo": "Ana Recepción", "role": "RECEPCION"}
+
+        async def run_checks():
+            # 1) Técnico BLOQUEADO con HTTP 403 en GET y PATCH
+            with self.assertRaises(HTTPException) as ctx_g:
+                await ejecutar_get_control_recepcion(db, u_tec)
+            self.assertEqual(ctx_g.exception.status_code, 403)
+
+            with self.assertRaises(HTTPException) as ctx_p:
+                await ejecutar_patch_control_recepcion(
+                    "OS-26-888",
+                    ControlRecepcionPatchBody(factura_estatus="F-999"),
+                    db,
+                    u_tec,
+                )
+            self.assertEqual(ctx_p.exception.status_code, 403)
+
+            # 2) ADMIN y RECEPCION reciben HTTP 200 con filas agrupadas correctamente
+            res_adm = await ejecutar_get_control_recepcion(db, u_adm)
+            res_rec = await ejecutar_get_control_recepcion(db, u_rec)
+            self.assertTrue(res_adm["ok"])
+            self.assertTrue(res_rec["ok"])
+            self.assertEqual(res_rec["total"], 3)  # LOTE-892 (3 OS), OS-26-889, OS-26-888
+
+            by_key = {f["grupo_key"]: f for f in res_rec["filas"]}
+
+            # 3) Regla Certificado de B&S: Ajuste -> 'N/A', Ajuste y CCA -> 'PENDIENTE'
+            self.assertEqual(by_key["OS-26-888"]["certificado_bs"], "N/A")
+            self.assertEqual(by_key["OS-26-888"]["factura"], "PENDIENTE")
+            self.assertEqual(by_key["OS-26-889"]["certificado_bs"], "PENDIENTE")
+            self.assertEqual(by_key["LOTE-892"]["certificado_bs"], "PENDIENTE")
+
+            # 4) Conteos de lote (3 asignadas: 1 realizada, 1 cancelada + 1 asignada = 2 en blanco)
+            lote = by_key["LOTE-892"]
+            self.assertEqual(lote["cantidad_asignadas"], 3)
+            self.assertEqual(lote["folios_asignados"], "OS-26-892 a OS-26-894 Digital")
+            self.assertEqual(lote["no_os_realizadas"], 1)
+            self.assertEqual(lote["no_os_en_blanco"], 2)
+
+            # 5) PATCH actualiza factura, certificado B&S y confirmación y persiste al reconsultar
+            patch_res = await ejecutar_patch_control_recepcion(
+                "OS-26-889",
+                ControlRecepcionPatchBody(
+                    factura_estatus="F-12345",
+                    certificado_bs="ENTREGADO",
+                    confirmacion_os=True,
+                    notas_recepcion="Enviada al cliente",
+                ),
+                db,
+                u_rec,
+            )
+            self.assertTrue(patch_res["ok"])
+            self.assertEqual(patch_res["factura_estatus"], "F-12345")
+            self.assertTrue(patch_res["confirmacion_os"])
+            self.assertEqual(patch_res["confirmacion_os_por"], "Ana Recepción")
+
+            res_after = await ejecutar_get_control_recepcion(db, u_adm)
+            f889 = {f["grupo_key"]: f for f in res_after["filas"]}["OS-26-889"]
+            self.assertEqual(f889["factura"], "F-12345")
+            self.assertFalse(f889["factura_pendiente"])
+            self.assertEqual(f889["certificado_bs"], "ENTREGADO")
+            self.assertTrue(f889["confirmacion_os"])
+            self.assertEqual(f889["confirmacion_os_por"], "Ana Recepción")
+            return res_after["filas"]
+
+        filas_finales = asyncio.run(run_checks())
+
+        # 6) Exportación Excel (.xlsx) válida con las 11 columnas exactas (y limpieza automática)
+        from services.control_recepcion_service import (
+            EXCEL_COLUMN_HEADERS,
+            exportar_control_recepcion_xlsx,
+        )
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xlsx_path = Path(tmpdir) / "control_recepcion_test.xlsx"
+            out = exportar_control_recepcion_xlsx(filas_finales, xlsx_path)
+            self.assertTrue(Path(out).exists())
+            self.assertGreater(Path(out).stat().st_size, 1500)
+
+            wb = openpyxl.load_workbook(out)
+            ws = wb.active
+            # Buscar fila de encabezados de las 11 columnas exactas
+            found_headers = False
+            found_date_lbl = False
+            for r in range(1, ws.max_row + 1):
+                vals = [ws.cell(r, c).value for c in range(1, 12)]
+                if vals == EXCEL_COLUMN_HEADERS:
+                    found_headers = True
+                if vals[0] == "Fecha" and vals[1] in ("30-nov", "26-nov"):
+                    found_date_lbl = True
+            self.assertTrue(found_headers, f"No se encontraron las 11 columnas exactas: {EXCEL_COLUMN_HEADERS}")
+            self.assertTrue(found_date_lbl, "No se encontró el bloque de encabezado de fecha (ej. Fecha | 30-nov)")
+            wb.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

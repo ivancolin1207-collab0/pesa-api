@@ -29,11 +29,20 @@ _ROLE_NORMALIZE: dict[str, str] = {
     # BD → clave interna RBAC
     "administrador":        "admin",
     "admin":                "admin",
+    "superadmin":           "admin",
+    "jefe":                 "admin",
+    "gerente":              "admin",
+    "gerencia":             "admin",
+    "direccion":            "admin",
+    "dirección":            "admin",
     "logistica":            "logistica",
     "logística":            "logistica",
     "logistico":            "logistica",
     "recepcion":            "recepcion",
     "recepción":            "recepcion",
+    "recepcionista":        "recepcion",
+    "facturacion":          "recepcion",
+    "facturación":          "recepcion",
     "tecnico":              "servicio",
     "técnico":              "servicio",
     # Roles especializados — MANTIENEN su propia clave interna
@@ -65,6 +74,23 @@ def normalize_role(raw: str) -> str:
     return _ROLE_NORMALIZE.get(key, "servicio")
 
 
+def es_admin(rol_o_user) -> bool:
+    """Helper unificado RBAC: True para Administrador / Superadmin / Jefe / Gerente."""
+    from services.control_recepcion_service import es_admin as _es_admin
+    return _es_admin(rol_o_user)
+
+
+def es_recepcion(rol_o_user) -> bool:
+    """Helper unificado RBAC: True para Recepción / Recepcionista / Facturación."""
+    from services.control_recepcion_service import es_recepcion as _es_recepcion
+    return _es_recepcion(rol_o_user)
+
+
+def puede_ver_control_recepcion(rol_o_user) -> bool:
+    """Únicamente ADMIN y RECEPCION pueden ver y operar Control de Recepción."""
+    return es_admin(rol_o_user) or es_recepcion(rol_o_user)
+
+
 # ─── Permisos por rol ─────────────────────────────────────────────────────────
 # Define qué operaciones puede hacer cada rol.
 # Las claves son strings de permiso usados en session.can(...)
@@ -79,6 +105,7 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
         "ver_catalogos", "editar_catalogos",
         "ver_usuarios", "crear_usuarios", "editar_usuarios",
         "ver_entrega_semanal", "validar_entrega_semanal",
+        "ver_control_recepcion", "editar_control_recepcion", "exportar_control_recepcion",
         "ver_reportes", "exportar_reportes",
         "configuracion",
         "ver_firmas_digitales",
@@ -132,7 +159,12 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
     },
     "recepcion": {
         "ver_dashboard",
-        "ver_todas_os",    # Solo lectura de estado
+        "ver_todas_os",
+        "ver_control_recepcion",
+        "editar_control_recepcion",
+        "exportar_control_recepcion",
+        "adjuntar_escaneo",
+        "descargar_escaneo",
         "ver_entrega_semanal",
         "validar_entrega_semanal",
         "ver_catalogos",
@@ -142,26 +174,26 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "mi_firma", "lote", "buscar_os",
-        "escaneos", "catalogos", "entrega_semanal", "configuracion",
+        "dashboard", "control_recepcion", "mi_firma", "lote", "buscar_os",
+        "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
         "dashboard", "lote", "buscar_os",
-        "escaneos", "entrega_semanal",
+        "escaneos",
     ],
     "servicio": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos", "entrega_semanal",
+        "dashboard", "mi_firma", "buscar_os", "escaneos",
     ],
     # Calibrador: mismo menú que técnico + acceso a buscar OS (para ver calibraciones)
     "calibrador": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos", "entrega_semanal",
+        "dashboard", "mi_firma", "buscar_os", "escaneos",
     ],
     # Inspector: mismo menú que técnico + acceso a buscar OS (para ver inspecciones)
     "inspector": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos", "entrega_semanal",
+        "dashboard", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "buscar_os", "entrega_semanal",
+        "dashboard", "control_recepcion", "buscar_os", "escaneos",
     ],
 }
 
