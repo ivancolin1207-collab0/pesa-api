@@ -826,5 +826,239 @@ class TestDarkModeApplePESA(unittest.TestCase):
             self.assertNotIn("\u25a0", txt, "No debe contener tofu/glifo roto")
 
 
+class TestV407DashboardPerformanceAndSignatureCollection(unittest.TestCase):
+    """
+    v4.0.7+157:
+    1) Verifica optimizaciones anti-freeze: GZipMiddleware, proyecciones ligeras sin
+       pdf_base64/pdf_b64 ni length(os.pdf_b64), sin método _load_table duplicado.
+    2) Verifica el ciclo completo de 'Asignar para recabar firma':
+       Néstor sube Pendiente de Firma -> Admin asigna a Alessandro ->
+       Alessandro recaba firma del cliente -> BD y PDF preservan 100% a Néstor
+       como Técnico Responsable y su firma original.
+    """
+
+    def test_gzip_light_queries_and_zero_toast_projections(self):
+        # 1) GZipMiddleware montado en FastAPI
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from pesa_api.main import app as api_app
+
+        mw_names = [m.cls.__name__ for m in api_app.user_middleware]
+        self.assertIn("GZipMiddleware", mw_names, f"Falta GZipMiddleware en FastAPI: {mw_names}")
+
+        # 2) _V_OS_LIGHT_QUERY no arrastra blobs Base64 ni firmas
+        from models.orden_servicio import _V_OS_LIGHT_QUERY
+
+        light_q = _V_OS_LIGHT_QUERY.lower()
+        self.assertNotIn("select os.*", light_q)
+        self.assertNotIn("os.pdf_base64,", light_q)
+        self.assertNotIn("os.pdf_b64,", light_q)
+        self.assertNotIn("length(os.pdf_b64)", light_q)
+        for col in ("tiene_pdf", "pendiente_firma", "tecnico_recaba_firma_id", "tecnico_recaba_firma_nombre", "firma_recabada_por"):
+            self.assertIn(col, light_q, f"Falta columna ligera '{col}' en _V_OS_LIGHT_QUERY")
+
+        # 3) dashboard_widget.py sin length(os.pdf_b64), sin _load_table duplicado y con paginación 40
+        dash_src = (SERVICIOS_DIR / "ui" / "widgets" / "dashboard_widget.py").read_text(encoding="utf-8")
+        self.assertNotIn("length(os.pdf_b64)", dash_src.lower())
+        self.assertEqual(dash_src.count("def _load_table(self)"), 1, "No debe existir def _load_table duplicado bloqueando el UI thread")
+        self.assertIn("class AsignarRecabarFirmaDialog", dash_src)
+        self.assertIn("PENDIENTE_FIRMA", dash_src)
+
+        # 4) sync.py y catalogos.py sin TOAST decompression length(os.pdf_b64)
+        for rel in ("pesa_api/routers/sync.py", "pesa_api/routers/catalogos.py", "pesa_api/routers/os_router.py"):
+            src = (WORKSPACE_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("length(os.pdf_b64)", src.lower(), f"No debe usar length(os.pdf_b64) en {rel}")
+
+    def test_full_cycle_nestor_pendiente_firma_admin_asigna_alessandro_pdf_preserva_nestor(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from fastapi import HTTPException
+        from pesa_api.core.security import verificar_acceso_os
+        from pesa_api.routers.catalogos import (
+            PendienteFirmaBody,
+            AsignarFirmaBody,
+            ejecutar_pendiente_firma,
+            ejecutar_asignar_firma_orden,
+        )
+        from services.os_pdf_generator import OsPdfGenerator
+
+        NESTOR_SIG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        CLIENT_SIG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+        # Estado en memoria simulando la fila real de ordenes_servicio + cat_tecnicos
+        db_state = {
+            "os": {
+                "id": 9991,
+                "folio_os": "OS-26-9991",
+                "id_tecnico": 9,
+                "tecnico_original": "Néstor Arias",
+                "tecnico_nombre": "Néstor Arias",
+                "tecnico_responsable": "Néstor Arias",
+                "estado": "PROCESO",
+                "estatus": "En Proceso",
+                "pendiente_firma": False,
+                "tecnico_recaba_firma_id": None,
+                "tecnico_recaba_firma_nombre": None,
+                "asignado_firma_por": None,
+                "fecha_asignacion_firma": None,
+                "firma_recabada_por": None,
+                "firma_tecnico": None,
+                "firma_tecnico_actual": None,
+                "perfil_firma_original": NESTOR_SIG,
+                "firma_cliente": None,
+                "firma_cliente_nombre": None,
+                "observaciones": "",
+                "marca": "Mettler Toledo",
+                "modelo": "IND560",
+            },
+            "tecnicos": {
+                9: "Néstor Arias",
+                7: "Alessandro Segovia",
+                2: "Iván Colín",
+            },
+        }
+
+        class FakeConn:
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "update ordenes_servicio" in s and "tecnico_recaba_firma_id =" in s:
+                    # ejecutar_asignar_firma_orden: JAMÁS toca id_tecnico y JAMÁS sobreescribe firma_tecnico existente
+                    assert "id_tecnico =" not in s, "¡CRÍTICO! asignar-firma JAMÁS debe modificar id_tecnico"
+                    assert "coalesce(nullif(firma_tecnico, '')," in s, "Solo puede hacer COALESCE seguro de firma_tecnico"
+                    if db_state["os"]["firma_tecnico"]:
+                        assert args[3] is None, "No debe sobreescribir firma_tecnico ya existente"
+                    db_state["os"]["pendiente_firma"] = True
+                    db_state["os"]["tecnico_recaba_firma_id"] = int(args[0])
+                    db_state["os"]["tecnico_recaba_firma_nombre"] = str(args[1])
+                    db_state["os"]["asignado_firma_por"] = str(args[2])
+                    db_state["os"]["estado"] = "PENDIENTE_FIRMA"
+                    db_state["os"]["estatus"] = "Pendiente de Firma"
+                    return dict(db_state["os"])
+                if "from cat_tecnicos" in s:
+                    tid = int(args[0])
+                    if tid in db_state["tecnicos"]:
+                        return {"id": tid, "nombre_completo": db_state["tecnicos"][tid]}
+                    return None
+                if "from ordenes_servicio" in s:
+                    folio = str(args[0])
+                    if folio == db_state["os"]["folio_os"]:
+                        return dict(db_state["os"])
+                return None
+
+            async def execute(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "update ordenes_servicio" in s and "pendiente_firma = true" in s and "tecnico_recaba_firma_id" not in s:
+                    # ejecutar_pendiente_firma: guarda mediciones y firma de Néstor SIN tocar id_tecnico
+                    db_state["os"]["estado"] = "PENDIENTE_FIRMA"
+                    db_state["os"]["estatus"] = "PENDIENTE_FIRMA"
+                    db_state["os"]["pendiente_firma"] = True
+                    # Buscar firma_tecnico y observaciones en los parámetros
+                    for a in args:
+                        if a == NESTOR_SIG:
+                            db_state["os"]["firma_tecnico"] = a
+                            db_state["os"]["firma_tecnico_actual"] = a
+                    db_state["os"]["observaciones"] = "Calibración completada por Néstor; cliente ausente."
+                elif "update ordenes_servicio" in s and "tecnico_recaba_firma_id =" in s:
+                    # ejecutar_asignar_firma_orden: SOLO actualiza columnas de recabar firma
+                    assert "id_tecnico =" not in s, "¡CRÍTICO! asignar-firma JAMÁS debe modificar id_tecnico"
+                    assert "firma_tecnico =" not in s, "¡CRÍTICO! asignar-firma JAMÁS debe modificar firma_tecnico"
+                    db_state["os"]["pendiente_firma"] = True
+                    db_state["os"]["tecnico_recaba_firma_id"] = int(args[0])
+                    db_state["os"]["tecnico_recaba_firma_nombre"] = str(args[1])
+                    db_state["os"]["asignado_firma_por"] = str(args[2])
+                    db_state["os"]["estado"] = "PENDIENTE_FIRMA"
+                    db_state["os"]["estatus"] = "PENDIENTE_FIRMA"
+
+        conn = FakeConn()
+        user_nestor = {"id": 9, "id_tecnico": 9, "username": "nestor", "nombre_completo": "Néstor Arias", "role": "TECNICO"}
+        user_admin = {"id": 2, "id_tecnico": 2, "username": "ivancolin1207", "nombre_completo": "Iván Colín", "role": "ADMIN"}
+        user_alessandro = {"id": 7, "id_tecnico": 7, "username": "alessandro", "nombre_completo": "Alessandro Segovia", "role": "TECNICO"}
+        user_otro = {"id": 10, "id_tecnico": 10, "username": "terrazas", "nombre_completo": "Alan Terrazas", "role": "TECNICO"}
+
+        async def run_flow():
+            # Paso 1: Néstor guarda OS como Pendiente de Firma con sus mediciones y su firma
+            res1 = await ejecutar_pendiente_firma(
+                "OS-26-9991",
+                PendienteFirmaBody(
+                    marca="Mettler Toledo",
+                    modelo="IND560",
+                    observaciones="Calibración completada por Néstor; cliente ausente.",
+                    firma_tecnico=NESTOR_SIG,
+                ),
+                conn,
+                user_nestor,
+            )
+            self.assertEqual(res1["estado"], "PENDIENTE_FIRMA")
+            self.assertTrue(res1["pendiente_firma"])
+            self.assertEqual(db_state["os"]["id_tecnico"], 9)
+            self.assertEqual(db_state["os"]["firma_tecnico"], NESTOR_SIG)
+
+            # Paso 2: Admin asigna a Alessandro únicamente para recabar la firma del cliente
+            res2 = await ejecutar_asignar_firma_orden(
+                "OS-26-9991",
+                AsignarFirmaBody(tecnico_recaba_firma_id=7, tecnico_recaba_firma_nombre="Alessandro Segovia"),
+                conn,
+                user_admin,
+            )
+            self.assertEqual(res2["tecnico_responsable"], "Néstor Arias")
+            self.assertEqual(res2["tecnico_recaba_firma_id"], 7)
+            self.assertEqual(res2["tecnico_recaba_firma_nombre"], "Alessandro Segovia")
+            # INVARIANTE INQUEBRANTABLE: Néstor y su firma siguen INTACTOS
+            self.assertEqual(db_state["os"]["id_tecnico"], 9)
+            self.assertEqual(db_state["os"]["tecnico_original"], "Néstor Arias")
+            self.assertEqual(db_state["os"]["firma_tecnico"], NESTOR_SIG)
+
+            # Paso 3: Verificación RBAC — Néstor y Alessandro pueden acceder; otro técnico bloqueado (403)
+            verificar_acceso_os(user_nestor, db_state["os"]["id_tecnico"], db_state["os"]["tecnico_recaba_firma_id"])
+            verificar_acceso_os(user_alessandro, db_state["os"]["id_tecnico"], db_state["os"]["tecnico_recaba_firma_id"])
+            with self.assertRaises(HTTPException) as ctx_403:
+                verificar_acceso_os(user_otro, db_state["os"]["id_tecnico"], db_state["os"]["tecnico_recaba_firma_id"])
+            self.assertEqual(ctx_403.exception.status_code, 403)
+
+            # Paso 4: Alessandro recaba firma del cliente -> cierre preserva id_tecnico=9 y firma_tecnico=NESTOR_SIG
+            db_state["os"]["firma_cliente"] = CLIENT_SIG
+            db_state["os"]["firma_cliente_nombre"] = "Ing. Carlos Cliente"
+            db_state["os"]["firma_recabada_por"] = user_alessandro["nombre_completo"]
+            db_state["os"]["pendiente_firma"] = False
+            db_state["os"]["estado"] = "CERRADO"
+            db_state["os"]["estatus"] = "Cerrado"
+
+        asyncio.run(run_flow())
+
+        # Paso 5: PDF definitivo debe emitir a Néstor Arias como TECNICO RESPONSABLE (JAMÁS Alessandro)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gen = OsPdfGenerator()
+            pdf_out = gen.generate_os_pdf(
+                {
+                    "folio_os": db_state["os"]["folio_os"],
+                    "fecha": "2026-11-30",
+                    "cliente": "Cliente Planta Industrial S.A.",
+                    "direccion": "Parque Industrial Querétaro",
+                    "tipo_servicio": "Ajuste",
+                    "tipo_instrumento": "Báscula de plataforma",
+                    "marca": db_state["os"]["marca"],
+                    "modelo": db_state["os"]["modelo"],
+                    "alcance_max": "500 kg",
+                    "div_minima": "0.1 kg",
+                    "tecnico": db_state["os"]["tecnico_original"],
+                    "tecnico_nombre": db_state["os"]["tecnico_original"],
+                    "firma_tecnico": db_state["os"]["firma_tecnico"],
+                    "firma_cliente": db_state["os"]["firma_cliente"],
+                    "firma_cliente_nombre": db_state["os"]["firma_cliente_nombre"],
+                    "firma_recabada_por": db_state["os"]["firma_recabada_por"],
+                    "observaciones": db_state["os"]["observaciones"],
+                },
+                output_path=str(Path(tmpdir) / "OS-26-9991-FINAL.pdf"),
+                digital=True,
+                force=True,
+            )
+            raw = Path(pdf_out).read_bytes()
+            self.assertTrue(raw.startswith(b"%PDF-"))
+            txt = TestRehacerYVistaPreviaSinFirma._extract_pdf_text_bytes(raw)
+            self.assertIn("Arias", txt, "El PDF final debe llevar al Técnico Responsable original (Néstor Arias)")
+            self.assertNotIn("Alessandro Segovia", txt, "El técnico que solo recabó la firma NO debe reemplazar al Técnico Responsable en el PDF")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

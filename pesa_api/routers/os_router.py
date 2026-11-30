@@ -62,10 +62,17 @@ class OSListItem(BaseModel):
     folio_os:   str
     fecha:      str
     estado:     str
+    estatus:    Optional[str] = None
     modalidad:  str
     cliente:    str
     tecnico:    Optional[str]
     sync_version: int
+    pendiente_firma: Optional[bool] = False
+    tecnico_recaba_firma_id: Optional[int] = None
+    tecnico_recaba_firma_nombre: Optional[str] = None
+    firma_recabada_por: Optional[str] = None
+    tiene_pdf: Optional[bool] = False
+    tiene_firma_cliente: Optional[bool] = False
 
 
 class OSEstadoUpdate(BaseModel):
@@ -121,7 +128,7 @@ async def list_os(
         if not id_tecnico:
             return []
         params.append(int(id_tecnico))
-        extra_filter += f" AND os.id_tecnico = ${len(params)}"
+        extra_filter += f" AND (os.id_tecnico = ${len(params)} OR os.tecnico_recaba_firma_id = ${len(params)})"
 
     if estado:
         params.append(estado)
@@ -177,6 +184,9 @@ async def list_os(
         f"""
         SELECT sub.folio_os, sub.fecha, sub.estado, sub.estatus, sub.modalidad,
                sub.cliente, sub.tecnico, sub.sync_version,
+               sub.pendiente_firma, sub.tecnico_recaba_firma_id,
+               sub.tecnico_recaba_firma_nombre, sub.firma_recabada_por,
+               sub.tiene_pdf, sub.tiene_firma_cliente,
                sub.motivo_cancelacion, sub.cancelada_por, sub.fecha_cancelacion
         FROM (
             SELECT DISTINCT ON (os.folio_os)
@@ -190,6 +200,13 @@ async def list_os(
                    COALESCE(cl.razon_social, os.cliente, '') AS cliente,
                    COALESCE(tc.nombre_completo, '') AS tecnico,
                    COALESCE(os.sync_version, 1) AS sync_version,
+                   COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                   os.tecnico_recaba_firma_id,
+                   COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
+                   COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
+                   (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+                    OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+                   (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
                    COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
                    COALESCE(os.cancelada_por, '') AS cancelada_por,
                    os.fecha_cancelacion::text AS fecha_cancelacion
@@ -245,11 +262,14 @@ async def get_os(
     _ADMIN_ROLES = {"admin", "administrador", "superadmin", "direccion", "gerencia", "logistica", "recepcion"}
     is_admin = norm_role in _ADMIN_ROLES or any(ar in norm_role for ar in {"admin", "superadmin", "gerencia"})
 
-    # Técnicos solo pueden ver sus propias OS
-    if not is_admin and dict(row).get("id_tecnico") != current_user.get("id_tecnico"):
-        raise HTTPException(status_code=403, detail="Acceso denegado a esta OS")
+    # Técnicos solo pueden ver sus propias OS o las asignadas para recabar firma
+    rd = dict(row)
+    if not is_admin:
+        mi_id_g = current_user.get("id_tecnico")
+        if rd.get("id_tecnico") != mi_id_g and rd.get("tecnico_recaba_firma_id") != mi_id_g:
+            raise HTTPException(status_code=403, detail="Acceso denegado a esta OS")
 
-    return dict(row)
+    return rd
 
 
 @router.patch(
@@ -269,7 +289,7 @@ async def update_estado(
     """
     _ESTADOS_VALIDOS = [
         "PROCESO", "CANCELADA", "ESCANEADA",
-        "ASIGNADA", "EN_CAMPO", "SYNC_PENDIENTE", "FIRMADA", "COMPLETADA",
+        "ASIGNADA", "EN_CAMPO", "SYNC_PENDIENTE", "PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA",
     ]
     if body.nuevo_estado not in _ESTADOS_VALIDOS:
         raise HTTPException(status_code=400, detail=f"Estado inválido: {body.nuevo_estado!r}")
@@ -318,7 +338,8 @@ async def download_pdf(
         row = await db.fetchrow(
             """
             SELECT id, folio_os, pdf_path, pdf_url, pdf_b64, pdf_base64,
-                   id_tecnico, estado, estatus, COALESCE(pdf_version, 1) AS pdf_version, updated_at
+                   id_tecnico, tecnico_recaba_firma_id, estado, estatus,
+                   COALESCE(pdf_version, 1) AS pdf_version, updated_at
             FROM ordenes_servicio
             WHERE folio_os = $1 OR id::text = $1
             """,
@@ -338,7 +359,7 @@ async def download_pdf(
     # Privilegios mínimos: con token de técnico solo sus propias OS.
     es_tecnico = current_user is not None and not tiene_visibilidad_global(current_user)
     if es_tecnico:
-        verificar_acceso_os(current_user, row["id_tecnico"])
+        verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
 
     # Marcar Estado 4: Doble palomita verde (Auditada / Abierta en Windows)
     # Solo administración audita; la descarga del propio técnico no cuenta.
@@ -539,12 +560,29 @@ async def upload_pdf_tablet_os(
 
     clean_folio = (folio_val or folio_os).strip()
     row = await db.fetchrow(
-        "SELECT id, folio_os, estado, id_tecnico FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
+        """
+        SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
+               NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+        FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
+        """,
         clean_folio,
     )
     if row is None:
         raise HTTPException(status_code=404, detail=f"OS '{clean_folio}' no encontrada")
-    verificar_acceso_os(current_user, row["id_tecnico"])
+    verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
+
+    mi_id_up = current_user.get("id_tecnico")
+    rec_id_up = row.get("tecnico_recaba_firma_id")
+    es_recabador_up = (
+        mi_id_up is not None
+        and rec_id_up is not None
+        and int(rec_id_up) == int(mi_id_up)
+        and row["id_tecnico"] != mi_id_up
+    )
+    recabada_por_up = (
+        str(current_user.get("nombre_completo") or current_user.get("nombre") or current_user.get("username") or "").strip()
+        if es_recabador_up else None
+    )
 
     actual_folio = row["folio_os"]
     actual_id = row["id"]
@@ -575,6 +613,8 @@ async def upload_pdf_tablet_os(
                 pdf_generado      = TRUE,
                 has_pdf           = TRUE,
                 pdf_version       = COALESCE(pdf_version, 1) + 1,
+                pendiente_firma   = FALSE,
+                firma_recabada_por = COALESCE($5, firma_recabada_por),
                 fecha_cierre      = NOW(),
                 sync_check_status = 'SUBIDA_SERVIDOR',
                 fecha_subida_servidor = NOW(),
@@ -588,6 +628,7 @@ async def upload_pdf_tablet_os(
             f"/uploads/{filename}",
             filepath,
             actual_id,
+            recabada_por_up,
         )
     except Exception:
         upd_status = await db.execute(
@@ -661,6 +702,10 @@ async def upload_pdf_tablet_os(
             cca_up = None if (not cca_raw or re.match(r"^CCA\.\d{2}\.?$", cca_raw, re.IGNORECASE)) else cca_raw
             dve_up = None if (not dve_raw or re.match(r"^DVE\.\d{2}\.?$", dve_raw, re.IGNORECASE)) else dve_raw
 
+            firma_tec_p = p.get("firma_tecnico")
+            if es_recabador_up and row.get("firma_tecnico_actual"):
+                firma_tec_p = None
+            recab_por_p = (str(p.get("firma_recabada_por") or "").strip() or recabada_por_up or None)
             await db.execute(
                 """
                 UPDATE ordenes_servicio SET
@@ -681,14 +726,17 @@ async def upload_pdf_tablet_os(
                     ns                   = COALESCE($12, ns),
                     ubicacion            = COALESCE($13, ubicacion),
                     numero_cca           = COALESCE($14, numero_cca),
-                    numero_dve           = COALESCE($15, numero_dve)
+                    numero_dve           = COALESCE($15, numero_dve),
+                    pendiente_firma      = FALSE,
+                    firma_recabada_por   = COALESCE($16, firma_recabada_por)
                 WHERE id = $8
                 """,
                 p.get("observaciones"), p.get("dictamen"),
-                p.get("firma_tecnico"), p.get("firma_cliente"),
+                firma_tec_p, p.get("firma_cliente"),
                 p.get("nombre_ing") or p.get("firma_cliente_nombre"), p.get("puesto_ing"),
                 p.get("unidad_medida"), actual_id,
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
+                recab_por_p,
             )
             if p.get("datos_tecnicos_json"):
                 try:
@@ -799,22 +847,44 @@ async def sync_data_os(
 ):
     clean_folio = folio_os.strip()
     row = await db.fetchrow(
-        "SELECT id, folio_os, id_tecnico FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
+        """
+        SELECT id, folio_os, id_tecnico, tecnico_recaba_firma_id,
+               NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+        FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
+        """,
         clean_folio,
     )
     if row is None:
         raise HTTPException(status_code=404, detail=f"OS '{clean_folio}' no encontrada")
-    verificar_acceso_os(current_user, row["id_tecnico"])
+    verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
+
+    mi_id_sd = current_user.get("id_tecnico")
+    rec_id_sd = row.get("tecnico_recaba_firma_id")
+    es_recabador_sd = (
+        mi_id_sd is not None
+        and rec_id_sd is not None
+        and int(rec_id_sd) == int(mi_id_sd)
+        and row["id_tecnico"] != mi_id_sd
+    )
+    firma_tec_sd = None if (es_recabador_sd and row.get("firma_tecnico_actual")) else payload.get("firma_tecnico")
+    recabada_por_sd = (
+        (str(payload.get("firma_recabada_por") or "").strip() or None)
+        or (str(current_user.get("nombre_completo") or current_user.get("nombre") or "").strip() if es_recabador_sd else None)
+    )
 
     actual_id = row["id"]
     actual_folio = row["folio_os"]
 
     estado_final = payload.get("nuevo_estado") or payload.get("estado") or "COMPLETADA"
+    es_pend_firma_sd = str(estado_final).strip().upper() == "PENDIENTE_FIRMA"
 
     await db.execute(
         """
         UPDATE ordenes_servicio SET
             estado               = $1,
+            estatus              = CASE WHEN $1 = 'PENDIENTE_FIRMA' THEN 'Pendiente de Firma' ELSE estatus END,
+            pendiente_firma      = CASE WHEN $1 = 'PENDIENTE_FIRMA' THEN TRUE ELSE FALSE END,
+            firma_recabada_por   = COALESCE($10, firma_recabada_por),
             observaciones        = COALESCE($2, observaciones),
             dictamen             = COALESCE($3, dictamen),
             firma_tecnico        = COALESCE($4, firma_tecnico),
@@ -825,8 +895,8 @@ async def sync_data_os(
             puesto_ing           = COALESCE($7, puesto_ing),
             firma_cliente_nombre = COALESCE($6, firma_cliente_nombre),
             unidad_medida        = COALESCE($8, unidad_medida),
-            sync_check_status    = 'SUBIDA_SERVIDOR',
-            fecha_subida_servidor = NOW(),
+            sync_check_status    = CASE WHEN $11 THEN 'RECIBIDA_TABLET' ELSE 'SUBIDA_SERVIDOR' END,
+            fecha_subida_servidor = CASE WHEN $11 THEN fecha_subida_servidor ELSE NOW() END,
             sync_status          = 'SINCRONIZADO',
             sync_version         = COALESCE(sync_version, 0) + 1,
             updated_at           = NOW()
@@ -835,12 +905,14 @@ async def sync_data_os(
         estado_final,
         payload.get("observaciones"),
         payload.get("dictamen"),
-        payload.get("firma_tecnico"),
+        firma_tec_sd,
         payload.get("firma_cliente"),
         payload.get("nombre_ing") or payload.get("firma_cliente_nombre"),
         payload.get("puesto_ing"),
         payload.get("unidad_medida"),
         actual_id,
+        recabada_por_sd,
+        es_pend_firma_sd,
     )
 
     if payload.get("datos_tecnicos_json"):
@@ -970,6 +1042,43 @@ async def reactivar_os_alias(
 ):
     from pesa_api.routers.catalogos import ejecutar_reactivar_orden
     return await ejecutar_reactivar_orden(folio_os, db, current_user)
+
+
+@router.patch("/{folio_os}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma")
+@router.post("/{folio_os}/pendiente-firma", include_in_schema=False)
+@_safe_endpoint("PENDIENTE FIRMA OS")
+async def pendiente_firma_os_alias(
+    folio_os: str,
+    body: Optional[dict] = None,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    from pesa_api.routers.catalogos import PendienteFirmaBody, ejecutar_pendiente_firma
+    return await ejecutar_pendiente_firma(folio_os, PendienteFirmaBody(**(body or {})), db, current_user)
+
+
+@router.patch("/{folio_os}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (Admin)")
+@router.post("/{folio_os}/asignar-firma", include_in_schema=False)
+@_safe_endpoint("ASIGNAR FIRMA OS")
+async def asignar_firma_os_alias(
+    folio_os: str,
+    body: dict,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_roles("admin", "administrador", "superadmin", "jefe", "gerente", "logistica")),
+):
+    from pesa_api.routers.catalogos import AsignarFirmaBody, ejecutar_asignar_firma_orden
+    return await ejecutar_asignar_firma_orden(folio_os, AsignarFirmaBody(**body), db, current_user)
+
+
+@router.get("/{folio_os}/firma-tecnico", summary="Obtener firma del técnico responsable original bajo demanda")
+@_safe_endpoint("FIRMA TECNICO OS")
+async def firma_tecnico_os_alias(
+    folio_os: str,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    from pesa_api.routers.catalogos import obtener_firma_tecnico_orden
+    return await obtener_firma_tecnico_orden(folio_os, db, current_user)
 
 
 

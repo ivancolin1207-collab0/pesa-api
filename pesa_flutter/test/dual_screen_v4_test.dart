@@ -647,4 +647,76 @@ void main() {
       });
     }
   });
+
+  group('v4.0.7 Modo Recabar Firma y Preservación de Técnico Responsable', () {
+    String extractPdfTextV407(Uint8List bytes) {
+      final raw = latin1.decode(bytes, allowInvalid: true);
+      final streams = StringBuffer();
+      final reg = RegExp(r'stream\r?\n([\s\S]*?)\r?\n?endstream');
+      for (final m in reg.allMatches(raw)) {
+        final chunk = m.group(1);
+        if (chunk == null) continue;
+        try {
+          final inflated = zlib.decode(latin1.encode(chunk));
+          streams.writeln(latin1.decode(inflated, allowInvalid: true));
+        } catch (_) {
+          streams.writeln(chunk);
+        }
+      }
+      final litReg = RegExp(r'\(([^()\\]*(?:\\.[^()\\]*)*)\)');
+      final tokens = <String>[];
+      for (final m in litReg.allMatches(streams.toString())) {
+        final tok = (m.group(1) ?? '')
+            .replaceAll(r'\(', '(')
+            .replaceAll(r'\)', ')')
+            .replaceAll(r'\\', r'\')
+            .trim();
+        if (tok.isNotEmpty) tokens.add(tok);
+      }
+      return tokens.join(' ').replaceAll(RegExp(r'\s+'), ' ');
+    }
+
+    test('PDF generado tras recabar firma preserva a Néstor Arias como Técnico Responsable (nunca Alessandro)', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final osRecabar = <String, dynamic>{
+        'folio_os': 'OS-26-9991',
+        'fecha': '2026-11-30',
+        'cliente': 'Industrias Querétaro S.A.',
+        'direccion': 'Parque Industrial El Marqués',
+        'tipo_servicio': 'Ajuste',
+        'tipo_instrumento': 'Báscula de plataforma',
+        'marca': 'Mettler Toledo',
+        'modelo': 'IND560',
+        'ns': 'SN-9991',
+        'id_equipo': 'B-01',
+        'capacidad_max': '500 kg',
+        'division_minima': '0.1 kg',
+        'unidad_medida': 'kg',
+        'id_tecnico': 9,
+        'tecnico': 'Néstor Arias',
+        'tecnico_nombre': 'Néstor Arias',
+        'tecnico_recaba_firma_id': 7,
+        'tecnico_recaba_firma_nombre': 'Alessandro Segovia',
+        'firma_recabada_por': 'Alessandro Segovia',
+        'firma_cliente_nombre': 'Ing. Roberto Planta',
+        'observaciones': 'Servicio ejecutado por Néstor; firma recabada posteriormente.',
+      };
+      final pdfBytes = await PdfService.instance.buildPdfBytes(
+        osData: osRecabar,
+        repRows: const [
+          {'carga': '200', 'lectura_inicial': '200', 'lectura_final': '200', 'error': '0'},
+        ],
+        excRows: const [],
+        exacRows: const [
+          {'carga': '100', 'subida': '100', 'bajada': '100', 'error': '0'},
+        ],
+        modoPreviewSinFirma: false,
+      );
+      final txt = extractPdfTextV407(pdfBytes);
+      expect(txt.contains('Arias'), isTrue,
+          reason: 'El PDF final debe mantener al técnico responsable original (Néstor Arias)');
+      expect(txt.contains('Alessandro Segovia'), isFalse,
+          reason: 'El técnico recabador (Alessandro) JAMÁS debe sustituir al técnico responsable en el PDF');
+    });
+  });
 }

@@ -41,23 +41,108 @@ _V_OS_QUERY = """
     LEFT JOIN adjuntos_os adj ON os.id = adj.id_os
 """
 
+_V_OS_LIGHT_QUERY = """
+    SELECT
+        os.id,
+        os.folio_os,
+        os.fecha,
+        os.id_tipo_servicio,
+        os.id_cliente,
+        os.sucursal_id,
+        os.equipo_catalogo_id,
+        os.marca,
+        os.modelo,
+        os.ns,
+        os.ubicacion,
+        os.alcance_max,
+        os.div_minima,
+        os.div_verificacion,
+        os.id_equipo,
+        os.id_tipo_instrumento,
+        os.numero_cca,
+        os.numero_dve,
+        os.holograma_anterior,
+        os.holograma_actualizado,
+        os.observaciones,
+        os.id_tecnico,
+        os.firma_cliente_nombre,
+        os.estado,
+        os.estatus,
+        os.modalidad,
+        os.tipo_documento,
+        os.id_lote,
+        os.rango_lote,
+        os.pdf_path,
+        os.pdf_url,
+        os.sync_status,
+        os.sync_check_status,
+        os.correo_enviado,
+        os.correo_destino,
+        os.correo_cliente,
+        os.correo_cc,
+        os.fecha_envio_correo,
+        os.motivo_cancelacion,
+        os.cancelada_por,
+        os.fecha_cancelacion,
+        COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+        os.tecnico_recaba_firma_id,
+        os.tecnico_recaba_firma_nombre,
+        os.asignado_firma_por,
+        os.fecha_asignacion_firma,
+        os.firma_recabada_por,
+        (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+         OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+        (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
+        (os.firma_tecnico IS NOT NULL OR os.firma_tecnico_b64 IS NOT NULL) AS tiene_firma_tecnico,
+        os.created_at,
+        os.updated_at,
+        COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE NULL END) AS cliente,
+        cl.direccion AS direccion_cliente,
+        su.nombre_sucursal AS sucursal_nombre,
+        su.direccion AS sucursal_direccion,
+        COALESCE(ts.nombre, os.tipo_servicio) AS tipo_servicio,
+        tc.nombre_completo AS tecnico,
+        tc.nombre_completo AS tecnico_nombre,
+        ti.nombre AS tipo_instrumento,
+        ce.codigo AS clase_exactitud_codigo,
+        ce.nombre AS clase_exactitud_nombre,
+        ce.simbolo AS clase_exactitud_simbolo,
+        adj.nombre_archivo AS archivo_escaneado,
+        adj.ruta_completa AS ruta_escaneado,
+        adj.fecha_adjunto
+    FROM ordenes_servicio os
+    LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+    LEFT JOIN cliente_sucursales su ON os.sucursal_id = su.id
+    LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+    LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
+    LEFT JOIN cat_tipo_instrumento ti ON os.id_tipo_instrumento = ti.id
+    LEFT JOIN cat_clase_exactitud ce ON os.id_clase_exactitud = ce.id
+    LEFT JOIN LATERAL (
+        SELECT nombre_archivo, ruta_completa, fecha_adjunto
+        FROM adjuntos_os WHERE id_os = os.id LIMIT 1
+    ) adj ON TRUE
+"""
+
+
 class OrdenServicioRepository(BaseRepository):
     TABLE = "ordenes_servicio"
 
     # ── Consultas ─────────────────────────────────────────────────────────────
 
-    def get_all(self, estado: Optional[str] = None) -> list[dict]:
-        """Retorna todas las OS, opcionalmente filtradas por estado."""
+    def get_all(self, estado: Optional[str] = None, limit: int = 500, offset: int = 0) -> list[dict]:
+        """Retorna listado ligero de OS (sin pdf_base64 ni firmas Base64)."""
         if estado:
             sql = f"""
-                SELECT * FROM ({_V_OS_QUERY}) AS v_ordenes_servicio
+                SELECT * FROM ({_V_OS_LIGHT_QUERY}) AS v_ordenes_servicio
                 WHERE estado = %s
                 ORDER BY fecha DESC, id DESC
+                LIMIT %s OFFSET %s
             """
-            return self._fetch_all(sql, (estado,))
+            return self._fetch_all(sql, (estado, limit, offset))
         else:
             return self._fetch_all(
-                f"SELECT * FROM ({_V_OS_QUERY}) AS v_ordenes_servicio ORDER BY fecha DESC, id DESC"
+                f"SELECT * FROM ({_V_OS_LIGHT_QUERY}) AS v_ordenes_servicio ORDER BY fecha DESC, id DESC LIMIT %s OFFSET %s",
+                (limit, offset),
             )
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
@@ -95,9 +180,9 @@ class OrdenServicioRepository(BaseRepository):
         )
 
     def search(self, term: str) -> list[dict]:
-        """Búsqueda full-text por folio, cliente, marca, modelo, NS."""
+        """Búsqueda ligera por folio, cliente, marca, modelo, NS (sin blobs Base64)."""
         sql = f"""
-            SELECT * FROM ({_V_OS_QUERY}) AS v_ordenes_servicio
+            SELECT * FROM ({_V_OS_LIGHT_QUERY}) AS v_ordenes_servicio
             WHERE
                 folio_os ILIKE %s OR
                 cliente ILIKE %s OR

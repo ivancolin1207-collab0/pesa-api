@@ -1919,6 +1919,130 @@ class ApiService {
     throw Exception('Error asignando orden (${resp.statusCode}): ${resp.body}');
   }
 
+  /// Guarda una orden en estado PENDIENTE_FIRMA conservando mediciones y la firma
+  /// del técnico responsable original (Néstor), lista para recabar firma del cliente después.
+  Future<Map<String, dynamic>> guardarPendienteFirma(
+    String folio,
+    Map<String, dynamic> payload,
+  ) async {
+    final f = Uri.encodeComponent(folio.trim());
+    final bodyStr = jsonEncode(payload);
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/v1/ordenes/$f/pendiente-firma'),
+      Uri.parse('$_baseUrl/api/ordenes/$f/pendiente-firma'),
+      Uri.parse('$_baseUrl/api/v1/os/$f/pendiente-firma'),
+      Uri.parse('$_baseUrl/api/v1/sync/$f/pendiente-firma'),
+    ];
+    http.Response? lastResp;
+    for (final uri in candidates) {
+      lastResp = await _patchWithRetry(uri, bodyStr, timeout: _syncTimeout);
+      if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+        return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+      }
+      if (lastResp.statusCode == 405) {
+        lastResp = await _postWithRetry(uri, bodyStr, timeout: _syncTimeout);
+        if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+          return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+        }
+      }
+      if (lastResp.statusCode != 404) break;
+    }
+    throw HttpException('guardarPendienteFirma HTTP ${lastResp?.statusCode}: ${lastResp?.body}');
+  }
+
+  /// Admin: asigna a un técnico únicamente para recabar la firma del cliente en una OS
+  /// SIN modificar jamás al técnico responsable original (`id_tecnico`, `firma_tecnico`).
+  Future<Map<String, dynamic>> asignarParaRecabarFirmaOrden(
+    String folio, {
+    required int tecnicoRecabaFirmaId,
+    String? tecnicoRecabaFirmaNombre,
+  }) async {
+    final f = Uri.encodeComponent(folio.trim());
+    final bodyStr = jsonEncode({
+      'tecnico_recaba_firma_id': tecnicoRecabaFirmaId,
+      if (tecnicoRecabaFirmaNombre != null && tecnicoRecabaFirmaNombre.trim().isNotEmpty)
+        'tecnico_recaba_firma_nombre': tecnicoRecabaFirmaNombre.trim(),
+    });
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/v1/ordenes/$f/asignar-firma'),
+      Uri.parse('$_baseUrl/api/ordenes/$f/asignar-firma'),
+      Uri.parse('$_baseUrl/api/v1/os/$f/asignar-firma'),
+      Uri.parse('$_baseUrl/api/v1/sync/$f/asignar-firma'),
+    ];
+    http.Response? lastResp;
+    for (final uri in candidates) {
+      lastResp = await _patchWithRetry(uri, bodyStr, timeout: _connTimeout);
+      if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+        return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+      }
+      if (lastResp.statusCode == 405) {
+        lastResp = await _postWithRetry(uri, bodyStr, timeout: _connTimeout);
+        if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+          return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+        }
+      }
+      if (lastResp.statusCode != 404) break;
+    }
+    throw HttpException('asignarParaRecabarFirmaOrden HTTP ${lastResp?.statusCode}: ${lastResp?.body}');
+  }
+
+  /// Admin: asigna a un técnico para recabar la firma del cliente en todo un lote
+  /// SIN modificar jamás al técnico responsable original de ninguna OS.
+  Future<Map<String, dynamic>> asignarParaRecabarFirmaLote(
+    String idLote, {
+    required int tecnicoRecabaFirmaId,
+    String? tecnicoRecabaFirmaNombre,
+  }) async {
+    final l = Uri.encodeComponent(idLote.trim());
+    final bodyStr = jsonEncode({
+      'tecnico_recaba_firma_id': tecnicoRecabaFirmaId,
+      if (tecnicoRecabaFirmaNombre != null && tecnicoRecabaFirmaNombre.trim().isNotEmpty)
+        'tecnico_recaba_firma_nombre': tecnicoRecabaFirmaNombre.trim(),
+    });
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/v1/lotes/$l/asignar-firma'),
+      Uri.parse('$_baseUrl/api/lotes/$l/asignar-firma'),
+    ];
+    http.Response? lastResp;
+    for (final uri in candidates) {
+      lastResp = await _patchWithRetry(uri, bodyStr, timeout: _connTimeout);
+      if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+        return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+      }
+      if (lastResp.statusCode == 405) {
+        lastResp = await _postWithRetry(uri, bodyStr, timeout: _connTimeout);
+        if (lastResp.statusCode == 200 || lastResp.statusCode == 201) {
+          return Map<String, dynamic>.from(jsonDecode(utf8.decode(lastResp.bodyBytes)) as Map);
+        }
+      }
+      if (lastResp.statusCode != 404) break;
+    }
+    throw HttpException('asignarParaRecabarFirmaLote HTTP ${lastResp?.statusCode}: ${lastResp?.body}');
+  }
+
+  /// Descarga bajo demanda la firma del técnico responsable original de una OS
+  /// (usado cuando un segundo técnico recaba la firma del cliente para renderizar el PDF con el técnico original).
+  Future<Map<String, dynamic>?> obtenerFirmaTecnicoOrden(String folio) async {
+    final f = Uri.encodeComponent(folio.trim());
+    final candidates = <Uri>[
+      Uri.parse('$_baseUrl/api/v1/ordenes/$f/firma-tecnico'),
+      Uri.parse('$_baseUrl/api/ordenes/$f/firma-tecnico'),
+      Uri.parse('$_baseUrl/api/v1/os/$f/firma-tecnico'),
+    ];
+    for (final uri in candidates) {
+      try {
+        final resp = await _getWithRetry(uri, timeout: _connTimeout);
+        if (resp.statusCode == 200) {
+          return Map<String, dynamic>.from(jsonDecode(utf8.decode(resp.bodyBytes)) as Map);
+        }
+        if (resp.statusCode != 404) break;
+      } catch (e) {
+        debugPrint('[API] obtenerFirmaTecnicoOrden ($uri): $e');
+      }
+    }
+    return null;
+  }
+
   /// Consulta al servidor si el técnico con [idTecnico] tiene firma registrada en cat_tecnicos.
   Future<bool> verificarFirmaPerfil(int idTecnico) async {
     final path = idTecnico > 0 ? '/api/v1/usuarios/$idTecnico/firma' : '/api/v1/usuarios/me/firma';

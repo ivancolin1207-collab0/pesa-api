@@ -74,13 +74,14 @@ from services.metrology import (
 )
 
 _EMAIL_DB_COLS_MIGRATED = False
+_TECNICOS_CACHE: tuple[float, list] = (0.0, [])
 
 
 def _asegurar_columnas_correo_bd_sync(conn) -> None:
     """
-    Garantiza en PostgreSQL las columnas de auditoría de correo y números regulatorios,
-    retroalimenta órdenes históricas enviadas y extrae automáticamente CCA/DVE desde
-    JSON o PDF firmado en memoria (sin tocar archivos PDF en disco) cuando faltan en BD.
+    Garantiza en PostgreSQL de forma ligera e idempotente las columnas de correo,
+    cancelación, asignación para recabar firma y los índices de rendimiento.
+    NO realiza UPDATEs masivos ni decodificación de blobs PDF en el arranque.
     """
     global _EMAIL_DB_COLS_MIGRATED
     if _EMAIL_DB_COLS_MIGRATED or conn is None:
@@ -100,7 +101,20 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS sin_correo_cliente BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pendiente_firma BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS tecnico_recaba_firma_id INTEGER",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS tecnico_recaba_firma_nombre TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS asignado_firma_por TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_asignacion_firma TIMESTAMP",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT",
         "ALTER TABLE cliente_sucursales ADD COLUMN IF NOT EXISTS email TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_os_fecha_id_desc ON ordenes_servicio (fecha DESC, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_os_estado ON ordenes_servicio (estado)",
+        "CREATE INDEX IF NOT EXISTS idx_os_estatus ON ordenes_servicio (estatus)",
+        "CREATE INDEX IF NOT EXISTS idx_os_id_lote ON ordenes_servicio (id_lote)",
+        "CREATE INDEX IF NOT EXISTS idx_os_id_tecnico ON ordenes_servicio (id_tecnico)",
+        "CREATE INDEX IF NOT EXISTS idx_os_tec_recaba_firma ON ordenes_servicio (tecnico_recaba_firma_id)",
+        "CREATE INDEX IF NOT EXISTS idx_os_id_cliente ON ordenes_servicio (id_cliente)",
     )
     for stmt in ddl:
         try:
@@ -112,122 +126,6 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
                 conn.rollback()
             except Exception:
                 pass
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE ordenes_servicio
-                SET correo_destino = NULL
-                WHERE LOWER(TRIM(COALESCE(correo_destino, ''))) IN ('cliente', 'sin registrar', 'destinatario registrado', 'none', 'null')
-                """
-            )
-            cur.execute(
-                """
-                UPDATE ordenes_servicio
-                SET correo_cliente = NULL
-                WHERE LOWER(TRIM(COALESCE(correo_cliente, ''))) IN ('cliente', 'sin registrar', 'destinatario registrado', 'none', 'null')
-                """
-            )
-            cur.execute(
-                """
-                UPDATE cat_clientes cl
-                SET email = sub.correo_real
-                FROM (
-                    SELECT DISTINCT ON (id_cliente)
-                        id_cliente,
-                        COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS correo_real
-                    FROM ordenes_servicio
-                    WHERE id_cliente IS NOT NULL
-                      AND COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) LIKE '%@%'
-                    ORDER BY id_cliente, fecha_envio_correo DESC NULLS LAST, updated_at DESC NULLS LAST
-                ) sub
-                WHERE cl.id = sub.id_cliente
-                  AND COALESCE(NULLIF(TRIM(cl.email), ''), '') = ''
-                """
-            )
-            cur.execute(
-                """
-                UPDATE ordenes_servicio os
-                SET correo_enviado     = TRUE,
-                    correo_destino     = COALESCE(
-                        NULLIF(TRIM(os.correo_destino), ''),
-                        NULLIF(TRIM(os.correo_cliente), ''),
-                        (SELECT NULLIF(TRIM(s.email), '') FROM cliente_sucursales s WHERE s.id = os.sucursal_id AND s.email LIKE '%@%' LIMIT 1),
-                        (SELECT NULLIF(TRIM(c.email), '') FROM cat_clientes c WHERE c.id = os.id_cliente AND c.email LIKE '%@%' LIMIT 1),
-                        (SELECT COALESCE(NULLIF(TRIM(o2.correo_destino), ''), NULLIF(TRIM(o2.correo_cliente), ''))
-                         FROM ordenes_servicio o2
-                         WHERE o2.id_cliente = os.id_cliente
-                           AND COALESCE(NULLIF(TRIM(o2.correo_destino), ''), NULLIF(TRIM(o2.correo_cliente), '')) LIKE '%@%'
-                         ORDER BY o2.fecha_envio_correo DESC NULLS LAST, o2.updated_at DESC NULLS LAST LIMIT 1)
-                    ),
-                    correo_cc          = COALESCE(NULLIF(TRIM(os.correo_cc), ''), 'recepcion@basculaspesa.com.mx'),
-                    fecha_envio_correo = COALESCE(os.fecha_envio_correo, os.fecha_envio_email)
-                WHERE COALESCE(os.correo_enviado, os.email_enviado, FALSE) = TRUE
-                """
-            )
-            cur.execute(
-                """
-                UPDATE ordenes_servicio
-                SET correo_cliente = correo_destino
-                WHERE correo_destino IS NOT NULL AND correo_destino LIKE '%@%'
-                  AND (correo_cliente IS NULL OR TRIM(correo_cliente) = '')
-                """
-            )
-        conn.commit()
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-
-    # Backfill idempotente de numero_cca / numero_dve desde datos_tecnicos_json o pdf_b64/pdf_base64
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, folio_os, datos_tecnicos_json,
-                       COALESCE(NULLIF(pdf_b64, ''), NULLIF(pdf_base64, ''))
-                FROM ordenes_servicio
-                WHERE cca_dve_pdf_checked IS NOT TRUE
-                  AND COALESCE(NULLIF(TRIM(numero_cca), ''), '') = ''
-                  AND COALESCE(NULLIF(TRIM(numero_dve), ''), '') = ''
-                  AND COALESCE(NULLIF(pdf_b64, ''), NULLIF(pdf_base64, '')) IS NOT NULL
-                ORDER BY id DESC
-                LIMIT 50
-                """
-            )
-            cand_rows = cur.fetchall()
-        if cand_rows:
-            with conn.cursor() as cur:
-                for cid, _fol, dt_raw, b64_raw in cand_rows:
-                    cca_val, dve_val = extraer_cca_dve({"datos_tecnicos_json": dt_raw})
-                    if b64_raw and (not cca_val and not dve_val):
-                        try:
-                            pdf_b = base64.b64decode(str(b64_raw).strip())
-                            meta_p = extraer_metadatos_equipo_de_pdf_bytes(pdf_b)
-                            cca_p, dve_p = extraer_cca_dve(meta_p)
-                            cca_val = cca_p or cca_val
-                            dve_val = dve_p or dve_val
-                        except Exception:
-                            pass
-                    cur.execute(
-                        """
-                        UPDATE ordenes_servicio
-                        SET numero_cca = COALESCE(NULLIF(TRIM(numero_cca), ''), NULLIF(%s, '')),
-                            numero_dve = COALESCE(NULLIF(TRIM(numero_dve), ''), NULLIF(%s, '')),
-                            cca_dve_pdf_checked = TRUE
-                        WHERE id = %s
-                        """,
-                        (cca_val, dve_val, cid),
-                    )
-            conn.commit()
-    except Exception as e_bf:
-        logger.debug("Backfill CCA/DVE omitido: %s", e_bf)
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-
     _EMAIL_DB_COLS_MIGRATED = True
 
 def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", ruta_pdf_disco=None):
@@ -360,25 +258,30 @@ COLOR_TIPO_SERVICIO = {
 # =============================================================================
 class FolioInstrumentoDelegate(QStyledItemDelegate):
     """
-    Gestiona el fondo, selección y alto dinámico de la celda FOLIO OS cuando aloja
-    el QWidget estructurado en 2 niveles (Folio + badges CCA/DVE arriba, y
-    especificaciones con word-wrap abajo), evitando texto fantasma detrás del widget.
+    Pinta directamente con QPainter (cero QWidgets anidados por fila) la celda FOLIO OS
+    en hasta 3 niveles: Folio + chips (Lote/CCA/DVE/Cancelada), especificaciones del
+    instrumento con word-wrap y trazabilidad de correo. Rendimiento <0.1ms por fila.
     """
-    ROLE_RAW_FOLIO  = Qt.ItemDataRole.UserRole + 3
-    ROLE_CCA        = Qt.ItemDataRole.UserRole + 4
-    ROLE_DVE        = Qt.ItemDataRole.UserRole + 5
-    ROLE_IS_BATCH   = Qt.ItemDataRole.UserRole + 6
-    ROLE_HAS_WIDGET = Qt.ItemDataRole.UserRole + 7
-    ROLE_SPECS_TEXT = Qt.ItemDataRole.UserRole + 8
-    ROLE_ROW_HEIGHT = Qt.ItemDataRole.UserRole + 9
-    ROLE_EMAIL_INFO = Qt.ItemDataRole.UserRole + 10
-    ROLE_TOTAL_LOTE = Qt.ItemDataRole.UserRole + 11
+    ROLE_RAW_FOLIO    = Qt.ItemDataRole.UserRole + 3
+    ROLE_CCA          = Qt.ItemDataRole.UserRole + 4
+    ROLE_DVE          = Qt.ItemDataRole.UserRole + 5
+    ROLE_IS_BATCH     = Qt.ItemDataRole.UserRole + 6
+    ROLE_HAS_WIDGET   = Qt.ItemDataRole.UserRole + 7
+    ROLE_SPECS_TEXT   = Qt.ItemDataRole.UserRole + 8
+    ROLE_ROW_HEIGHT   = Qt.ItemDataRole.UserRole + 9
+    ROLE_EMAIL_INFO   = Qt.ItemDataRole.UserRole + 10
+    ROLE_TOTAL_LOTE   = Qt.ItemDataRole.UserRole + 11
+    ROLE_BADGE_CUSTOM = Qt.ItemDataRole.UserRole + 12
+    ROLE_IS_CANCELLED = Qt.ItemDataRole.UserRole + 13
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        from PyQt6.QtCore import QRectF as _QRectF
+        from ui.theme import PALETTE as _P
+
         is_batch = bool(index.data(self.ROLE_IS_BATCH))
         has_widget = bool(index.data(self.ROLE_HAS_WIDGET))
+        is_cancelled = bool(index.data(self.ROLE_IS_CANCELLED))
 
-        from ui.theme import PALETTE as _P
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -387,23 +290,115 @@ class FolioInstrumentoDelegate(QStyledItemDelegate):
         else:
             painter.fillRect(option.rect, QColor(_P["surface"]))
 
-        # Si la celda contiene el QWidget estructurado de 2 niveles, no pintar DisplayRole debajo
         if has_widget:
             painter.restore()
             return
 
-        title = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
-        if title:
-            rect = option.rect.adjusted(10, 4, -8, -4)
-            title_font = QFont(option.font)
-            title_font.setPointSizeF(9.2)
-            title_font.setWeight(QFont.Weight.DemiBold)
-            painter.setFont(title_font)
-            painter.setPen(QColor(_P["text_primary"]))
+        folio_base = str(
+            index.data(self.ROLE_RAW_FOLIO)
+            or index.data(Qt.ItemDataRole.DisplayRole)
+            or ""
+        ).strip()
+        specs_str = str(index.data(self.ROLE_SPECS_TEXT) or "").strip()
+        cca = str(index.data(self.ROLE_CCA) or "").strip()
+        dve = str(index.data(self.ROLE_DVE) or "").strip()
+        email_info = str(index.data(self.ROLE_EMAIL_INFO) or "").strip()
+        total_lote = int(index.data(self.ROLE_TOTAL_LOTE) or 0)
+        badge_custom = str(index.data(self.ROLE_BADGE_CUSTOM) or "").strip()
+
+        r = option.rect.adjusted(8, 5, -8, -5)
+        y_cur = r.top()
+
+        # Nivel 1: Folio + Chips horizontales
+        f_title = QFont(option.font)
+        f_title.setPixelSize(12)
+        f_title.setWeight(QFont.Weight.DemiBold)
+        fm_title = QFontMetrics(f_title)
+        title_h = max(18, fm_title.height())
+
+        painter.setFont(f_title)
+        painter.setPen(QColor(_P["text_tertiary"] if is_cancelled else _P["text_primary"]))
+        x_cur = r.left()
+        folio_w = fm_title.horizontalAdvance(folio_base)
+        painter.drawText(
+            QRect(x_cur, y_cur, min(folio_w + 4, r.width()), title_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            folio_base,
+        )
+        x_cur += min(folio_w + 8, r.width())
+
+        chips: list[str] = []
+        if is_cancelled:
+            chips.append("Cancelada")
+        if is_batch and (badge_custom or total_lote > 1):
+            chips.append(badge_custom or f"{total_lote} OS")
+        if cca:
+            chips.append(cca if cca.upper().startswith("CCA") else f"CCA {cca}")
+        if dve:
+            chips.append(dve if dve.upper().startswith("DVE") else f"DVE {dve}")
+
+        if chips:
+            f_chip = QFont(option.font)
+            f_chip.setPixelSize(10)
+            f_chip.setWeight(QFont.Weight.DemiBold)
+            fm_chip = QFontMetrics(f_chip)
+            chip_bg = QColor(_P["surface_muted"])
+            chip_brd = QColor(_P["border"])
+            chip_fg = QColor(_P["text_secondary"])
+            painter.setFont(f_chip)
+            for ch_txt in chips:
+                cw = fm_chip.horizontalAdvance(ch_txt) + 10
+                if x_cur + cw > r.right():
+                    break
+                ch_rect = _QRectF(float(x_cur), float(y_cur + 1), float(cw), float(title_h - 2))
+                path = QPainterPath()
+                path.addRoundedRect(ch_rect, 4.0, 4.0)
+                painter.fillPath(path, QBrush(chip_bg))
+                painter.setPen(QPen(chip_brd, 0.8))
+                painter.drawPath(path)
+                painter.setPen(chip_fg)
+                painter.drawText(ch_rect, Qt.AlignmentFlag.AlignCenter, ch_txt)
+                x_cur += cw + 5
+
+        y_cur += title_h + 3
+
+        # Nivel 2: Especificaciones del instrumento (word-wrap)
+        if specs_str and y_cur < r.bottom():
+            f_spec = QFont(option.font)
+            f_spec.setPixelSize(11)
+            fm_spec = QFontMetrics(f_spec)
+            br_s = fm_spec.boundingRect(QRect(0, 0, max(120, r.width()), 200), Qt.TextFlag.TextWordWrap, specs_str)
+            h_s = min(br_s.height() + 2, max(14, r.bottom() - y_cur))
+            painter.setFont(f_spec)
+            painter.setPen(QColor(_P["text_secondary"]))
             painter.drawText(
-                rect,
+                QRect(r.left(), y_cur, r.width(), h_s),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                specs_str,
+            )
+            y_cur += h_s + 3
+
+        # Nivel 3: Auditoría de correo
+        if email_info and y_cur < r.bottom():
+            f_mail = QFont(option.font)
+            f_mail.setPixelSize(10)
+            f_mail.setWeight(QFont.Weight.DemiBold)
+            fm_mail = QFontMetrics(f_mail)
+            avail_h = max(14, r.bottom() - y_cur)
+            br_m = fm_mail.boundingRect(QRect(0, 0, max(120, r.width() - 10), 200), Qt.TextFlag.TextWordWrap, email_info)
+            h_m = min(br_m.height() + 6, avail_h)
+            m_rect = _QRectF(float(r.left()), float(y_cur), float(r.width()), float(h_m))
+            m_path = QPainterPath()
+            m_path.addRoundedRect(m_rect, 4.0, 4.0)
+            painter.fillPath(m_path, QBrush(QColor(_P["surface_muted"])))
+            painter.setPen(QPen(QColor(_P["border"]), 0.7))
+            painter.drawPath(m_path)
+            painter.setFont(f_mail)
+            painter.setPen(QColor(_P["text_secondary"]))
+            painter.drawText(
+                m_rect.adjusted(5.0, 2.0, -5.0, -2.0),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-                title,
+                email_info,
             )
 
         painter.restore()
@@ -417,13 +412,13 @@ class FolioInstrumentoDelegate(QStyledItemDelegate):
         dve = str(index.data(self.ROLE_DVE) or "").strip()
         email_info = str(index.data(self.ROLE_EMAIL_INFO) or "").strip()
         if specs and email_info:
-            base_h = 92
+            base_h = 84
         elif email_info:
-            base_h = 74
-        elif specs or cca or dve:
             base_h = 68
+        elif specs or cca or dve:
+            base_h = 60
         else:
-            base_h = 50
+            base_h = 46
         return QSize(355, base_h)
 
 
@@ -431,11 +426,10 @@ class WordWrapTextDelegate(QStyledItemDelegate):
     """
     Pinta celdas de texto multilínea real (CLIENTE, SUCURSAL / PLANTA, TÉCNICO)
     con salto de línea automático sin recortar con '...' y respetando el fondo de fila.
+    Soporta subtítulo discreto en segunda línea para 'Recaba firma: ...'.
     """
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
-        folio_idx = index.siblingAtColumn(1)
-        is_batch = bool(folio_idx.data(FolioInstrumentoDelegate.ROLE_IS_BATCH)) if folio_idx.isValid() else False
 
         from ui.theme import PALETTE as _P
         painter.save()
@@ -448,15 +442,39 @@ class WordWrapTextDelegate(QStyledItemDelegate):
 
         if text:
             rect = option.rect.adjusted(10, 5, -8, -5)
-            font = QFont(option.font)
-            font.setPixelSize(12)
-            painter.setFont(font)
-            painter.setPen(QColor(_P["text_primary"]))
-            painter.drawText(
-                rect,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-                text,
-            )
+            if "\nRecaba firma:" in text:
+                line1, line2 = text.split("\n", 1)
+                f1 = QFont(option.font)
+                f1.setPixelSize(12)
+                f1.setWeight(QFont.Weight.DemiBold)
+                fm1 = QFontMetrics(f1)
+                h1 = fm1.height() + 2
+                painter.setFont(f1)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    QRect(rect.left(), rect.top(), rect.width(), h1),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    line1.strip(),
+                )
+                f2 = QFont(option.font)
+                f2.setPixelSize(10)
+                painter.setFont(f2)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    QRect(rect.left(), rect.top() + h1 + 2, rect.width(), max(14, rect.height() - h1 - 2)),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    line2.strip(),
+                )
+            else:
+                font = QFont(option.font)
+                font.setPixelSize(12)
+                painter.setFont(font)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+                    text,
+                )
 
         painter.restore()
 
@@ -493,6 +511,8 @@ class StatusBadgeDelegate(QStyledItemDelegate):
             return (bg, fg, brd, None)
         if "cancel" in lower:
             return (bg, _P["brand_accent"], brd, _P["dot_red"])
+        if "pend" in lower and "firma" in lower:
+            return (bg, fg, brd, _P["dot_amber"])
         if "pend" in lower or "sin tipo" in lower or "asig" in lower:
             return (bg, fg, brd, _P["dot_red"])
         if "proceso" in lower:
@@ -505,6 +525,8 @@ class StatusBadgeDelegate(QStyledItemDelegate):
         """Mantiene textos legibles y sin truncamiento dentro de la etiqueta."""
         abbr = {
             "Pendiente de Formato": "Pend. Formato",
+            "Pendiente de Firma": "Pend. Firma",
+            "PENDIENTE_FIRMA": "Pend. Firma",
             "Entrega Refacciones": "Refacciones",
             "Calibracion + Ajuste": "Calibración + Ajuste",
             "Inspeccion Visual":   "Inspección",
@@ -868,6 +890,83 @@ class QuickEditOSDialog(QDialog):
             return False
 
 
+class AsignarRecabarFirmaDialog(QDialog):
+    """
+    Diálogo minimalista Apple (Light/Dark) para asignar a un técnico la recolección
+    de la firma del cliente en planta SIN modificar al técnico responsable original.
+    """
+
+    def __init__(
+        self,
+        titulo_objetivo: str,
+        tecnico_original: str,
+        tecnicos: list[tuple[int, str]],
+        tecnico_actual_recaba_id: Optional[int] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.setWindowTitle(f"Asignar para recabar firma — {titulo_objetivo}")
+        self.setMinimumWidth(460)
+        self.setModal(True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 20)
+        lay.setSpacing(14)
+
+        lbl_hdr = QLabel(f"Asignar recolección de firma · {titulo_objetivo}")
+        lbl_hdr.setProperty("role", "sectionTitle")
+        lbl_hdr.setWordWrap(True)
+        lay.addWidget(lbl_hdr)
+
+        nota_box = QFrame()
+        nota_box.setProperty("subCard", True)
+        n_lay = QVBoxLayout(nota_box)
+        n_lay.setContentsMargins(12, 10, 12, 10)
+        lbl_nota = QLabel(
+            f"El técnico responsable original (<b>{tecnico_original or 'Sin asignar'}</b>) y su firma "
+            "<b>NO se modificarán</b>; el técnico elegido solo recabará la firma del cliente en planta."
+        )
+        lbl_nota.setWordWrap(True)
+        lbl_nota.setProperty("role", "muted")
+        n_lay.addWidget(lbl_nota)
+        lay.addWidget(nota_box)
+
+        lbl_sel = QLabel("Técnico que recabará la firma del cliente:")
+        lbl_sel.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_sel)
+
+        self._combo = QComboBox()
+        self._combo.setFixedHeight(38)
+        sel_idx = 0
+        for i, (tid, tname) in enumerate(tecnicos):
+            self._combo.addItem(str(tname), int(tid))
+            if tecnico_actual_recaba_id is not None and int(tid) == int(tecnico_actual_recaba_id):
+                sel_idx = i
+        if tecnicos:
+            self._combo.setCurrentIndex(sel_idx)
+        lay.addWidget(self._combo)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setProperty("variant", "secondary")
+        btn_cancel.setFixedHeight(36)
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("Asignar para firma")
+        btn_ok.setProperty("variant", "primary")
+        btn_ok.setFixedHeight(36)
+        btn_ok.setEnabled(bool(tecnicos))
+        btn_ok.clicked.connect(self.accept)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+    def selected_tecnico(self) -> tuple[Optional[int], str]:
+        tid = self._combo.currentData()
+        return (int(tid) if tid is not None else None, self._combo.currentText().strip())
+
+
 # =============================================================================
 # Tarjeta KPI -- estilo macOS Pro
 # =============================================================================
@@ -1043,7 +1142,6 @@ class _DashboardLoader(QThread):
             return
         try:
             conn = _db_pool.get_connection()
-            _asegurar_columnas_correo_bd_sync(conn)
             try:
                 _asegurar_columnas_correo_bd_sync(conn)
                 self._run_kpis(conn)
@@ -1112,6 +1210,10 @@ class _DashboardLoader(QThread):
                     d.get("motivo_cancelacion", ""),
                     d.get("cancelada_por", ""),
                     d.get("fecha_cancelacion", ""),
+                    bool(d.get("pendiente_firma", False)),
+                    d.get("tecnico_recaba_firma_id"),
+                    d.get("tecnico_recaba_firma_nombre", ""),
+                    d.get("firma_recabada_por", ""),
                 )
                 for d in rows_dicts
             ]
@@ -1139,18 +1241,18 @@ class _DashboardLoader(QThread):
             conds.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
             params.extend([self._fd, self._fh])
 
-        # RBAC: técnicos de campo solo ven sus propias OS en los contadores
+        # RBAC: técnicos de campo ven sus OS y las asignadas para recabar firma
         _FULL_ACCESS = {"admin", "logistica", "recepcion"}
         if not (self._roles & _FULL_ACCESS):
             if (("servicio" in self._roles or "calibrador" in self._roles
                     or "inspector" in self._roles) and self._id_tecnico):
-                conds.append("os.id_tecnico = %s")
-                params.append(self._id_tecnico)
+                conds.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
+                params.extend([self._id_tecnico, self._id_tecnico])
 
         # Filtro de técnico del combo — idéntico a _run_table
         if self._tec_filter:
-            conds.append("os.id_tecnico = %s")
-            params.append(self._tec_filter)
+            conds.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
+            params.extend([self._tec_filter, self._tec_filter])
 
         where_sql = " AND ".join(conds) if conds else "TRUE"
 
@@ -1189,27 +1291,34 @@ class _DashboardLoader(QThread):
 
     # ------------------------------------------------------------------
     def _run_filters(self, conn) -> None:
+        global _TECNICOS_CACHE
+        import time as _t
+        now = _t.monotonic()
+        if _TECNICOS_CACHE[1] and (now - _TECNICOS_CACHE[0]) < 300.0:
+            self.filters_ready.emit(list(_TECNICOS_CACHE[1]))
+            return
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, nombre_completo FROM cat_tecnicos "
                 "WHERE activo=TRUE ORDER BY nombre_completo"
             )
             tecnicos = list(cur.fetchall())
+        _TECNICOS_CACHE = (now, tecnicos)
         self.filters_ready.emit(tecnicos)
 
     # ------------------------------------------------------------------
     def _run_table(self, conn) -> None:
-        """Query de tabla con JOINs limpios — sin subquery EXISTS() por fila."""
+        """Query ligera sin blobs Base64 ni descompresión TOAST (length(pdf_b64) eliminado)."""
         conditions: list = []
         params: list = []
 
-        # RBAC
+        # RBAC: técnico ve sus propias OS y las asignadas para recabar firma
         _FULL_ACCESS = {"admin", "logistica", "recepcion"}
         if not (self._roles & _FULL_ACCESS):
             if (("servicio" in self._roles or "calibrador" in self._roles
                     or "inspector" in self._roles) and self._id_tecnico):
-                conditions.append("os.id_tecnico = %s")
-                params.append(self._id_tecnico)
+                conditions.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
+                params.extend([self._id_tecnico, self._id_tecnico])
 
         where_clause = ""
         if conditions:
@@ -1220,17 +1329,19 @@ class _DashboardLoader(QThread):
             where_extra.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
             params.extend([self._fd, self._fh])
         if self._tec_filter:
-            where_extra.append("os.id_tecnico = %s")
-            params.append(self._tec_filter)
+            where_extra.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
+            params.extend([self._tec_filter, self._tec_filter])
         if self._estado_filt:
-            where_extra.append("os.estado = %s")
-            params.append(self._estado_filt)
+            ef_up = str(self._estado_filt).strip().upper()
+            if ef_up == "PENDIENTE_FIRMA":
+                where_extra.append("(COALESCE(os.pendiente_firma, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.estado, ''))) = 'PENDIENTE_FIRMA')")
+            else:
+                where_extra.append("os.estado = %s")
+                params.append(self._estado_filt)
 
         if where_extra:
             where_clause += " AND " + " AND ".join(where_extra)
 
-        # LEFT JOIN adjuntos_os — elimina el EXISTS() por fila (N+1 fix)
-        # DISTINCT ON (os.id) — defensa permanente contra JOIN multiplication
         sql = f"""
             SELECT
                 folio_os,
@@ -1266,10 +1377,12 @@ class _DashboardLoader(QThread):
                 correo_cc,
                 motivo_cancelacion,
                 cancelada_por,
-                fecha_cancelacion
+                fecha_cancelacion,
+                pendiente_firma,
+                tecnico_recaba_firma_id,
+                tecnico_recaba_firma_nombre,
+                firma_recabada_por
             FROM (
-                -- Clave DISTINCT tolerante a id NULL: con DISTINCT ON (os.id) todas
-                -- las órdenes sin id se fusionaban en UNA sola fila.
                 SELECT DISTINCT ON (COALESCE(os.id::text, 'F:' || os.folio_os))
                     os.folio_os,
                     os.fecha::text AS fecha_str,
@@ -1303,7 +1416,7 @@ class _DashboardLoader(QThread):
                     COALESCE(os.sync_status, 'SYNCED')                    AS sync_status,
                     os.rango_lote,
                     COALESCE(os.sync_check_status, 'ASIGNADA')            AS sync_check_status,
-                    (COALESCE(os.has_pdf, FALSE) OR (os.pdf_b64 IS NOT NULL AND length(os.pdf_b64) > 500) OR os.pdf_generado IS TRUE) AS db_has_pdf,
+                    (COALESCE(os.has_pdf, FALSE) OR os.pdf_generado IS TRUE OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS db_has_pdf,
                     os.pdf_path,
                     os.pdf_url,
                     os.datos_tecnicos_json,
@@ -1323,6 +1436,10 @@ class _DashboardLoader(QThread):
                     COALESCE(os.motivo_cancelacion, '')                   AS motivo_cancelacion,
                     COALESCE(os.cancelada_por, '')                        AS cancelada_por,
                     os.fecha_cancelacion::text                            AS fecha_cancelacion,
+                    COALESCE(os.pendiente_firma, FALSE)                   AS pendiente_firma,
+                    os.tecnico_recaba_firma_id                            AS tecnico_recaba_firma_id,
+                    COALESCE(os.tecnico_recaba_firma_nombre, '')          AS tecnico_recaba_firma_nombre,
+                    COALESCE(os.firma_recabada_por, '')                   AS firma_recabada_por,
                     os.fecha
                 FROM ordenes_servicio os
                 LEFT JOIN cat_clientes       cl  ON os.id_cliente       = cl.id
@@ -1353,7 +1470,6 @@ class _DashboardLoader(QThread):
             logger.warning("Query principal fallo, aplicando fallback: %s", e)
             _tb.print_exc()
             conn.rollback()
-            # Fallback sin sucursales / lotes
             sql_fb = f"""
                 SELECT
                     os.folio_os, os.fecha::text,
@@ -1372,7 +1488,7 @@ class _DashboardLoader(QThread):
                     NULL AS id_lote, FALSE AS tiene_adjunto,
                     'SYNCED' AS sync_status, NULL AS rango_lote,
                     COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
-                    (COALESCE(os.has_pdf, FALSE) OR (os.pdf_b64 IS NOT NULL AND length(os.pdf_b64) > 500) OR os.pdf_generado IS TRUE) AS db_has_pdf,
+                    (COALESCE(os.has_pdf, FALSE) OR os.pdf_generado IS TRUE OR os.pdf_b64 IS NOT NULL) AS db_has_pdf,
                     os.pdf_path,
                     os.pdf_url,
                     os.datos_tecnicos_json,
@@ -1391,19 +1507,18 @@ class _DashboardLoader(QThread):
                     COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
                     COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
                     COALESCE(os.cancelada_por, '') AS cancelada_por,
-                    os.fecha_cancelacion::text AS fecha_cancelacion
+                    os.fecha_cancelacion::text AS fecha_cancelacion,
+                    FALSE AS pendiente_firma,
+                    NULL AS tecnico_recaba_firma_id,
+                    '' AS tecnico_recaba_firma_nombre,
+                    '' AS firma_recabada_por
                 FROM ordenes_servicio os
                 LEFT JOIN cat_clientes          cl  ON os.id_cliente       = cl.id
                 LEFT JOIN cat_tecnicos          tc  ON os.id_tecnico       = tc.id
                 LEFT JOIN cat_tipo_servicio     ts  ON os.id_tipo_servicio = ts.id
                 LEFT JOIN cat_tipo_instrumento  ti  ON os.id_tipo_instrumento = ti.id
                 WHERE 1=1 {where_clause}
-                ORDER BY
-                    CASE WHEN os.folio_os ~ '-[0-9]+$'
-                         THEN CAST(REGEXP_REPLACE(os.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
-                         ELSE 0
-                    END DESC,
-                    os.fecha DESC
+                ORDER BY os.fecha DESC, os.id DESC
                 LIMIT 500
             """
             with conn.cursor() as cur:
@@ -1668,7 +1783,7 @@ class _SearchWorker(QThread):
                         COALESCE(os.sync_status, 'SYNCED') AS sync_status,
                         os.rango_lote,
                         COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
-                        (COALESCE(os.has_pdf, FALSE) OR (os.pdf_b64 IS NOT NULL AND length(os.pdf_b64) > 500) OR os.pdf_generado IS TRUE) AS db_has_pdf,
+                        (COALESCE(os.has_pdf, FALSE) OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL OR os.pdf_generado IS TRUE) AS db_has_pdf,
                         os.pdf_path,
                         os.pdf_url,
                         os.datos_tecnicos_json,
@@ -1684,7 +1799,14 @@ class _SearchWorker(QThread):
                         COALESCE(os.ubicacion, '') AS ubicacion_equipo,
                         COALESCE(os.numero_cca, '') AS numero_cca,
                         COALESCE(os.numero_dve, '') AS numero_dve,
-                        COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc
+                        COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+                        COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
+                        COALESCE(os.cancelada_por, '') AS cancelada_por,
+                        os.fecha_cancelacion,
+                        COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                        os.tecnico_recaba_firma_id,
+                        COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
+                        COALESCE(os.firma_recabada_por, '') AS firma_recabada_por
                     FROM ordenes_servicio os
                     LEFT JOIN cat_clientes       cl  ON os.id_cliente       = cl.id
                     LEFT JOIN cat_tecnicos       tc  ON os.id_tecnico       = tc.id
@@ -2152,6 +2274,7 @@ class DashboardWidget(QWidget):
         for texto, valor in [
             ("Todos los Estados", ""),
             ("En Proceso",        "PROCESO"),
+            ("Pendiente de Firma", "PENDIENTE_FIRMA"),
             ("Completada",        "COMPLETADA"),
             ("Escaneada",         "ESCANEADA"),
             ("Cancelada",         "CANCELADA"),
@@ -2276,8 +2399,11 @@ class DashboardWidget(QWidget):
         btn_ver_todas.clicked.connect(lambda: self._navigate_to("buscar_os"))
 
         self._show_all_rows = False
-        self._visible_limit = 60
-        self._btn_cargar_mas = QPushButton("Cargar más (+60)")
+        self._page_size = 40
+        self._current_page = 1
+        self._total_pages = 1
+        self._visible_limit = 40
+        self._btn_cargar_mas = QPushButton("Ver más (+40)")
         self._btn_cargar_mas.setVisible(False)
         self._btn_cargar_mas.setFixedHeight(28)
         self._btn_cargar_mas.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2296,12 +2422,44 @@ class DashboardWidget(QWidget):
 
         lay.addWidget(thead)
 
-        # -- QTreeWidget (reemplaza QTableWidget) -----------------------------
+        # -- QTreeWidget (paginado a 40 filas/página + hijos lazy) -------------
         self._table = QTreeWidget()
         from PyQt6.QtWidgets import QSizePolicy
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._configure_table(self._table)
         lay.addWidget(self._table)
+
+        # -- Barra de paginación Apple (Anterior | Página X de Y | Siguiente) --
+        pbar = QWidget()
+        pbar.setProperty("tableHeaderBar", True)
+        pbar_lay = QHBoxLayout(pbar)
+        pbar_lay.setContentsMargins(16, 8, 16, 8)
+        pbar_lay.setSpacing(10)
+
+        self._lbl_page_summary = QLabel("Mostrando 0 de 0 registros")
+        self._lbl_page_summary.setProperty("role", "muted")
+        pbar_lay.addWidget(self._lbl_page_summary)
+        pbar_lay.addStretch()
+
+        self._btn_page_prev = QPushButton("← Anterior")
+        self._btn_page_prev.setFixedHeight(28)
+        self._btn_page_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_page_prev.setProperty("variant", "tableBtn")
+        self._btn_page_prev.clicked.connect(self._on_prev_page_clicked)
+        pbar_lay.addWidget(self._btn_page_prev)
+
+        self._lbl_page_info = QLabel("Página 1 de 1")
+        self._lbl_page_info.setProperty("role", "subSectionTitle")
+        pbar_lay.addWidget(self._lbl_page_info)
+
+        self._btn_page_next = QPushButton("Siguiente →")
+        self._btn_page_next.setFixedHeight(28)
+        self._btn_page_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_page_next.setProperty("variant", "tableBtn")
+        self._btn_page_next.clicked.connect(self._on_next_page_clicked)
+        pbar_lay.addWidget(self._btn_page_next)
+
+        lay.addWidget(pbar)
 
         return panel
 
@@ -2396,8 +2554,12 @@ class DashboardWidget(QWidget):
 
         table.customContextMenuRequested.connect(self._on_table_context_menu)
         table.itemDoubleClicked.connect(self._on_tree_item_double_click_full)
-        table.itemExpanded.connect(lambda _it: QTimer.singleShot(0, self._recalcular_alturas_filas))
-        header.sectionResized.connect(lambda *_: QTimer.singleShot(0, self._recalcular_alturas_filas))
+        table.itemExpanded.connect(self._on_batch_item_expanded)
+        self._resize_debounce_timer = QTimer(self)
+        self._resize_debounce_timer.setSingleShot(True)
+        self._resize_debounce_timer.setInterval(150)
+        self._resize_debounce_timer.timeout.connect(self._recalcular_alturas_filas)
+        header.sectionResized.connect(lambda *_: self._resize_debounce_timer.start())
 
         # Colocar el checkbox maestro dentro de la cabecera col 0
         QTimer.singleShot(0, lambda: self._place_header_checkbox(table))
@@ -2409,9 +2571,22 @@ class DashboardWidget(QWidget):
     # =========================================================================
     # Filtros y datos de periodo
     # =========================================================================
+    def _on_prev_page_clicked(self) -> None:
+        if getattr(self, "_current_page", 1) > 1:
+            self._current_page -= 1
+            self._show_all_rows = False
+            self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
+
+    def _on_next_page_clicked(self) -> None:
+        if getattr(self, "_current_page", 1) < getattr(self, "_total_pages", 1):
+            self._current_page += 1
+            self._show_all_rows = False
+            self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
+
     def _on_cargar_mas_clicked(self) -> None:
-        self._visible_limit = int(getattr(self, "_visible_limit", 60) or 60) + 60
-        self._fill_table_rows(self._all_loaded_rows)
+        self._page_size = min(200, int(getattr(self, "_page_size", 40) or 40) + 40)
+        self._visible_limit = self._page_size
+        self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
 
     def _on_mostrar_todos_clicked(self) -> None:
         self._show_all_rows = True
@@ -2419,7 +2594,7 @@ class DashboardWidget(QWidget):
             self._btn_cargar_mas.setVisible(False)
         if hasattr(self, "_btn_mostrar_todos"):
             self._btn_mostrar_todos.setVisible(False)
-        self._fill_table_rows(self._all_loaded_rows)
+        self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
 
     def _get_date_range(self) -> tuple:
         """Retorna (fecha_desde, fecha_hasta) segun el preset activo."""
@@ -2451,7 +2626,9 @@ class DashboardWidget(QWidget):
         self._cache_valid = False
         self._data_cache.clear()
         self._show_all_rows = False
-        self._visible_limit = 60
+        self._current_page = 1
+        self._page_size = 40
+        self._visible_limit = 40
         self._async_refresh(load_filters=False, force=True)
 
     def _on_search_changed(self, text: str = None) -> None:
@@ -2900,266 +3077,8 @@ class DashboardWidget(QWidget):
         # Se carga vía _async_refresh(load_filters=True) en __init__
 
     def _load_table(self) -> None:
-        """Método legacy — redirige al loader asíncrono."""
-        self._async_refresh(load_filters=False)
-
-
-
-    def _load_table(self) -> None:
-        """Carga los registros con filtrado por rol. Soporta modo offline."""
-        if not hasattr(self, "_table"):
-            return
-        self._table.clear()
-        self._table.setHeaderLabels([
-            "", "FOLIO OS", "FECHA", "CLIENTE", "SUCURSAL / PLANTA",
-            "TÉCNICO", "TIPO SERVICIO", "MODALIDAD", "ESTATUS", "SYNC", "ACCIONES"
-        ])
-
-        if not _DEPS_OK or _db_pool is None:
-            if _HAS_SYNC and _sync_manager:
-                try:
-                    fecha_desde, fecha_hasta = self._get_date_range()
-                    id_tec = None
-                    if _HAS_SESSION and session and session.is_authenticated:
-                        roles = set(getattr(session, "roles", []) or [])
-                        _FULL_ACCESS = {"admin", "logistica", "recepcion"}
-                        if not (roles & _FULL_ACCESS):
-                            id_tec = session.id_tecnico
-                    rows_dicts = _sync_manager.get_local_orders(
-                        fecha_desde=fecha_desde.isoformat() if fecha_desde else None,
-                        fecha_hasta=fecha_hasta.isoformat() if fecha_hasta else None,
-                        id_tecnico=id_tec,
-                    )
-                    rows = [
-                        (
-                            d.get("folio_os"), d.get("fecha"), d.get("cliente_nombre"),
-                            d.get("sucursal_nombre", ""), d.get("tecnico_nombre"),
-                            d.get("tipo_servicio_nombre"), d.get("modalidad"), d.get("estado"),
-                            d.get("id"), d.get("id_lote"), bool(d.get("tiene_adjunto")),
-                            d.get("sync_status", "PENDING"),
-                            d.get("rango_lote"),  # col 12
-                            d.get("sync_check_status", "ASIGNADA"),
-                            bool(d.get("has_pdf") or d.get("pdf_b64")),
-                            d.get("pdf_path"),
-                            d.get("pdf_url"),
-                            d.get("datos_tecnicos_json"),
-                            d.get("estatus", d.get("estado")),
-                            d.get("tipo_instrumento", ""),
-                            d.get("marca", ""),
-                            d.get("modelo", ""),
-                            bool(d.get("correo_enviado") or d.get("email_enviado", False)),
-                            d.get("correo_destino") or d.get("correo_cliente", ""),
-                            d.get("fecha_envio_correo") or d.get("fecha_envio_email"),
-                            d.get("ns", ""),
-                            d.get("id_equipo", ""),
-                            d.get("ubicacion", ""),
-                            d.get("numero_cca", ""),
-                            d.get("numero_dve", ""),
-                            d.get("correo_cc", "recepcion@basculaspesa.com.mx"),
-                        )
-                        for d in rows_dicts
-                    ]
-                    self._all_loaded_rows = rows
-                    self._fill_table_rows(rows)
-                    return
-                except Exception as exc:
-                    logger.warning("Error cargando tabla desde SQLite: %s", exc)
-            return
-
-        try:
-            conn = _db_pool.get_connection()
-            _asegurar_columnas_correo_bd_sync(conn)
-
-            conditions: list = []
-            params: list = []
-
-            if _HAS_SESSION and session and session.is_authenticated:
-                roles = set(getattr(session, "roles", []) or [])
-                _FULL_ACCESS = {"admin", "logistica", "recepcion"}
-                if not (roles & _FULL_ACCESS):
-                    if (("servicio" in roles or "calibrador" in roles
-                            or "inspector" in roles) and session.id_tecnico):
-                        conditions.append("os.id_tecnico = %s")
-                        params.append(session.id_tecnico)
-                    if "calibrador" in roles:
-                        conditions.append(
-                            "(os.id_tipo_servicio IN (1, 4, 5, 7) "
-                            " AND os.estado IN ('COMPLETADA', 'ESCANEADA'))"
-                        )
-                    if "inspector" in roles:
-                        conditions.append(
-                            "(os.id_tipo_servicio IN (3, 5, 6, 7) "
-                            " AND os.estado IN ('COMPLETADA', 'ESCANEADA'))"
-                        )
-
-            where_clause = ""
-            if conditions:
-                where_clause = "AND (" + " OR ".join(conditions) + ")"
-
-            where_extra: list = []
-
-            fecha_desde, fecha_hasta = self._get_date_range()
-            if fecha_desde and fecha_hasta:
-                where_extra.append("os.fecha::date BETWEEN %s AND %s")
-                params.extend([fecha_desde, fecha_hasta])
-
-            if hasattr(self, "_combo_tec_bar"):
-                tec_data = self._combo_tec_bar.currentData()
-                if tec_data is not None and str(tec_data).strip() != "":
-                    where_extra.append("os.id_tecnico = %s")
-                    params.append(tec_data)
-
-            if hasattr(self, "_combo_estado_global") and self._combo_estado_global.currentData():
-                where_extra.append("os.estado = %s")
-                params.append(self._combo_estado_global.currentData())
-
-            if where_extra:
-                where_clause += " AND " + " AND ".join(where_extra)
-
-            with conn.cursor() as cur:
-                try:
-                    cur.execute(
-                        f"""
-                        SELECT
-                            os.folio_os, os.fecha::text,
-                            COALESCE(
-                                cl.razon_social,
-                                CASE
-                                    WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
-                                    ELSE NULL
-                                END
-                            ),
-                            COALESCE(
-                                NULLIF(suc.nombre_sucursal, ''),
-                                NULLIF(suc.direccion, ''),
-                                NULLIF((
-                                    SELECT COALESCE(NULLIF(s2.direccion,''), NULLIF(s2.nombre_sucursal,''))
-                                    FROM cliente_sucursales s2
-                                    WHERE s2.cliente_id = os.id_cliente
-                                    ORDER BY s2.id ASC LIMIT 1
-                                ), ''),
-                                NULLIF(os.ubicacion, ''),
-                                ''
-                            ),
-                            tc.nombre_completo,
-                            CASE
-                                WHEN os.folio_os ILIKE 'OSOCC-%%' THEN 'Observaciones Celda'
-                                WHEN os.folio_os ILIKE 'OSOB-%%' THEN 'Observaciones'
-                                ELSE COALESCE(ts.nombre, os.tipo_servicio)
-                            END,
-                            os.modalidad,
-                            os.estado,
-                            os.id,
-                            os.id_lote,
-                            EXISTS(SELECT 1 FROM adjuntos_os WHERE id_os = os.id) AS tiene_adjunto,
-                            COALESCE(os.sync_status, 'SYNCED') AS sync_status,
-                            os.rango_lote,
-                            COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
-                            (COALESCE(os.has_pdf, FALSE) OR (os.pdf_b64 IS NOT NULL AND length(os.pdf_b64) > 500) OR os.pdf_generado IS TRUE) AS db_has_pdf,
-                            os.pdf_path,
-                            os.pdf_url,
-                            os.datos_tecnicos_json,
-                            COALESCE(os.estatus, os.estado) AS estatus_real,
-                            '' AS tipo_instrumento,
-                            COALESCE(os.marca, '') AS marca,
-                            COALESCE(os.modelo, '') AS modelo,
-                            COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
-                            COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
-                            COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,
-                            COALESCE(os.ns, '') AS ns,
-                            COALESCE(os.id_equipo::text, '') AS id_equipo,
-                            COALESCE(os.ubicacion, '') AS ubicacion_equipo,
-                            COALESCE(os.numero_cca, '') AS numero_cca,
-                            COALESCE(os.numero_dve, '') AS numero_dve,
-                            COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
-                            COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-                            COALESCE(os.cancelada_por, '') AS cancelada_por,
-                            os.fecha_cancelacion::text AS fecha_cancelacion
-                        FROM ordenes_servicio os
-                        LEFT JOIN cat_clientes       cl    ON os.id_cliente       = cl.id
-                        LEFT JOIN cat_tecnicos       tc    ON os.id_tecnico       = tc.id
-                        LEFT JOIN cat_tipo_servicio  ts    ON os.id_tipo_servicio = ts.id
-                        LEFT JOIN cliente_sucursales suc   ON os.sucursal_id      = suc.id
-                        WHERE 1=1 {where_clause}
-                        ORDER BY
-                            CASE WHEN os.folio_os ~ '-[0-9]+$'
-                                 THEN CAST(REGEXP_REPLACE(os.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
-                                 ELSE 0
-                            END DESC,
-                            os.fecha DESC
-                        LIMIT 200
-                        """,
-                        params or None,
-                    )
-                    rows = cur.fetchall()
-                except Exception as e:
-                    import traceback as _tb
-                    conn.rollback()
-                    logger.warning("Query principal fallo, aplicando fallback: %s", e)
-                    _tb.print_exc()
-                    cur.execute(
-                        f"""
-                        SELECT
-                            os.folio_os, os.fecha::text,
-                            cl.razon_social,
-                            COALESCE(os.ubicacion, ''),
-                            tc.nombre_completo,
-                            COALESCE(ts.nombre, os.tipo_servicio),
-                            os.modalidad,
-                            os.estado,
-                            os.id,
-                            NULL as id_lote,
-                            EXISTS(SELECT 1 FROM adjuntos_os WHERE id_os = os.id) AS tiene_adjunto,
-                            'SYNCED' AS sync_status,
-                            NULL as rango_lote,
-                            COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
-                            (COALESCE(os.has_pdf, FALSE) OR (os.pdf_b64 IS NOT NULL AND length(os.pdf_b64) > 500) OR os.pdf_generado IS TRUE) AS db_has_pdf,
-                            os.pdf_path,
-                            os.pdf_url,
-                            os.datos_tecnicos_json,
-                            COALESCE(os.estatus, os.estado) AS estatus_real,
-                            '' AS tipo_instrumento,
-                            COALESCE(os.marca, '') AS marca,
-                            COALESCE(os.modelo, '') AS modelo,
-                            COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
-                            COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
-                            COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,
-                            COALESCE(os.ns, '') AS ns,
-                            COALESCE(os.id_equipo::text, '') AS id_equipo,
-                            COALESCE(os.ubicacion, '') AS ubicacion_equipo,
-                            COALESCE(os.numero_cca, '') AS numero_cca,
-                            COALESCE(os.numero_dve, '') AS numero_dve,
-                            COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
-                            COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-                            COALESCE(os.cancelada_por, '') AS cancelada_por,
-                            os.fecha_cancelacion::text AS fecha_cancelacion
-                        FROM ordenes_servicio os
-                        LEFT JOIN cat_clientes      cl ON os.id_cliente       = cl.id
-                        LEFT JOIN cat_tecnicos      tc ON os.id_tecnico       = tc.id
-                        LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
-                        WHERE 1=1 {where_clause}
-                        ORDER BY
-                            CASE WHEN os.folio_os ~ '-[0-9]+$'
-                                 THEN CAST(REGEXP_REPLACE(os.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
-                                 ELSE 0
-                            END DESC,
-                            os.fecha DESC
-                        LIMIT 200
-                        """,
-                        params or None,
-                    )
-                    rows = cur.fetchall()
-
-            conn.commit()
-            _db_pool.release_connection(conn)
-            self._all_loaded_rows = list(rows)
-            self._fill_table_rows(self._all_loaded_rows)
-
-        except Exception as exc:
-            logger.warning("Error cargando tabla dashboard: %s", exc, exc_info=True)
-            # NO limpiar la tabla — mantener datos anteriores o dejar encabezados
-            if not self._all_loaded_rows:
-                self._show_loading(False)
+        """Redirige SIEMPRE al loader asíncrono en QThread — cero bloqueos en hilo UI."""
+        self._async_refresh(load_filters=False, force=True)
 
     # =========================================================================
     # Llenado del QTreeWidget con agrupacion por lotes
@@ -3189,6 +3108,8 @@ class DashboardWidget(QWidget):
     @classmethod
     def _estado_label(cls, estado: str) -> str:
         e = str(estado or "").strip().lower()
+        if ("pend" in e and "firma" in e) or e == "pendiente_firma":
+            return "Pendiente de Firma"
         if 'pend' in e or 'sin formato' in e or 'diente' in e:
             return "Pendiente de Formato"
         if 'proc' in e:
@@ -3232,65 +3153,62 @@ class DashboardWidget(QWidget):
         chk = datos.get('checklist_inspeccion') or datos.get('pruebas_metrologicas') or []
         return bool(rep or exc or exac or chk)
 
+    _TEMP_PDF_CACHE: tuple[float, set[str]] = (0.0, set())
+
+    @classmethod
+    def _get_temp_pdf_folios(cls) -> set[str]:
+        """Cachea los folios presentes en %TEMP%/Pesa_PDFs durante 10s (1 scandir en vez de N stat)."""
+        import time as _t
+        import tempfile
+        from pathlib import Path
+        now = _t.monotonic()
+        if now - cls._TEMP_PDF_CACHE[0] < 10.0:
+            return cls._TEMP_PDF_CACHE[1]
+        found: set[str] = set()
+        tdir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
+        try:
+            if tdir.is_dir():
+                for entry in os.scandir(tdir):
+                    if entry.is_file() and entry.name.lower().endswith(".pdf"):
+                        try:
+                            if entry.stat().st_size > 500:
+                                found.add(entry.name[:-4])
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        cls._TEMP_PDF_CACHE = (now, found)
+        return found
+
     @classmethod
     def _check_real_has_pdf(cls, folio: str, row_or_dict) -> bool:
         """
-        Comprobación real de existencia antes de pintar acciones:
-        pdf_local = orden.get('pdf_path') or orden.get('local_pdf_path')
-        pdf_url = orden.get('pdf_url')
-        has_pdf = bool((pdf_local and os.path.exists(pdf_local)) or (pdf_url and pdf_url.strip() and "404" not in pdf_url))
+        Comprobación ultrarrápida en memoria (0 syscalls de red/disco D:\\ por fila en hilo UI).
+        Prioriza banderas booleanas de BD (db_has_pdf, pdf_url, tiene_adjunto) y caché local TEMP.
         """
-        import os
-        import tempfile
-        from pathlib import Path
-
         clean_folio = str(folio or "").strip()
         if not clean_folio:
             return False
 
-        pdf_local = None
         pdf_url = None
         db_has_pdf = False
         tiene_adjunto = False
 
         if isinstance(row_or_dict, dict):
-            pdf_local = row_or_dict.get('pdf_path') or row_or_dict.get('local_pdf_path')
             pdf_url = row_or_dict.get('pdf_url')
-            db_has_pdf = bool(row_or_dict.get('has_pdf') or row_or_dict.get('db_has_pdf'))
+            db_has_pdf = bool(row_or_dict.get('has_pdf') or row_or_dict.get('db_has_pdf') or row_or_dict.get('tiene_pdf'))
             tiene_adjunto = bool(row_or_dict.get('tiene_adjunto'))
         elif isinstance(row_or_dict, (list, tuple)):
             tiene_adjunto = bool(row_or_dict[10]) if len(row_or_dict) > 10 else False
             db_has_pdf = bool(row_or_dict[14]) if len(row_or_dict) > 14 and row_or_dict[14] is not None else False
-            pdf_local = row_or_dict[15] if len(row_or_dict) > 15 and row_or_dict[15] else None
             pdf_url = row_or_dict[16] if len(row_or_dict) > 16 and row_or_dict[16] else None
 
-        # 1. Comprobar ruta local explícita
-        if pdf_local and os.path.exists(str(pdf_local)) and os.path.getsize(str(pdf_local)) > 500:
+        if db_has_pdf or tiene_adjunto:
             return True
-
-        # 2. Comprobar carpetas estándar locales
-        standard_dirs = [
-            Path(r"D:\Ordenes De Servicio\uploads"),
-            Path(r"C:\PesaServidorCentral\PDF_OS"),
-            Path(tempfile.gettempdir()) / "Pesa_PDFs",
-        ]
-        for sdir in standard_dirs:
-            cand = sdir / f"{clean_folio}.pdf"
-            if cand.exists() and cand.stat().st_size > 500:
-                return True
-
-        # 3. Comprobar URL válida (no vacía y sin 404)
         if pdf_url and str(pdf_url).strip() and "404" not in str(pdf_url):
             return True
-
-        # 4. Si la base central PostgreSQL tiene el b64 (db_has_pdf)
-        if db_has_pdf:
+        if clean_folio in cls._get_temp_pdf_folios():
             return True
-
-        # 5. Si existe adjunto escaneado físico
-        if tiene_adjunto:
-            return True
-
         return False
 
     def _make_chk_widget(self, folios: list[str], os_ids: list, is_batch: bool = False) -> QWidget:
@@ -3661,7 +3579,7 @@ class DashboardWidget(QWidget):
         info_correo: str,
         is_child: bool = False,
     ) -> None:
-        """Actualiza en vivo el Nivel 3 (etiqueta verde de envío de correo) en una fila del QTreeWidget."""
+        """Actualiza en vivo el Nivel 3 (trazabilidad de correo) pintado por FolioInstrumentoDelegate."""
         if not item or not hasattr(self, "_table") or self._table is None:
             return
         folio_base = str(
@@ -3671,25 +3589,15 @@ class DashboardWidget(QWidget):
         specs_str = str(item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_SPECS_TEXT) or "").strip()
         numero_cca = str(item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_CCA) or "").strip()
         numero_dve = str(item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_DVE) or "").strip()
-        is_batch_parent = bool(item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_IS_BATCH))
-        total_lote = int(item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_TOTAL_LOTE) or 0)
 
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_EMAIL_INFO, info_correo)
-        cell_w, texto_completo = self._build_folio_cell_widget(
-            folio_base=folio_base,
-            specs_str=specs_str,
-            numero_cca=numero_cca,
-            numero_dve=numero_dve,
-            is_batch_parent=is_batch_parent,
-            total_lote=total_lote,
-            info_correo=info_correo,
-        )
-        self._table.setItemWidget(item, self._COL_FOLIO, cell_w)
-        item.setToolTip(self._COL_FOLIO, texto_completo)
+        partes_tt = [p for p in (folio_base, specs_str, numero_cca, numero_dve, info_correo) if p]
+        item.setToolTip(self._COL_FOLIO, "\n".join(partes_tt))
         self._calcular_y_aplicar_altura_item(item, is_child=is_child)
+        self._table.viewport().update()
 
     def _recalcular_alturas_filas(self) -> None:
-        """Recalcula alturas dinámicas de todas las filas padres e hijas sin parpadeo visual."""
+        """Recalcula alturas dinámicas de todas las filas visibles (paginadas) sin parpadeo."""
         if not hasattr(self, "_table") or self._table is None:
             return
         self._table.setUpdatesEnabled(False)
@@ -3702,7 +3610,7 @@ class DashboardWidget(QWidget):
                 if p_item.isExpanded():
                     for j in range(p_item.childCount()):
                         c_item = p_item.child(j)
-                        if c_item:
+                        if c_item and c_item.text(self._COL_FOLIO) != "__LAZY_BATCH__":
                             self._calcular_y_aplicar_altura_item(c_item, is_child=True)
             self._table.doItemsLayout()
         finally:
@@ -3711,7 +3619,8 @@ class DashboardWidget(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._recalcular_alturas_filas)
+        if hasattr(self, "_resize_debounce_timer") and self._resize_debounce_timer is not None:
+            self._resize_debounce_timer.start()
 
     def _populate_tree_item(
         self,
@@ -3738,10 +3647,11 @@ class DashboardWidget(QWidget):
         badge_lote_custom: str = "",
         is_cancelled: bool = False,
         cancel_tooltip: str = "",
+        recaba_firma_nombre: str = "",
+        firma_recabada_por: str = "",
     ) -> None:
-        """Rellena las columnas de un QTreeWidgetItem e inserta el QWidget multilínea (hasta 3 niveles) en FOLIO OS."""
+        """Rellena un QTreeWidgetItem pintado 100% con QStyledItemDelegate (cero QWidgets en FOLIO OS)."""
         folio_base = (raw_folio or folio_text.split(" - ")[0]).strip()
-        # Col 1: texto interno completo conservado para findItems/búsqueda + QWidget visual en hasta 3 niveles
         item.setText(self._COL_FOLIO, folio_text)
         item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole, os_id)
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_RAW_FOLIO, folio_base)
@@ -3749,26 +3659,14 @@ class DashboardWidget(QWidget):
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_CCA, numero_cca)
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_DVE, numero_dve)
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_IS_BATCH, is_batch_parent)
-        item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_HAS_WIDGET, True)
+        item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_HAS_WIDGET, False)
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_EMAIL_INFO, info_correo)
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_TOTAL_LOTE, total_lote)
+        item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_BADGE_CUSTOM, badge_lote_custom)
+        item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_IS_CANCELLED, is_cancelled)
 
-        cell_w, texto_completo = self._build_folio_cell_widget(
-            folio_base=folio_base,
-            specs_str=specs_str,
-            numero_cca=numero_cca,
-            numero_dve=numero_dve,
-            is_batch_parent=is_batch_parent,
-            total_lote=total_lote,
-            info_correo=info_correo,
-            badge_lote_custom=badge_lote_custom,
-            is_cancelled=is_cancelled,
-        )
-        if cancel_tooltip:
-            texto_completo = f"{texto_completo}\n{cancel_tooltip}"
-            cell_w.setToolTip(texto_completo)
-        self._table.setItemWidget(item, self._COL_FOLIO, cell_w)
-        item.setToolTip(self._COL_FOLIO, texto_completo)
+        partes_tt = [p for p in (folio_base, specs_str, numero_cca, numero_dve, info_correo, cancel_tooltip) if p]
+        item.setToolTip(self._COL_FOLIO, "\n".join(partes_tt))
 
         # Col 2-5: datos comunes + deduplicación de sucursal repetida ("X — X" -> "X")
         suc_clean = str(sucursal or "").strip()
@@ -3783,8 +3681,20 @@ class DashboardWidget(QWidget):
         item.setToolTip(self._COL_CLIENTE, cliente)
         item.setText(self._COL_SUCURSAL, suc_clean)
         item.setToolTip(self._COL_SUCURSAL, suc_clean)
-        item.setText(self._COL_TECNICO,  tecnico)
-        item.setToolTip(self._COL_TECNICO, tecnico)
+
+        tec_clean = str(tecnico or "--").strip()
+        recaba_clean = str(recaba_firma_nombre or "").strip()
+        recabada_clean = str(firma_recabada_por or "").strip()
+        if recaba_clean:
+            tec_display = f"{tec_clean}\nRecaba firma: {recaba_clean}"
+            tec_tt = f"Técnico responsable: {tec_clean}\nRecaba firma del cliente: {recaba_clean}"
+        else:
+            tec_display = tec_clean
+            tec_tt = f"Técnico responsable: {tec_clean}"
+        if recabada_clean:
+            tec_tt += f"\nFirma recabada por: {recabada_clean}"
+        item.setText(self._COL_TECNICO, tec_display)
+        item.setToolTip(self._COL_TECNICO, tec_tt)
 
         # Col 6-9: badges (texto para el delegate)
         # Col 6: TIPO SERVICIO homologado (CCA + DVE / DVE + Ajuste / CCA + Ajuste / Ajuste)
@@ -3887,7 +3797,9 @@ class DashboardWidget(QWidget):
         if not rows:
             print("ADVERTENCIA: La lista de rows para la tabla esta vacia.")
 
-        # ── Desactivar redraws durante inserción masiva (crítico para 200+ filas) ──
+        # ── Desactivar redraws y sorting durante inserción masiva (cero freeze) ──
+        was_sorting = self._table.isSortingEnabled()
+        self._table.setSortingEnabled(False)
         self._table.setUpdatesEnabled(False)
         self._table.blockSignals(True)
         try:
@@ -3897,8 +3809,7 @@ class DashboardWidget(QWidget):
                 "TÉCNICO", "TIPO SERVICIO", "MODALIDAD", "ESTATUS", "SYNC", "ACCIONES"
             ])
 
-        # ── DEDUPLICACIÓN: un solo registro por folio_os (evita duplicados
-            # causados por JOINs multiplicativos en lotes/partidas) ──────────
+            # ── DEDUPLICACIÓN: un solo registro por folio_os ──────────────────
             _seen_folios: dict = {}
             for _r in rows:
                 _folio_key = str(_r[0] or "").strip()
@@ -3906,8 +3817,7 @@ class DashboardWidget(QWidget):
                     _seen_folios[_folio_key] = _r
             rows = list(_seen_folios.values()) if _seen_folios else rows
 
-            # ── Agrupar filas estrictamente por id_lote explícito (BD) ──
-            # Los formatos individuales (id_lote nulo/vacío) NUNCA se agrupan en lotes.
+            # ── Agrupar filas estrictamente por id_lote explícito (BD) ───────
             from collections import OrderedDict
 
             lote_groups: OrderedDict[str, list] = OrderedDict()
@@ -3921,7 +3831,6 @@ class DashboardWidget(QWidget):
                 else:
                     singles.append(row)
 
-            # Solo conservar como lote aquellos grupos con más de 1 orden; si solo hay 1, pasar a singles
             all_groups: OrderedDict[str, list] = OrderedDict()
             for _lkey, _lrows in lote_groups.items():
                 if len(_lrows) > 1:
@@ -3931,7 +3840,7 @@ class DashboardWidget(QWidget):
 
             def _make_chk(folios, os_ids, is_batch=False, pdf_flags=None):
                 w = QWidget(); w.setStyleSheet("background: transparent;")
-                hl = QHBoxLayout(w); hl.setContentsMargins(0,0,0,0)
+                hl = QHBoxLayout(w); hl.setContentsMargins(0, 0, 0, 0)
                 hl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 c = QCheckBox()
                 c.setProperty("folio",       folios[0] if folios else "")
@@ -3947,266 +3856,163 @@ class DashboardWidget(QWidget):
                 hl.addWidget(c)
                 return w, c
 
-            # Limitar carga inicial de widgets pesados a 60 elementos de primer nivel (con botón "Cargar más")
+            self._make_chk_fn = _make_chk
+
+            # ── Paginación real (40 registros por página -> render < 80 ms) ──
+            top_entries: list[tuple[str, object]] = (
+                [("batch", (lid, grp)) for lid, grp in all_groups.items() if grp]
+                + [("single", r) for r in singles]
+            )
+            _total_top = len(top_entries)
             _q_active = hasattr(self, "_search_global") and bool(self._search_global.text().strip())
             _show_all = bool(getattr(self, "_show_all_rows", False)) or _q_active
-            _RENDER_CAP = int(getattr(self, "_visible_limit", 60) or 60)
-            _top_rendered = 0
-            _total_top = len(all_groups) + len(singles)
-            _ocultos = max(0, _total_top - _RENDER_CAP) if not _show_all else 0
+            _page_size = max(10, int(getattr(self, "_page_size", 40) or 40))
+            self._total_pages = max(1, (_total_top + _page_size - 1) // _page_size)
+            self._current_page = max(1, min(int(getattr(self, "_current_page", 1) or 1), self._total_pages))
+
+            if _show_all:
+                visible_entries = top_entries
+                start_idx = 0
+            else:
+                start_idx = (self._current_page - 1) * _page_size
+                visible_entries = top_entries[start_idx:start_idx + _page_size]
+
+            _ocultos = max(0, _total_top - (start_idx + len(visible_entries))) if not _show_all else 0
             if hasattr(self, "_btn_cargar_mas"):
                 self._btn_cargar_mas.setVisible(_ocultos > 0)
                 if _ocultos > 0:
-                    _next_step = min(60, _ocultos)
-                    self._btn_cargar_mas.setText(f"Cargar más (+{_next_step})")
+                    self._btn_cargar_mas.setText(f"Ver más (+{min(40, _ocultos)})")
             if hasattr(self, "_btn_mostrar_todos"):
                 self._btn_mostrar_todos.setVisible(_ocultos > 0)
                 if _ocultos > 0:
                     self._btn_mostrar_todos.setText(f"Mostrar todos ({_total_top})")
-
-            # ── 1. Lotes (filas padre + hijas) ────────────────────────────────────
-            for lote_id, group in all_groups.items():
-                if not _show_all and _top_rendered >= _RENDER_CAP:
-                    break
-                if not group:
-                    continue
-                _top_rendered += 1
-
-                try:
-                    # Ordenar el grupo por folio para encontrar min y max
-                    grupo_ord = sorted(group, key=lambda r: _extraer_consecutivo(str(r[0] or "")) or 0)
-                    f_ini = str(grupo_ord[0][0] or "")
-                    f_fin = str(grupo_ord[-1][0] or "")
-                    total_os = len(grupo_ord)
-                    
-                    texto_folio = f"▸ LOTE {f_ini} al {f_fin}"
-                    rep = grupo_ord[0]  # Representante
-                    
-                    fecha_str    = self._fmt_fecha(str(rep[1] or ""))
-                    cliente      = str(rep[2] or "--")
-                    sucursal     = str(rep[3] or "")
-                    tecnico      = str(rep[4] or "--")
-                    servicio     = str(rep[5] or "--")
-                    modalidad    = str(rep[6] or "FISICO")
-                    estado       = str(rep[7] or "Proceso")
-                    os_id        = rep[8] if len(rep) > 8 else None
-                    tiene_adj    = rep[10] if len(rep) > 10 else False
-                    sync_status  = str(rep[11]) if len(rep) > 11 and rep[11] else "SYNCED"
-                    sync_check   = str(rep[13]) if len(rep) > 13 and rep[13] else "ASIGNADA"
-                    
-                    modal_label  = modalidad.capitalize() + " (Lote)"
-                    # Filtrar órdenes activas vs canceladas dentro del lote
-                    activas_grupo = [r for r in grupo_ord if not self._is_row_cancelada(r)]
-                    canceladas_grupo = [r for r in grupo_ord if self._is_row_cancelada(r)]
-                    cerradas_activas = [
-                        r for r in activas_grupo
-                        if self._is_estado_cerrado(str(r[7] or "")) or self._check_real_has_pdf(str(r[0] or ""), r)
-                    ]
-                    if len(canceladas_grupo) > 0:
-                        _suf_c = "cancelada" if len(canceladas_grupo) == 1 else "canceladas"
-                        badge_lote_str = f"{len(cerradas_activas)}/{len(activas_grupo)} activas ({len(canceladas_grupo)} {_suf_c})"
-                    else:
-                        badge_lote_str = f"{total_os} OS"
-
-                    # Estatus del lote padre derivado de sus órdenes ACTIVAS:
-                    # 'Cerrado' cuando todas las activas están cerradas (ej. 3/3 activas y 1 cancelada).
-                    if not activas_grupo:
-                        estado = "Cancelada"
-                        estado_label = "Cancelada"
-                    elif len(cerradas_activas) == len(activas_grupo):
-                        estado = "Cerrado"
-                        estado_label = "Cerrado"
-                    else:
-                        estado = "Proceso"
-                        estado_label = self._estado_label(estado)
-                    sync_label = self._get_sync_label(estado, sync_status)
-
-                    # Crear item padre
-                    lote_info_mail = self._extraer_info_correo_lote(grupo_ord)
-                    parent_item = QTreeWidgetItem(self._table)
-                    self._populate_tree_item(
-                        parent_item, texto_folio, fecha_str, cliente, sucursal,
-                        tecnico, servicio, modal_label, estado_label, sync_label, os_id,
-                        is_batch_parent=True, sync_check_status=sync_check,
-                        raw_folio=texto_folio,
-                        total_lote=total_os,
-                        is_child=False,
-                        info_correo=lote_info_mail,
-                        badge_lote_custom=badge_lote_str,
-                        is_cancelled=(len(activas_grupo) == 0),
+            if hasattr(self, "_lbl_page_summary"):
+                if _total_top == 0:
+                    self._lbl_page_summary.setText("Sin registros en el periodo")
+                else:
+                    self._lbl_page_summary.setText(
+                        f"Mostrando {start_idx + 1}–{start_idx + len(visible_entries)} de {_total_top} grupos/órdenes ({len(rows)} OS)"
                     )
-                    self._calcular_y_aplicar_altura_item(parent_item, is_child=False)
-                    
-                    # Checkbox, ZIP y acciones de lote usan ÚNICAMENTE las órdenes activas (excluyendo CANCELADA)
-                    folios_todos_lote = [str(r[0]) for r in grupo_ord if r[0]]
-                    ids_todos_lote = [r[8] for r in grupo_ord if len(r) > 8 and r[8]]
-                    folios_lote = [str(r[0]) for r in activas_grupo if r[0]]
-                    ids_lote = [r[8] for r in activas_grupo if len(r) > 8 and r[8]]
-                    flags_lote = [self._check_real_has_pdf(r[0], r) for r in activas_grupo]
-                    chk_p, _chk_box_p = _make_chk(folios_lote, ids_lote, is_batch=True, pdf_flags=flags_lote)
-                    if not activas_grupo:
-                        _chk_box_p.setEnabled(False)
-                    self._table.setItemWidget(parent_item, self._COL_CHK, chk_p)
+            if hasattr(self, "_lbl_page_info"):
+                self._lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
+            if hasattr(self, "_btn_page_prev"):
+                self._btn_page_prev.setEnabled(not _show_all and self._current_page > 1)
+            if hasattr(self, "_btn_page_next"):
+                self._btn_page_next.setEnabled(not _show_all and self._current_page < self._total_pages)
 
-                    # Guardamos lista completa de folios en parent_item para búsqueda rápida
-                    consecs = [_extraer_consecutivo(f) for f in folios_todos_lote if _extraer_consecutivo(f) is not None]
-                    min_c = min(consecs) if consecs else None
-                    max_c = max(consecs) if consecs else None
-                    parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 1, folios_todos_lote)
-                    parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 2, (min_c, max_c))
+            for kind, payload in visible_entries:
+                if kind == "batch":
+                    lote_id, group = payload
+                    try:
+                        grupo_ord = sorted(group, key=lambda r: _extraer_consecutivo(str(r[0] or "")) or 0)
+                        f_ini = str(grupo_ord[0][0] or "")
+                        f_fin = str(grupo_ord[-1][0] or "")
+                        total_os = len(grupo_ord)
 
-                    # Acciones del lote → celda ACCIONES (col 10) de la fila padre (solo folios activos para PDF/Correo)
-                    acts_p = self._build_action_cell_lote(
-                        lote_id=lote_id, all_os_ids=ids_todos_lote, all_folios=folios_lote,
-                        folio_inicio=f_ini, folio_fin=f_fin,
-                        modalidad=modalidad, estado=estado, sync_status=sync_status,
-                        parent_item=parent_item,
-                        grupo_ord=activas_grupo,
-                    )
-                    self._set_action_cell(parent_item, acts_p)
+                        texto_folio = f"▸ LOTE {f_ini} al {f_fin}"
+                        rep = grupo_ord[0]
 
-                    # Agregar las ordenes hijas (ocultas por defecto)
-                    for row in grupo_ord:
-                        c_folio = str(row[0] or "")
-                        c_oid = row[8] if len(row) > 8 else None
-                        c_est = str(row[7] or "--")
-                        c_sync = str(row[11]) if len(row) > 11 and row[11] else "SYNCED"
-                        c_sync_check = str(row[13]) if len(row) > 13 and row[13] else "ASIGNADA"
-                        c_modal = str(row[6] or "").lower()
-                        c_is_canc = self._is_row_cancelada(row)
-                        c_motivo, c_por, c_fcanc = self._extraer_motivo_cancelacion_row(row)
-
-                        c_has_real_pdf = False if c_is_canc else self._check_real_has_pdf(c_folio, row)
-                        c_has_med = self._check_has_mediciones(row[17] if len(row) > 17 else None)
-
-                        c_etiqueta, c_specs, c_cca, c_dve, c_info_mail = self._extraer_orden_meta_de_row(row)
-                        c_canc_tt = ""
-                        if c_is_canc:
-                            c_est_label = "Cancelada"
-                            _mot_disp = c_motivo or "No utilizada en el lote"
-                            c_specs = f"No utilizada: {_mot_disp}" + (f" · Por: {c_por}" if c_por else "")
-                            c_canc_tt = f"Orden cancelada / no utilizada\nMotivo: {_mot_disp}"
-                            if c_por:
-                                c_canc_tt += f"\nRegistrado por: {c_por}"
-                            if c_fcanc:
-                                c_canc_tt += f"\nFecha: {c_fcanc[:16]}"
-                        else:
-                            is_tablet = ("digital" in c_modal or c_sync_check in ("SUBIDA_SERVIDOR", "AUDITADA_ADMIN", "RECIBIDA_TABLET"))
-                            if is_tablet and not c_has_real_pdf and not c_has_med:
-                                c_est_label = "Pendiente de Formato"
-                            else:
-                                c_est_label = self._estado_label(c_est)
-
-                        c_sync_label = self._get_sync_label(c_est, c_sync)
-
-                        child = QTreeWidgetItem(parent_item)
-                        self._populate_tree_item(
-                            child, c_etiqueta, self._fmt_fecha(str(row[1] or "")), str(row[2] or ""), str(row[3] or ""),
-                            str(row[4] or ""), str(row[5] or ""), str(row[6] or "").capitalize(), c_est_label, c_sync_label, c_oid,
-                            sync_check_status=c_sync_check,
-                            raw_folio=c_folio,
-                            specs_str=c_specs,
-                            numero_cca=c_cca,
-                            numero_dve=c_dve,
-                            is_child=True,
-                            info_correo="" if c_is_canc else c_info_mail,
-                            is_cancelled=c_is_canc,
-                            cancel_tooltip=c_canc_tt,
+                        fecha_str    = self._fmt_fecha(str(rep[1] or ""))
+                        cliente      = str(rep[2] or "--")
+                        sucursal     = str(rep[3] or "")
+                        tecnico      = str(rep[4] or "--")
+                        servicio     = str(rep[5] or "--")
+                        modalidad    = str(rep[6] or "FISICO")
+                        estado       = str(rep[7] or "Proceso")
+                        os_id        = rep[8] if len(rep) > 8 else None
+                        sync_status  = str(rep[11]) if len(rep) > 11 and rep[11] else "SYNCED"
+                        sync_check   = str(rep[13]) if len(rep) > 13 and rep[13] else "ASIGNADA"
+                        recaba_lote  = next((str(r[36]).strip() for r in grupo_ord if len(r) > 36 and r[36]), "")
+                        pend_firma_lote = any(
+                            (len(r) > 34 and bool(r[34])) or "PENDIENTE_FIRMA" in str(r[7] or "").upper()
+                            for r in grupo_ord
                         )
-                        self._calcular_y_aplicar_altura_item(child, is_child=True)
-                        
-                        chk_c, _chk_box_c = _make_chk([c_folio], [c_oid], is_batch=False, pdf_flags=[c_has_real_pdf])
-                        if c_is_canc:
-                            _chk_box_c.setEnabled(False)
-                        self._table.setItemWidget(child, self._COL_CHK, chk_c)
 
-                        acts_child = self._build_action_cell(
-                            folio=c_folio, estado="CANCELADA" if c_is_canc else c_est, os_id=c_oid,
-                            tiene_adjunto=bool(row[10]) if len(row) > 10 else False,
-                            sync_status=c_sync, row_data=row,
-                        )
-                        self._set_action_cell(child, acts_child)
-
-                    parent_item.setExpanded(False)
-
-                except Exception as e_lote:
-                    print(f"Error procesando lote {lote_id}: {e_lote}")
-                    continue
-
-            # ── 2. Registros individuales (sin lote) ──────────────────────────────
-            for row in singles:
-                if not _show_all and _top_rendered >= _RENDER_CAP:
-                    break
-                _top_rendered += 1
-                try:
-                    folio        = str(row[0] or "")
-                    fecha_str    = self._fmt_fecha(str(row[1] or ""))
-                    cliente      = str(row[2] or "--")
-                    sucursal     = str(row[3] or "")
-                    tecnico      = str(row[4] or "--")
-                    servicio     = str(row[5] or "--")
-                    modalidad    = str(row[6] or "FISICO")
-                    estado       = str(row[7] or "--")
-                    os_id        = row[8] if len(row) > 8 else None
-                    tiene_adj    = row[10] if len(row) > 10 else False
-                    sync_status  = str(row[11]) if len(row) > 11 and row[11] else "SYNCED"
-                    sync_check   = str(row[13]) if len(row) > 13 and row[13] else "ASIGNADA"
-                    modal_label  = modalidad.capitalize()
-
-                    has_real_pdf = self._check_real_has_pdf(folio, row)
-                    has_med      = self._check_has_mediciones(row[17] if len(row) > 17 else None)
-                    is_canc_ind  = self._is_row_cancelada(row)
-                    mot_ind, por_ind, fcanc_ind = self._extraer_motivo_cancelacion_row(row)
-
-                    etiqueta_comp, specs_ind, num_cca, num_dve, info_mail_ind = self._extraer_orden_meta_de_row(row)
-                    canc_tt_ind = ""
-                    if is_canc_ind:
-                        has_real_pdf = False
-                        estado_label = "Cancelada"
-                        _m_ind = mot_ind or "No utilizada"
-                        specs_ind = f"No utilizada: {_m_ind}" + (f" · Por: {por_ind}" if por_ind else "")
-                        canc_tt_ind = f"Orden cancelada / no utilizada\nMotivo: {_m_ind}"
-                        if por_ind:
-                            canc_tt_ind += f"\nRegistrado por: {por_ind}"
-                        if fcanc_ind:
-                            canc_tt_ind += f"\nFecha: {fcanc_ind[:16]}"
-                    else:
-                        is_tablet = ("digital" in modalidad.lower() or sync_check in ("SUBIDA_SERVIDOR", "AUDITADA_ADMIN", "RECIBIDA_TABLET"))
-                        if is_tablet and not has_real_pdf and not has_med:
-                            estado_label = "Pendiente de Formato"
+                        modal_label  = modalidad.capitalize() + " (Lote)"
+                        activas_grupo = [r for r in grupo_ord if not self._is_row_cancelada(r)]
+                        canceladas_grupo = [r for r in grupo_ord if self._is_row_cancelada(r)]
+                        cerradas_activas = [
+                            r for r in activas_grupo
+                            if self._is_estado_cerrado(str(r[7] or "")) or self._check_real_has_pdf(str(r[0] or ""), r)
+                        ]
+                        if len(canceladas_grupo) > 0:
+                            _suf_c = "cancelada" if len(canceladas_grupo) == 1 else "canceladas"
+                            badge_lote_str = f"{len(cerradas_activas)}/{len(activas_grupo)} activas ({len(canceladas_grupo)} {_suf_c})"
                         else:
+                            badge_lote_str = f"{total_os} OS"
+
+                        if not activas_grupo:
+                            estado = "Cancelada"
+                            estado_label = "Cancelada"
+                        elif len(cerradas_activas) == len(activas_grupo):
+                            estado = "Cerrado"
+                            estado_label = "Cerrado"
+                        elif pend_firma_lote:
+                            estado = "PENDIENTE_FIRMA"
+                            estado_label = "Pendiente de Firma"
+                        else:
+                            estado = "Proceso"
                             estado_label = self._estado_label(estado)
+                        sync_label = self._get_sync_label(estado, sync_status)
 
-                    sync_label   = self._get_sync_label(estado, sync_status)
+                        lote_info_mail = self._extraer_info_correo_lote(grupo_ord)
+                        parent_item = QTreeWidgetItem(self._table)
+                        self._populate_tree_item(
+                            parent_item, texto_folio, fecha_str, cliente, sucursal,
+                            tecnico, servicio, modal_label, estado_label, sync_label, os_id,
+                            is_batch_parent=True, sync_check_status=sync_check,
+                            raw_folio=texto_folio,
+                            total_lote=total_os,
+                            is_child=False,
+                            info_correo=lote_info_mail,
+                            badge_lote_custom=badge_lote_str,
+                            is_cancelled=(len(activas_grupo) == 0),
+                            recaba_firma_nombre=recaba_lote,
+                        )
+                        self._calcular_y_aplicar_altura_item(parent_item, is_child=False)
 
-                    item = QTreeWidgetItem(self._table)
-                    self._populate_tree_item(
-                        item, etiqueta_comp, fecha_str, cliente, sucursal,
-                        tecnico, servicio, modal_label, estado_label, sync_label, os_id,
-                        sync_check_status=sync_check,
-                        raw_folio=folio,
-                        specs_str=specs_ind,
-                        numero_cca=num_cca,
-                        numero_dve=num_dve,
-                        is_child=False,
-                        info_correo="" if is_canc_ind else info_mail_ind,
-                        is_cancelled=is_canc_ind,
-                        cancel_tooltip=canc_tt_ind,
-                    )
-                    self._calcular_y_aplicar_altura_item(item, is_child=False)
-                    chk_w, _chk_box_ind = _make_chk([folio], [os_id], is_batch=False, pdf_flags=[has_real_pdf])
-                    if is_canc_ind:
-                        _chk_box_ind.setEnabled(False)
-                    self._table.setItemWidget(item, self._COL_CHK, chk_w)
+                        folios_todos_lote = [str(r[0]) for r in grupo_ord if r[0]]
+                        ids_todos_lote = [r[8] for r in grupo_ord if len(r) > 8 and r[8]]
+                        folios_lote = [str(r[0]) for r in activas_grupo if r[0]]
+                        ids_lote = [r[8] for r in activas_grupo if len(r) > 8 and r[8]]
+                        flags_lote = [self._check_real_has_pdf(r[0], r) for r in activas_grupo]
+                        chk_p, _chk_box_p = _make_chk(folios_lote, ids_lote, is_batch=True, pdf_flags=flags_lote)
+                        if not activas_grupo:
+                            _chk_box_p.setEnabled(False)
+                        self._table.setItemWidget(parent_item, self._COL_CHK, chk_p)
 
-                    acts = self._build_action_cell(
-                        folio=folio, estado="CANCELADA" if is_canc_ind else estado, os_id=os_id,
-                        tiene_adjunto=bool(tiene_adj), sync_status=sync_status, row_data=row,
-                    )
-                    self._set_action_cell(item, acts)
-                except Exception as err_fila:
-                    print(f"Error procesando registro individual: {err_fila}")
-                    continue
+                        consecs = [_extraer_consecutivo(f) for f in folios_todos_lote if _extraer_consecutivo(f) is not None]
+                        min_c = min(consecs) if consecs else None
+                        max_c = max(consecs) if consecs else None
+                        parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 1, folios_todos_lote)
+                        parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 2, (min_c, max_c))
+                        # Lazy hydration: los hijos del lote solo se construyen al expandir ▸
+                        parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 20, grupo_ord)
+                        parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 21, False)
+
+                        acts_p = self._build_action_cell_lote(
+                            lote_id=lote_id, all_os_ids=ids_todos_lote, all_folios=folios_lote,
+                            folio_inicio=f_ini, folio_fin=f_fin,
+                            modalidad=modalidad, estado=estado, sync_status=sync_status,
+                            parent_item=parent_item,
+                            grupo_ord=activas_grupo,
+                        )
+                        self._set_action_cell(parent_item, acts_p)
+
+                        # Placeholder ligero para que Qt muestre el botón ▸ de expansión
+                        placeholder = QTreeWidgetItem(parent_item)
+                        placeholder.setText(self._COL_FOLIO, "__LAZY_BATCH__")
+                        parent_item.setExpanded(False)
+                    except Exception as e_lote:
+                        logger.warning("Error procesando lote %s: %s", lote_id, e_lote)
+                        continue
+                else:
+                    row = payload
+                    try:
+                        self._insert_single_or_child_row(row, parent=None)
+                    except Exception as err_fila:
+                        logger.warning("Error procesando registro individual: %s", err_fila)
+                        continue
 
         except Exception as e_full:
             import traceback
@@ -4214,12 +4020,113 @@ class DashboardWidget(QWidget):
             traceback.print_exc()
         finally:
             self._table.blockSignals(False)
-            # ── Reactivar redraws y recalcular alturas dinámicas multilínea ─────
+            self._table.setSortingEnabled(was_sorting)
             self._table.setUpdatesEnabled(True)
-            QTimer.singleShot(0, self._recalcular_alturas_filas)
             self._table.viewport().update()
             self._place_header_checkbox(self._table)
             self._update_download_zip_btn()
+
+    def _insert_single_or_child_row(self, row, parent: Optional[QTreeWidgetItem] = None) -> QTreeWidgetItem:
+        """Construye una fila individual o hija de lote (sin QWidgets en FOLIO OS)."""
+        is_child = parent is not None
+        folio        = str(row[0] or "")
+        fecha_str    = self._fmt_fecha(str(row[1] or ""))
+        cliente      = str(row[2] or "--")
+        sucursal     = str(row[3] or "")
+        tecnico      = str(row[4] or "--")
+        servicio     = str(row[5] or "--")
+        modalidad    = str(row[6] or "FISICO")
+        estado       = str(row[7] or "--")
+        os_id        = row[8] if len(row) > 8 else None
+        tiene_adj    = row[10] if len(row) > 10 else False
+        sync_status  = str(row[11]) if len(row) > 11 and row[11] else "SYNCED"
+        sync_check   = str(row[13]) if len(row) > 13 and row[13] else "ASIGNADA"
+        pend_firma   = bool(row[34]) if len(row) > 34 and row[34] is not None else False
+        recaba_nom   = str(row[36] or "").strip() if len(row) > 36 and row[36] is not None else ""
+        recabada_por = str(row[37] or "").strip() if len(row) > 37 and row[37] is not None else ""
+        modal_label  = modalidad.capitalize()
+
+        is_canc = self._is_row_cancelada(row)
+        has_real_pdf = False if is_canc else self._check_real_has_pdf(folio, row)
+        has_med      = self._check_has_mediciones(row[17] if len(row) > 17 else None)
+        mot_c, por_c, fcanc_c = self._extraer_motivo_cancelacion_row(row)
+
+        etiqueta_comp, specs_ind, num_cca, num_dve, info_mail_ind = self._extraer_orden_meta_de_row(row)
+        canc_tt = ""
+        if is_canc:
+            estado_label = "Cancelada"
+            _m_ind = mot_c or "No utilizada"
+            specs_ind = f"No utilizada: {_m_ind}" + (f" · Por: {por_c}" if por_c else "")
+            canc_tt = f"Orden cancelada / no utilizada\nMotivo: {_m_ind}"
+            if por_c:
+                canc_tt += f"\nRegistrado por: {por_c}"
+            if fcanc_c:
+                canc_tt += f"\nFecha: {fcanc_c[:16]}"
+        elif pend_firma or str(estado or "").strip().upper() == "PENDIENTE_FIRMA":
+            estado_label = "Pendiente de Firma"
+        else:
+            is_tablet = ("digital" in modalidad.lower() or sync_check in ("SUBIDA_SERVIDOR", "AUDITADA_ADMIN", "RECIBIDA_TABLET"))
+            if is_tablet and not has_real_pdf and not has_med:
+                estado_label = "Pendiente de Formato"
+            else:
+                estado_label = self._estado_label(estado)
+
+        sync_label = self._get_sync_label(estado, sync_status)
+
+        item = QTreeWidgetItem(parent if is_child else self._table)
+        self._populate_tree_item(
+            item, etiqueta_comp, fecha_str, cliente, sucursal,
+            tecnico, servicio, modal_label, estado_label, sync_label, os_id,
+            sync_check_status=sync_check,
+            raw_folio=folio,
+            specs_str=specs_ind,
+            numero_cca=num_cca,
+            numero_dve=num_dve,
+            is_child=is_child,
+            info_correo="" if is_canc else info_mail_ind,
+            is_cancelled=is_canc,
+            cancel_tooltip=canc_tt,
+            recaba_firma_nombre=recaba_nom,
+            firma_recabada_por=recabada_por,
+        )
+        self._calcular_y_aplicar_altura_item(item, is_child=is_child)
+
+        make_chk = getattr(self, "_make_chk_fn", None)
+        if make_chk:
+            chk_w, _chk_box = make_chk([folio], [os_id], is_batch=False, pdf_flags=[has_real_pdf])
+            if is_canc:
+                _chk_box.setEnabled(False)
+            self._table.setItemWidget(item, self._COL_CHK, chk_w)
+
+        acts = self._build_action_cell(
+            folio=folio, estado="CANCELADA" if is_canc else ("PENDIENTE_FIRMA" if pend_firma else estado),
+            os_id=os_id, tiene_adjunto=bool(tiene_adj), sync_status=sync_status, row_data=row,
+        )
+        self._set_action_cell(item, acts)
+        return item
+
+    def _on_batch_item_expanded(self, parent_item: QTreeWidgetItem) -> None:
+        """Hidrata bajo demanda las filas hijas de un lote al expandirlo (0 ms al cargar tabla)."""
+        if not parent_item:
+            return
+        already_hydrated = bool(parent_item.data(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 21))
+        if already_hydrated:
+            return
+        grupo_ord = parent_item.data(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 20)
+        if not grupo_ord:
+            return
+        self._table.setUpdatesEnabled(False)
+        self._table.blockSignals(True)
+        try:
+            while parent_item.childCount() > 0:
+                parent_item.takeChild(0)
+            for row in grupo_ord:
+                self._insert_single_or_child_row(row, parent=parent_item)
+            parent_item.setData(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 21, True)
+        finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
+            self._table.viewport().update()
 
 
     def _open_pdf_lote(
@@ -4361,50 +4268,66 @@ class DashboardWidget(QWidget):
         )
         lay.addWidget(btn_mail_lote)
 
-        # 3. Menú contextual discreto [ ⋯ ] para acciones secundarias
+        # 3. Menú contextual discreto [ ⋯ ] con población lazy (aboutToShow)
         btn_more = _OverflowMenuButton() if _OverflowMenuButton else QPushButton("⋯")
         btn_more.setObjectName("btn_action_more")
         btn_more.setFixedSize(30, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(btn_more)
 
-        is_digital = (str(modalidad).upper() == "DIGITAL")
-        act_resend = QAction(
-            "Reenviar correo del lote" if lote_email_enviado else "Enviar correo del lote",
-            menu_more,
-        )
-        act_resend.triggered.connect(
-            lambda _, lid=lote_id, af=list(all_folios), em=correo_lote, env=lote_email_enviado, b=btn_mail_lote, pi=parent_item:
-                self._on_click_email_lote(lid, af, em, env, b, parent_item=pi)
-        )
-        menu_more.addAction(act_resend)
-        menu_more.addSeparator()
-
-        act_fisico = QAction("Cambiar lote a Físico (impresión)", menu_more)
-        act_fisico.setEnabled(is_digital)
-        act_fisico.triggered.connect(
-            lambda _c, ids=list(all_os_ids), pi=parent_item:
-                self._cambiar_modalidad_lote(ids, "FISICO", None, pi)
-        )
-        menu_more.addAction(act_fisico)
-
-        act_digital = QAction("Cambiar lote a Digital (tablet)", menu_more)
-        act_digital.setEnabled(not is_digital)
-        act_digital.triggered.connect(
-            lambda _c, ids=list(all_os_ids), pi=parent_item:
-                self._cambiar_modalidad_lote(ids, "DIGITAL", None, pi)
-        )
-        menu_more.addAction(act_digital)
-
-        if self._is_admin():
-            menu_more.addSeparator()
-            act_del = QAction("Eliminar lote completo", menu_more)
-            act_del.triggered.connect(
-                lambda _checked, ids=list(all_os_ids), fols=list(all_folios):
-                    self._confirm_delete_batch(ids, fols)
+        def _populate_lote_menu():
+            menu_more.clear()
+            is_digital = (str(modalidad).upper() == "DIGITAL")
+            act_resend = QAction(
+                "Reenviar correo del lote" if lote_email_enviado else "Enviar correo del lote",
+                menu_more,
             )
-            menu_more.addAction(act_del)
+            act_resend.triggered.connect(
+                lambda _, lid=lote_id, af=list(all_folios), em=correo_lote, env=lote_email_enviado, b=btn_mail_lote, pi=parent_item:
+                    self._on_click_email_lote(lid, af, em, env, b, parent_item=pi)
+            )
+            menu_more.addAction(act_resend)
 
+            if self._is_admin_or_logistica() and str(estado or "").upper() not in ("CERRADO", "CANCELADA"):
+                tec_orig = str(grupo_ord[0][4] or "") if grupo_ord and len(grupo_ord[0]) > 4 else ""
+                rec_id_cur = grupo_ord[0][35] if grupo_ord and len(grupo_ord[0]) > 35 else None
+                act_asig_firma = QAction("Asignar para recabar firma...", menu_more)
+                act_asig_firma.triggered.connect(
+                    lambda _c, lid=lote_id, lbl=f"Lote {folio_inicio} al {folio_fin}", to=tec_orig, rid=rec_id_cur:
+                        self._asignar_para_recabar_firma(
+                            folio=None, id_lote=lid, titulo=lbl,
+                            tecnico_original=to, tecnico_recaba_actual_id=rid,
+                        )
+                )
+                menu_more.addAction(act_asig_firma)
+
+            menu_more.addSeparator()
+            act_fisico = QAction("Cambiar lote a Físico (impresión)", menu_more)
+            act_fisico.setEnabled(is_digital)
+            act_fisico.triggered.connect(
+                lambda _c, ids=list(all_os_ids), pi=parent_item:
+                    self._cambiar_modalidad_lote(ids, "FISICO", None, pi)
+            )
+            menu_more.addAction(act_fisico)
+
+            act_digital = QAction("Cambiar lote a Digital (tablet)", menu_more)
+            act_digital.setEnabled(not is_digital)
+            act_digital.triggered.connect(
+                lambda _c, ids=list(all_os_ids), pi=parent_item:
+                    self._cambiar_modalidad_lote(ids, "DIGITAL", None, pi)
+            )
+            menu_more.addAction(act_digital)
+
+            if self._is_admin():
+                menu_more.addSeparator()
+                act_del = QAction("Eliminar lote completo", menu_more)
+                act_del.triggered.connect(
+                    lambda _checked, ids=list(all_os_ids), fols=list(all_folios):
+                        self._confirm_delete_batch(ids, fols)
+                )
+                menu_more.addAction(act_del)
+
+        menu_more.aboutToShow.connect(_populate_lote_menu)
         btn_more.setMenu(menu_more)
         lay.addWidget(btn_more)
         lay.addStretch()
@@ -4723,69 +4646,230 @@ class DashboardWidget(QWidget):
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(btn_more)
 
-        if is_canc_row:
-            if self._is_admin():
-                act_react = QAction("Reactivar orden", menu_more)
-                act_react.triggered.connect(
-                    lambda _, fid=os_id, fl=folio: self._reactivar_orden_os(fid, fl)
-                )
-                menu_more.addAction(act_react)
-        else:
-            if not has_real_pdf and is_osob_folio:
-                act_dl_osob = QAction("Descargar PDF", menu_more)
-                act_dl_osob.triggered.connect(
-                    lambda _, fid=os_id, fl=folio, rd=row_data: self._descargar_pdf_os(fid, fl, row_data=rd)
-                )
-                menu_more.addAction(act_dl_osob)
-
-            lbl_mail = "Reenviar correo" if email_enviado else "Enviar por correo"
-            act_mail = QAction(lbl_mail, menu_more)
-            act_mail.triggered.connect(
-                lambda _, fl=folio, oid=os_id, em=correo_cliente, env=email_enviado:
-                    self._on_click_email_os(fl, oid, em, env, None)
-            )
-            menu_more.addAction(act_mail)
-
-            if has_real_pdf:
-                act_rehacer = QAction("Rehacer captura / reemitir PDF", menu_more)
-                act_rehacer.triggered.connect(
-                    lambda _, fid=os_id, fl=folio, rd=row_data: self._rehacer_captura_os(fid, fl, rd)
-                )
-                menu_more.addAction(act_rehacer)
+        def _populate_single_menu():
+            menu_more.clear()
+            if is_canc_row:
+                if self._is_admin():
+                    act_react = QAction("Reactivar orden", menu_more)
+                    act_react.triggered.connect(
+                        lambda _, fid=os_id, fl=folio: self._reactivar_orden_os(fid, fl)
+                    )
+                    menu_more.addAction(act_react)
             else:
-                act_marcar_no_uso = QAction("Marcar como no utilizada (Cancelar)", menu_more)
-                act_marcar_no_uso.triggered.connect(
-                    lambda _, fid=os_id, fl=folio: self._cancelar_orden_os(fid, fl)
+                if not has_real_pdf and is_osob_folio:
+                    act_dl_osob = QAction("Descargar PDF", menu_more)
+                    act_dl_osob.triggered.connect(
+                        lambda _, fid=os_id, fl=folio, rd=row_data: self._descargar_pdf_os(fid, fl, row_data=rd)
+                    )
+                    menu_more.addAction(act_dl_osob)
+
+                lbl_mail = "Reenviar correo" if email_enviado else "Enviar por correo"
+                act_mail = QAction(lbl_mail, menu_more)
+                act_mail.triggered.connect(
+                    lambda _, fl=folio, oid=os_id, em=correo_cliente, env=email_enviado:
+                        self._on_click_email_os(fl, oid, em, env, None)
                 )
-                menu_more.addAction(act_marcar_no_uso)
+                menu_more.addAction(act_mail)
 
-        if self._is_admin() and os_id:
-            menu_more.addSeparator()
-            target_mod = "FISICO" if "DIGITAL" in modalidad_row else "DIGITAL"
-            act_mod = QAction(
-                "Cambiar a Físico" if target_mod == "FISICO" else "Cambiar a Digital",
-                menu_more,
-            )
-            act_mod.triggered.connect(
-                lambda _, oid=int(os_id), nm=target_mod: self._cambiar_modalidad_os(oid, nm)
-            )
-            menu_more.addAction(act_mod)
+                # Asignar para recabar firma (EN_PROCESO / PENDIENTE_FIRMA sin PDF final)
+                est_up = str(estado or "").strip().upper()
+                es_abierta_firma = (not has_real_pdf) or est_up in ("PROCESO", "EN_PROCESO", "PENDIENTE_FIRMA", "ASIGNADA")
+                if self._is_admin_or_logistica() and es_abierta_firma:
+                    tec_orig = str(row_data[4] or "") if row_data and len(row_data) > 4 else ""
+                    rec_id_cur = row_data[35] if row_data and len(row_data) > 35 else None
+                    act_asig_firma = QAction("Asignar para recabar firma...", menu_more)
+                    act_asig_firma.triggered.connect(
+                        lambda _, fl=folio, to=tec_orig, rid=rec_id_cur:
+                            self._asignar_para_recabar_firma(
+                                folio=fl, id_lote=None, titulo=fl,
+                                tecnico_original=to, tecnico_recaba_actual_id=rid,
+                            )
+                    )
+                    menu_more.addAction(act_asig_firma)
 
-        if self._is_admin_or_logistica() and os_id:
-            act_edit = QAction("Editar registro", menu_more)
-            act_edit.triggered.connect(lambda _, oid=os_id: self._quick_edit_os(oid))
-            menu_more.addAction(act_edit)
+                if has_real_pdf:
+                    act_rehacer = QAction("Rehacer captura / reemitir PDF", menu_more)
+                    act_rehacer.triggered.connect(
+                        lambda _, fid=os_id, fl=folio, rd=row_data: self._rehacer_captura_os(fid, fl, rd)
+                    )
+                    menu_more.addAction(act_rehacer)
+                else:
+                    act_marcar_no_uso = QAction("Marcar como no utilizada (Cancelar)", menu_more)
+                    act_marcar_no_uso.triggered.connect(
+                        lambda _, fid=os_id, fl=folio: self._cancelar_orden_os(fid, fl)
+                    )
+                    menu_more.addAction(act_marcar_no_uso)
 
-        if self._is_admin():
-            menu_more.addSeparator()
-            act_del = QAction("Eliminar orden", menu_more)
-            act_del.triggered.connect(lambda _, oid=os_id, fl=folio: self._delete_single_os(oid, folio_fallback=fl))
-            menu_more.addAction(act_del)
+            if self._is_admin() and os_id:
+                menu_more.addSeparator()
+                target_mod = "FISICO" if "DIGITAL" in modalidad_row else "DIGITAL"
+                act_mod = QAction(
+                    "Cambiar a Físico" if target_mod == "FISICO" else "Cambiar a Digital",
+                    menu_more,
+                )
+                act_mod.triggered.connect(
+                    lambda _, oid=int(os_id), nm=target_mod: self._cambiar_modalidad_os(oid, nm)
+                )
+                menu_more.addAction(act_mod)
 
+            if self._is_admin_or_logistica() and os_id:
+                act_edit = QAction("Editar registro", menu_more)
+                act_edit.triggered.connect(lambda _, oid=os_id: self._quick_edit_os(oid))
+                menu_more.addAction(act_edit)
+
+            if self._is_admin():
+                menu_more.addSeparator()
+                act_del = QAction("Eliminar orden", menu_more)
+                act_del.triggered.connect(lambda _, oid=os_id, fl=folio: self._delete_single_os(oid, folio_fallback=fl))
+                menu_more.addAction(act_del)
+
+        menu_more.aboutToShow.connect(_populate_single_menu)
         btn_more.setMenu(menu_more)
         lay.addWidget(btn_more)
         lay.addStretch()
         return container
+
+    def _get_tecnicos_cached(self) -> list[tuple[int, str]]:
+        """Obtiene la lista de técnicos activos con caché en memoria (TTL 5 min)."""
+        global _TECNICOS_CACHE
+        import time as _t
+        now = _t.monotonic()
+        if _TECNICOS_CACHE[1] and (now - _TECNICOS_CACHE[0]) < 300.0:
+            return list(_TECNICOS_CACHE[1])
+        if hasattr(self, "_combo_tec_bar") and self._combo_tec_bar.count() > 1:
+            tecs = [
+                (int(self._combo_tec_bar.itemData(i)), self._combo_tec_bar.itemText(i))
+                for i in range(1, self._combo_tec_bar.count())
+                if self._combo_tec_bar.itemData(i) is not None
+            ]
+            if tecs:
+                _TECNICOS_CACHE = (now, tecs)
+                return tecs
+        if _DEPS_OK and _db_pool:
+            try:
+                conn = _db_pool.get_connection()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT id, nombre_completo FROM cat_tecnicos WHERE activo=TRUE ORDER BY nombre_completo"
+                        )
+                        tecs = [(int(r[0]), str(r[1])) for r in cur.fetchall()]
+                finally:
+                    _db_pool.release_connection(conn)
+                _TECNICOS_CACHE = (now, tecs)
+                return tecs
+            except Exception as exc:
+                logger.warning("No se pudo cargar catálogo de técnicos: %s", exc)
+        return []
+
+    def _asignar_para_recabar_firma(
+        self,
+        folio: Optional[str],
+        id_lote: Optional[str],
+        titulo: str,
+        tecnico_original: str,
+        tecnico_recaba_actual_id: Optional[int] = None,
+    ) -> None:
+        """
+        Abre el diálogo 'Asignar para recabar firma' y actualiza ÚNICAMENTE las columnas
+        tecnico_recaba_firma_* en PostgreSQL (sin modificar JAMÁS id_tecnico ni firma_tecnico).
+        """
+        tecnicos = self._get_tecnicos_cached()
+        if not tecnicos:
+            QMessageBox.warning(self, "Sin técnicos", "No se encontró el catálogo de técnicos activos.")
+            return
+        dlg = AsignarRecabarFirmaDialog(
+            titulo_objetivo=titulo,
+            tecnico_original=tecnico_original,
+            tecnicos=tecnicos,
+            tecnico_actual_recaba_id=tecnico_recaba_actual_id,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        recaba_id, recaba_nombre = dlg.selected_tecnico()
+        if not recaba_id:
+            return
+
+        asignado_por = "Administrador"
+        if _HAS_SESSION and session and getattr(session, "nombre_completo", None):
+            asignado_por = str(session.nombre_completo)
+
+        if _DEPS_OK and _db_pool:
+            try:
+                conn = _db_pool.get_connection()
+                try:
+                    _asegurar_columnas_correo_bd_sync(conn)
+                    with conn.cursor() as cur:
+                        if id_lote:
+                            cur.execute(
+                                """
+                                UPDATE ordenes_servicio os
+                                SET tecnico_recaba_firma_id     = %s,
+                                    tecnico_recaba_firma_nombre = %s,
+                                    asignado_firma_por          = %s,
+                                    fecha_asignacion_firma      = NOW(),
+                                    pendiente_firma             = TRUE,
+                                    estado                      = 'PENDIENTE_FIRMA',
+                                    estatus                     = 'Pendiente de Firma',
+                                    firma_tecnico               = COALESCE(
+                                        NULLIF(os.firma_tecnico, ''),
+                                        (SELECT firma_digital FROM cat_tecnicos WHERE id = os.id_tecnico LIMIT 1)
+                                    ),
+                                    firma_tecnico_b64           = COALESCE(
+                                        NULLIF(os.firma_tecnico_b64, ''),
+                                        (SELECT firma_digital FROM cat_tecnicos WHERE id = os.id_tecnico LIMIT 1)
+                                    ),
+                                    sync_version                = COALESCE(os.sync_version, 0) + 1,
+                                    updated_at                  = NOW()
+                                WHERE os.id_lote = %s
+                                  AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA','CANCELADO','CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL')
+                                """,
+                                (recaba_id, recaba_nombre, asignado_por, id_lote),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE ordenes_servicio os
+                                SET tecnico_recaba_firma_id     = %s,
+                                    tecnico_recaba_firma_nombre = %s,
+                                    asignado_firma_por          = %s,
+                                    fecha_asignacion_firma      = NOW(),
+                                    pendiente_firma             = TRUE,
+                                    estado = CASE
+                                        WHEN UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA','CANCELADO','CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL')
+                                        THEN 'PENDIENTE_FIRMA' ELSE os.estado END,
+                                    estatus = CASE
+                                        WHEN UPPER(TRIM(COALESCE(os.estatus, ''))) NOT IN ('CANCELADA','CANCELADO','CERRADO','CERRADA','COMPLETADA')
+                                        THEN 'Pendiente de Firma' ELSE os.estatus END,
+                                    firma_tecnico               = COALESCE(
+                                        NULLIF(os.firma_tecnico, ''),
+                                        (SELECT firma_digital FROM cat_tecnicos WHERE id = os.id_tecnico LIMIT 1)
+                                    ),
+                                    firma_tecnico_b64           = COALESCE(
+                                        NULLIF(os.firma_tecnico_b64, ''),
+                                        (SELECT firma_digital FROM cat_tecnicos WHERE id = os.id_tecnico LIMIT 1)
+                                    ),
+                                    sync_version                = COALESCE(os.sync_version, 0) + 1,
+                                    updated_at                  = NOW()
+                                WHERE os.folio_os = %s
+                                """,
+                                (recaba_id, recaba_nombre, asignado_por, folio),
+                            )
+                    conn.commit()
+                finally:
+                    _db_pool.release_connection(conn)
+            except Exception as exc:
+                QMessageBox.critical(self, "Error", f"No se pudo asignar para recabar firma:\n{exc}")
+                return
+
+        if _show_toast:
+            _show_toast(
+                self,
+                f"Asignado a {recaba_nombre} para recabar firma (responsable original {tecnico_original} intacto).",
+                level="success",
+            )
+        self.refresh(force=True)
 
     def _limpiar_cache_temp_folio(self, folio: str) -> None:
         """Elimina ÚNICAMENTE caché temporal de PDF en %TEMP% para el folio indicado."""

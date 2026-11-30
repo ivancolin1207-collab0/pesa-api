@@ -310,8 +310,16 @@ def id_tecnico_de(user: Optional[dict]) -> Optional[int]:
     return val or None
 
 
-def verificar_acceso_os(user: Optional[dict], id_tecnico_os) -> None:
-    """Falla cerrado (403) si un técnico intenta operar una OS que no es suya."""
+def verificar_acceso_os(
+    user: Optional[dict],
+    id_tecnico_os,
+    tecnico_recaba_firma_id=None,
+) -> None:
+    """
+    Falla cerrado (403) si un técnico intenta operar una OS que no le corresponde.
+    Permite acceso al técnico responsable original (`id_tecnico_os`) y al técnico
+    asignado para recabar la firma del cliente (`tecnico_recaba_firma_id`).
+    """
     if tiene_visibilidad_global(user):
         return
     mi_id = id_tecnico_de(user)
@@ -319,7 +327,11 @@ def verificar_acceso_os(user: Optional[dict], id_tecnico_os) -> None:
         dueno = int(id_tecnico_os) if id_tecnico_os is not None else None
     except (TypeError, ValueError):
         dueno = None
-    if mi_id is None or dueno is None or dueno != mi_id:
+    try:
+        recaba_id = int(tecnico_recaba_firma_id) if tecnico_recaba_firma_id is not None else None
+    except (TypeError, ValueError):
+        recaba_id = None
+    if mi_id is None or (dueno != mi_id and (recaba_id is None or recaba_id != mi_id)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Esta orden de servicio no está asignada a tu usuario",

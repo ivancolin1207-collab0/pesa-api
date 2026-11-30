@@ -171,6 +171,15 @@ class OSCompleta(BaseModel):
     fecha_cancelacion:     Optional[str]   = None
     sin_correo_cliente:    Optional[bool]  = False
     motivo_sin_correo:     Optional[str]   = None
+    pendiente_firma:       Optional[bool]  = False
+    tecnico_recaba_firma_id: Optional[int] = None
+    tecnico_recaba_firma_nombre: Optional[str] = None
+    asignado_firma_por:    Optional[str]   = None
+    fecha_asignacion_firma: Optional[str]  = None
+    firma_recabada_por:    Optional[str]   = None
+    tiene_pdf:             Optional[bool]  = None
+    tiene_firma_tecnico:   Optional[bool]  = None
+    tiene_firma_cliente:   Optional[bool]  = None
     pdf_version:           Optional[int]   = 1
     sync_version:          Optional[int]   = 1
     updated_at:            Optional[datetime] = None
@@ -280,6 +289,9 @@ class PushPayload(BaseModel):
     fecha_cancelacion:    Optional[str] = None
     sin_correo_cliente:   Optional[bool] = None
     motivo_sin_correo:    Optional[str] = None
+    pendiente_firma:      Optional[bool] = None
+    firma_recabada_por:   Optional[str] = None
+    tecnico_responsable_original: Optional[str] = None
 
 
 class PushResponse(BaseModel):
@@ -518,10 +530,18 @@ async def sync_pull(
             os.sucursal_id,
             COALESCE(os.estado,    'PROCESO') AS estado,
             COALESCE(os.estatus, os.estado, 'Proceso') AS estatus,
-            (COALESCE(os.pdf_generado, FALSE)
-               OR COALESCE(os.pdf_url, '') <> ''
-               OR COALESCE(os.pdf_path, '') <> ''
-               OR COALESCE(os.pdf_b64, '') <> '') AS has_pdf,
+            (COALESCE(os.has_pdf, FALSE)
+               OR COALESCE(os.pdf_generado, FALSE)
+               OR os.pdf_b64 IS NOT NULL
+               OR os.pdf_base64 IS NOT NULL
+               OR (os.pdf_url IS NOT NULL AND os.pdf_url <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')
+               OR (os.pdf_path IS NOT NULL AND os.pdf_path <> '' AND os.pdf_path NOT LIKE '%.tmp%')) AS has_pdf,
+            (COALESCE(os.has_pdf, FALSE)
+               OR COALESCE(os.pdf_generado, FALSE)
+               OR os.pdf_b64 IS NOT NULL
+               OR os.pdf_base64 IS NOT NULL
+               OR (os.pdf_url IS NOT NULL AND os.pdf_url <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')
+               OR (os.pdf_path IS NOT NULL AND os.pdf_path <> '' AND os.pdf_path NOT LIKE '%.tmp%')) AS tiene_pdf,
             COALESCE(os.modalidad, 'DIGITAL') AS modalidad,
             os.fecha::text AS fecha,
             os.observaciones,
@@ -585,10 +605,21 @@ async def sync_pull(
             COALESCE(ti.nombre,          '') AS tipo_instrumento,
             NULL::text                       AS pdf_b64,
             NULL::text                       AS firma_tecnico_descargada,
-            COALESCE(os.firma_tecnico, os.firma_tecnico_b64, '') AS firma_tecnico,
-            COALESCE(os.firma_cliente, os.firma_cliente_b64, '') AS firma_cliente,
-            COALESCE(os.firma_tecnico_b64, os.firma_tecnico, '') AS firma_tecnico_b64,
-            COALESCE(os.firma_cliente_b64, os.firma_cliente, '') AS firma_cliente_b64,
+            -- Proyección ligera (v4.0.7): NO enviar blobs Base64 de firmas en listados masivos.
+            -- Solo se incluye firma_tecnico del responsable cuando la orden está PENDIENTE_FIRMA
+            -- para que el técnico que recaba firma del cliente tenga la firma original offline.
+            CASE
+                WHEN COALESCE(os.pendiente_firma, FALSE) IS TRUE
+                  OR UPPER(TRIM(COALESCE(os.estado, ''))) = 'PENDIENTE_FIRMA'
+                  OR UPPER(TRIM(COALESCE(os.estatus, ''))) IN ('PENDIENTE_FIRMA', 'PENDIENTE DE FIRMA')
+                THEN COALESCE(NULLIF(os.firma_tecnico, ''), NULLIF(os.firma_tecnico_b64, ''), tc.firma_digital, '')
+                ELSE NULL
+            END                              AS firma_tecnico,
+            NULL::text                       AS firma_cliente,
+            NULL::text                       AS firma_tecnico_b64,
+            NULL::text                       AS firma_cliente_b64,
+            (os.firma_tecnico IS NOT NULL OR os.firma_tecnico_b64 IS NOT NULL) AS tiene_firma_tecnico,
+            (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
             COALESCE(os.nombre_ing, os.firma_cliente_nombre, '') AS nombre_ing,
             COALESCE(os.puesto_ing, '') AS puesto_ing,
             COALESCE(os.firma_cliente_nombre, os.nombre_ing, '') AS firma_cliente_nombre,
@@ -598,14 +629,11 @@ async def sync_pull(
             os.fecha_descarga_tablet,
             os.fecha_subida_servidor,
             os.fecha_apertura_admin,
-            (CASE 
-                WHEN (COALESCE(os.pdf_b64, '') <> '' 
-                      OR COALESCE(os.pdf_base64, '') <> '' 
-                      OR COALESCE(os.has_pdf, false) = true 
-                      OR (COALESCE(os.pdf_url, '') <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')) 
-                THEN true 
-                ELSE false 
-             END) AS has_pdf_db,
+            (COALESCE(os.has_pdf, FALSE)
+               OR COALESCE(os.pdf_generado, FALSE)
+               OR os.pdf_b64 IS NOT NULL
+               OR os.pdf_base64 IS NOT NULL
+               OR (os.pdf_url IS NOT NULL AND os.pdf_url <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')) AS has_pdf_db,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_destino,
             COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
@@ -618,12 +646,20 @@ async def sync_pull(
             os.fecha_cancelacion::text AS fecha_cancelacion,
             COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
             COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
+            COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+            os.tecnico_recaba_firma_id,
+            COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
+            COALESCE(os.asignado_firma_por, '') AS asignado_firma_por,
+            os.fecha_asignacion_firma::text AS fecha_asignacion_firma,
+            COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
             COALESCE(os.pdf_version, 1) AS pdf_version,
             CASE
-                WHEN COALESCE(os.pdf_b64,  '') <> ''
-                  OR COALESCE(os.pdf_base64, '') <> ''
-                  OR (COALESCE(os.pdf_url,  '') <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')
-                  OR (COALESCE(os.pdf_path, '') <> '' AND os.pdf_path NOT LIKE '%.tmp%')
+                WHEN COALESCE(os.has_pdf, FALSE)
+                  OR COALESCE(os.pdf_generado, FALSE)
+                  OR os.pdf_b64 IS NOT NULL
+                  OR os.pdf_base64 IS NOT NULL
+                  OR (os.pdf_url IS NOT NULL AND os.pdf_url <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')
+                  OR (os.pdf_path IS NOT NULL AND os.pdf_path <> '' AND os.pdf_path NOT LIKE '%.tmp%')
                 THEN '/api/v1/os/' || os.folio_os || '/pdf'
                 ELSE NULL
             END AS pdf_url
@@ -734,7 +770,7 @@ async def sync_pull(
                 return []
 
             where_clauses = [
-                "os.id_tecnico = $1",
+                "(os.id_tecnico = $1 OR os.tecnico_recaba_firma_id = $1)",
                 "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
                 "(os.estatus IS NULL OR UPPER(TRIM(os.estatus)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
             ]
@@ -810,8 +846,10 @@ async def sync_pull(
 
                 # Comprobar si cuenta con captura finalizada (firmas, dictamen, pruebas metrologicas, o datos tecnicos)
                 has_capture = bool(
+                    d.get("tiene_firma_tecnico") or
+                    d.get("tiene_firma_cliente") or
+                    d.get("pendiente_firma") or
                     (d.get("firma_tecnico") and len(str(d["firma_tecnico"]).strip()) > 20) or
-                    (d.get("firma_cliente") and len(str(d["firma_cliente"]).strip()) > 20) or
                     (d.get("valor_repetibilidad") is not None) or
                     (d.get("valor_excentricidad") is not None) or
                     (d.get("dictamen") and str(d["dictamen"]).strip().upper() not in ("", "PENDIENTE")) or
@@ -823,18 +861,24 @@ async def sync_pull(
                 # Regla Estricta: Si no existe binario en disco ni BD, has_pdf es False y pdf_url es None
                 if has_pdf_binary:
                     d["has_pdf"] = True
+                    d["tiene_pdf"] = True
                     d["pdf_url"] = f"/api/v1/os/{folio}/pdf"
                 else:
                     d["has_pdf"] = False
+                    d["tiene_pdf"] = False
                     d["pdf_url"] = None
 
                 # Si no se ha capturado en campo ni existe PDF generado, su estatus debe ser 'Asignada' o 'En Proceso'
-                # (respetando estrictamente órdenes CANCELADA)
+                # (respetando estrictamente órdenes CANCELADA y PENDIENTE_FIRMA)
                 estatus_actual = str(d.get("estatus") or d.get("estado") or "").strip().upper()
                 estado_actual_col = str(d.get("estado") or "").strip().upper()
                 if estatus_actual in ("CANCELADA", "CANCELADO") or estado_actual_col in ("CANCELADA", "CANCELADO"):
                     d["estatus"] = "CANCELADA"
                     d["estado"] = "CANCELADA"
+                elif d.get("pendiente_firma") or estado_actual_col == "PENDIENTE_FIRMA" or estatus_actual in ("PENDIENTE_FIRMA", "PENDIENTE DE FIRMA"):
+                    d["pendiente_firma"] = True
+                    d["estado"] = "PENDIENTE_FIRMA"
+                    d["estatus"] = "Pendiente de Firma"
                 elif not tiene_terminacion_real:
                     if estatus_actual in ("CERRADO", "CERRADA", "COMPLETADO", "COMPLETADA", "COMPLETADA_DIGITAL", "COMPLETADA_FISICA", "FIRMADA", "ESCANEADA"):
                         d["estatus"] = "Asignada"
@@ -982,12 +1026,15 @@ async def sync_push(
     try:
         id_tecnico = current_user.get("id_tecnico")
 
-        # Obtener OS actual del servidor
+        # Obtener OS actual del servidor (incluyendo asignación para recabar firma)
         row = await db.fetchrow(
             """
             SELECT id, estado,
                    COALESCE(sync_version, 0) AS sync_version,
-                   id_tecnico, id_tipo_servicio, id_clase_exactitud
+                   id_tecnico, id_tipo_servicio, id_clase_exactitud,
+                   tecnico_recaba_firma_id,
+                   COALESCE(pendiente_firma, FALSE) AS pendiente_firma,
+                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
             FROM ordenes_servicio
             WHERE folio_os = $1
             """,
@@ -1004,8 +1051,16 @@ async def sync_push(
         await _ensure_email_columns(db)
         is_admin = tiene_visibilidad_global(current_user)
 
-        # Verificar que la OS pertenece al técnico autenticado
-        if not is_admin and row["id_tecnico"] != id_tecnico:
+        recaba_id = row.get("tecnico_recaba_firma_id")
+        es_recabador = (
+            id_tecnico is not None
+            and recaba_id is not None
+            and int(recaba_id) == int(id_tecnico)
+            and row["id_tecnico"] != id_tecnico
+        )
+
+        # Verificar que la OS pertenece al técnico autenticado o al técnico asignado para recabar firma
+        if not is_admin and row["id_tecnico"] != id_tecnico and not es_recabador:
             raise HTTPException(
                 status_code = status.HTTP_403_FORBIDDEN,
                 detail      = "Esta OS no está asignada a tu usuario",
@@ -1020,39 +1075,50 @@ async def sync_push(
         nuevo_estado = row["estado"]
 
         if not estado_protegido and payload.nuevo_estado:
-            # Acepta transiciones válidas + cierre digital desde tablet
+            # Acepta transiciones válidas + PENDIENTE_FIRMA + cierre digital desde tablet
             _TRANSICIONES_VALIDAS = {
-                "ASIGNADA":          ["EN_CAMPO", "COMPLETADA_DIGITAL"],
-                "EN_CAMPO":          ["SYNC_PENDIENTE", "FIRMADA", "COMPLETADA_DIGITAL"],
-                "SYNC_PENDIENTE":    ["EN_CAMPO", "FIRMADA", "COMPLETADA_DIGITAL"],
+                "ASIGNADA":          ["EN_CAMPO", "PENDIENTE_FIRMA", "COMPLETADA_DIGITAL"],
+                "EN_CAMPO":          ["SYNC_PENDIENTE", "PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA_DIGITAL"],
+                "EN_PROCESO":        ["PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA_DIGITAL"],
+                "PROCESO":           ["PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA_DIGITAL"],
+                "SYNC_PENDIENTE":    ["EN_CAMPO", "PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA_DIGITAL"],
+                "PENDIENTE_FIRMA":   ["FIRMADA", "COMPLETADA_DIGITAL"],
                 "FIRMADA":           ["COMPLETADA_DIGITAL"],
                 "COMPLETADA_DIGITAL": [],  # estado final desde tablet
             }
             estados_siguientes = _TRANSICIONES_VALIDAS.get(row["estado"], [])
             if payload.nuevo_estado in estados_siguientes:
                 nuevo_estado = payload.nuevo_estado
-            elif payload.nuevo_estado == "COMPLETADA_DIGITAL":
-                # Permitir cierre siempre que no esté ya cancelada/completada por admin
-                nuevo_estado = "COMPLETADA_DIGITAL"
+            elif payload.nuevo_estado in ("COMPLETADA_DIGITAL", "PENDIENTE_FIRMA"):
+                nuevo_estado = payload.nuevo_estado
 
-        # Si la tablet declara la orden Cerrada o Cancelada explícitamente
+        # Si la tablet declara la orden Cancelada, Pendiente de Firma o Cerrada explícitamente
+        _est_req_up = (payload.estatus or "").strip().upper()
+        _nest_req_up = (payload.nuevo_estado or "").strip().upper()
         if (not estado_protegido
-                and ((payload.estatus or "").strip().upper() in ("CANCELADA", "CANCELADO")
-                     or (payload.nuevo_estado or "").strip().upper() in ("CANCELADA", "CANCELADO"))):
+                and (_est_req_up in ("CANCELADA", "CANCELADO")
+                     or _nest_req_up in ("CANCELADA", "CANCELADO"))):
             nuevo_estado = "CANCELADA"
         elif (not estado_protegido
+                and (payload.pendiente_firma is True
+                     or _nest_req_up == "PENDIENTE_FIRMA"
+                     or _est_req_up in ("PENDIENTE_FIRMA", "PENDIENTE DE FIRMA"))):
+            nuevo_estado = "PENDIENTE_FIRMA"
+        elif (not estado_protegido
                 and not payload.parcial_instrumento
-                and (payload.estatus or "").strip().upper() in ("CERRADO", "CERRADA", "COMPLETADO", "COMPLETADA")):
+                and _est_req_up in ("CERRADO", "CERRADA", "COMPLETADO", "COMPLETADA")):
             nuevo_estado = "COMPLETADA_DIGITAL"
         elif (not estado_protegido
               and (payload.parcial_instrumento
-                   or (payload.nuevo_estado or "").strip().upper() in ("EN_PROCESO", "PROCESO", "ASIGNADA"))
+                   or _nest_req_up in ("EN_PROCESO", "PROCESO", "ASIGNADA"))
               and str(row["estado"] or "").strip().upper() not in ("COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "ESCANEADA", "FIRMADA")):
-            nuevo_estado = "EN_PROCESO" if (payload.nuevo_estado or "").strip().upper() != "ASIGNADA" else "ASIGNADA"
+            nuevo_estado = "EN_PROCESO" if _nest_req_up != "ASIGNADA" else "ASIGNADA"
 
         _CERRADOS = {"COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "ESCANEADA", "FIRMADA"}
         if str(nuevo_estado or "").upper() in ("CANCELADA", "CANCELADO"):
             nuevo_estatus = "CANCELADA"
+        elif str(nuevo_estado or "").upper() == "PENDIENTE_FIRMA":
+            nuevo_estatus = "Pendiente de Firma"
         elif str(nuevo_estado or "").upper() in _CERRADOS:
             nuevo_estatus = "Cerrado"
         elif str(nuevo_estado or "").upper() == "ASIGNADA":
@@ -1061,6 +1127,38 @@ async def sync_push(
             nuevo_estatus = "En Proceso"
         else:
             nuevo_estatus = None
+
+        # REGLA INQUEBRANTABLE: Si quien cierra/envía es técnico que recaba firma (y NO el responsable
+        # original), JAMÁS sobrescribir la firma_tecnico original ni id_tecnico.
+        firma_tec_eff = payload.firma_tecnico
+        if es_recabador and row.get("firma_tecnico_actual"):
+            firma_tec_eff = None
+        elif es_recabador and not row.get("firma_tecnico_actual") and not firma_tec_eff:
+            # Respaldar con la firma de perfil del técnico responsable ORIGINAL (nunca del recabador)
+            try:
+                orig_f = await db.fetchval(
+                    "SELECT firma_digital FROM cat_tecnicos WHERE id = $1",
+                    row["id_tecnico"],
+                )
+                if orig_f:
+                    firma_tec_eff = str(orig_f)
+            except Exception:
+                pass
+
+        es_cierre_final = str(nuevo_estado or "").upper() in _CERRADOS
+        pend_firma_final = (
+            True if str(nuevo_estado or "").upper() == "PENDIENTE_FIRMA"
+            else (False if es_cierre_final else None)
+        )
+        firma_recabada_por_eff = (
+            (payload.firma_recabada_por or "").strip()
+            or (
+                str(current_user.get("nombre_completo") or current_user.get("nombre") or current_user.get("username") or "").strip()
+                if (es_recabador and (es_cierre_final or payload.firma_cliente))
+                else None
+            )
+            or None
+        )
 
         if payload.serie and not payload.ns:
             payload.ns = payload.serie
@@ -1137,7 +1235,7 @@ async def sync_push(
                 effective_id_equipo,
                 payload.pdf_b64,        # $11
                 payload.unidad_medida,  # $12
-                payload.firma_tecnico,  # $13
+                firma_tec_eff,          # $13 (protegida: jamás sobrescribe responsable original)
                 payload.firma_cliente,  # $14
                 payload.nombre_ing or payload.firma_cliente_nombre,  # $15
                 payload.puesto_ing,     # $16
@@ -1185,7 +1283,7 @@ async def sync_push(
                 id_clase,
                 payload.marca, payload.modelo, payload.ns, payload.ubicacion,
                 effective_id_equipo,
-                payload.firma_tecnico,
+                firma_tec_eff,
                 payload.firma_cliente,
                 payload.nombre_ing or payload.firma_cliente_nombre,
                 payload.puesto_ing,
@@ -1203,6 +1301,22 @@ async def sync_push(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"OS {payload.folio_os!r} no se pudo actualizar en el servidor",
             )
+
+        if pend_firma_final is not None or firma_recabada_por_eff is not None:
+            try:
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio SET
+                        pendiente_firma    = COALESCE($1, pendiente_firma),
+                        firma_recabada_por = COALESCE($2, firma_recabada_por)
+                    WHERE id = $3
+                    """,
+                    pend_firma_final,
+                    firma_recabada_por_eff,
+                    os_id,
+                )
+            except Exception as e_pf:
+                logger.warning("[SYNC PUSH] Error guardando pendiente_firma/firma_recabada_por para %s: %s", payload.folio_os, e_pf)
 
         if any(v is not None for v in (
             payload.correo_destino, payload.correo_cliente,
@@ -1579,7 +1693,11 @@ async def upload_firmas(
         id_tecnico = current_user.get("id_tecnico")
 
         row = await db.fetchrow(
-            "SELECT id, id_tecnico, estado FROM ordenes_servicio WHERE folio_os = $1",
+            """
+            SELECT id, id_tecnico, estado, tecnico_recaba_firma_id,
+                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+            FROM ordenes_servicio WHERE folio_os = $1
+            """,
             folio_os,
         )
         if row is None:
@@ -1590,16 +1708,31 @@ async def upload_firmas(
         await _ensure_email_columns(db)
         is_admin = tiene_visibilidad_global(current_user)
 
-        if not is_admin and row["id_tecnico"] != id_tecnico:
+        recaba_id = row.get("tecnico_recaba_firma_id")
+        es_recabador = (
+            id_tecnico is not None
+            and recaba_id is not None
+            and int(recaba_id) == int(id_tecnico)
+            and row["id_tecnico"] != id_tecnico
+        )
+
+        if not is_admin and row["id_tecnico"] != id_tecnico and not es_recabador:
             raise HTTPException(status_code=403, detail="OS no asignada a este usuario")
         if row["estado"] in ("CANCELADA", "COMPLETADA"):
             raise HTTPException(status_code=400, detail=f"OS en estado {row['estado']!r}, no se pueden añadir firmas")
 
         f_tec = payload.firma_tecnico or payload.firma_tecnico_png
+        # REGLA INQUEBRANTABLE: quien recaba firma jamás sobrescribe la firma del técnico responsable original
+        if es_recabador and row.get("firma_tecnico_actual"):
+            f_tec = None
         f_cli = payload.firma_cliente or payload.firma_cliente_png
         nom_ing = payload.nombre_ing or payload.firma_cliente_nombre
         puesto_ing = payload.puesto_ing
         correo_cli = payload.correo_cliente
+        recabada_por = (
+            str(current_user.get("nombre_completo") or current_user.get("nombre") or current_user.get("username") or "").strip()
+            if es_recabador else None
+        )
 
         if correo_cli and str(correo_cli).strip():
             try:
@@ -1610,7 +1743,7 @@ async def upload_firmas(
             except Exception:
                 pass
 
-        # [FIX] Intenta con sync_version y sync_at; si no existen, usa fallback
+        # [FIX] Intenta con sync_version, sync_at, pendiente_firma y firma_recabada_por; si no existen, usa fallback
         try:
             await db.execute(
                 """
@@ -1622,6 +1755,8 @@ async def upload_firmas(
                     nombre_ing           = COALESCE($3, nombre_ing),
                     puesto_ing           = COALESCE($4, puesto_ing),
                     firma_cliente_nombre = COALESCE($3, firma_cliente_nombre),
+                    pendiente_firma      = CASE WHEN $2 IS NOT NULL AND $2 <> '' THEN FALSE ELSE pendiente_firma END,
+                    firma_recabada_por   = COALESCE($6, firma_recabada_por),
                     estado               = 'FIRMADA',
                     sync_version         = COALESCE(sync_version, 0) + 1,
                     sync_at              = NOW(),
@@ -1633,6 +1768,7 @@ async def upload_firmas(
                 nom_ing,
                 puesto_ing,
                 row["id"],
+                recabada_por,
             )
         except Exception as e_firmas:
             logger.warning("UPDATE firmas con sync_version falló (%s) — reintentando sin columnas opcionales", e_firmas)
@@ -1712,6 +1848,32 @@ async def folio_lock(
         folio, current_user["username"]
     )
     return FolioLockResponse(folio=folio, tipo=tipo)
+
+
+@router.patch("/{folio_os}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma (alias)")
+@router.post("/{folio_os}/pendiente-firma", include_in_schema=False)
+async def sync_pendiente_firma_alias(
+    folio_os: str,
+    body: Optional[dict] = None,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    from pesa_api.routers.catalogos import PendienteFirmaBody, ejecutar_pendiente_firma
+    parsed = PendienteFirmaBody(**(body or {}))
+    return await ejecutar_pendiente_firma(folio_os, parsed, db, current_user)
+
+
+@router.patch("/{folio_os}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (alias Admin)")
+@router.post("/{folio_os}/asignar-firma", include_in_schema=False)
+async def sync_asignar_firma_alias(
+    folio_os: str,
+    body: dict,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_roles("admin", "administrador", "superadmin", "jefe", "gerente", "logistica")),
+):
+    from pesa_api.routers.catalogos import AsignarFirmaBody, ejecutar_asignar_firma_orden
+    parsed = AsignarFirmaBody(**body)
+    return await ejecutar_asignar_firma_orden(folio_os, parsed, db, current_user)
 
 
 OSCompleta.model_rebuild()

@@ -104,36 +104,75 @@ class _FirmaScreenState extends State<FirmaScreen>
   bool    _firmaCliPrecargada = false;  // true = firma cliente ya registrada en la orden
   String? _firmaCliBase64Guardada;
 
+  bool get _esModoRecabarFirma =>
+      widget.capturaData['modo_recabar_firma'] == true ||
+      SyncService.esModoRecabarFirmaParaUsuario(widget.capturaData);
+
+  String get _tecnicoResponsableOriginal {
+    final t = (widget.capturaData['tecnico'] ?? widget.capturaData['tecnico_nombre'] ?? '').toString().trim();
+    return t.isNotEmpty ? t : 'Técnico responsable';
+  }
+
   /// Carga las firmas existentes (técnico y cliente) de la orden, BD local o perfil.
   Future<void> _cargarFirmasExistentes() async {
-    // 1. Firma del Técnico — PRIORIDAD: Perfil oficial > OS actual > SQLite.
-    //    La firma registrada en "Mi Firma Digital" gana sobre cualquier trazo
-    //    residual guardado en la orden (evita estampar trazos accidentales).
     final auth      = context.read<AuthService>();
     final username  = auth.username ?? '';
     final idLogeado = auth.idTecnico ?? 0;
     final idOrden   = int.tryParse('${widget.capturaData['id_tecnico'] ?? ''}') ?? 0;
-    final esTecnicoAsignado = idOrden <= 0 || idLogeado <= 0 || idOrden == idLogeado;
+    final bool modoRecabar = _esModoRecabarFirma;
+    final bool esTecnicoAsignado = !modoRecabar && (idOrden <= 0 || idLogeado <= 0 || idOrden == idLogeado);
 
     String? firmaTec;
-    if (esTecnicoAsignado) {
-      final perfil = await FirmaTecnicoService.instance.getFirma(username, idTecnico: idLogeado);
-      if (perfil != null && perfil.trim().length > 50) firmaTec = perfil.trim();
-    }
-    if (firmaTec == null) {
+    if (modoRecabar) {
+      // MODO RECABAR FIRMA: JAMÁS cargar la firma de perfil del técnico recabador.
+      // Siempre preservar la firma original de la OS (memoria > SQLite > endpoint bajo demanda).
       final tecOs = (widget.capturaData['firma_tecnico'] ?? widget.capturaData['firma_tecnico_b64'] ?? '').toString().trim();
       if (tecOs.length > 50) firmaTec = tecOs;
-    }
-    if (firmaTec == null && widget.osId > 0) {
-      final osRow = await LocalDbService.instance.getOs(widget.osId);
-      final tecDb = (osRow?['firma_tecnico'] ?? osRow?['firma_tecnico_b64'] ?? '').toString().trim();
-      if (tecDb.length > 50) firmaTec = tecDb;
+      if (firmaTec == null && widget.osId > 0) {
+        final osRow = await LocalDbService.instance.getOs(widget.osId);
+        final tecDb = (osRow?['firma_tecnico'] ?? osRow?['firma_tecnico_b64'] ?? '').toString().trim();
+        if (tecDb.length > 50) firmaTec = tecDb;
+      }
+      final fol = (widget.capturaData['folio_os'] ?? widget.capturaData['folio'] ?? '').toString().trim();
+      if (firmaTec == null && fol.isNotEmpty) {
+        final osRow = await LocalDbService.instance.getOsByFolio(fol);
+        final tecDb = (osRow?['firma_tecnico'] ?? osRow?['firma_tecnico_b64'] ?? '').toString().trim();
+        if (tecDb.length > 50) firmaTec = tecDb;
+      }
+      if (firmaTec == null && fol.isNotEmpty) {
+        try {
+          final srv = await ApiService.instance.obtenerFirmaTecnicoOrden(fol);
+          final srvSig = (srv?['firma_tecnico'] ?? '').toString().trim();
+          if (srvSig.length > 50) {
+            firmaTec = srvSig;
+            await LocalDbService.instance.actualizarFirmaTecnicoLocal(fol, srvSig);
+          }
+        } catch (_) {}
+      }
+    } else {
+      // 1. Firma del Técnico — PRIORIDAD: Perfil oficial > OS actual > SQLite.
+      if (esTecnicoAsignado) {
+        final perfil = await FirmaTecnicoService.instance.getFirma(username, idTecnico: idLogeado);
+        if (perfil != null && perfil.trim().length > 50) firmaTec = perfil.trim();
+      }
+      if (firmaTec == null) {
+        final tecOs = (widget.capturaData['firma_tecnico'] ?? widget.capturaData['firma_tecnico_b64'] ?? '').toString().trim();
+        if (tecOs.length > 50) firmaTec = tecOs;
+      }
+      if (firmaTec == null && widget.osId > 0) {
+        final osRow = await LocalDbService.instance.getOs(widget.osId);
+        final tecDb = (osRow?['firma_tecnico'] ?? osRow?['firma_tecnico_b64'] ?? '').toString().trim();
+        if (tecDb.length > 50) firmaTec = tecDb;
+      }
     }
     if (firmaTec != null && mounted) {
       setState(() {
         _firmaTecPrecargada     = true;
         _firmaTecBase64Guardada = firmaTec;
       });
+      if (modoRecabar && _tabCtrl.index == 0) {
+        _tabCtrl.animateTo(1);
+      }
     }
 
     // 2. Firma del Cliente: OS actual > SQLite
@@ -288,33 +327,67 @@ class _FirmaScreenState extends State<FirmaScreen>
     final dictamen = widget.capturaData['dictamen'] as String? ?? 'APTO';
     final isApto   = dictamen == 'APTO';
     final obsTxt   = _trunc(widget.capturaData['observaciones'] as String? ?? '', 60);
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        border: Border(bottom: BorderSide(color: c.border)),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      child: Row(children: [
-        PesaStatusBadge(
-          label: 'Dictamen: $dictamen',
-          dotColor: isApto ? c.dotGreen : c.dotAmber,
-        ),
-        if (obsTxt.isNotEmpty) ...[
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              'Obs: $obsTxt',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: c.textSecondary,
-                fontWeight: FontWeight.w500,
-              ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_esModoRecabarFirma)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            decoration: BoxDecoration(
+              color: c.surfaceMuted,
+              border: Border(bottom: BorderSide(color: c.border)),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(color: c.dotAmber, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Modo Recabar Firma — Servicio realizado por $_tecnicoResponsableOriginal. Su nombre y firma se mantendrán como Técnico Responsable.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
-      ]),
+        Container(
+          decoration: BoxDecoration(
+            color: c.surface,
+            border: Border(bottom: BorderSide(color: c.border)),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(children: [
+            PesaStatusBadge(
+              label: 'Dictamen: $dictamen',
+              dotColor: isApto ? c.dotGreen : c.dotAmber,
+            ),
+            if (obsTxt.isNotEmpty) ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Obs: $obsTxt',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ]),
+        ),
+      ],
     );
   }
 
@@ -350,19 +423,23 @@ class _FirmaScreenState extends State<FirmaScreen>
           ]),
           const SizedBox(height: 12),
 
-          // Si la firma ya está guardada en perfil → mostrar aviso, no canvas
-          if (_firmaTecPrecargada) ...[
+          // Si la firma ya está guardada en perfil o proviene del técnico original en Modo Recabar Firma
+          if (_firmaTecPrecargada || _esModoRecabarFirma) ...[
             Expanded(
               child: PesaCard(
                 padding: const EdgeInsets.all(24),
                 child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                   PesaStatusBadge(
-                    label: 'Firma del perfil lista',
-                    dotColor: c.dotGreen,
+                    label: _esModoRecabarFirma
+                        ? 'Firma original preservada'
+                        : 'Firma del perfil lista',
+                    dotColor: _firmaTecPrecargada ? c.dotGreen : c.dotAmber,
                   ),
                   const SizedBox(height: 14),
                   Text(
-                    'Firma del Técnico cargada desde tu perfil',
+                    _esModoRecabarFirma
+                        ? 'Técnico Responsable Original: $tecnico'
+                        : 'Firma del Técnico cargada desde tu perfil',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontWeight: FontWeight.w700,
@@ -372,21 +449,26 @@ class _FirmaScreenState extends State<FirmaScreen>
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Se usará tu firma registrada al inicio de sesión.\n'
-                    'No es necesario firmar de nuevo.',
+                    _esModoRecabarFirma
+                        ? 'Su nombre y firma se conservarán intactos en el PDF final.\n'
+                          'Solo necesitas recabar el nombre, correo y firma del cliente.'
+                        : 'Se usará tu firma registrada al inicio de sesión.\n'
+                          'No es necesario firmar de nuevo.',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: c.textSecondary, fontSize: 13),
                   ),
-                  const SizedBox(height: 18),
-                  OutlinedButton.icon(
-                    onPressed: () => setState(() {
-                      _firmaTecPrecargada    = false;
-                      _firmaTecBase64Guardada = null;
-                      _ctrlTecnico.clear();
-                    }),
-                    icon: const Icon(Icons.edit_outlined, size: 16),
-                    label: const Text('Firmar nuevamente en esta orden'),
-                  ),
+                  if (!_esModoRecabarFirma) ...[
+                    const SizedBox(height: 18),
+                    OutlinedButton.icon(
+                      onPressed: () => setState(() {
+                        _firmaTecPrecargada    = false;
+                        _firmaTecBase64Guardada = null;
+                        _ctrlTecnico.clear();
+                      }),
+                      icon: const Icon(Icons.edit_outlined, size: 16),
+                      label: const Text('Firmar nuevamente en esta orden'),
+                    ),
+                  ],
                 ]),
               ),
             ),
@@ -808,8 +890,8 @@ class _FirmaScreenState extends State<FirmaScreen>
     }
 
     // Validar firma del tecnico:
-    // Si está precargada desde perfil → OK. Si no, requiere dibujo en canvas.
-    if (!_firmaTecPrecargada && _ctrlTecnico.isEmpty) {
+    // En Modo Recabar Firma, la firma original se preserva automáticamente del técnico responsable.
+    if (!_esModoRecabarFirma && !_firmaTecPrecargada && _ctrlTecnico.isEmpty) {
       _tabCtrl.animateTo(0);
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         content: Text('La firma del Técnico es obligatoria'),
@@ -860,11 +942,15 @@ class _FirmaScreenState extends State<FirmaScreen>
 
     try {
       // 1. Exportar firma tecnico → si vino precargada usar esa, si no exportar canvas
+      final bool modoRecabarFirma = _esModoRecabarFirma;
+      final String recabadorNombre = modoRecabarFirma
+          ? (AuthService.usuarioActual?.nombre ?? context.read<AuthService>().nombreCompleto ?? '').trim()
+          : '';
       String tecBase64 = '';
       if (_firmaTecPrecargada && _firmaTecBase64Guardada != null) {
-        // Usar firma persistida del perfil
+        // Usar firma persistida del técnico responsable original o del perfil
         tecBase64 = _firmaTecBase64Guardada!;
-      } else {
+      } else if (!modoRecabarFirma) {
         final auth     = context.read<AuthService>();
         final Uint8List? imgTec = await _ctrlTecnico.toPngBytes();
         tecBase64 = imgTec != null ? base64Encode(imgTec) : '';
@@ -923,10 +1009,20 @@ class _FirmaScreenState extends State<FirmaScreen>
           ?? (folio.isNotEmpty ? await LocalDbService.instance.getOsByFolio(folio) : null)
           ?? {};
 
+      final String tecnicoOriginalPreservado =
+          (osData['tecnico'] ?? widget.capturaData['tecnico'] ?? widget.capturaData['tecnico_nombre'] ?? '').toString().trim();
+      final dynamic idTecnicoOriginalPreservado = osData['id_tecnico'] ?? widget.capturaData['id_tecnico'];
+
       final ordenMutable = <String, dynamic>{
         ...osData,
         ...widget.capturaData,
         'folio_os':      folio,
+        // REGLA INQUEBRANTABLE: Jamás sobreescribir el técnico responsable original al recabar firma
+        if (tecnicoOriginalPreservado.isNotEmpty) 'tecnico': tecnicoOriginalPreservado,
+        if (tecnicoOriginalPreservado.isNotEmpty) 'tecnico_nombre': tecnicoOriginalPreservado,
+        if (idTecnicoOriginalPreservado != null) 'id_tecnico': idTecnicoOriginalPreservado,
+        if (recabadorNombre.isNotEmpty) 'firma_recabada_por': recabadorNombre,
+        'pendiente_firma': 0,
         'observaciones': widget.capturaData['observaciones'] ?? '',
         'dictamen':      widget.capturaData['dictamen'] ?? 'APTO',
         'nombre_ing':    nombreIng,
@@ -1030,6 +1126,19 @@ class _FirmaScreenState extends State<FirmaScreen>
 
       // 5.1 Eliminar el borrador local correspondiente al completar la orden
       await LocalDbService.instance.deleteDraft(folio);
+      try {
+        final sqldb = await LocalDbService.instance.database;
+        await sqldb.update(
+          'ordenes_servicio',
+          {
+            'pendiente_firma': 0,
+            if (recabadorNombre.isNotEmpty) 'firma_recabada_por': recabadorNombre,
+          },
+          where: 'folio_os = ? OR folio = ?',
+          whereArgs: [folio, folio],
+        );
+        await LocalDbService.instance.eliminarDeColaPendienteFirma(folio);
+      } catch (_) {}
 
       // 5.2 Actualizar estado en memoria reactivo en SyncService
       if (mounted) {
@@ -1040,6 +1149,8 @@ class _FirmaScreenState extends State<FirmaScreen>
           'pdf_path_local': pdfPath,
           'estado': 'COMPLETADA_DIGITAL',
           'estatus': 'Cerrado',
+          'pendiente_firma': 0,
+          if (recabadorNombre.isNotEmpty) 'firma_recabada_por': recabadorNombre,
           'sync_check_status': 'PENDIENTE_SUBIDA',
           'sync_status': 'Pendiente',
           'needs_push': 1,
@@ -1060,6 +1171,7 @@ class _FirmaScreenState extends State<FirmaScreen>
           'exac_rows': exacRows,
           'firma_tecnico': tecBase64,
           'firma_cliente': cliBase64,
+          if (recabadorNombre.isNotEmpty) 'firma_recabada_por': recabadorNombre,
         };
 
         if (isOnline) {

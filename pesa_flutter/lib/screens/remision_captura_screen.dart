@@ -254,26 +254,43 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       _partidas.add(_PartidaItem());
     }
 
-    // 4. Cargar firma guardada del técnico
-    try {
-      final username = (o['tecnico_username'] ?? o['tecnico'] ?? '').toString();
-      final savedFirmaTec = await FirmaTecnicoService.instance.getFirma(username);
-      if (savedFirmaTec != null && savedFirmaTec.isNotEmpty) {
-        final clean = savedFirmaTec.contains(',')
-            ? savedFirmaTec.split(',').last
-            : savedFirmaTec;
-        setState(() {
-          _firmaTecnicoExistente = base64Decode(clean);
-        });
-      }
-    } catch (_) {}
-
-    // Cargar firmas previas de la orden si existen
-    if (o['firma_tecnico'] != null && o['firma_tecnico'].toString().isNotEmpty) {
+    // 4. Cargar firma guardada del técnico (en Modo Recabar Firma NUNCA usar perfil del recabador)
+    final bool modoRecabar = SyncService.esModoRecabarFirmaParaUsuario(o);
+    if (!modoRecabar) {
       try {
-        final raw = o['firma_tecnico'].toString().contains(',')
-            ? o['firma_tecnico'].toString().split(',').last
-            : o['firma_tecnico'].toString();
+        final username = (o['tecnico_username'] ?? o['tecnico'] ?? '').toString();
+        final savedFirmaTec = await FirmaTecnicoService.instance.getFirma(username);
+        if (savedFirmaTec != null && savedFirmaTec.isNotEmpty) {
+          final clean = savedFirmaTec.contains(',')
+              ? savedFirmaTec.split(',').last
+              : savedFirmaTec;
+          setState(() {
+            _firmaTecnicoExistente = base64Decode(clean);
+          });
+        }
+      } catch (_) {}
+    }
+
+    // Cargar firmas previas de la orden si existen (o bajo demanda si es Modo Recabar Firma)
+    String? origSig = o['firma_tecnico']?.toString().trim();
+    if (modoRecabar && (origSig == null || origSig.length <= 50)) {
+      final f = (o['folio_os'] ?? o['folio_rma'] ?? '').toString().trim();
+      if (f.isNotEmpty) {
+        try {
+          final srv = await ApiService.instance.obtenerFirmaTecnicoOrden(f);
+          final s = (srv?['firma_tecnico'] ?? '').toString().trim();
+          if (s.length > 50) {
+            origSig = s;
+            await LocalDbService.instance.actualizarFirmaTecnicoLocal(f, s);
+          }
+        } catch (_) {}
+      }
+    }
+    if (origSig != null && origSig.isNotEmpty) {
+      try {
+        final raw = origSig.contains(',')
+            ? origSig.split(',').last
+            : origSig;
         setState(() {
           _firmaTecnicoExistente = base64Decode(raw);
         });
@@ -287,6 +304,56 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
     setState(() {
       _partidas.add(_PartidaItem());
     });
+  }
+
+  Future<void> _guardarPendienteDeFirmaRma() async {
+    final folio = (widget.orden['folio_os'] ?? widget.orden['folio_rma'] ?? '').toString().trim();
+    if (folio.isEmpty) return;
+    setState(() => _saving = true);
+    try {
+      String? firmaTecB64;
+      if (_ctrlFirmaTecnico.isNotEmpty) {
+        final b = await _ctrlFirmaTecnico.toPngBytes();
+        if (b != null && b.isNotEmpty) firmaTecB64 = base64Encode(b);
+      } else if (_firmaTecnicoExistente != null && _firmaTecnicoExistente!.isNotEmpty) {
+        firmaTecB64 = base64Encode(_firmaTecnicoExistente!);
+      }
+      final items = _partidas.map((p) => p.toMap()).toList();
+      final payload = <String, dynamic>{
+        'observaciones': _observacionesCtrl.text.trim(),
+        'partidas': items,
+        'datos_tecnicos_json': {
+          'items': items,
+          'partidas': items,
+          'observaciones': _observacionesCtrl.text.trim(),
+        },
+        if (firmaTecB64 != null) 'firma_tecnico': firmaTecB64,
+      };
+      final synced = await context.read<SyncService>().guardarPendienteFirmaYSincronizar(
+            folio: folio,
+            payload: payload,
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: synced ? const Color(0xFF1A7F64) : const Color(0xFFB45309),
+          content: Text(
+            synced
+                ? 'Orden guardada en nube pendiente de firma del cliente'
+                : 'Orden guardada localmente pendiente de firma (se subirá al reconectar)',
+          ),
+        ),
+      );
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error al guardar pendiente de firma: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   void _eliminarPartida(int index) {
@@ -891,10 +958,32 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
                         ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                         : const Icon(Icons.preview_outlined),
                     label: Text(
-                      _saving ? 'Preparando Vista Previa...' : 'Revisar Vista Previa (Sin Firma)',
+                      _saving
+                          ? 'Preparando Vista Previa...'
+                          : (SyncService.esModoRecabarFirmaParaUsuario(widget.orden)
+                              ? 'Abrir Vista Previa y Recabar Firma'
+                              : 'Revisar Vista Previa (Sin Firma)'),
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                     ),
                   ),
+                  if (!SyncService.esModoRecabarFirmaParaUsuario(widget.orden)) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: c.textPrimary,
+                        backgroundColor: c.surface,
+                        side: BorderSide(color: c.borderStrong),
+                        minimumSize: const Size.fromHeight(44),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      onPressed: _saving ? null : _guardarPendienteDeFirmaRma,
+                      icon: Icon(Icons.schedule_send_outlined, size: 17, color: c.dotAmber),
+                      label: const Text(
+                        'Guardar Pendiente de Firma (Cliente ausente)',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
                 ],
               ],
             ),

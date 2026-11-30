@@ -791,6 +791,15 @@ class _OsListScreenState extends State<OsListScreen> {
 
   static bool sinIniciar(Map<String, dynamic> orden) => !tieneDocumento(orden);
 
+  static bool esPendienteFirma(Map<String, dynamic> orden) {
+    if (esCancelada(orden) || tienePdfReal(orden)) return false;
+    final est = '${orden['estado'] ?? ''} ${orden['estatus'] ?? ''}'.toUpperCase();
+    return orden['pendiente_firma'] == true ||
+        orden['pendiente_firma'] == 1 ||
+        est.contains('PENDIENTE_FIRMA') ||
+        est.contains('PENDIENTE FIRMA');
+  }
+
   // ── KPIs ─────────────────────────────────────────────────────────────────
   int get _kpiTotal => _filtered.length;
 
@@ -1475,6 +1484,157 @@ class _OsListScreenState extends State<OsListScreen> {
 
     if (updated == true && context.mounted) {
       await _sincronizarOrdenesServidor();
+      await _loadLocal();
+    }
+  }
+
+  /// Admin: asigna a un técnico únicamente para recabar la firma del cliente
+  /// (individual o por lote) SIN modificar jamás al técnico responsable original ni su firma.
+  Future<void> _mostrarDialogoAsignarRecabarFirma(
+    BuildContext context, {
+    Map<String, dynamic>? os,
+    String? idLote,
+    List<Map<String, dynamic>>? loteItems,
+  }) async {
+    final bool esLote = (idLote != null && idLote.trim().isNotEmpty);
+    final String folio = ((os?['folio_os'] ?? os?['folio']) as String? ?? '').trim();
+    if (!esLote && folio.isEmpty) return;
+
+    final tecnicos = await LocalDbService.instance.getCatalogoTecnicos();
+    if (!context.mounted) return;
+    if (tecnicos.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sincroniza catálogos para ver la lista de técnicos.')),
+      );
+      return;
+    }
+
+    final Map<String, dynamic>? ref = os ?? (loteItems != null && loteItems.isNotEmpty ? loteItems.first : null);
+    final String tecOriginal = (ref?['tecnico'] ?? ref?['tecnico_nombre'] ?? 'Técnico original').toString().trim();
+    int? tecSel = int.tryParse('${ref?['tecnico_recaba_firma_id'] ?? ''}');
+    if (tecSel == null || !tecnicos.any((t) => int.tryParse('${t['id']}') == tecSel)) {
+      tecSel = int.tryParse('${tecnicos.first['id']}');
+    }
+    bool saving = false;
+
+    final String objetivoTitulo = esLote
+        ? 'Lote (${loteItems?.length ?? 0} órdenes)'
+        : folio;
+
+    final updated = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final dc = PesaColors.of(ctx);
+          return AlertDialog(
+            backgroundColor: dc.surface,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: dc.border),
+            ),
+            title: Text(
+              'Asignar para recabar firma · $objetivoTitulo',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: dc.textPrimary),
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: dc.surfaceMuted,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: dc.border),
+                    ),
+                    child: Text(
+                      'El técnico responsable original ($tecOriginal) y su firma NO se modificarán; el técnico elegido solo recabará la firma del cliente en planta.',
+                      style: TextStyle(fontSize: 12.5, color: dc.textPrimary, height: 1.35),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  DropdownButtonFormField<int>(
+                    value: tecSel,
+                    decoration: const InputDecoration(
+                      labelText: 'Técnico que recabará la firma del cliente',
+                    ),
+                    items: tecnicos.map((t) {
+                      final id = int.tryParse('${t['id']}') ?? 0;
+                      final nom = (t['nombre'] ?? t['nombre_completo'] ?? 'Técnico').toString();
+                      return DropdownMenuItem<int>(value: id, child: Text(nom));
+                    }).toList(),
+                    onChanged: (v) => setDlg(() => tecSel = v),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.of(dlgCtx).pop(false),
+                child: const Text('Cancelar'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _kCarmineRed,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                ),
+                onPressed: saving || tecSel == null
+                    ? null
+                    : () async {
+                        setDlg(() => saving = true);
+                        try {
+                          final selObj = tecnicos.firstWhere(
+                            (t) => int.tryParse('${t['id']}') == tecSel,
+                            orElse: () => <String, dynamic>{},
+                          );
+                          final selNom = (selObj['nombre'] ?? selObj['nombre_completo'] ?? '').toString().trim();
+                          final syncSvc = context.read<SyncService>();
+                          if (esLote) {
+                            await syncSvc.asignarParaRecabarFirmaLoteYSincronizar(
+                              idLote: idLote.trim(),
+                              tecnicoId: tecSel!,
+                              tecnicoNombre: selNom,
+                            );
+                          } else {
+                            await syncSvc.asignarParaRecabarFirmaOrdenYSincronizar(
+                              folio: folio,
+                              tecnicoId: tecSel!,
+                              tecnicoNombre: selNom,
+                            );
+                          }
+                          if (context.mounted) Navigator.of(dlgCtx).pop(true);
+                        } catch (e) {
+                          setDlg(() => saving = false);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                backgroundColor: _kCarmineRed,
+                                content: Text('Error al asignar firma: $e'),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                child: Text(saving ? 'Asignando...' : 'Asignar para recabar firma'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (updated == true && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFF1A7F64),
+          content: Text(
+            'Asignado para recabar firma en $objetivoTitulo. Técnico responsable original ($tecOriginal) preservado.',
+          ),
+        ),
+      );
       await _loadLocal();
     }
   }
@@ -3157,7 +3317,12 @@ List<Map<String, dynamic>> _filterIsolate(_FilterParams p) {
           estUp.contains('COMPLET') ||
           estUp.contains('FINALIZ') ||
           estUp.contains('ESCAN'));
+      final bool isPendFirma = !isCanc && !hasPdf && (os['pendiente_firma'] == true ||
+          os['pendiente_firma'] == 1 ||
+          estUp.contains('PENDIENTE_FIRMA') ||
+          estUp.contains('PENDIENTE FIRMA'));
       if (p.quickStatus == 'Cerradas' && !hasPdf) return false;
+      if (p.quickStatus == 'Pendiente Firma' && !isPendFirma) return false;
       if (p.quickStatus == 'Pendientes' && (hasPdf || isCanc)) return false;
       if (p.quickStatus == 'En Proceso' && (hasPdf || isCanc)) return false;
     }
@@ -3489,7 +3654,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     children: [
-                      for (final st in ['Todas', 'Pendientes', 'En Proceso', 'Cerradas']) ...[
+                      for (final st in ['Todas', 'Pendientes', 'En Proceso', 'Pendiente Firma', 'Cerradas']) ...[
                         ChoiceChip(
                           label: Text(st),
                           selected: state._quickStatus == st,
@@ -3789,6 +3954,10 @@ class _MobileOsCard extends StatelessWidget {
 
     final bool isCancelada = _OsListScreenState.esCancelada(os);
     final bool pdfReal = !isCancelada && _OsListScreenState.tienePdfReal(os);
+    final bool isPendFirma = _OsListScreenState.esPendienteFirma(os);
+    final bool esModoRecabar = SyncService.esModoRecabarFirmaParaUsuario(os);
+    final String tecOrigNombre = (os['tecnico'] ?? os['tecnico_nombre'] ?? '').toString().trim();
+    final String recabaFirmaNombre = (os['tecnico_recaba_firma_nombre'] ?? '').toString().trim();
     final bool noIniciada = !isCancelada && _OsListScreenState.sinIniciar(os);
     final bool isFisico = esModalidadFisica(os['modalidad'] as String?);
     final String loteRef = ((os['id_lote'] ?? os['lote'])?.toString() ?? '').trim();
@@ -3802,7 +3971,7 @@ class _MobileOsCard extends StatelessWidget {
         ? 'Cancelada'
         : (isCerrado
             ? (estatusRemoto.isNotEmpty && !estatusRemoto.toLowerCase().contains('sin formato') && !estatusRemoto.toLowerCase().contains('asignada') ? estatusRemoto : 'Cerrado')
-            : (noIniciada ? 'Sin Formato' : 'En Proceso'));
+            : (isPendFirma ? 'Pendiente Firma' : (noIniciada ? 'Sin Formato' : 'En Proceso')));
     final Color estatusFg = isCancelada ? c.textSecondary : c.textPrimary;
     final Color estatusBg = c.surfaceMuted;
 
@@ -3881,6 +4050,16 @@ class _MobileOsCard extends StatelessWidget {
                               if (dveVal.isNotEmpty)
                                 _RegPillChip(prefix: 'DVE', value: dveVal),
                             ],
+                          ),
+                        ],
+                        if (esModoRecabar || recabaFirmaNombre.isNotEmpty) ...[
+                          const SizedBox(height: 5),
+                          PesaStatusBadge(
+                            label: esModoRecabar
+                                ? 'Recabar firma · Realizó: ${tecOrigNombre.isNotEmpty ? tecOrigNombre : 'Técnico'}'
+                                : 'Recaba firma: $recabaFirmaNombre',
+                            dotColor: c.dotAmber,
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                           ),
                         ],
                         if (specsStr.isNotEmpty) ...[
@@ -4220,13 +4399,34 @@ class _MobileOsCard extends StatelessWidget {
                     ),
                   ),
                   onPressed: onCaptura,
-                  icon: Icon(noIniciada ? Icons.edit : Icons.edit_document, size: 18),
+                  icon: Icon(
+                    esModoRecabar ? Icons.draw_outlined : (noIniciada ? Icons.edit : Icons.edit_document),
+                    size: 18,
+                  ),
                   label: Text(
-                    noIniciada ? 'Iniciar Captura' : 'Continuar Toma de Datos',
+                    esModoRecabar
+                        ? 'Abrir Vista Previa y Recabar Firma del Cliente'
+                        : (noIniciada ? 'Iniciar Captura' : 'Continuar Toma de Datos'),
                     style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
                   ),
                 ),
               ),
+              if (esAdmin && !isCerrado && !isCancelada) ...[
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  height: 40,
+                  child: ElevatedButton.icon(
+                    style: secondaryBtnStyle,
+                    onPressed: () => context.findAncestorStateOfType<_OsListScreenState>()?._mostrarDialogoAsignarRecabarFirma(context, os: os),
+                    icon: const Icon(Icons.assignment_ind_outlined, size: 16),
+                    label: const Text(
+                      'Asignar para recabar firma',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
+              ],
             ],
             const SizedBox(height: 8),
             Row(
@@ -4404,6 +4604,19 @@ class _MobileLoteCardState extends State<_MobileLoteCard> {
                       );
                     },
                   ),
+                  if ((AuthService.usuarioActual?.isAdmin == true || context.read<AuthService>().isAdmin) && doneCount < (count - cancelledCount)) ...[
+                    const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: 'Asignar lote para recabar firma',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => widget.state._mostrarDialogoAsignarRecabarFirma(
+                        context,
+                        idLote: widget.group.loteKey,
+                        loteItems: widget.group.items,
+                      ),
+                      icon: Icon(Icons.assignment_ind_outlined, size: 18, color: c.textPrimary),
+                    ),
+                  ],
                   const SizedBox(width: 4),
                   Icon(
                     _expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
@@ -4586,7 +4799,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     children: [
-                      for (final st in const ['Todas', 'Pendientes', 'En Proceso', 'Cerradas']) ...[
+                      for (final st in const ['Todas', 'Pendientes', 'En Proceso', 'Pendiente Firma', 'Cerradas']) ...[
                         ChoiceChip(
                           label: Text(st),
                           selected: state._quickStatus == st,
@@ -4875,6 +5088,10 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
     final folioStr = (os['folio_os'] as String? ?? os['folio'] as String? ?? '').trim();
     final isCancelada = _OsListScreenState.esCancelada(os);
     final isCerrado = !isCancelada && _OsListScreenState.tienePdfReal(os);
+    final isPendFirma = _OsListScreenState.esPendienteFirma(os);
+    final esModoRecabar = SyncService.esModoRecabarFirmaParaUsuario(os);
+    final tecOrigNom = (os['tecnico'] ?? os['tecnico_nombre'] ?? '').toString().trim();
+    final recabaNom = (os['tecnico_recaba_firma_nombre'] ?? '').toString().trim();
     final noIniciada = !isCancelada && _OsListScreenState.sinIniciar(os);
     final ccaVal = extraerNumeroCca(os);
     final dveVal = extraerNumeroDve(os);
@@ -4920,16 +5137,28 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                 PesaStatusBadge(
                   label: isCancelada
                       ? 'Cancelada'
-                      : (isCerrado ? 'Cerrado' : (noIniciada ? 'Sin Formato' : 'En Proceso')),
+                      : (isCerrado
+                          ? 'Cerrado'
+                          : (isPendFirma ? 'Pendiente Firma' : (noIniciada ? 'Sin Formato' : 'En Proceso'))),
                   dotColor: isCancelada
                       ? c.dotNeutral
                       : (isCerrado
                           ? c.dotGreen
-                          : (noIniciada ? c.dotRed : c.dotAmber)),
+                          : (isPendFirma ? c.dotAmber : (noIniciada ? c.dotRed : c.dotAmber))),
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 ),
               ],
             ),
+            if (esModoRecabar || recabaNom.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              PesaStatusBadge(
+                label: esModoRecabar
+                    ? 'Recabar firma · Realizó: ${tecOrigNom.isNotEmpty ? tecOrigNom : 'Técnico'}'
+                    : 'Recaba firma: $recabaNom',
+                dotColor: c.dotAmber,
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              ),
+            ],
             if (ccaVal.isNotEmpty || dveVal.isNotEmpty) ...[
               const SizedBox(height: 4),
               Wrap(
@@ -5262,12 +5491,18 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                                 PesaStatusBadge(
                                   label: isCancelada
                                       ? 'Cancelada'
-                                      : (isCerrado ? 'Cerrado' : (noIniciada ? 'Sin Formato' : 'En Proceso')),
+                                      : (isCerrado
+                                          ? 'Cerrado'
+                                          : (_OsListScreenState.esPendienteFirma(os)
+                                              ? 'Pendiente de Firma'
+                                              : (noIniciada ? 'Sin Formato' : 'En Proceso'))),
                                   dotColor: isCancelada
                                       ? c.dotNeutral
                                       : (isCerrado
                                           ? c.dotGreen
-                                          : (noIniciada ? c.dotRed : c.dotAmber)),
+                                          : (_OsListScreenState.esPendienteFirma(os)
+                                              ? c.dotAmber
+                                              : (noIniciada ? c.dotRed : c.dotAmber))),
                                 ),
                                 TipoServicioBadge(os: os),
                                 SyncCheckBadge(
@@ -5300,6 +5535,40 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                         if (dveVal.isNotEmpty)
                           _RegPillChip(prefix: 'DVE', value: dveVal),
                       ],
+                    ),
+                  ],
+                  if (SyncService.esModoRecabarFirmaParaUsuario(os)) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: c.surfaceMuted,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(color: c.dotAmber, shape: BoxShape.circle),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Modo Recabar Firma — Servicio realizado por ${(os['tecnico'] ?? os['tecnico_nombre'] ?? 'Técnico responsable')}. Su nombre y firma se mantendrán como Técnico Responsable.',
+                              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else if ((os['tecnico_recaba_firma_nombre'] ?? '').toString().trim().isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    PesaStatusBadge(
+                      label: 'Recaba firma: ${(os['tecnico_recaba_firma_nombre'] ?? '').toString().trim()}',
+                      dotColor: c.dotAmber,
                     ),
                   ],
                   const SizedBox(height: 16),
@@ -5348,8 +5617,23 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                               await navegarCapturaSegunTipo(context, Map<String, dynamic>.from(os));
                               await state._loadLocal();
                             },
-                            icon: Icon(noIniciada ? Icons.edit : Icons.edit_document, size: 18),
-                            label: Text(noIniciada ? 'Iniciar Captura' : 'Continuar Toma de Datos'),
+                            icon: Icon(
+                              SyncService.esModoRecabarFirmaParaUsuario(os)
+                                  ? Icons.draw_outlined
+                                  : (noIniciada ? Icons.edit : Icons.edit_document),
+                              size: 18,
+                            ),
+                            label: Text(
+                              SyncService.esModoRecabarFirmaParaUsuario(os)
+                                  ? 'Abrir Vista Previa y Recabar Firma del Cliente'
+                                  : (noIniciada ? 'Iniciar Captura' : 'Continuar Toma de Datos'),
+                            ),
+                          ),
+                        if (esAdmin)
+                          OutlinedButton.icon(
+                            onPressed: () => state._mostrarDialogoAsignarRecabarFirma(context, os: os),
+                            icon: const Icon(Icons.assignment_ind_outlined, size: 17),
+                            label: const Text('Asignar para recabar firma'),
                           ),
                         OutlinedButton.icon(
                           onPressed: () => state._subirPdfManual(context, os),
@@ -5585,33 +5869,52 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                 const SizedBox(height: 12),
                 PesaBatchProgressBar(completed: done, total: count, cancelled: cancelledCount),
                 const SizedBox(height: 14),
-                SizedBox(
-                  height: 46,
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: done > 0 ? _kCarmineRed : c.surfaceMuted,
-                      foregroundColor: done > 0 ? Colors.white : c.textSecondary,
-                      elevation: 0,
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    SizedBox(
+                      height: 46,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: done > 0 ? _kCarmineRed : c.surfaceMuted,
+                          foregroundColor: done > 0 ? Colors.white : c.textSecondary,
+                          elevation: 0,
+                        ),
+                        icon: Icon(
+                          enviando
+                              ? Icons.hourglass_top_rounded
+                              : (estLote == 'enviado'
+                                  ? Icons.mark_email_read_outlined
+                                  : (estLote == 'cola' ? Icons.schedule_send : Icons.mail_outline)),
+                          size: 18,
+                        ),
+                        label: Text(
+                          enviando
+                              ? 'Enviando correo del lote…'
+                              : (estLote == 'enviado'
+                                  ? 'Reenviar Lote ($done PDFs)'
+                                  : (estLote == 'cola'
+                                      ? 'Lote en cola (Offline)'
+                                      : 'Finalizar y Enviar Lote ($done/$activeCount)')),
+                        ),
+                        onPressed: enviando ? null : () => state._procesarEnvioCorreo(item: group, esLote: true),
+                      ),
                     ),
-                    icon: Icon(
-                      enviando
-                          ? Icons.hourglass_top_rounded
-                          : (estLote == 'enviado'
-                              ? Icons.mark_email_read_outlined
-                              : (estLote == 'cola' ? Icons.schedule_send : Icons.mail_outline)),
-                      size: 18,
-                    ),
-                    label: Text(
-                      enviando
-                          ? 'Enviando correo del lote…'
-                          : (estLote == 'enviado'
-                              ? 'Reenviar Lote ($done PDFs)'
-                              : (estLote == 'cola'
-                                  ? 'Lote en cola (Offline)'
-                                  : 'Finalizar y Enviar Lote ($done/$activeCount)')),
-                    ),
-                    onPressed: enviando ? null : () => state._procesarEnvioCorreo(item: group, esLote: true),
-                  ),
+                    if ((AuthService.usuarioActual?.isAdmin == true || context.read<AuthService>().isAdmin) && done < activeCount)
+                      SizedBox(
+                        height: 46,
+                        child: OutlinedButton.icon(
+                          onPressed: () => state._mostrarDialogoAsignarRecabarFirma(
+                            context,
+                            idLote: group.loteKey,
+                            loteItems: group.items,
+                          ),
+                          icon: const Icon(Icons.assignment_ind_outlined, size: 18),
+                          label: const Text('Asignar lote para recabar firma'),
+                        ),
+                      ),
+                  ],
                 ),
                 if (infoLote.isNotEmpty)
                   buildEmailAuditBanner(infoLote, margin: const EdgeInsets.only(top: 12)),
@@ -6447,6 +6750,10 @@ class _OsRow extends StatelessWidget {
 
     final bool isCancelada = _OsListScreenState.esCancelada(os);
     final bool hasDoc = !isCancelada && _OsListScreenState.tieneDocumento(os);
+    final bool isPendFirma = _OsListScreenState.esPendienteFirma(os);
+    final bool esModoRecabar = SyncService.esModoRecabarFirmaParaUsuario(os);
+    final String tecOrigNombre = tecnicoNombre;
+    final String recabaFirmaNombre = (os['tecnico_recaba_firma_nombre'] ?? '').toString().trim();
     final bool esAdmin = AuthService.usuarioActual?.isAdmin == true || context.read<AuthService>().isAdmin;
     final String loteRef = ((os['id_lote'] ?? os['lote'])?.toString() ?? '').trim();
     final bool perteneceALote = loteRef.isNotEmpty && loteRef.toLowerCase() != 'null' && loteRef.toLowerCase() != 'none';
@@ -6458,7 +6765,7 @@ class _OsRow extends StatelessWidget {
         ? 'Cancelada'
         : (isCerrado
             ? (estatusRemoto.isNotEmpty && !estatusRemoto.toLowerCase().contains('sin formato') && !estatusRemoto.toLowerCase().contains('asignada') ? estatusRemoto : 'Cerrado')
-            : 'Pend. Formato');
+            : (isPendFirma ? 'Pendiente Firma' : 'Pend. Formato'));
     final Color estatusFg = isCancelada ? c.textSecondary : c.textPrimary;
     final Color estatusBg = c.surfaceMuted;
 
@@ -6546,7 +6853,17 @@ class _OsRow extends StatelessWidget {
                                 _RegPillChip(prefix: 'DVE', value: dveVal),
                             ],
                           ),
-                          if (specsStr.isNotEmpty) ...[
+                          if (esModoRecabar || recabaFirmaNombre.isNotEmpty) ...[
+                          const SizedBox(height: 5),
+                          PesaStatusBadge(
+                            label: esModoRecabar
+                                ? 'Recabar firma · Realizó: ${tecOrigNombre.isNotEmpty ? tecOrigNombre : 'Técnico'}'
+                                : 'Recaba firma: $recabaFirmaNombre',
+                            dotColor: c.dotAmber,
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          ),
+                        ],
+                        if (specsStr.isNotEmpty) ...[
                             const SizedBox(height: 3),
                             Text(
                               specsStr,

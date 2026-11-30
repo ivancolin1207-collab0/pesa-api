@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from pesa_api.core.config  import settings
@@ -81,6 +82,25 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_version INTEGER DEFAULT 1",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_base64 TEXT",
+                # v4.0.7: Flujo 'Asignar para recabar firma' preservando técnico responsable
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pendiente_firma BOOLEAN DEFAULT FALSE",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS tecnico_recaba_firma_id INTEGER",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS tecnico_recaba_firma_nombre TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS asignado_firma_por TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_asignacion_firma TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT",
+                # v4.0.7: Índices PostgreSQL idempotentes para Dashboard y Sync de alta velocidad
+                "CREATE INDEX IF NOT EXISTS idx_os_fecha_id_desc ON ordenes_servicio (fecha DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_os_folio_os ON ordenes_servicio (folio_os)",
+                "CREATE INDEX IF NOT EXISTS idx_os_estado ON ordenes_servicio (estado)",
+                "CREATE INDEX IF NOT EXISTS idx_os_estatus ON ordenes_servicio (estatus)",
+                "CREATE INDEX IF NOT EXISTS idx_os_id_lote ON ordenes_servicio (id_lote)",
+                "CREATE INDEX IF NOT EXISTS idx_os_id_tecnico ON ordenes_servicio (id_tecnico)",
+                "CREATE INDEX IF NOT EXISTS idx_os_tec_recaba_firma ON ordenes_servicio (tecnico_recaba_firma_id)",
+                "CREATE INDEX IF NOT EXISTS idx_os_id_cliente ON ordenes_servicio (id_cliente)",
+                "CREATE INDEX IF NOT EXISTS idx_os_updated_at ON ordenes_servicio (updated_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_os_pendiente_firma ON ordenes_servicio (pendiente_firma) WHERE pendiente_firma = TRUE",
+                "CREATE INDEX IF NOT EXISTS idx_adjuntos_os_id_os ON adjuntos_os (id_os)",
                 "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_os_estado",
                 """UPDATE ordenes_servicio
                    SET correo_destino = CASE
@@ -139,6 +159,8 @@ app.add_middleware(
     allow_methods     = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers     = ["*"],
 )
+# Compresión GZip para payloads JSON (reduce ~75% tráfico hacia Render)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # ─── Middleware de logging ────────────────────────────────────────────────────
 

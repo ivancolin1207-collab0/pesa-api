@@ -135,6 +135,12 @@ CREATE TABLE IF NOT EXISTS ordenes_servicio (
     correo_cc               TEXT DEFAULT 'recepcion@basculaspesa.com.mx',
     fecha_envio_correo      TEXT,
     fecha_envio_email       TEXT,
+    pendiente_firma         INTEGER DEFAULT 0,
+    tecnico_recaba_firma_id INTEGER,
+    tecnico_recaba_firma_nombre TEXT,
+    asignado_firma_por      TEXT,
+    fecha_asignacion_firma  TEXT,
+    firma_recabada_por      TEXT,
     sync_status             TEXT NOT NULL DEFAULT 'PENDING',
     updated_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     created_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
@@ -224,6 +230,12 @@ class SyncManager:
                 ("correo_cc", "TEXT DEFAULT 'recepcion@basculaspesa.com.mx'"),
                 ("fecha_envio_correo", "TEXT"),
                 ("fecha_envio_email", "TEXT"),
+                ("pendiente_firma", "INTEGER DEFAULT 0"),
+                ("tecnico_recaba_firma_id", "INTEGER"),
+                ("tecnico_recaba_firma_nombre", "TEXT"),
+                ("asignado_firma_por", "TEXT"),
+                ("fecha_asignacion_firma", "TEXT"),
+                ("firma_recabada_por", "TEXT"),
             ):
                 if col_name not in existing_cols:
                     try:

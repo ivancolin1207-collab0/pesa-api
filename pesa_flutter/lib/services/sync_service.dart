@@ -125,6 +125,10 @@ class SyncService extends ChangeNotifier {
           final userNorm = normalizarTexto(currentNombre ?? '');
           localDbOrders = all.where((o) {
             final oId = int.tryParse(o['id_tecnico']?.toString() ?? '');
+            final recabaId = int.tryParse(o['tecnico_recaba_firma_id']?.toString() ?? '');
+            final recabaNorm = normalizarTexto(o['tecnico_recaba_firma_nombre']?.toString() ?? '');
+            if (idTecnico != null && idTecnico > 0 && recabaId != null && recabaId > 0 && recabaId == idTecnico) return true;
+            if (userNorm.isNotEmpty && recabaNorm.isNotEmpty && (recabaNorm == userNorm || recabaNorm.contains(userNorm) || userNorm.contains(recabaNorm))) return true;
             if (oId != null && oId > 0 && idTecnico != null && idTecnico > 0 && oId == idTecnico) return true;
             final bool esMiOrden = normalizarTexto(o['tecnico']?.toString() ?? '') == userNorm ||
                                    normalizarTexto(o['tecnico_nombre']?.toString() ?? '') == userNorm;
@@ -458,6 +462,14 @@ class SyncService extends ChangeNotifier {
         if (canc > 0) debugPrint('[Sync PUSH CANCELAR] $canc cancelaciones/reactivaciones sincronizadas');
       } catch (e) {
         debugPrint('[Sync PUSH CANCELAR] Error ignorado: $e');
+      }
+
+      try {
+        final pfPushed = await _pushPendienteFirmaPendientes()
+            .timeout(const Duration(seconds: 20), onTimeout: () => 0);
+        if (pfPushed > 0) debugPrint('[Sync PUSH PENDIENTE_FIRMA] $pfPushed órdenes pendientes de firma subidas');
+      } catch (e) {
+        debugPrint('[Sync PUSH PENDIENTE_FIRMA] Error ignorado: $e');
       }
 
       try {
@@ -926,6 +938,10 @@ class SyncService extends ChangeNotifier {
         await _pushCancelacionesPendientes();
         return true;
       }
+      if (estLocal == 'PENDIENTE_FIRMA' || estatusLocal == 'PENDIENTE_FIRMA') {
+        await _pushPendienteFirmaPendientes();
+        return true;
+      }
       final cerradaLocal = {'CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','FIRMADA'}.contains(estLocal)
                         || {'CERRADO','CERRADA','COMPLETADA'}.contains(estatusLocal);
 
@@ -975,6 +991,7 @@ class SyncService extends ChangeNotifier {
         if ((os['firma_tecnico']        as String?)?.isNotEmpty == true) 'firma_tecnico': os['firma_tecnico'],
         if ((os['firma_cliente']        as String?)?.isNotEmpty == true) 'firma_cliente': os['firma_cliente'],
         if ((os['firma_cliente_nombre'] as String?)?.isNotEmpty == true) 'firma_cliente_nombre': os['firma_cliente_nombre'],
+        if ((os['firma_recabada_por']   as String?)?.isNotEmpty == true) 'firma_recabada_por': os['firma_recabada_por'],
         if ((os['nombre_ing']           as String?)?.isNotEmpty == true) 'nombre_ing': os['nombre_ing'],
         if ((os['puesto_ing']           as String?)?.isNotEmpty == true) 'puesto_ing': os['puesto_ing'],
         if ((os['dictamen']             as String?)?.isNotEmpty == true) 'dictamen': os['dictamen'],
@@ -1085,6 +1102,147 @@ class SyncService extends ChangeNotifier {
       debugPrint('[PUSH] Error al subir $folio: $e');
       return false;
     }
+  }
+
+  /// Helper global: retorna true si el usuario actual fue asignado ÚNICAMENTE
+  /// para recabar la firma del cliente de [os] (es distinto al técnico responsable original).
+  static bool esModoRecabarFirmaParaUsuario(Map<String, dynamic> os) {
+    final usuario = AuthService.usuarioActual;
+    if (usuario == null) return false;
+    final int myId = usuario.id ?? 0;
+    final String myNorm = normalizarTexto(usuario.nombre);
+    final int? origId = int.tryParse('${os['id_tecnico'] ?? ''}');
+    final int? recabaId = int.tryParse('${os['tecnico_recaba_firma_id'] ?? ''}');
+    final String origNorm = normalizarTexto('${os['tecnico'] ?? os['tecnico_nombre'] ?? ''}');
+    final String recabaNorm = normalizarTexto('${os['tecnico_recaba_firma_nombre'] ?? ''}');
+
+    final bool soyRecabador = (recabaId != null && recabaId > 0 && myId > 0 && recabaId == myId) ||
+        (myNorm.isNotEmpty && recabaNorm.isNotEmpty && (recabaNorm == myNorm || recabaNorm.contains(myNorm) || myNorm.contains(recabaNorm)));
+    if (!soyRecabador) return false;
+
+    final bool soyResponsableOriginal = (origId != null && origId > 0 && myId > 0 && origId == myId) ||
+        (myNorm.isNotEmpty && origNorm.isNotEmpty && origNorm == myNorm);
+    return !soyResponsableOriginal;
+  }
+
+  /// Guarda una orden terminada en estado PENDIENTE_FIRMA (cliente ausente) con
+  /// todos los datos técnicos y la firma del técnico responsable original, y sube a Render.
+  Future<bool> guardarPendienteFirmaYSincronizar({
+    required String folio,
+    required Map<String, dynamic> payload,
+  }) async {
+    final f = folio.trim();
+    if (f.isEmpty) return false;
+    final db = LocalDbService.instance;
+    bool synced = false;
+    try {
+      await ApiService.instance.guardarPendienteFirma(f, payload);
+      synced = true;
+    } catch (e) {
+      debugPrint('[Sync PENDIENTE_FIRMA] Sin red o error temporal para $f, encolando offline: $e');
+    }
+
+    await db.guardarPendienteFirmaLocal(f, payload, sincronizadoServidor: synced);
+    updateLocalOrder(f, {
+      'estado': 'PENDIENTE_FIRMA',
+      'estatus': 'PENDIENTE_FIRMA',
+      'pendiente_firma': 1,
+      'sync_status': synced ? 'SINCRONIZADO' : 'PENDIENTE_FIRMA',
+      if (payload['firma_tecnico'] != null && payload['firma_tecnico'].toString().trim().isNotEmpty)
+        'firma_tecnico': payload['firma_tecnico'].toString().trim(),
+      if (payload['correo_cliente'] != null && payload['correo_cliente'].toString().trim().isNotEmpty) ...{
+        'correo_cliente': payload['correo_cliente'].toString().trim(),
+        'correo_destino': payload['correo_cliente'].toString().trim(),
+      },
+      if (payload['observaciones'] != null) 'observaciones': payload['observaciones'],
+      if (payload['datos_tecnicos_json'] != null)
+        'datos_tecnicos_json': payload['datos_tecnicos_json'] is String
+            ? payload['datos_tecnicos_json']
+            : jsonEncode(payload['datos_tecnicos_json']),
+    });
+    return synced;
+  }
+
+  Future<int> _pushPendienteFirmaPendientes() async {
+    final db = LocalDbService.instance;
+    final cola = await db.getColaPendienteFirma();
+    if (cola.isEmpty) return 0;
+    int ok = 0;
+    for (final row in cola) {
+      final f = (row['folio_os'] ?? '').toString().trim();
+      final pStr = (row['payload_json'] ?? '').toString();
+      if (f.isEmpty || pStr.isEmpty) continue;
+      try {
+        final payload = Map<String, dynamic>.from(jsonDecode(pStr) as Map);
+        await ApiService.instance.guardarPendienteFirma(f, payload);
+        await db.eliminarDeColaPendienteFirma(f);
+        await db.guardarPendienteFirmaLocal(f, payload, sincronizadoServidor: true);
+        updateLocalOrder(f, {
+          'estado': 'PENDIENTE_FIRMA',
+          'estatus': 'PENDIENTE_FIRMA',
+          'pendiente_firma': 1,
+          'sync_status': 'SINCRONIZADO',
+          'is_dirty': 0,
+          'needs_push': 0,
+        });
+        ok++;
+      } catch (e) {
+        debugPrint('[Sync PUSH PENDIENTE_FIRMA] Reintento falló para $f: $e');
+      }
+    }
+    return ok;
+  }
+
+  /// Admin: asigna a un técnico únicamente para recabar la firma del cliente en una OS
+  /// SIN alterar al técnico responsable original.
+  Future<Map<String, dynamic>> asignarParaRecabarFirmaOrdenYSincronizar({
+    required String folio,
+    required int tecnicoId,
+    required String tecnicoNombre,
+  }) async {
+    final res = await ApiService.instance.asignarParaRecabarFirmaOrden(
+      folio,
+      tecnicoRecabaFirmaId: tecnicoId,
+      tecnicoRecabaFirmaNombre: tecnicoNombre,
+    );
+    final asignador = AuthService.usuarioActual?.nombre ?? 'Admin';
+    await LocalDbService.instance.actualizarAsignacionFirmaLocal(
+      folio: folio,
+      tecnicoId: tecnicoId,
+      tecnicoNombre: tecnicoNombre,
+      asignadoPor: asignador,
+    );
+    updateLocalOrder(folio, {
+      'pendiente_firma': 1,
+      'tecnico_recaba_firma_id': tecnicoId,
+      'tecnico_recaba_firma_nombre': tecnicoNombre.trim(),
+      'asignado_firma_por': asignador,
+      'fecha_asignacion_firma': DateTime.now().toUtc().toIso8601String(),
+    });
+    return res;
+  }
+
+  /// Admin: asigna a un técnico únicamente para recabar la firma del cliente en todo un lote
+  /// SIN alterar al técnico responsable original de ninguna OS.
+  Future<Map<String, dynamic>> asignarParaRecabarFirmaLoteYSincronizar({
+    required String idLote,
+    required int tecnicoId,
+    required String tecnicoNombre,
+  }) async {
+    final res = await ApiService.instance.asignarParaRecabarFirmaLote(
+      idLote,
+      tecnicoRecabaFirmaId: tecnicoId,
+      tecnicoRecabaFirmaNombre: tecnicoNombre,
+    );
+    final asignador = AuthService.usuarioActual?.nombre ?? 'Admin';
+    await LocalDbService.instance.actualizarAsignacionFirmaLocal(
+      idLote: idLote,
+      tecnicoId: tecnicoId,
+      tecnicoNombre: tecnicoNombre,
+      asignadoPor: asignador,
+    );
+    await cargarOrdenes();
+    return res;
   }
 
   /// Desbloquea una orden cerrada/enviada para "Rehacer" conservando lecturas técnicas:
@@ -1829,10 +1987,19 @@ class SyncService extends ChangeNotifier {
       }
 
       // Filtrar por técnico en memoria (solo si es técnico y no admin)
+      // Incluye tanto órdenes donde es técnico responsable como donde fue asignado para recabar firma.
       final userNorm = normalizarTexto(currentNombre ?? '');
       final filteredList = (isTecnicoUser && !isAdmin)
           ? osList.where((o) {
               final oId = int.tryParse(o['id_tecnico']?.toString() ?? '');
+              final recabaId = int.tryParse(o['tecnico_recaba_firma_id']?.toString() ?? '');
+              final recabaNorm = normalizarTexto(o['tecnico_recaba_firma_nombre'] as String? ?? '');
+              if (idTecnico != null && idTecnico > 0 && recabaId != null && recabaId > 0 && recabaId == idTecnico) {
+                return true;
+              }
+              if (userNorm.isNotEmpty && recabaNorm.isNotEmpty && (recabaNorm == userNorm || recabaNorm.contains(userNorm) || userNorm.contains(recabaNorm))) {
+                return true;
+              }
               if (oId != null && oId > 0 && idTecnico != null && idTecnico > 0) {
                 if (oId == idTecnico) return true;
                 return false;
@@ -1864,27 +2031,47 @@ class SyncService extends ChangeNotifier {
         final bool tieneParcialPendiente = foliosColaParcial.contains(folio);
 
         final String estatusRemoto = (remota['estatus'] ?? remota['estado'] ?? 'Asignada').toString();
+        final String estadoRemotoRaw = (remota['estado'] ?? '').toString().trim();
         final String? pdfUrl = remota['pdf_url']?.toString().trim();
-        final String? pdfB64 = (remota['pdf_base64'] ?? remota['pdf_b64'])?.toString().trim();
+        final bool esPendienteFirma = remota['pendiente_firma'] == true ||
+            remota['pendiente_firma'] == 1 ||
+            estadoRemotoRaw.toUpperCase() == 'PENDIENTE_FIRMA' ||
+            estatusRemoto.toUpperCase() == 'PENDIENTE_FIRMA';
 
         final localPdf = await db.resolvePdfPathFromDisk(folio);
-        final bool localPdfFile = localPdf != null && File(localPdf).existsSync() && File(localPdf).lengthSync() > 500;
+        final bool localPdfFile = !esPendienteFirma &&
+            localPdf != null &&
+            File(localPdf).existsSync() &&
+            File(localPdf).lengthSync() > 500;
 
-        // Comprobar existencia real de PDF
-        final bool tienePdfRemoto = (pdfB64 != null && pdfB64.isNotEmpty && pdfB64.length > 100) ||
-            (pdfUrl != null && pdfUrl.isNotEmpty && !pdfUrl.contains('null') && !pdfUrl.contains('404'));
-        final bool tienePdf = localPdfFile || tienePdfRemoto || (remota['has_pdf'] == true || remota['has_pdf'] == 1);
+        // Comprobar existencia real de PDF sin descargar blobs Base64 en listado
+        final bool tienePdfRemoto = !esPendienteFirma &&
+            ((remota['tiene_pdf'] == true || remota['tiene_pdf'] == 1) ||
+                (remota['has_pdf'] == true || remota['has_pdf'] == 1) ||
+                (pdfUrl != null && pdfUrl.isNotEmpty && !pdfUrl.contains('null') && !pdfUrl.contains('404')));
+        final bool tienePdf = localPdfFile || tienePdfRemoto;
 
         final int hasPdfVal = tienePdf ? 1 : 0;
-        final String estatusFinal = tienePdf
-            ? (estatusRemoto.isNotEmpty ? estatusRemoto : 'Cerrado')
-            : (estatusRemoto.isNotEmpty ? estatusRemoto : 'Asignada');
-        final String estadoFinal = tienePdf
-            ? 'COMPLETADA_DIGITAL'
-            : (remota['estado']?.toString().isNotEmpty == true ? remota['estado'].toString() : 'PROCESO');
+        final String estatusFinal = esPendienteFirma
+            ? 'PENDIENTE_FIRMA'
+            : (tienePdf
+                ? (estatusRemoto.isNotEmpty ? estatusRemoto : 'Cerrado')
+                : (estatusRemoto.isNotEmpty ? estatusRemoto : 'Asignada'));
+        final String estadoFinal = esPendienteFirma
+            ? 'PENDIENTE_FIRMA'
+            : (tienePdf
+                ? 'COMPLETADA_DIGITAL'
+                : (estadoRemotoRaw.isNotEmpty ? estadoRemotoRaw : 'PROCESO'));
         final String tecnicoFinal = (remota['tecnico'] ?? remota['tecnico_nombre'] ?? '').toString();
         final String modalidadFinal = (remota['modalidad'] ?? 'Digital').toString();
         final String? pdfUrlFinal = tienePdf ? pdfUrl : null;
+        final int pendienteFirmaInt = esPendienteFirma ? 1 : 0;
+        final int? recabaIdVal = int.tryParse('${remota['tecnico_recaba_firma_id'] ?? ''}');
+        final String? recabaNomVal = remota['tecnico_recaba_firma_nombre']?.toString().trim();
+        final String? asignadoFirmaPorVal = remota['asignado_firma_por']?.toString().trim();
+        final String? fechaAsigFirmaVal = remota['fecha_asignacion_firma']?.toString().trim();
+        final String? firmaRecabadaPorVal = remota['firma_recabada_por']?.toString().trim();
+        final String? firmaTecRemota = (remota['firma_tecnico'] ?? remota['firma_tecnico_b64'])?.toString().trim();
 
         final rawIdTec = int.tryParse(remota['id_tecnico']?.toString() ?? remota['tecnico_id']?.toString() ?? '');
         int? idTecnicoVal = rawIdTec;
@@ -1989,7 +2176,14 @@ class SyncService extends ChangeNotifier {
               correo_cliente = COALESCE(NULLIF(?, ''), correo_cliente, correo_destino),
               correo_cc = COALESCE(NULLIF(?, ''), correo_cc, 'recepcion@basculaspesa.com.mx'),
               fecha_envio_correo = COALESCE(NULLIF(?, ''), fecha_envio_correo, fecha_envio_email),
-              fecha_envio_email = COALESCE(NULLIF(?, ''), fecha_envio_email, fecha_envio_correo)
+              fecha_envio_email = COALESCE(NULLIF(?, ''), fecha_envio_email, fecha_envio_correo),
+              pendiente_firma = ?,
+              tecnico_recaba_firma_id = ?,
+              tecnico_recaba_firma_nombre = NULLIF(?, ''),
+              asignado_firma_por = COALESCE(NULLIF(?, ''), asignado_firma_por),
+              fecha_asignacion_firma = COALESCE(NULLIF(?, ''), fecha_asignacion_firma),
+              firma_recabada_por = COALESCE(NULLIF(?, ''), firma_recabada_por),
+              firma_tecnico = COALESCE(NULLIF(?, ''), firma_tecnico)
           WHERE folio_os = ? OR folio = ?
         ''', [
           srvId,
@@ -2015,6 +2209,13 @@ class SyncService extends ChangeNotifier {
           srvCorreoCc,
           srvFechaCorreo,
           srvFechaCorreo,
+          pendienteFirmaInt,
+          recabaIdVal,
+          recabaNomVal ?? '',
+          asignadoFirmaPorVal ?? '',
+          fechaAsigFirmaVal ?? '',
+          firmaRecabadaPorVal ?? '',
+          firmaTecRemota ?? '',
           folio,
           folio,
         ]);
@@ -2022,7 +2223,7 @@ class SyncService extends ChangeNotifier {
         // Si la orden viene en ASIGNADA / En Proceso (no cerrada) y el servidor trae datos de instrumento vacíos,
         // sobrescribir las columnas locales incluso si vienen vacías ('') o null y limpiar borrador viejo,
         // EXCEPTO cuando hay datos parciales de instrumento pendientes de subir.
-        if (hasPdfVal == 0 && !tieneParcialPendiente) {
+        if (hasPdfVal == 0 && !tieneParcialPendiente && !esPendienteFirma) {
           final String srvMarca = (remota['marca'] ?? '').toString().trim();
           final String srvModelo = (remota['modelo'] ?? '').toString().trim();
           final String srvNs = (remota['ns'] ?? remota['serie'] ?? '').toString().trim();
@@ -2083,6 +2284,13 @@ class SyncService extends ChangeNotifier {
             'partidas': partidasVal,
             'tipo_documento': tipoDocVal,
             'datos_tecnicos_json': dtVal,
+            'pendiente_firma': pendienteFirmaInt,
+            if (recabaIdVal != null) 'tecnico_recaba_firma_id': recabaIdVal,
+            if (recabaNomVal != null && recabaNomVal.isNotEmpty) 'tecnico_recaba_firma_nombre': recabaNomVal,
+            if (asignadoFirmaPorVal != null && asignadoFirmaPorVal.isNotEmpty) 'asignado_firma_por': asignadoFirmaPorVal,
+            if (fechaAsigFirmaVal != null && fechaAsigFirmaVal.isNotEmpty) 'fecha_asignacion_firma': fechaAsigFirmaVal,
+            if (firmaRecabadaPorVal != null && firmaRecabadaPorVal.isNotEmpty) 'firma_recabada_por': firmaRecabadaPorVal,
+            if (firmaTecRemota != null && firmaTecRemota.isNotEmpty) 'firma_tecnico': firmaTecRemota,
             'updated_at': remota['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
           });
         }

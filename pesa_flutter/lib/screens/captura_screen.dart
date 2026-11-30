@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/firma_tecnico_service.dart';
 import '../services/local_db_service.dart';
@@ -1213,13 +1214,71 @@ class _CapturaScreenState extends State<CapturaScreen>
               ),
             ),
           ),
-          body: TabBarView(
-            controller: _tabCtrl,
+          body: Column(
             children: [
-              _buildTabInstrumento(),
-              _buildRepetibilidadTab(),
-              _buildExcentricidadTab(nCeldas),
-              _buildExactitudTab(nPuntos, folio),
+              if (SyncService.esModoRecabarFirmaParaUsuario(_os))
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: c.surfaceMuted,
+                    border: Border(bottom: BorderSide(color: c.border)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(color: c.dotAmber, shape: BoxShape.circle),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Modo Recabar Firma — Servicio realizado por ${(_os['tecnico'] ?? _os['tecnico_nombre'] ?? 'Técnico responsable')}. Su nombre y firma se mantendrán como Técnico Responsable.',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 44,
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _kRed,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                          onPressed: _saving ? null : () => _irAFirma(folio),
+                          icon: const Icon(Icons.draw_outlined, size: 18),
+                          label: const Text(
+                            'Abrir Vista Previa y Recabar Firma del Cliente',
+                            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              Expanded(
+                child: TabBarView(
+                  controller: _tabCtrl,
+                  children: [
+                    _buildTabInstrumento(),
+                    _buildRepetibilidadTab(),
+                    _buildExcentricidadTab(nCeldas),
+                    _buildExactitudTab(nPuntos, folio),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
@@ -2362,6 +2421,26 @@ class _CapturaScreenState extends State<CapturaScreen>
                 onPressed: _saving ? null : () => _irAFirma(folio),
               ),
             ),
+            if (!SyncService.esModoRecabarFirmaParaUsuario(_os)) ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 48,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: c.textPrimary,
+                    backgroundColor: c.surface,
+                    side: BorderSide(color: c.borderStrong),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: Icon(Icons.schedule_send_outlined, size: 18, color: c.dotAmber),
+                  label: const Text(
+                    'Guardar Pendiente de Firma (Cliente ausente)',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: _saving ? null : () => _guardarPendienteDeFirma(folio),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -2849,22 +2928,53 @@ class _CapturaScreenState extends State<CapturaScreen>
     }
 
     // ── Paso Obligatorio: Vista Previa del PDF (Sin Firma del Cliente) ────────
+    final bool modoRecabarFirma = SyncService.esModoRecabarFirmaParaUsuario(_os);
+    if (modoRecabarFirma) {
+      extraPayload['modo_recabar_firma'] = true;
+    }
     setState(() => _saving = true);
     Uint8List? previewBytes;
     try {
       String? firmaTecPreview;
-      try {
-        final auth = context.read<AuthService>();
-        final username = auth.username ?? '';
-        final idLogeado = auth.idTecnico ?? 0;
-        final idOrden = int.tryParse('${_os['id_tecnico'] ?? ''}') ?? 0;
-        if (idOrden <= 0 || idLogeado <= 0 || idOrden == idLogeado) {
-          final perfil = await FirmaTecnicoService.instance.getFirma(username, idTecnico: idLogeado);
-          if (perfil != null && perfil.trim().length > 50) firmaTecPreview = perfil.trim();
+      if (modoRecabarFirma) {
+        // En Modo Recabar Firma JAMÁS usar la firma del recabador: cargar solo la del técnico responsable original
+        final rawOrig = (_os['firma_tecnico'] ?? _os['firma_tecnico_b64'] ?? '').toString().trim();
+        if (rawOrig.length > 50) {
+          firmaTecPreview = rawOrig;
+        } else {
+          final dbRow = await LocalDbService.instance.getOsByFolio(folio);
+          final dbSig = (dbRow?['firma_tecnico'] ?? dbRow?['firma_tecnico_b64'] ?? '').toString().trim();
+          if (dbSig.length > 50) {
+            firmaTecPreview = dbSig;
+          } else {
+            try {
+              final srv = await ApiService.instance.obtenerFirmaTecnicoOrden(folio);
+              final srvSig = (srv?['firma_tecnico'] ?? '').toString().trim();
+              if (srvSig.length > 50) {
+                firmaTecPreview = srvSig;
+                _os['firma_tecnico'] = srvSig;
+                await LocalDbService.instance.actualizarFirmaTecnicoLocal(folio, srvSig);
+              }
+            } catch (_) {}
+          }
         }
-      } catch (_) {}
-      firmaTecPreview ??= (_os['firma_tecnico'] ?? _os['firma_tecnico_b64'] ?? '').toString().trim();
-      if (firmaTecPreview.length <= 50) firmaTecPreview = null;
+        if (firmaTecPreview != null && firmaTecPreview.length > 50) {
+          extraPayload['firma_tecnico'] = firmaTecPreview;
+        }
+      } else {
+        try {
+          final auth = context.read<AuthService>();
+          final username = auth.username ?? '';
+          final idLogeado = auth.idTecnico ?? 0;
+          final idOrden = int.tryParse('${_os['id_tecnico'] ?? ''}') ?? 0;
+          if (idOrden <= 0 || idLogeado <= 0 || idOrden == idLogeado) {
+            final perfil = await FirmaTecnicoService.instance.getFirma(username, idTecnico: idLogeado);
+            if (perfil != null && perfil.trim().length > 50) firmaTecPreview = perfil.trim();
+          }
+        } catch (_) {}
+        firmaTecPreview ??= (_os['firma_tecnico'] ?? _os['firma_tecnico_b64'] ?? '').toString().trim();
+        if (firmaTecPreview.length <= 50) firmaTecPreview = null;
+      }
 
       previewBytes = await PdfService.instance.buildPdfBytes(
         osData: Map<String, dynamic>.from(extraPayload),
@@ -2895,6 +3005,145 @@ class _CapturaScreenState extends State<CapturaScreen>
     if (!aprobado || !mounted) return;
 
     context.push('/firma/${widget.osId}', extra: extraPayload);
+  }
+
+  /// Guarda las mediciones + firma del técnico responsable en estado PENDIENTE_FIRMA
+  /// y las sincroniza a la nube para que otro técnico (o el mismo después) recabe la firma del cliente.
+  Future<void> _guardarPendienteDeFirma(String folio) async {
+    _guardarDatosInstrumento();
+    final rules = _rules;
+    final List<String> faltantes = [];
+    if (!rules.esRemision) {
+      if (_marcaCtrl.text.trim().isEmpty)    faltantes.add('Marca');
+      if (_modeloCtrl.text.trim().isEmpty)   faltantes.add('Modelo');
+      if (_idEquipoCtrl.text.trim().isEmpty) faltantes.add('ID Indicador / Equipo');
+    }
+    if (!rules.esRemision && !rules.esRevisionCeldas) {
+      if (_capMaxCtrl.text.trim().isEmpty)   faltantes.add('Capacidad Máxima');
+      if (_divMinCtrl.text.trim().isEmpty)   faltantes.add('División Mínima (d)');
+      if (_ubicCtrl.text.trim().isEmpty)     faltantes.add('Ubicación');
+    }
+    if (faltantes.isNotEmpty) {
+      setState(() => _mostrarErroresInstrumento = true);
+      _tabCtrl.animateTo(0);
+      await _mostrarDialogoCandadoInstrumento(faltantes);
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      await _guardarBorrador(mostrarSnackbar: false);
+
+      // Resolver firma del técnico responsable (perfil oficial > OS actual)
+      String? firmaTec;
+      try {
+        final auth = context.read<AuthService>();
+        final username = auth.username ?? '';
+        final idLogeado = auth.idTecnico ?? 0;
+        final perfil = await FirmaTecnicoService.instance.getFirma(username, idTecnico: idLogeado);
+        if (perfil != null && perfil.trim().length > 50) firmaTec = perfil.trim();
+      } catch (_) {}
+      firmaTec ??= (_os['firma_tecnico'] ?? _os['firma_tecnico_b64'] ?? '').toString().trim();
+      if (firmaTec.length <= 50) firmaTec = null;
+
+      await LocalDbService.instance.saveLecturas(
+        localId: widget.osId,
+        repRows: _repRows,
+        excRows: _excRows,
+        exacRows: _exacRows,
+        observaciones: _obsCtrl.text.trim(),
+        dictamen: _dictamen,
+        firmaClienteNombre: _firmaClienteNombreCtrl.text.trim(),
+        instrumentData: _os,
+        unidadMedida: _unidadMedida,
+      );
+
+      final datosTecnicos = <String, dynamic>{
+        'marca': _marcaCtrl.text.trim(),
+        'modelo': _modeloCtrl.text.trim(),
+        'ns': _nsCtrl.text.trim(),
+        'id_equipo': _idEquipoCtrl.text.trim(),
+        'ubicacion': _ubicCtrl.text.trim(),
+        'tipo_instrumento': _tipoInstrumento ?? '',
+        'funcionamiento': _funcionamiento,
+        'puntos_apoyo': _puntosApoyo,
+        'unidad_medida': _unidadMedida,
+        'capacidad_max': _capMaxCtrl.text.trim(),
+        'division_minima': formatearDivisionMinima(_divMinCtrl.text.trim()),
+        'aplica_excentricidad': _aplExc,
+        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        'aplica_cargas_sustitucion': _usaSustitucion,
+        'aplica_enlaces_sustitucion': _usaSustitucion,
+        'cantidad_enlaces': _usaSustitucion ? (_numEnlacesSustitucion > 0 ? _numEnlacesSustitucion : 5) : 0,
+        'sustitutos': _usaSustitucion ? _sustitutosRows : const <Map<String, dynamic>>[],
+        'peso_sustituto': _usaSustitucion ? _pesoSustituto : null,
+        'factor_sustitucion': _usaSustitucion ? _factorSustituto : null,
+        'numero_cca': _ccaEf,
+        'numero_dve': _numeroDveEf,
+        'holograma_anterior': _holoAntEf,
+        'holograma_actualizado': _holoActEf,
+        'jia_j': _jEf,
+        'jia_i': _iEf,
+        'jia_a': _aEf,
+        'rep_rows': _repRows,
+        'exc_rows': _excRows,
+        'exac_rows': _exacRows,
+        'dictamen': _dictamen,
+      };
+
+      final payload = <String, dynamic>{
+        'marca': _marcaCtrl.text.trim(),
+        'modelo': _modeloCtrl.text.trim(),
+        'ns': _nsCtrl.text.trim(),
+        'id_equipo': _idEquipoCtrl.text.trim(),
+        'ubicacion': _ubicCtrl.text.trim(),
+        'tipo_instrumento': _tipoInstrumento ?? '',
+        'alcance_max': double.tryParse(_capMaxCtrl.text.replaceAll(',', '.')),
+        'div_minima': double.tryParse(_divMinCtrl.text.replaceAll(',', '.')),
+        'unidad_medida': _unidadMedida,
+        'aplica_excentricidad': _aplExc,
+        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        'aplica_cargas_sustitucion': _usaSustitucion,
+        'aplica_enlaces_sustitucion': _usaSustitucion,
+        'cantidad_enlaces': _usaSustitucion ? (_numEnlacesSustitucion > 0 ? _numEnlacesSustitucion : 5) : 0,
+        'numero_cca': _ccaEf,
+        'numero_dve': _numeroDveEf,
+        'observaciones': _obsCtrl.text.trim(),
+        'repetibilidad': _repRows,
+        'excentricidad': _excRows,
+        'exactitud': _exacRows,
+        'rep_json': jsonEncode(_repRows),
+        'exc_json': jsonEncode(_excRows),
+        'exac_json': jsonEncode(_exacRows),
+        'datos_tecnicos_json': datosTecnicos,
+        if (firmaTec != null) 'firma_tecnico': firmaTec,
+        if ((_os['correo_cliente'] ?? '').toString().trim().isNotEmpty)
+          'correo_cliente': _os['correo_cliente'].toString().trim(),
+      };
+
+      final synced = await context.read<SyncService>().guardarPendienteFirmaYSincronizar(
+            folio: folio,
+            payload: payload,
+          );
+
+      if (!mounted) return;
+      _permitirSalida = true;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: synced ? const Color(0xFF1A7F64) : const Color(0xFFB45309),
+          content: Text(
+            synced
+                ? 'Orden guardada en nube pendiente de firma del cliente'
+                : 'Orden guardada localmente pendiente de firma (se subirá al reconectar)',
+          ),
+        ),
+      );
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) _showError('Error al guardar pendiente de firma: $e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   Future<void> _mostrarDialogoCandadoInstrumento(List<String> faltantes) async {

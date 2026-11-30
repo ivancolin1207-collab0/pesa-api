@@ -139,6 +139,12 @@ class LocalDbService {
       fecha_cancelacion      TEXT,
       sin_correo_cliente     INTEGER DEFAULT 0,
       motivo_sin_correo      TEXT,
+      pendiente_firma        INTEGER DEFAULT 0,
+      tecnico_recaba_firma_id INTEGER,
+      tecnico_recaba_firma_nombre TEXT,
+      asignado_firma_por     TEXT,
+      fecha_asignacion_firma TEXT,
+      firma_recabada_por     TEXT,
       updated_at             TEXT
     )
   ''';
@@ -462,6 +468,12 @@ class LocalDbService {
             'sin_correo_cliente': 'INTEGER DEFAULT 0',
             'motivo_sin_correo': 'TEXT',
             'pdf_version': 'INTEGER DEFAULT 1',
+            'pendiente_firma': 'INTEGER DEFAULT 0',
+            'tecnico_recaba_firma_id': 'INTEGER',
+            'tecnico_recaba_firma_nombre': 'TEXT',
+            'asignado_firma_por': 'TEXT',
+            'fecha_asignacion_firma': 'TEXT',
+            'firma_recabada_por': 'TEXT',
           };
           for (final entry in requiredCols.entries) {
             if (!existingCols.contains(entry.key.toLowerCase())) {
@@ -664,6 +676,13 @@ class LocalDbService {
         )
       ''');
       await db.execute('''
+        CREATE TABLE IF NOT EXISTS cola_pendiente_firma (
+          folio_os     TEXT PRIMARY KEY,
+          payload_json TEXT NOT NULL,
+          updated_at   TEXT NOT NULL
+        )
+      ''');
+      await db.execute('''
         CREATE TABLE IF NOT EXISTS catalogo_sucursales (
           id              INTEGER PRIMARY KEY AUTOINCREMENT,
           sucursal_id     INTEGER,
@@ -781,6 +800,8 @@ class LocalDbService {
       'CREATE INDEX IF NOT EXISTS idx_ordenes_folio_alt ON ordenes_servicio(folio)',
       'CREATE INDEX IF NOT EXISTS idx_ordenes_lote ON ordenes_servicio(id_lote)',
       'CREATE INDEX IF NOT EXISTS idx_ordenes_tecnico ON ordenes_servicio(id_tecnico)',
+      'CREATE INDEX IF NOT EXISTS idx_ordenes_recaba_firma ON ordenes_servicio(tecnico_recaba_firma_id)',
+      'CREATE INDEX IF NOT EXISTS idx_ordenes_pendiente_firma ON ordenes_servicio(pendiente_firma)',
       'CREATE INDEX IF NOT EXISTS idx_ordenes_estatus ON ordenes_servicio(estatus)',
       'CREATE INDEX IF NOT EXISTS idx_ordenes_fecha ON ordenes_servicio(fecha DESC)',
       'CREATE INDEX IF NOT EXISTS idx_ordenes_cliente ON ordenes_servicio(cliente)',
@@ -931,6 +952,13 @@ class LocalDbService {
         final f = (r['folio_os'] as String? ?? '').trim();
         if (f.isNotEmpty) protegidos.add(f);
       }
+      try {
+        final pfPend = await db.rawQuery('SELECT folio_os FROM cola_pendiente_firma');
+        for (final r in pfPend) {
+          final f = (r['folio_os'] as String? ?? '').trim();
+          if (f.isNotEmpty) protegidos.add(f);
+        }
+      } catch (_) {}
     } catch (e) {
       debugPrint('[LocalDB] insertOrdenesBatch: no se pudo leer protegidos ($e)');
     }
@@ -976,16 +1004,25 @@ class LocalDbService {
         final String modNorm = normalizarModalidad(raw['modalidad']);
 
         final String? pdfUrlRaw = raw['pdf_url']?.toString().trim();
-        final String? pdfB64Raw = (raw['pdf_base64'] ?? raw['pdf_b64'] ?? raw['pdf_b64_local'])?.toString().trim();
         final String? pdfPathRaw = (raw['pdf_path_local'] ?? raw['pdf_path'])?.toString().trim();
+        final bool flagTienePdf = raw['tiene_pdf'] == true ||
+            raw['tiene_pdf'] == 1 ||
+            raw['has_pdf'] == true ||
+            raw['has_pdf'] == 1;
 
-        final bool hasPdfRemoto = (pdfUrlRaw != null && pdfUrlRaw.isNotEmpty && !pdfUrlRaw.contains('null') && !pdfUrlRaw.contains('404')) ||
-                                  (pdfB64Raw != null && pdfB64Raw.isNotEmpty && pdfB64Raw.length > 100) ||
-                                  (pdfPathRaw != null && pdfPathRaw.isNotEmpty && File(pdfPathRaw).existsSync() && File(pdfPathRaw).lengthSync() > 500);
-
-        final bool esCerrada = hasPdfRemoto;
         final String rawEstatus = (raw['estatus'] ?? '').toString().trim();
         final String rawEstado = (raw['estado'] ?? '').toString().trim();
+        final bool esPendienteFirmaRemota = raw['pendiente_firma'] == true ||
+            raw['pendiente_firma'] == 1 ||
+            rawEstado.toUpperCase() == 'PENDIENTE_FIRMA' ||
+            rawEstatus.toUpperCase() == 'PENDIENTE_FIRMA';
+
+        final bool hasPdfRemoto = !esPendienteFirmaRemota &&
+            (flagTienePdf ||
+                (pdfUrlRaw != null && pdfUrlRaw.isNotEmpty && !pdfUrlRaw.contains('null') && !pdfUrlRaw.contains('404')) ||
+                (pdfPathRaw != null && pdfPathRaw.isNotEmpty && File(pdfPathRaw).existsSync() && File(pdfPathRaw).lengthSync() > 500));
+
+        final bool esCerrada = hasPdfRemoto;
         final bool esCanceladaRemota = !esCerrada &&
             (rawEstatus.toUpperCase() == 'CANCELADA' ||
                 rawEstatus.toUpperCase() == 'CANCELADO' ||
@@ -993,10 +1030,16 @@ class LocalDbService {
                 rawEstado.toUpperCase() == 'CANCELADO');
         final String finalEstatus = esCerrada
             ? 'Cerrado'
-            : (esCanceladaRemota ? 'CANCELADA' : (rawEstatus.isNotEmpty ? rawEstatus : 'Asignada'));
+            : (esCanceladaRemota
+                ? 'CANCELADA'
+                : (esPendienteFirmaRemota
+                    ? 'PENDIENTE_FIRMA'
+                    : (rawEstatus.isNotEmpty ? rawEstatus : 'Asignada')));
         final String finalEstado = esCerrada
             ? 'COMPLETADA_DIGITAL'
-            : (esCanceladaRemota ? 'CANCELADA' : 'PROCESO');
+            : (esCanceladaRemota
+                ? 'CANCELADA'
+                : (esPendienteFirmaRemota ? 'PENDIENTE_FIRMA' : 'PROCESO'));
 
         final mapped = <String, dynamic>{
           'id':                _toIntOrNull(raw['id']),
@@ -1091,7 +1134,19 @@ class LocalDbService {
           'firma_tecnico':     (raw['firma_tecnico'] ?? raw['firma_tecnico_b64'])?.toString(),
           'firma_cliente':     (raw['firma_cliente'] ?? raw['firma_cliente_b64'])?.toString(),
           'pdf_path_local':    raw['pdf_path_local']?.toString(),
-          'pdf_b64_local':     (raw['pdf_b64_local'] ?? raw['pdf_b64'])?.toString(),
+          // Optimización v4.0.7: NO almacenar pdf_base64/pdf_b64 masivo en sync de listado (descarga bajo demanda).
+          'pdf_b64_local':     null,
+          'pendiente_firma':   esPendienteFirmaRemota ? 1 : 0,
+          if (_toIntOrNull(raw['tecnico_recaba_firma_id']) != null)
+            'tecnico_recaba_firma_id': _toIntOrNull(raw['tecnico_recaba_firma_id']),
+          if (raw['tecnico_recaba_firma_nombre'] != null)
+            'tecnico_recaba_firma_nombre': raw['tecnico_recaba_firma_nombre'].toString(),
+          if (raw['asignado_firma_por'] != null)
+            'asignado_firma_por': raw['asignado_firma_por'].toString(),
+          if (raw['fecha_asignacion_firma'] != null)
+            'fecha_asignacion_firma': raw['fecha_asignacion_firma'].toString(),
+          if (raw['firma_recabada_por'] != null)
+            'firma_recabada_por': raw['firma_recabada_por'].toString(),
           'tipo_documento':    (raw['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.startsWith('RMA') ? 'RMA' : (folio.startsWith('RE') ? 'RE' : (folio.startsWith('LP') ? 'LP' : (folio.startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
           'datos_tecnicos_json': raw['datos_tecnicos_json']?.toString(),
           'partidas':          raw['partidas'] is String
@@ -1488,12 +1543,20 @@ class LocalDbService {
     final String srvEstadoRaw = (data['estado'] ?? '').toString().trim().toUpperCase();
     final String srvEstatusRaw = (data['estatus'] ?? '').toString().trim().toUpperCase();
     final bool srvEsCancelada = srvEstadoRaw.startsWith('CANCEL') || srvEstatusRaw.startsWith('CANCEL');
+    final bool srvEsPendienteFirma = data['pendiente_firma'] == true ||
+        data['pendiente_firma'] == 1 ||
+        srvEstadoRaw == 'PENDIENTE_FIRMA' ||
+        srvEstatusRaw == 'PENDIENTE_FIRMA';
 
     final row = <String, dynamic>{
       'folio_os':          folio,
       'id_tecnico':        idTecnicoFinal,
-      'estado':            srvEsCancelada ? 'CANCELADA' : (data['estado']?.toString() ?? 'PROCESO'),
-      'estatus':           srvEsCancelada ? 'CANCELADA' : (data['estatus']?.toString() ?? 'Asignada'),
+      'estado':            srvEsCancelada
+          ? 'CANCELADA'
+          : (srvEsPendienteFirma ? 'PENDIENTE_FIRMA' : (data['estado']?.toString() ?? 'PROCESO')),
+      'estatus':           srvEsCancelada
+          ? 'CANCELADA'
+          : (srvEsPendienteFirma ? 'PENDIENTE_FIRMA' : (data['estatus']?.toString() ?? 'Asignada')),
       'modalidad':         modNorm,
       'fecha':             data['fecha']?.toString(),
       'cliente':           cliente,
@@ -1618,6 +1681,17 @@ class LocalDbService {
         'sin_correo_cliente': _toBoolInt(data['sin_correo_cliente']),
       if (data['motivo_sin_correo'] != null)
         'motivo_sin_correo': data['motivo_sin_correo'].toString(),
+      'pendiente_firma': srvEsPendienteFirma ? 1 : 0,
+      if (_toIntOrNull(data['tecnico_recaba_firma_id']) != null)
+        'tecnico_recaba_firma_id': _toIntOrNull(data['tecnico_recaba_firma_id']),
+      if (data['tecnico_recaba_firma_nombre'] != null)
+        'tecnico_recaba_firma_nombre': data['tecnico_recaba_firma_nombre'].toString(),
+      if (data['asignado_firma_por'] != null)
+        'asignado_firma_por': data['asignado_firma_por'].toString(),
+      if (data['fecha_asignacion_firma'] != null)
+        'fecha_asignacion_firma': data['fecha_asignacion_firma'].toString(),
+      if (data['firma_recabada_por'] != null)
+        'firma_recabada_por': data['firma_recabada_por'].toString(),
     };
 
     try {
@@ -1711,7 +1785,15 @@ class LocalDbService {
             'estado': (ex['estado'] != null && ex['estado'].toString().isNotEmpty && ex['estado'] != 'PROCESO')
                 ? ex['estado']
                 : 'COMPLETADA_DIGITAL',
-            'estatus': 'Cerrado',
+            'estatus': (exEstado == 'PENDIENTE_FIRMA' || exEstatus == 'PENDIENTE_FIRMA')
+                ? 'PENDIENTE_FIRMA'
+                : 'Cerrado',
+            if (row['pendiente_firma'] != null && !statusIsClosed) 'pendiente_firma': row['pendiente_firma'],
+            if (row['tecnico_recaba_firma_id'] != null) 'tecnico_recaba_firma_id': row['tecnico_recaba_firma_id'],
+            if (row['tecnico_recaba_firma_nombre'] != null) 'tecnico_recaba_firma_nombre': row['tecnico_recaba_firma_nombre'],
+            if (row['asignado_firma_por'] != null) 'asignado_firma_por': row['asignado_firma_por'],
+            if (row['fecha_asignacion_firma'] != null) 'fecha_asignacion_firma': row['fecha_asignacion_firma'],
+            if (row['firma_recabada_por'] != null) 'firma_recabada_por': row['firma_recabada_por'],
             if (validPdfPath != null && validPdfPath.isNotEmpty) 'pdf_path_local': validPdfPath,
             if (ex['pdf_b64_local'] != null) 'pdf_b64_local': ex['pdf_b64_local'],
             if (ex['pdf_subido'] != null) 'pdf_subido': ex['pdf_subido'],
@@ -1926,6 +2008,14 @@ class LocalDbService {
     );
     return all.where((o) {
       final oId = int.tryParse(o['id_tecnico']?.toString() ?? '');
+      final recabaId = int.tryParse(o['tecnico_recaba_firma_id']?.toString() ?? '');
+      final recabaNorm = normalizarTexto(o['tecnico_recaba_firma_nombre']?.toString() ?? '');
+      if (idTecnico != null && idTecnico > 0 && recabaId != null && recabaId > 0 && recabaId == idTecnico) {
+        return true;
+      }
+      if (userNorm.isNotEmpty && recabaNorm.isNotEmpty && (recabaNorm == userNorm || recabaNorm.contains(userNorm) || userNorm.contains(recabaNorm))) {
+        return true;
+      }
       if (oId != null && oId > 0 && idTecnico != null && idTecnico > 0) {
         if (oId == idTecnico) return true;
         return false;
@@ -2126,11 +2216,12 @@ class LocalDbService {
 
     try {
       // 1. Si tenemos id_tecnico, borrar cualquier orden limpia de otro técnico
+      //    SALVO que el usuario actual sea quien recaba firma (tecnico_recaba_firma_id = currentIdTecnico)
       if (currentIdTecnico != null && currentIdTecnico > 0) {
         final count = await db.delete(
           'ordenes_servicio',
-          where: 'id_tecnico IS NOT NULL AND id_tecnico != ? AND is_dirty = 0',
-          whereArgs: [currentIdTecnico],
+          where: 'id_tecnico IS NOT NULL AND id_tecnico != ? AND (tecnico_recaba_firma_id IS NULL OR tecnico_recaba_firma_id != ?) AND is_dirty = 0',
+          whereArgs: [currentIdTecnico, currentIdTecnico],
         );
         totalEliminadas += count;
         if (count > 0) {
@@ -2138,19 +2229,32 @@ class LocalDbService {
         }
       }
 
-      // 2. Para órdenes restantes, verificar que el nombre del técnico coincida
+      // 2. Para órdenes restantes, verificar que el nombre del técnico coincida (o recaba firma)
       if (currentNombre != null && currentNombre.trim().isNotEmpty) {
         final userNorm = normalizarTexto(currentNombre);
         final rows = await db.query(
           'ordenes_servicio',
-          columns: ['local_id', 'folio_os', 'tecnico', 'is_dirty', 'id_tecnico'],
+          columns: [
+            'local_id', 'folio_os', 'tecnico', 'is_dirty', 'id_tecnico',
+            'tecnico_recaba_firma_id', 'tecnico_recaba_firma_nombre',
+          ],
           where: 'is_dirty = 0',
         );
 
         for (final r in rows) {
           final tecNorm = normalizarTexto(r['tecnico']?.toString() ?? '');
+          final recabaNorm = normalizarTexto(r['tecnico_recaba_firma_nombre']?.toString() ?? '');
           final rId = int.tryParse(r['id_tecnico']?.toString() ?? '');
+          final rRecabaId = int.tryParse(r['tecnico_recaba_firma_id']?.toString() ?? '');
           final localId = r['local_id'] as int;
+
+          // Si el usuario actual fue asignado para recabar firma, SIEMPRE conservar
+          if (currentIdTecnico != null && currentIdTecnico > 0 && rRecabaId == currentIdTecnico) {
+            continue;
+          }
+          if (recabaNorm.isNotEmpty && (recabaNorm == userNorm || recabaNorm.contains(userNorm) || userNorm.contains(recabaNorm))) {
+            continue;
+          }
 
           // Si coincide por id_tecnico con el usuario actual, conservar
           if (currentIdTecnico != null && currentIdTecnico > 0 && rId == currentIdTecnico) {
@@ -5229,6 +5333,137 @@ class LocalDbService {
     final db = await _ensureInit();
     await _asegurarTablasCatalogosAdmin(db);
     await db.delete('cola_cancelaciones', where: 'folio_os = ?', whereArgs: [folio.trim()]);
+  }
+
+  // ── Flujo "Pendiente de Firma" & "Asignar para recabar firma" (v4.0.7) ────
+
+  /// Guarda el avance completo de la orden en estado PENDIENTE_FIRMA (con la
+  /// firma del técnico responsable original preservada) y la encola si no hubo red.
+  Future<void> guardarPendienteFirmaLocal(
+    String folio,
+    Map<String, dynamic> payload, {
+    required bool sincronizadoServidor,
+  }) async {
+    final db = await _ensureInit();
+    await _asegurarTablasCatalogosAdmin(db);
+    final f = folio.trim();
+    if (f.isEmpty) return;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    final updateMap = <String, dynamic>{
+      'estado': 'PENDIENTE_FIRMA',
+      'estatus': 'PENDIENTE_FIRMA',
+      'pendiente_firma': 1,
+      'sync_status': sincronizadoServidor ? 'SINCRONIZADO' : 'PENDIENTE_FIRMA',
+      'is_dirty': sincronizadoServidor ? 0 : 1,
+      'needs_push': sincronizadoServidor ? 0 : 1,
+      'updated_at': nowIso,
+    };
+    for (final k in [
+      'marca', 'modelo', 'ns', 'id_equipo', 'ubicacion', 'tipo_instrumento',
+      'numero_cca', 'numero_dve', 'motivo_no_excentricidad', 'observaciones',
+      'unidad_medida', 'firma_tecnico', 'correo_cliente', 'correo_destino',
+      'datos_tecnicos_json', 'rep_json', 'exc_json', 'exac_json', 'partidas',
+    ]) {
+      final v = payload[k];
+      if (v != null && v.toString().trim().isNotEmpty) {
+        updateMap[k] = v is String ? v : jsonEncode(v);
+      }
+    }
+    if (payload['alcance_max'] != null) updateMap['alcance_max'] = _toDouble(payload['alcance_max']);
+    if (payload['div_minima'] != null) updateMap['div_minima'] = _toDouble(payload['div_minima']);
+    if (payload['aplica_excentricidad'] != null) {
+      updateMap['aplica_excentricidad'] = _toBoolInt(payload['aplica_excentricidad']);
+    }
+    if (payload['aplica_cargas_sustitucion'] != null) {
+      final b = _toBoolInt(payload['aplica_cargas_sustitucion']);
+      updateMap['aplica_cargas_sustitucion'] = b;
+      updateMap['aplica_enlaces_sustitucion'] = b;
+      updateMap['aplica_sustitucion'] = b;
+      updateMap['usa_sustitucion'] = b;
+    }
+
+    await db.update(
+      'ordenes_servicio',
+      updateMap,
+      where: 'folio_os = ? OR folio = ?',
+      whereArgs: [f, f],
+    );
+
+    if (!sincronizadoServidor) {
+      await db.insert(
+        'cola_pendiente_firma',
+        {
+          'folio_os': f,
+          'payload_json': jsonEncode(payload),
+          'updated_at': nowIso,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } else {
+      await eliminarDeColaPendienteFirma(f);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> getColaPendienteFirma() async {
+    final db = await _ensureInit();
+    await _asegurarTablasCatalogosAdmin(db);
+    return await db.query('cola_pendiente_firma', orderBy: 'updated_at ASC');
+  }
+
+  Future<void> eliminarDeColaPendienteFirma(String folio) async {
+    final db = await _ensureInit();
+    await _asegurarTablasCatalogosAdmin(db);
+    await db.delete('cola_pendiente_firma', where: 'folio_os = ?', whereArgs: [folio.trim()]);
+  }
+
+  /// Actualiza localmente el técnico asignado para recabar firma SIN modificar jamás
+  /// `id_tecnico` ni `tecnico` (técnico responsable original) ni `firma_tecnico`.
+  Future<void> actualizarAsignacionFirmaLocal({
+    String? folio,
+    String? idLote,
+    required int tecnicoId,
+    required String tecnicoNombre,
+    String? asignadoPor,
+  }) async {
+    final db = await _ensureInit();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final vals = <String, dynamic>{
+      'pendiente_firma': 1,
+      'tecnico_recaba_firma_id': tecnicoId,
+      'tecnico_recaba_firma_nombre': tecnicoNombre.trim(),
+      if (asignadoPor != null && asignadoPor.trim().isNotEmpty) 'asignado_firma_por': asignadoPor.trim(),
+      'fecha_asignacion_firma': nowIso,
+      'updated_at': nowIso,
+    };
+    if (folio != null && folio.trim().isNotEmpty) {
+      final f = folio.trim();
+      await db.update(
+        'ordenes_servicio',
+        vals,
+        where: 'folio_os = ? OR folio = ?',
+        whereArgs: [f, f],
+      );
+    } else if (idLote != null && idLote.trim().isNotEmpty) {
+      await db.update(
+        'ordenes_servicio',
+        vals,
+        where: "id_lote = ? AND UPPER(COALESCE(estado, '')) NOT IN ('CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','CANCELADA','CANCELADO')",
+        whereArgs: [idLote.trim()],
+      );
+    }
+  }
+
+  Future<void> actualizarFirmaTecnicoLocal(String folio, String firmaTecnicoB64) async {
+    final f = folio.trim();
+    if (f.isEmpty || firmaTecnicoB64.trim().isEmpty) return;
+    final db = await _ensureInit();
+    await db.update(
+      'ordenes_servicio',
+      {'firma_tecnico': firmaTecnicoB64.trim()},
+      where: 'folio_os = ? OR folio = ?',
+      whereArgs: [f, f],
+    );
   }
 
   /// Fallback offline: calcula el siguiente folio consecutivo revisando SQLite local.
