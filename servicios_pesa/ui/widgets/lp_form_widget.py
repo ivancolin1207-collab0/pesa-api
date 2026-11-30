@@ -281,7 +281,7 @@ class LPFormWidget(QWidget):
                 cur.execute("SELECT id, nombre_completo FROM cat_tecnicos WHERE activo=TRUE ORDER BY nombre_completo")
                 self._tecnicos = [{"id": r[0], "nombre": r[1]} for r in cur.fetchall()]
 
-            _db_pool.release_connection(conn)
+            db_pool.release_connection(conn)
         except Exception:
             pass
 

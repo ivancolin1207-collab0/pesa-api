@@ -21,7 +21,7 @@ from PyQt6.QtCore    import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QStringLi
 from PyQt6.QtGui     import QFont, QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QPushButton, QFrame, QSpinBox, QDateEdit,
+    QPushButton, QFrame, QSpinBox, QDateEdit, QCheckBox,
     QComboBox, QScrollArea, QSizePolicy,
     QButtonGroup, QRadioButton, QMessageBox,
     QProgressBar, QAbstractItemView, QTextEdit, QLineEdit, QCompleter, QListView,

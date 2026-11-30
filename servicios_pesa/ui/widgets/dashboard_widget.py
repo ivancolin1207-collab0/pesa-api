@@ -12,15 +12,15 @@ from datetime import date, timedelta
 from typing import Optional
 
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QTimer, QPoint, QSize, QRect, QDate, QThread, pyqtSlot
+    Qt, pyqtSignal, QTimer, QPoint, QSize, QRect, QDate, QTime, QThread, pyqtSlot
 )
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QFrame, QPushButton, QTableWidget, QTableWidgetItem,
     QHeaderView, QScrollArea, QSizePolicy, QAbstractItemView, QAbstractScrollArea,
     QMessageBox, QButtonGroup, QStyledItemDelegate, QStyleOptionViewItem,
     QStyle, QComboBox, QMenu, QDialog, QFormLayout, QDialogButtonBox,
-    QTextEdit, QLineEdit, QDateEdit, QSpacerItem, QProgressDialog,
+    QTextEdit, QLineEdit, QDateEdit, QTimeEdit, QSpacerItem, QProgressDialog,
     QGraphicsDropShadowEffect, QCheckBox, QFileDialog,
     QTreeWidget, QTreeWidgetItem, QTabWidget,
 )
@@ -34,8 +34,10 @@ logger = logging.getLogger(__name__)
 try:
     from database.connection import db_pool as _db_pool
     _DEPS_OK = True
+    _HAS_DB = True
 except ImportError:
     _DEPS_OK = False
+    _HAS_DB = False
     _db_pool = None
 
 try:

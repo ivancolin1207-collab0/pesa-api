@@ -88,19 +88,17 @@ _HEADERS = [
     "En blanco",
 ]
 
-_MIN_COL_WIDTHS = [
-    190,  # Empresa
-    132,  # Servicio
-    78,   # Cant.
-    214,  # Folios Asignados
-    150,  # Responsable
-    114,  # Factura
-    126,  # Cert. B&S
-    138,  # Confirmada
-    104,  # Escaneo
-    90,   # Hechas
-    126,  # En blanco
-]
+_STRETCH_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
+
+_FIXED_COL_WIDTHS: dict[int, int] = {
+    _COL_CANT: 65,
+    _COL_FACTURA: 115,
+    _COL_CERT_BS: 115,
+    _COL_CONF_OS: 98,
+    _COL_ESCANEADA: 90,
+    _COL_REALIZADAS: 75,
+    _COL_EN_BLANCO: 92,
+}
 
 _LEFT_ALIGN_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
 
@@ -637,6 +635,8 @@ class ControlRecepcionTab(QWidget):
             "Confirmación de OS, Escaneo y Conteo de OS realizadas vs. en blanco."
         )
         self._lbl_sub.setProperty("role", "muted")
+        self._lbl_sub.setWordWrap(True)
+        self._lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(self._lbl_sub)
         hdr.addLayout(title_col, 1)
 
@@ -751,9 +751,17 @@ class ControlRecepcionTab(QWidget):
         hdr_view.setStretchLastSection(False)
         hdr_view.setFixedHeight(38)
         hdr_view.setMinimumSectionSize(60)
-        for col_i, min_w in enumerate(_MIN_COL_WIDTHS):
-            hdr_view.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
-            self._table.setColumnWidth(col_i, min_w)
+        hdr_font = QFont(hdr_view.font())
+        hdr_font.setPixelSize(11)
+        hdr_font.setWeight(QFont.Weight.DemiBold)
+        hdr_view.setFont(hdr_font)
+        for col_i in range(len(_HEADERS)):
+            if col_i in _STRETCH_COLS:
+                hdr_view.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+            else:
+                hdr_view.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
+                self._table.setColumnWidth(col_i, _FIXED_COL_WIDTHS[col_i])
+        self._distribute_column_widths()
 
         tf_lay.addWidget(self._table, 1)
         root.addWidget(self._table_frame, 1)
@@ -783,32 +791,28 @@ class ControlRecepcionTab(QWidget):
         pag.addWidget(self._btn_next)
         root.addLayout(pag)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._distribute_column_widths()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._distribute_column_widths()
 
     def _distribute_column_widths(self) -> None:
-        """Garantiza anchos mínimos reales por QFontMetrics para que NINGÚN encabezado se recorte."""
+        """Mantiene columnas Fixed con anchos cómodos sin recorte; Stretch llena el 100% del viewport."""
         if not hasattr(self, "_table"):
             return
         hdr = self._table.horizontalHeader()
-        fm = QFontMetrics(hdr.font())
-        eff_mins = [
-            max(_MIN_COL_WIDTHS[i], fm.horizontalAdvance(_HEADERS[i]) + 26)
-            for i in range(len(_HEADERS))
-        ]
-        avail = max(0, self._table.viewport().width())
-        base_sum = sum(eff_mins)
-        extra = max(0, avail - base_sum)
-        extra_emp = int(extra * 0.55)
-        extra_fol = extra - extra_emp
-        for col_i, min_w in enumerate(eff_mins):
-            w = min_w
-            if col_i == _COL_EMPRESA:
-                w += extra_emp
-            elif col_i == _COL_FOLIOS:
-                w += extra_fol
-            self._table.setColumnWidth(col_i, w)
+        for col_i in range(len(_HEADERS)):
+            if col_i in _STRETCH_COLS:
+                if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Stretch:
+                    hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+            else:
+                if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Fixed:
+                    hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
+                self._table.setColumnWidth(col_i, _FIXED_COL_WIDTHS[col_i])
+        hdr.resizeSections()
 
     def apply_theme(self, is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
