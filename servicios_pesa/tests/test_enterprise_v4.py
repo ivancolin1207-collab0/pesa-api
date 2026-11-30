@@ -1310,5 +1310,444 @@ class TestV410ControlRecepcionYRolRecepcion(unittest.TestCase):
             wb.close()
 
 
+class TestV411ControlRecepcionDedupYMonocromatico(unittest.TestCase):
+    """
+    v4.1.1+159:
+    1) Deduplicación estricta de folios y conteos (cat_clientes con IDs duplicados):
+       OS-26-891 -> cant=1 ('OS-26-891 Digital', nunca 'X a X'),
+       OS-26-892 a OS-26-893 -> cant=2 (nunca 4).
+    2) Eliminación 100% de fondos pastel / colores estilo IA en Control de Recepción
+       (Windows PyQt6 y Android Flutter) y botón Exportar Excel en variante secundaria.
+    """
+
+    def test_dedup_folios_x2_y_formato_sin_x_a_x(self):
+        from services.control_recepcion_service import (
+            agrupar_ordenes_control_recepcion,
+            formatear_folios_asignados,
+        )
+
+        # Simular filas duplicadas x2 (producto cartesiano por cat_clientes.id repetido)
+        raw_duplicado = [
+            {
+                "id": 666, "folio_os": "OS-26-891", "fecha": "2026-11-30",
+                "id_lote": None, "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 9, "responsable": "Néstor Arias",
+                "empresa": "Modern Metal Alloys S.A. de C.V.", "tipo_servicio": "Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+            # Duplicado exacto de OS-26-891
+            {
+                "id": 666, "folio_os": "OS-26-891", "fecha": "2026-11-30",
+                "id_lote": None, "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 9, "responsable": "Néstor Arias",
+                "empresa": "Modern Metal Alloys S.A. de C.V.", "tipo_servicio": "Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+            # Lote OS-26-892 y OS-26-893 duplicado x2 (4 filas crudas -> debe ser 2 únicas)
+            {
+                "id": 669, "folio_os": "OS-26-892", "fecha": "2026-11-30",
+                "id_lote": "LOTE-77312A72", "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos de México S.A. De C.V.", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+            {
+                "id": 669, "folio_os": "OS-26-892", "fecha": "2026-11-30",
+                "id_lote": "LOTE-77312A72", "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos de México S.A. De C.V.", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+            {
+                "id": 670, "folio_os": "OS-26-893", "fecha": "2026-11-30",
+                "id_lote": "LOTE-77312A72", "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos de México S.A. De C.V.", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+            {
+                "id": 670, "folio_os": "OS-26-893", "fecha": "2026-11-30",
+                "id_lote": "LOTE-77312A72", "modalidad": "Digital", "estado": "Proceso",
+                "estatus": "Proceso", "pendiente_firma": False, "es_entrenamiento": False,
+                "id_tecnico": 8, "responsable": "Alan Guevara",
+                "empresa": "Thor Químicos de México S.A. De C.V.", "tipo_servicio": "Calibración + Ajuste",
+                "numero_cca": "", "numero_dve": "", "tiene_pdf": False, "tiene_adjunto": False,
+            },
+        ]
+
+        filas = agrupar_ordenes_control_recepcion(raw_duplicado)
+        by_key = {f["grupo_key"]: f for f in filas}
+
+        self.assertEqual(by_key["OS-26-891"]["cantidad_asignadas"], 1)
+        self.assertEqual(by_key["OS-26-891"]["folios_asignados"], "OS-26-891 Digital")
+        self.assertNotIn(" a ", by_key["OS-26-891"]["folios_asignados"])
+
+        self.assertEqual(by_key["LOTE-77312A72"]["cantidad_asignadas"], 2)
+        self.assertEqual(by_key["LOTE-77312A72"]["folios_asignados"], "OS-26-892 a OS-26-893 Digital")
+        self.assertLessEqual(
+            by_key["LOTE-77312A72"]["no_os_realizadas"] + by_key["LOTE-77312A72"]["no_os_en_blanco"],
+            by_key["LOTE-77312A72"]["cantidad_asignadas"],
+        )
+
+        # Defensa directa en formatear_folios_asignados: nunca 'X a X'
+        self.assertEqual(formatear_folios_asignados(["OS-26-891", "OS-26-891"], "Digital"), "OS-26-891 Digital")
+
+    def test_cero_pasteles_ia_en_control_recepcion_windows_y_flutter(self):
+        prohibidos = [
+            "#FEF2F2", "#FFFBEB", "#FEF3C7", "#EFF6FF", "#FDE8E8",
+            "0x33F03E55", "0x1AC8102E", "0x2830D158", "0x1816A34A", "0x28FF9F0A", "0x18D97706",
+            "QColor(255, 159, 10", "QColor(217, 119, 6", "QColor(200, 16, 46, 26",
+        ]
+        py_tab = (SERVICIOS_DIR / "ui" / "widgets" / "control_recepcion_tab.py").read_text(encoding="utf-8")
+        dart_scr = (WORKSPACE_ROOT / "pesa_flutter" / "lib" / "screens" / "control_recepcion_screen.dart").read_text(encoding="utf-8")
+
+        for tok in prohibidos:
+            self.assertNotIn(tok.lower(), py_tab.lower(), f"Color pastel IA prohibido '{tok}' en control_recepcion_tab.py")
+            self.assertNotIn(tok.lower(), dart_scr.lower(), f"Color pastel IA prohibido '{tok}' en control_recepcion_screen.dart")
+
+        # Exportar Excel debe ser botón secundario (un solo botón rojo primario en pantalla)
+        self.assertIn('self._btn_export.setProperty("variant", "secondary")', py_tab)
+        # Encabezados concisos sin recortes presentes en ambos
+        for hdr in ("Empresa", "Servicio", "Cant.", "Folios Asignados", "Responsable", "Factura", "Cert. B&S", "Confirmada", "Escaneo", "Hechas", "En blanco"):
+            self.assertIn(hdr, py_tab, f"Falta encabezado '{hdr}' en control_recepcion_tab.py")
+            self.assertIn(hdr, dart_scr, f"Falta encabezado '{hdr}' en control_recepcion_screen.dart")
+
+
+class TestV412ModoEntrenamiento(unittest.TestCase):
+    """
+    v4.1.2+160 — 6 pruebas automatizadas obligatorias de Modo Entrenamiento:
+      1. Folios ENT- aislados sin alterar consecutivo real OS-26-XXX.
+      2. /api/recepcion/control devuelve 0 registros con es_entrenamiento=True.
+      3. /api/sync y /api/ordenes sí devuelven órdenes ENT- asignadas al técnico.
+      4. Correo entrenamiento envía To real con Cc=[] (0 recepcion@basculaspesa.com.mx)
+         y asunto [ENTRENAMIENTO]; operación normal conserva CC a recepción.
+      5. PDF de entrenamiento incluye marca de agua 'MODO ENTRENAMIENTO - SIN VALIDEZ OFICIAL'.
+      6. DELETE /api/admin/entrenamiento/limpiar borra solo es_entrenamiento=True y responde 403 a técnicos/recepción.
+    """
+
+    def test_1_folios_aislados_ent_y_no_altera_produccion(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from pesa_api.routers.catalogos import CrearOrdenBody, _calcular_siguiente_folio, crear_orden
+
+        class _FakeSeqDB:
+            def __init__(self):
+                self.control_folios = {("OS", 2026): 893}
+                self.ordenes = []
+                self.control_folios_updates = 0
+
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.lower().split())
+                if "from control_folios" in s:
+                    return {"mc": self.control_folios.get((args[0], args[1]), 0)}
+                if "from ordenes_servicio" in s and "split_part(folio_os, '-', 4)" in s:
+                    nums = [
+                        int(o["folio_os"].split("-")[3])
+                        for o in self.ordenes
+                        if o["folio_os"].upper().startswith(args[0].replace("%", "").upper())
+                        and len(o["folio_os"].split("-")) >= 4
+                        and o["folio_os"].split("-")[3].isdigit()
+                    ]
+                    return {"mp": max(nums) if nums else 0}
+                if "from ordenes_servicio" in s and "es_entrenamiento, false) = true" in s:
+                    nums = [int(o["consecutivo"]) for o in self.ordenes if o.get("es_entrenamiento")]
+                    return {"mo": max(nums) if nums else 0}
+                if "from ordenes_servicio" in s and "es_entrenamiento, false) = false" in s:
+                    if "split_part(folio_os, '-', 3)" in s:
+                        nums = [
+                            int(o["folio_os"].split("-")[2])
+                            for o in self.ordenes
+                            if not o.get("es_entrenamiento") and not o["folio_os"].upper().startswith("ENT-")
+                        ]
+                        return {"mp": max(nums) if nums else 0}
+                    nums = [int(o["consecutivo"]) for o in self.ordenes if not o.get("es_entrenamiento")]
+                    return {"mo": max(nums) if nums else 0}
+                return None
+
+            async def execute(self, sql, *args):
+                s = " ".join(sql.lower().split())
+                if s.startswith("insert into ordenes_servicio"):
+                    self.ordenes.append({
+                        "folio_os": args[0],
+                        "consecutivo": args[1],
+                        "tipo_documento": args[2],
+                        "id_lote": args[36] if len(args) > 36 else None,
+                        "es_entrenamiento": bool(args[42]) if len(args) > 42 else False,
+                    })
+                    return "INSERT 0 1"
+                if "update control_folios" in s or "insert into control_folios" in s:
+                    self.control_folios_updates += 1
+                    return "UPDATE 1"
+                return "OK"
+
+        async def _run():
+            db = _FakeSeqDB()
+            u_admin = {"id": 1, "username": "admin", "role": "Administrador"}
+            u_tec = {"id": 9, "id_tecnico": 9, "username": "nestor", "role": "Técnico"}
+
+            # 1a. Siguiente folio entrenamiento = ENT-OS-26-001; producción = OS-26-894
+            seq_ent = await _calcular_siguiente_folio(db, tipo="OS", anio=2026, entrenamiento=True)
+            seq_real_antes = await _calcular_siguiente_folio(db, tipo="OS", anio=2026, entrenamiento=False)
+            self.assertEqual(seq_ent["folio_inicial"], "ENT-OS-26-001")
+            self.assertEqual(seq_real_antes["folio_inicial"], "OS-26-894")
+
+            # 1b. Admin crea lote de 2 órdenes en Modo Entrenamiento -> ENT-OS-26-001 y ENT-OS-26-002
+            res_ent = await crear_orden(
+                CrearOrdenBody(
+                    tipo="Lote", cantidad=2, tipo_documento="OS",
+                    id_tecnico=9, fecha="2026-11-30", entrenamiento=True,
+                ),
+                db=db,
+                current_user=u_admin,
+            )
+            self.assertTrue(res_ent["es_entrenamiento"])
+            self.assertEqual(res_ent["folios"], ["ENT-OS-26-001", "ENT-OS-26-002"])
+            self.assertTrue(str(res_ent["id_lote"]).startswith("ENT-LOTE-"))
+            # control_folios JAMÁS se toca en entrenamiento
+            self.assertEqual(db.control_folios_updates, 0)
+
+            # 1c. Consecutivo real sigue intacto en OS-26-894, entrenamiento avanza a ENT-OS-26-003
+            seq_real_despues = await _calcular_siguiente_folio(db, tipo="OS", anio=2026, entrenamiento=False)
+            seq_ent_despues = await _calcular_siguiente_folio(db, tipo="OS", anio=2026, entrenamiento=True)
+            self.assertEqual(seq_real_despues["folio_inicial"], "OS-26-894")
+            self.assertEqual(seq_ent_despues["folio_inicial"], "ENT-OS-26-003")
+
+            # 1d. Un técnico NO puede crear en entrenamiento (se fuerza False)
+            res_tec = await crear_orden(
+                CrearOrdenBody(tipo="Individual", cantidad=1, tipo_documento="OS", fecha="2026-11-30", entrenamiento=True),
+                db=db,
+                current_user=u_tec,
+            )
+            self.assertFalse(res_tec["es_entrenamiento"])
+            self.assertFalse(res_tec["folios"][0].startswith("ENT-"))
+
+        asyncio.run(_run())
+
+    def test_2_exclusion_recepcion_y_3_visibilidad_tecnico(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from pesa_api.routers.control_recepcion import ejecutar_get_control_recepcion
+
+        class _FakeCtrlDB:
+            async def execute(self, *args, **kwargs):
+                return "OK"
+
+            async def fetch(self, sql, *args):
+                if "from control_recepcion" in sql.lower():
+                    return []
+                # Verificar que el SQL excluye explícitamente es_entrenamiento
+                self.assert_sql = sql
+                return [
+                    {
+                        "id": 1, "folio_os": "OS-26-891", "fecha": "2026-11-30",
+                        "id_lote": None, "modalidad": "Digital", "estado": "PROCESO",
+                        "estatus": "PROCESO", "pendiente_firma": False, "es_entrenamiento": False,
+                        "id_tecnico": 9, "responsable": "Néstor", "empresa": "Cliente Real",
+                        "tipo_servicio": "Ajuste", "numero_cca": "", "numero_dve": "",
+                        "tiene_pdf": False, "tiene_adjunto": False,
+                    },
+                    {
+                        "id": 2, "folio_os": "ENT-OS-26-001", "fecha": "2026-11-30",
+                        "id_lote": None, "modalidad": "Digital", "estado": "PROCESO",
+                        "estatus": "PROCESO", "pendiente_firma": False, "es_entrenamiento": True,
+                        "id_tecnico": 9, "responsable": "Néstor", "empresa": "Cliente Prueba",
+                        "tipo_servicio": "Ajuste", "numero_cca": "", "numero_dve": "",
+                        "tiene_pdf": False, "tiene_adjunto": False,
+                    },
+                ]
+
+        db = _FakeCtrlDB()
+        res = asyncio.run(ejecutar_get_control_recepcion(db, {"role": "Recepción", "username": "rec"}))
+        self.assertIn("es_entrenamiento", db.assert_sql.lower())
+        folios_rec = [f for r in res["filas"] for f in r["folios_lista"]]
+        self.assertIn("OS-26-891", folios_rec)
+        self.assertFalse(any(f.startswith("ENT-") for f in folios_rec), "Recepción jamás debe ver folios ENT-")
+
+        # 3) Verificar que /api/sync y /api/ordenes exponen es_entrenamiento y NO bloquean entrenamiento a técnicos
+        sync_src = (WORKSPACE_ROOT / "pesa_api" / "routers" / "sync.py").read_text(encoding="utf-8")
+        cat_src = (WORKSPACE_ROOT / "pesa_api" / "routers" / "catalogos.py").read_text(encoding="utf-8")
+        self.assertIn("es_entrenamiento", sync_src)
+        self.assertIn("es_entrenamiento", cat_src)
+        # En /sync/pull (técnico) NO existe filtro excluyendo es_entrenamiento = FALSE
+        pull_idx = sync_src.index("async def sync_pull")
+        self.assertNotIn("es_entrenamiento, false) = false", sync_src[pull_idx:].lower())
+
+    def test_4_correo_entrenamiento_sin_cc_vs_operacion_con_cc(self):
+        from unittest.mock import patch
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from pesa_api.core.email_service import (
+            _enviar_smtp_sync,
+            construir_asunto_y_cuerpo_correo,
+            normalizar_cc_correo,
+        )
+        from services.metrology import formatear_info_envio_correo
+
+        sent_calls = []
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=30):
+                pass
+            def starttls(self):
+                pass
+            def login(self, u, p):
+                pass
+            def sendmail(self, sender, recipients, msg_str):
+                sent_calls.append((sender, list(recipients), msg_str))
+            def quit(self):
+                pass
+
+        # 4a) Modo Entrenamiento: To real, Cc=[], 0 recepcion@basculaspesa.com.mx, asunto [ENTRENAMIENTO]
+        asunto_ent, html_ent, txt_ent, _ = construir_asunto_y_cuerpo_correo(
+            [{"folio_os": "ENT-OS-26-001", "marca": "Mettler", "modelo": "IND560"}],
+            "Cliente Prueba",
+            es_entrenamiento=True,
+        )
+        self.assertTrue(asunto_ent.startswith("[ENTRENAMIENTO] "))
+        self.assertIn("Documento generado en Modo Entrenamiento (sin validez oficial)", html_ent)
+        self.assertEqual(normalizar_cc_correo("recepcion@basculaspesa.com.mx", es_entrenamiento=True), "")
+
+        with patch("pesa_api.core.email_service.smtplib.SMTP", _FakeSMTP):
+            ok_ent = _enviar_smtp_sync(
+                destinatario="prueba@ejemplo.com",
+                cc="recepcion@basculaspesa.com.mx",
+                asunto=asunto_ent,
+                cuerpo_html=html_ent,
+                cuerpo_texto=txt_ent,
+                adjuntos=[("ENT-OS-26-001.pdf", b"%PDF-1.4 test")],
+                es_entrenamiento=True,
+            )
+        self.assertTrue(ok_ent)
+        _, recips_ent, raw_msg_ent = sent_calls[-1]
+        self.assertEqual(recips_ent, ["prueba@ejemplo.com"])
+        self.assertNotIn("recepcion@basculaspesa.com.mx", [r.lower() for r in recips_ent])
+        # Header Cc no debe existir
+        hdr_block_ent = raw_msg_ent.split("\n\n", 1)[0]
+        self.assertNotIn("\nCc:", hdr_block_ent)
+        self.assertIn("To: prueba@ejemplo.com", hdr_block_ent)
+
+        # 4b) Operación normal: conserva CC a recepcion@basculaspesa.com.mx
+        asunto_real, html_real, txt_real, _ = construir_asunto_y_cuerpo_correo(
+            [{"folio_os": "OS-26-891", "marca": "Mettler", "modelo": "IND560"}],
+            "Cliente Real",
+            es_entrenamiento=False,
+        )
+        self.assertFalse(asunto_real.startswith("[ENTRENAMIENTO]"))
+        with patch("pesa_api.core.email_service.smtplib.SMTP", _FakeSMTP):
+            ok_real = _enviar_smtp_sync(
+                destinatario="cliente@empresa.com",
+                cc="",
+                asunto=asunto_real,
+                cuerpo_html=html_real,
+                cuerpo_texto=txt_real,
+                adjuntos=[("OS-26-891.pdf", b"%PDF-1.4 test")],
+                es_entrenamiento=False,
+            )
+        self.assertTrue(ok_real)
+        _, recips_real, raw_msg_real = sent_calls[-1]
+        self.assertIn("cliente@empresa.com", recips_real)
+        self.assertIn("recepcion@basculaspesa.com.mx", [r.lower() for r in recips_real])
+        self.assertIn("Cc: recepcion@basculaspesa.com.mx", raw_msg_real.split("\n\n", 1)[0])
+
+        # 4c) Etiqueta de auditoría en UI: (Sin CC) en entrenamiento vs | CC: recepción en real
+        aud_ent = formatear_info_envio_correo({
+            "folio_os": "ENT-OS-26-001", "es_entrenamiento": True,
+            "correo_enviado": True, "correo_destino": "prueba@ejemplo.com",
+            "correo_cc": "", "fecha_envio_correo": "30/11/2026 16:00",
+        })
+        self.assertIn("Para: prueba@ejemplo.com (Sin CC)", aud_ent)
+        self.assertNotIn("recepcion@basculaspesa.com.mx", aud_ent)
+
+    def test_5_marca_agua_pdf_entrenamiento(self):
+        from services.entrenamiento_utils import MARCA_AGUA_ENTRENAMIENTO
+        from services.os_pdf_generator import OsPdfGenerator
+
+        base = {
+            "fecha": "2026-11-30",
+            "cliente": "Empresa Sandbox S.A.",
+            "direccion": "Querétaro, Qro.",
+            "tipo_servicio": "Ajuste",
+            "tipo_instrumento": "Báscula de plataforma",
+            "marca": "Mettler Toledo",
+            "modelo": "IND560",
+            "ns": "SN-ENT-01",
+            "id_equipo": "BASC-01",
+            "alcance_max": "500 kg",
+            "div_minima": "50 g",
+            "observaciones": "Prueba en Modo Entrenamiento",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gen = OsPdfGenerator()
+            p_ent = gen.generate_os_pdf(
+                {**base, "folio_os": "ENT-OS-26-001", "es_entrenamiento": True},
+                output_path=str(Path(tmpdir) / "ENT-OS-26-001.pdf"),
+                digital=True,
+                force=True,
+            )
+            txt_ent = TestRehacerYVistaPreviaSinFirma._extract_pdf_text_bytes(Path(p_ent).read_bytes())
+            self.assertIn(MARCA_AGUA_ENTRENAMIENTO, txt_ent)
+
+            p_real = gen.generate_os_pdf(
+                {**base, "folio_os": "OS-26-995", "es_entrenamiento": False},
+                output_path=str(Path(tmpdir) / "OS-26-995.pdf"),
+                digital=True,
+                force=True,
+            )
+            txt_real = TestRehacerYVistaPreviaSinFirma._extract_pdf_text_bytes(Path(p_real).read_bytes())
+            self.assertNotIn(MARCA_AGUA_ENTRENAMIENTO, txt_real)
+
+    def test_6_limpieza_segura_entrenamiento_y_403_a_tecnicos(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from fastapi import HTTPException
+        from pesa_api.routers.admin_router import ejecutar_limpiar_entrenamiento
+
+        class _FakeCleanDB:
+            def __init__(self):
+                self.rows = [
+                    {"id": 10, "folio_os": "OS-26-891", "id_lote": None, "pdf_path": None, "es_entrenamiento": False},
+                    {"id": 11, "folio_os": "ENT-OS-26-001", "id_lote": "ENT-LOTE-1", "pdf_path": None, "es_entrenamiento": True},
+                    {"id": 12, "folio_os": "ENT-OS-26-002", "id_lote": "ENT-LOTE-1", "pdf_path": None, "es_entrenamiento": True},
+                ]
+
+            async def fetch(self, sql, *args):
+                if "es_entrenamiento, false) = true" in sql.lower():
+                    return [r for r in self.rows if r["es_entrenamiento"]]
+                return []
+
+            async def execute(self, sql, *args):
+                if "delete from ordenes_servicio where es_entrenamiento = true" in " ".join(sql.lower().split()):
+                    before = len(self.rows)
+                    self.rows = [r for r in self.rows if not r["es_entrenamiento"]]
+                    return f"DELETE {before - len(self.rows)}"
+                return "OK"
+
+        async def _run():
+            db = _FakeCleanDB()
+            # Técnico y Recepción -> 403 Forbidden
+            for usr in ({"role": "Técnico", "username": "tec"}, {"role": "Recepción", "username": "rec"}):
+                with self.assertRaises(HTTPException) as ctx:
+                    await ejecutar_limpiar_entrenamiento(db, usr)
+                self.assertEqual(ctx.exception.status_code, 403)
+            # Nada fue borrado por los intentos denegados
+            self.assertEqual(len(db.rows), 3)
+
+            # Admin ejecuta limpieza: borra únicamente las 2 órdenes de entrenamiento y conserva OS-26-891
+            res = await ejecutar_limpiar_entrenamiento(db, {"role": "Administrador", "username": "admin"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["eliminadas"], 2)
+            self.assertEqual([r["folio_os"] for r in db.rows], ["OS-26-891"])
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

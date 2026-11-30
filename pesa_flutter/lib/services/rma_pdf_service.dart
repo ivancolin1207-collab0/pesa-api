@@ -4,6 +4,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
+import 'pdf_service.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'pdf_service.dart';
@@ -94,8 +95,10 @@ class RmaPdfService {
 
     doc.addPage(
       pw.Page(
-        pageFormat: PdfPageFormat.letter,
-        margin: const pw.EdgeInsets.symmetric(horizontal: 36, vertical: 18),
+        pageTheme: PdfService.buildPageThemeEntrenamiento(
+          osData: rmaData,
+          margin: const pw.EdgeInsets.symmetric(horizontal: 36, vertical: 18),
+        ),
         build: (pw.Context ctx) {
           return pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.stretch,

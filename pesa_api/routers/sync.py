@@ -180,6 +180,7 @@ class OSCompleta(BaseModel):
     tiene_pdf:             Optional[bool]  = None
     tiene_firma_tecnico:   Optional[bool]  = None
     tiene_firma_cliente:   Optional[bool]  = None
+    es_entrenamiento:      Optional[bool]  = False
     pdf_version:           Optional[int]   = 1
     sync_version:          Optional[int]   = 1
     updated_at:            Optional[datetime] = None
@@ -292,6 +293,7 @@ class PushPayload(BaseModel):
     pendiente_firma:      Optional[bool] = None
     firma_recabada_por:   Optional[str] = None
     tecnico_responsable_original: Optional[str] = None
+    es_entrenamiento:     Optional[bool] = None
 
 
 class PushResponse(BaseModel):
@@ -431,6 +433,8 @@ async def calibraciones_consulta(
                  OR UPPER(TRIM(COALESCE(os.estatus, ''))) IN ('CERRADO','CERRADA','COMPLETADO','COMPLETADA')
               )
               AND LOWER(""" + tipo_expr + """) LIKE '%%calibraci%%'
+              AND COALESCE(os.es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'
             ORDER BY os.folio_os, os.updated_at DESC NULLS LAST
             """.replace("%%", "%"),
         )
@@ -636,7 +640,14 @@ async def sync_pull(
                OR (os.pdf_url IS NOT NULL AND os.pdf_url <> '' AND os.pdf_url NOT LIKE '%/api/v1/os/%')) AS has_pdf_db,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_destino,
-            COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+            CASE
+                WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                  OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%'
+                THEN COALESCE(os.correo_cc, '')
+                ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+            END AS correo_cc,
+            (COALESCE(os.es_entrenamiento, FALSE)
+              OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%') AS es_entrenamiento,
             COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
             COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS correo_enviado,
             COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,

@@ -27,7 +27,7 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -76,21 +76,57 @@ _COL_EN_BLANCO = 10
 
 _HEADERS = [
     "Empresa",
-    "Tipo de Servicio",
-    "Cant. OS",
-    "Folio de OS asignados",
+    "Servicio",
+    "Cant.",
+    "Folios Asignados",
     "Responsable",
     "Factura",
-    "Certificado de B&S",
-    "Confirmación de OS",
-    "Check OS escaneada",
-    "No. OS realizadas",
-    "No. OS en blanco",
+    "Cert. B&S",
+    "Confirmada",
+    "Escaneo",
+    "Hechas",
+    "En blanco",
 ]
+
+_MIN_COL_WIDTHS = [
+    190,  # Empresa
+    132,  # Servicio
+    78,   # Cant.
+    214,  # Folios Asignados
+    150,  # Responsable
+    114,  # Factura
+    126,  # Cert. B&S
+    138,  # Confirmada
+    104,  # Escaneo
+    90,   # Hechas
+    126,  # En blanco
+]
+
+_LEFT_ALIGN_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
 
 _ROLE_ROW_KIND = Qt.ItemDataRole.UserRole + 1     # "date_header" | "data"
 _ROLE_ROW_DATA = Qt.ItemDataRole.UserRole + 2     # dict fila completa
-_ROLE_STATUS_KIND = Qt.ItemDataRole.UserRole + 3  # "pendiente" | "ok" | "na" | "neutral" | "warn"
+_ROLE_STATUS_KIND = Qt.ItemDataRole.UserRole + 3  # "pendiente" | "ok" | "na" | "neutral"
+
+
+def _make_export_icon(color_hex: str) -> QIcon:
+    """Icono vectorial monocromático minimalista (descarga / hoja) para Exportar Excel."""
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color_hex), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    # Bandeja inferior
+    p.drawLine(3, 12, 13, 12)
+    p.drawLine(3, 10, 3, 12)
+    p.drawLine(13, 10, 13, 12)
+    # Flecha de descarga centrada
+    p.drawLine(8, 3, 8, 9)
+    p.drawLine(5, 7, 8, 10)
+    p.drawLine(11, 7, 8, 10)
+    p.end()
+    return QIcon(pm)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -183,10 +219,10 @@ class _ExportExcelTask(QRunnable):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Delegate QPainter ligero (0 QWidgets por celda — Apple Claro & Oscuro)
+# Delegate QPainter monocromático Apple/Linear (0 píldoras pastel, 0 QWidgets)
 # ══════════════════════════════════════════════════════════════════════════════
 class ControlRecepcionCellDelegate(QStyledItemDelegate):
-    """Pinta celdas de alerta (Factura, Certificado B&S), confirmaciones y cabeceras de fecha."""
+    """Pinta celdas limpias sin fondos pastel en Modo Claro y Modo Oscuro."""
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         from ui.theme import PALETTE as _P, theme_manager
@@ -210,7 +246,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
 
             font = QFont(option.font)
             font.setPixelSize(12)
-            font.setWeight(QFont.Weight.Bold)
+            font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
             painter.setPen(QColor(_P["text_primary"]))
             painter.drawText(
@@ -221,7 +257,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
-        # Fondo base de fila
+        # Fondo base de fila (neutro puro, hover sutil neutro)
         is_sel_hover = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
         bg_row = QColor(_P["surface_hover"] if is_sel_hover else _P["surface"])
         painter.fillRect(rect, bg_row)
@@ -231,90 +267,145 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
         status_kind = str(index.data(_ROLE_STATUS_KIND) or "")
+        txt_primary = QColor("#F5F5F7" if is_dark else "#1D1D1F")
+        txt_secondary = QColor("#98989D" if is_dark else "#6E6E73")
+        txt_na = QColor("#8E8E93")
+        dot_pesa = QColor("#F03E55" if is_dark else "#C8102E")
 
-        # Celdas pill interactivas: Factura (5), Certificado B&S (6), Confirmación (7), Escaneada (8)
-        if col in (_COL_FACTURA, _COL_CERT_BS, _COL_CONF_OS, _COL_ESCANEADA):
-            pill_rect = QRectF(rect.adjusted(6, 7, -6, -7))
-            if status_kind == "pendiente":
-                # Alerta roja corporativa sobria y legible tanto en Claro como en Oscuro
-                pill_bg = QColor(200, 16, 46, 48) if is_dark else QColor(200, 16, 46, 26)
-                pill_border = QColor("#F03E55" if is_dark else "#C8102E")
-                fg_color = QColor("#FF6B7F" if is_dark else "#B00D27")
-                dot_color = QColor("#F03E55" if is_dark else "#C8102E")
-            elif status_kind == "ok":
-                pill_bg = QColor(48, 209, 88, 36) if is_dark else QColor(22, 163, 74, 22)
-                pill_border = QColor("#30D158" if is_dark else "#16A34A")
-                fg_color = QColor("#5CE07E" if is_dark else "#15803D")
-                dot_color = QColor("#30D158" if is_dark else "#16A34A")
-            elif status_kind == "warn":
-                pill_bg = QColor(255, 159, 10, 34) if is_dark else QColor(217, 119, 6, 20)
-                pill_border = QColor("#FF9F0A" if is_dark else "#D97706")
-                fg_color = QColor("#FFB340" if is_dark else "#B45309")
-                dot_color = QColor("#FF9F0A" if is_dark else "#D97706")
-            else:  # "na" / neutro
-                pill_bg = QColor(_P["surface_muted"])
-                pill_border = QColor(_P["border"])
-                fg_color = QColor(_P["text_secondary"])
-                dot_color = None
-
-            painter.setBrush(pill_bg)
-            painter.setPen(QPen(pill_border, 1.0))
-            painter.drawRoundedRect(pill_rect, 7.0, 7.0)
-
+        # ── Columna Factura (5) y Cert. B&S (6): cero píldoras pastel ────────
+        if col in (_COL_FACTURA, _COL_CERT_BS):
             font = QFont(option.font)
-            font.setPixelSize(11)
-            font.setWeight(QFont.Weight.DemiBold if status_kind != "na" else QFont.Weight.Medium)
-            painter.setFont(font)
+            font.setPixelSize(12)
+            if status_kind == "pendiente":
+                font.setWeight(QFont.Weight.Medium)
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                label = text or "Pendiente"
+                txt_w = fm.horizontalAdvance(label)
+                dot_d = 6.0
+                gap = 6.0
+                total_w = min(rect.width() - 16, dot_d + gap + txt_w)
+                start_x = rect.center().x() - total_w / 2.0
+                dot_y = rect.center().y() - (dot_d / 2.0)
 
-            if dot_color is not None:
-                fm = QFontMetrics(font)
-                txt_w = fm.horizontalAdvance(text)
-                total_w = min(pill_rect.width() - 10, txt_w + 14)
-                start_x = pill_rect.center().x() - total_w / 2.0
-                dot_y = pill_rect.center().y() - 3.0
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(dot_color)
-                painter.drawEllipse(QRectF(start_x, dot_y, 6.0, 6.0))
-                painter.setPen(fg_color)
-                txt_rect = QRectF(start_x + 10.0, pill_rect.top(), pill_rect.right() - (start_x + 12.0), pill_rect.height())
-                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(20, int(txt_rect.width())))
-                painter.drawText(txt_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+                painter.setBrush(dot_pesa)
+                painter.drawEllipse(QRectF(start_x, dot_y, dot_d, dot_d))
+
+                painter.setPen(txt_primary)
+                t_rect = QRectF(start_x + dot_d + gap, rect.top(), rect.right() - (start_x + dot_d + gap + 6), rect.height())
+                elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, max(20, int(t_rect.width())))
+                painter.drawText(t_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+            elif status_kind == "na":
+                font.setWeight(QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(txt_na)
+                painter.drawText(rect.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignCenter, "N/A")
             else:
-                painter.setPen(fg_color)
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(font)
+                painter.setPen(txt_primary)
                 fm = QFontMetrics(font)
-                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(20, int(pill_rect.width() - 10)))
-                painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, elided)
+                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(24, rect.width() - 16))
+                painter.drawText(rect.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignCenter, elided)
 
             painter.restore()
             return
 
-        # Celdas de texto / numéricas estándar
+        # ── Columna Confirmada (7): Checkbox minimalista limpio centrado ─────
+        if col == _COL_CONF_OS:
+            checked = (status_kind == "ok")
+            box_s = 16.0
+            bx = rect.center().x() - box_s / 2.0
+            by = rect.center().y() - box_s / 2.0
+            box_rect = QRectF(bx, by, box_s, box_s)
+
+            if checked:
+                fill_c = QColor("#F5F5F7" if is_dark else "#1D1D1F")
+                chk_c = QColor("#111113" if is_dark else "#FFFFFF")
+                painter.setBrush(fill_c)
+                painter.setPen(QPen(fill_c, 1.2))
+                painter.drawRoundedRect(box_rect, 4.0, 4.0)
+
+                path = QPainterPath()
+                path.moveTo(bx + 3.8, by + 8.3)
+                path.lineTo(bx + 6.7, by + 11.2)
+                path.lineTo(bx + 12.2, by + 5.0)
+                chk_pen = QPen(chk_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(chk_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+            else:
+                brd_c = QColor("#48484A" if is_dark else "#D2D2D7")
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(brd_c, 1.4))
+                painter.drawRoundedRect(box_rect, 4.0, 4.0)
+
+            painter.restore()
+            return
+
+        # ── Columna Escaneo (8): Texto tabular limpio (0/2 o ✓ 2/2) ──────────
+        if col == _COL_ESCANEADA:
+            font = QFont(option.font)
+            font.setPixelSize(12)
+            completo = (status_kind == "ok")
+            if completo:
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                txt_w = fm.horizontalAdvance(text)
+                icon_w = 12.0
+                gap = 4.0
+                total_w = icon_w + gap + txt_w
+                sx = rect.center().x() - total_w / 2.0
+                cy = rect.center().y()
+
+                # Check discreto 12px en #34C759 sin caja
+                chk_path = QPainterPath()
+                chk_path.moveTo(sx + 1.5, cy + 0.5)
+                chk_path.lineTo(sx + 4.8, cy + 3.8)
+                chk_path.lineTo(sx + 10.5, cy - 3.2)
+                painter.setPen(QPen(QColor("#34C759"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(chk_path)
+
+                painter.setPen(txt_primary)
+                painter.drawText(
+                    QRectF(sx + icon_w + gap, rect.top(), txt_w + 6, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    text,
+                )
+            else:
+                font.setWeight(QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(txt_secondary)
+                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, text)
+
+            painter.restore()
+            return
+
+        # ── Celdas de texto / numéricas tabulares monocromáticas ─────────────
         font = QFont(option.font)
         if col in (_COL_CANT, _COL_REALIZADAS, _COL_EN_BLANCO):
             font.setPixelSize(12)
-            font.setWeight(QFont.Weight.Bold)
+            font.setWeight(QFont.Weight.DemiBold if col != _COL_EN_BLANCO else QFont.Weight.Normal)
             align = Qt.AlignmentFlag.AlignCenter
-            if col == _COL_REALIZADAS and text not in ("0", ""):
-                fg = QColor(_P["dot_green"])
-            elif col == _COL_EN_BLANCO and text not in ("0", ""):
-                fg = QColor(_P["dot_amber"])
-            else:
-                fg = QColor(_P["text_primary"])
+            fg = txt_secondary if col == _COL_EN_BLANCO else txt_primary
         elif col == _COL_EMPRESA:
             font.setPixelSize(12)
             font.setWeight(QFont.Weight.DemiBold)
             align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            fg = QColor(_P["text_primary"])
+            fg = txt_primary
         elif col == _COL_FOLIOS:
             font.setPixelSize(11)
             font.setWeight(QFont.Weight.Medium)
             align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            fg = QColor(_P["text_primary"])
+            fg = txt_primary
         else:
             font.setPixelSize(11)
             font.setWeight(QFont.Weight.Normal)
             align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            fg = QColor(_P["text_secondary"])
+            fg = txt_secondary
 
         painter.setFont(font)
         painter.setPen(fg)
@@ -422,34 +513,26 @@ class _EditarCampoRecepcionDialog(QDialog):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Tarjeta KPI clicable (Apple Minimalista Claro & Oscuro)
+# Tarjeta KPI clicable monocromática (Apple Minimalista Claro & Oscuro)
 # ══════════════════════════════════════════════════════════════════════════════
 class _KpiFilterCard(QFrame):
     clicked = pyqtSignal(str)
 
-    def __init__(self, key: str, title: str, dot_token: str, parent=None):
+    def __init__(self, key: str, title: str, parent=None):
         super().__init__(parent)
         self._key = key
-        self._dot_token = dot_token
         self._active = False
         self.setObjectName(f"kpi_rec_{key}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(78)
+        self.setFixedHeight(76)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(4)
 
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        self._dot = QLabel()
-        self._dot.setFixedSize(7, 7)
-        top.addWidget(self._dot)
-
         self._lbl_title = QLabel(title.upper())
-        top.addWidget(self._lbl_title, 1)
-        lay.addLayout(top)
+        lay.addWidget(self._lbl_title)
 
         self._lbl_val = QLabel("0")
         lay.addWidget(self._lbl_val)
@@ -469,7 +552,6 @@ class _KpiFilterCard(QFrame):
         card_bg = _P["surface_muted"] if self._active else _P["surface"]
         brd = _P["brand_accent"] if self._active else _P["border"]
         bw = 2 if self._active else 1
-        dot_c = _P.get(self._dot_token, _P["brand_accent"])
 
         self.setStyleSheet(
             f"QFrame#kpi_rec_{self._key} {{"
@@ -478,13 +560,12 @@ class _KpiFilterCard(QFrame):
             f" border-radius: 10px;"
             f"}}"
         )
-        self._dot.setStyleSheet(f"background-color: {dot_c}; border-radius: 3px; border: none;")
         self._lbl_title.setStyleSheet(
-            f"font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
+            f"font-size: 10px; font-weight: 600; letter-spacing: 0.45px;"
             f" color: {_P['text_secondary']}; background: transparent; border: none;"
         )
         self._lbl_val.setStyleSheet(
-            f"font-size: 22px; font-weight: 800; color: {_P['text_primary']};"
+            f"font-size: 22px; font-weight: 700; color: {_P['text_primary']};"
             f" background: transparent; border: none;"
         )
 
@@ -571,21 +652,23 @@ class ControlRecepcionTab(QWidget):
         hdr.addWidget(self._btn_refresh)
 
         self._btn_export = QPushButton("Exportar Excel (.xlsx)")
-        self._btn_export.setProperty("variant", "primary")
+        self._btn_export.setObjectName("btn_export_excel_sec")
+        self._btn_export.setProperty("variant", "secondary")
         self._btn_export.setFixedHeight(36)
+        self._btn_export.setIconSize(QSize(15, 15))
         self._btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_export.clicked.connect(self._on_export_excel)
         hdr.addWidget(self._btn_export)
         root.addLayout(hdr)
 
-        # ── 2. Barra de 4 KPIs clicables ──────────────────────────────────────
+        # ── 2. Barra de 4 KPIs clicables monocromáticos ───────────────────────
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
         self._kpi_cards: dict[str, _KpiFilterCard] = {
-            "factura": _KpiFilterCard("factura", "Pendientes de Factura", "dot_red", self),
-            "cert_bs": _KpiFilterCard("cert_bs", "Certificados B&S Pendientes", "dot_red", self),
-            "confirmacion": _KpiFilterCard("confirmacion", "Sin Confirmar OS", "dot_amber", self),
-            "escaneo": _KpiFilterCard("escaneo", "Faltan de Escaneo / PDF", "dot_amber", self),
+            "factura": _KpiFilterCard("factura", "Pendientes de Factura", self),
+            "cert_bs": _KpiFilterCard("cert_bs", "Certificados B&S Pendientes", self),
+            "confirmacion": _KpiFilterCard("confirmacion", "Sin Confirmar OS", self),
+            "escaneo": _KpiFilterCard("escaneo", "Faltan de Escaneo / PDF", self),
         }
         for card in self._kpi_cards.values():
             card.clicked.connect(self._on_kpi_clicked)
@@ -638,7 +721,16 @@ class ControlRecepcionTab(QWidget):
         tf_lay.setSpacing(0)
 
         self._table = QTableWidget(0, len(_HEADERS), self)
-        self._table.setHorizontalHeaderLabels(_HEADERS)
+        for col_i, h_lbl in enumerate(_HEADERS):
+            h_item = QTableWidgetItem(h_lbl)
+            align_h = (
+                (Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                if col_i in _LEFT_ALIGN_COLS
+                else Qt.AlignmentFlag.AlignCenter
+            )
+            h_item.setTextAlignment(align_h)
+            self._table.setHorizontalHeaderItem(col_i, h_item)
+
         self._table.verticalHeader().setVisible(False)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -647,6 +739,8 @@ class ControlRecepcionTab(QWidget):
         self._table.setAlternatingRowColors(False)
         self._table.setWordWrap(True)
         self._table.setMouseTracking(True)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._table.setProperty("borderless", True)
 
         self._delegate = ControlRecepcionCellDelegate(self._table)
@@ -655,29 +749,11 @@ class ControlRecepcionTab(QWidget):
 
         hdr_view = self._table.horizontalHeader()
         hdr_view.setStretchLastSection(False)
-        hdr_view.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr_view.setFixedHeight(36)
-        hdr_view.setSectionResizeMode(_COL_EMPRESA, QHeaderView.ResizeMode.Stretch)
-        hdr_view.setSectionResizeMode(_COL_SERVICIO, QHeaderView.ResizeMode.Interactive)
-        hdr_view.setSectionResizeMode(_COL_CANT, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_FOLIOS, QHeaderView.ResizeMode.Stretch)
-        hdr_view.setSectionResizeMode(_COL_RESP, QHeaderView.ResizeMode.Interactive)
-        hdr_view.setSectionResizeMode(_COL_FACTURA, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_CERT_BS, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_CONF_OS, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_ESCANEADA, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_REALIZADAS, QHeaderView.ResizeMode.Fixed)
-        hdr_view.setSectionResizeMode(_COL_EN_BLANCO, QHeaderView.ResizeMode.Fixed)
-
-        self._table.setColumnWidth(_COL_SERVICIO, 145)
-        self._table.setColumnWidth(_COL_CANT, 66)
-        self._table.setColumnWidth(_COL_RESP, 130)
-        self._table.setColumnWidth(_COL_FACTURA, 118)
-        self._table.setColumnWidth(_COL_CERT_BS, 128)
-        self._table.setColumnWidth(_COL_CONF_OS, 126)
-        self._table.setColumnWidth(_COL_ESCANEADA, 122)
-        self._table.setColumnWidth(_COL_REALIZADAS, 92)
-        self._table.setColumnWidth(_COL_EN_BLANCO, 92)
+        hdr_view.setFixedHeight(38)
+        hdr_view.setMinimumSectionSize(60)
+        for col_i, min_w in enumerate(_MIN_COL_WIDTHS):
+            hdr_view.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
+            self._table.setColumnWidth(col_i, min_w)
 
         tf_lay.addWidget(self._table, 1)
         root.addWidget(self._table_frame, 1)
@@ -707,6 +783,33 @@ class ControlRecepcionTab(QWidget):
         pag.addWidget(self._btn_next)
         root.addLayout(pag)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._distribute_column_widths()
+
+    def _distribute_column_widths(self) -> None:
+        """Garantiza anchos mínimos reales por QFontMetrics para que NINGÚN encabezado se recorte."""
+        if not hasattr(self, "_table"):
+            return
+        hdr = self._table.horizontalHeader()
+        fm = QFontMetrics(hdr.font())
+        eff_mins = [
+            max(_MIN_COL_WIDTHS[i], fm.horizontalAdvance(_HEADERS[i]) + 26)
+            for i in range(len(_HEADERS))
+        ]
+        avail = max(0, self._table.viewport().width())
+        base_sum = sum(eff_mins)
+        extra = max(0, avail - base_sum)
+        extra_emp = int(extra * 0.55)
+        extra_fol = extra - extra_emp
+        for col_i, min_w in enumerate(eff_mins):
+            w = min_w
+            if col_i == _COL_EMPRESA:
+                w += extra_emp
+            elif col_i == _COL_FOLIOS:
+                w += extra_fol
+            self._table.setColumnWidth(col_i, w)
+
     def apply_theme(self, is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
 
@@ -722,6 +825,29 @@ class ControlRecepcionTab(QWidget):
             f" background-color: {_P['surface']};"
             f" border: 1px solid {_P['border']};"
             f" border-radius: 10px;"
+            f"}}"
+        )
+        self._btn_export.setIcon(_make_export_icon(_P["text_primary"]))
+        self._btn_export.setStyleSheet(
+            f"QPushButton#btn_export_excel_sec {{"
+            f" background-color: {_P['surface']};"
+            f" color: {_P['text_primary']};"
+            f" border: 1px solid {_P['border_strong']};"
+            f" border-radius: 8px;"
+            f" font-size: 12px; font-weight: 600; padding: 0 14px;"
+            f"}}"
+            f"QPushButton#btn_export_excel_sec:hover {{"
+            f" background-color: {_P['surface_hover']};"
+            f"}}"
+        )
+        self._table.horizontalHeader().setStyleSheet(
+            f"QHeaderView::section {{"
+            f" background-color: {_P['surface_muted']};"
+            f" color: {_P['text_secondary']};"
+            f" border: none;"
+            f" border-bottom: 1px solid {_P['border']};"
+            f" font-size: 11px; font-weight: 600;"
+            f" padding: 0 10px;"
             f"}}"
         )
         for key, btn in self._preset_btns.items():
@@ -902,13 +1028,13 @@ class ControlRecepcionTab(QWidget):
         cert_kind = "pendiente" if cert_pend else ("na" if cert_na else "ok")
 
         conf_ok = bool(f.get("confirmacion_os"))
-        conf_disp = "Confirmada" if conf_ok else "Sin confirmar"
-        conf_kind = "ok" if conf_ok else "warn"
+        conf_disp = "Sí" if conf_ok else ""
+        conf_kind = "ok" if conf_ok else "neutral"
 
         esc_ok = bool(f.get("check_os_escaneada"))
         esc_lbl = str(f.get("check_os_escaneada_label") or "0/0")
-        esc_disp = f"Completa ({esc_lbl})" if esc_ok else f"Falta ({esc_lbl})"
-        esc_kind = "ok" if esc_ok else "warn"
+        esc_disp = esc_lbl
+        esc_kind = "ok" if esc_ok else "neutral"
 
         cells = [
             (_COL_EMPRESA, str(f.get("empresa") or ""), ""),

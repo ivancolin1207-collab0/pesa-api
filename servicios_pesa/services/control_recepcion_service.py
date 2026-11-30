@@ -334,18 +334,23 @@ def _normalizar_modalidad_label(modalidad: Any) -> str:
 
 def formatear_folios_asignados(folios: list[str], modalidad: Any = "Digital") -> str:
     """
-    Formatea los folios del grupo igual que la hoja de Excel:
-      - 1 folio:  'OS-26-887 Físico' / 'RMA-26-648 Digital'
-      - N folios: 'OS-26-892 a OS-26-893 Digital'
+    Formatea los folios únicos del grupo igual que la hoja de Excel:
+      - 1 folio (o inicio == fin): 'OS-26-887 Físico' / 'OS-26-891 Digital' (NUNCA 'X a X')
+      - N folios distintos:        'OS-26-892 a OS-26-893 Digital'
     """
+    seen: dict[str, str] = {}
+    for f in folios:
+        s = str(f or "").strip()
+        if s and s.upper() not in seen:
+            seen[s.upper()] = s
     limpios = sorted(
-        [str(f or "").strip() for f in folios if str(f or "").strip()],
-        key=lambda f: (_extraer_consecutivo_num(f), f),
+        seen.values(),
+        key=lambda f: (_extraer_consecutivo_num(f), f.upper()),
     )
     if not limpios:
         return "—"
     mod = _normalizar_modalidad_label(modalidad)
-    if len(limpios) == 1:
+    if len(limpios) == 1 or limpios[0].upper() == limpios[-1].upper():
         return f"{limpios[0]} {mod}"
     return f"{limpios[0]} a {limpios[-1]} {mod}"
 
@@ -382,6 +387,22 @@ def _orden_tiene_escaneo_o_pdf(row: dict[str, Any]) -> bool:
     return False
 
 
+def _es_orden_entrenamiento(row: dict[str, Any]) -> bool:
+    """True si la orden pertenece a Modo Entrenamiento (debe excluirse de Recepción)."""
+    val = row.get("es_entrenamiento")
+    if isinstance(val, bool) and val:
+        return True
+    if str(val or "").strip().lower() in ("1", "true", "t", "si", "sí", "yes"):
+        return True
+    folio = str(row.get("folio_os") or row.get("folio") or "").strip().upper()
+    if folio.startswith("ENT-"):
+        return True
+    id_lote = str(row.get("id_lote") or "").strip().upper()
+    if id_lote.startswith("ENT-"):
+        return True
+    return False
+
+
 # ── Agrupación automática de órdenes -> filas de Control de Recepción ────────
 def agrupar_ordenes_control_recepcion(
     ordenes_rows: list[dict[str, Any]],
@@ -392,15 +413,47 @@ def agrupar_ordenes_control_recepcion(
     a lote, o `folio_os` si es orden individual) y combina los campos administrativos
     guardados en `control_recepcion`.
 
+    Garantiza:
+      - Deduplicación estricta por `folio_os` (evita duplicación x2 por JOINs de catálogos).
+      - Exclusión total de órdenes de Modo Entrenamiento (`es_entrenamiento=True` o `ENT-*`).
+      - Conteos exactos (`no_os_realizadas + no_os_en_blanco <= cantidad_asignadas`).
+
     Retorna filas ordenadas por Fecha DESC y consecutivo DESC.
     """
     overrides = overrides_by_key or {}
-    grupos: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 
+    # 1) Deduplicación estricta por folio normalizado antes de agrupar
+    dedup_by_folio: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for r in ordenes_rows:
+        if not isinstance(r, dict):
+            continue
         folio = str(r.get("folio_os") or r.get("folio") or "").strip()
         if not folio:
             continue
+        if _es_orden_entrenamiento(r):
+            continue
+        fkey = folio.upper()
+        prev = dedup_by_folio.get(fkey)
+        if prev is None:
+            dedup_by_folio[fkey] = r
+        else:
+            # Preferir la fila con mayor id o con PDF/adjunto/estado cerrado
+            prev_score = (
+                int(bool(prev.get("tiene_pdf") or prev.get("tiene_adjunto"))),
+                int(_es_orden_cerrada(prev)),
+                int(prev.get("id") or 0),
+            )
+            cur_score = (
+                int(bool(r.get("tiene_pdf") or r.get("tiene_adjunto"))),
+                int(_es_orden_cerrada(r)),
+                int(r.get("id") or 0),
+            )
+            if cur_score > prev_score:
+                dedup_by_folio[fkey] = r
+
+    grupos: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for r in dedup_by_folio.values():
+        folio = str(r.get("folio_os") or r.get("folio") or "").strip()
         id_lote = str(r.get("id_lote") or "").strip()
         if id_lote.lower() in ("none", "null", "0"):
             id_lote = ""
@@ -808,32 +861,59 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
 
 # ── Repositorio síncrono PostgreSQL (para Windows PyQt6 en QThreadPool) ──────
 _SQL_ORDENES_CONTROL_PG = """
-SELECT
-    os.id,
-    os.folio_os,
-    os.fecha,
-    os.id_lote,
-    os.modalidad,
-    os.estado,
-    COALESCE(os.estatus, os.estado) AS estatus,
-    COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
-    os.id_tecnico,
-    COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
-    COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
-    COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
-    COALESCE(os.numero_cca, '') AS numero_cca,
-    COALESCE(os.numero_dve, '') AS numero_dve,
-    (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
-     OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
-    EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
-    os.pdf_path,
-    os.pdf_url
-FROM ordenes_servicio os
-LEFT JOIN cat_clientes      cl ON os.id_cliente       = cl.id
-LEFT JOIN cat_tecnicos      tc ON os.id_tecnico       = tc.id
-LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
-{where_sql}
-ORDER BY os.fecha DESC NULLS LAST, os.id DESC
+SELECT sub.id,
+       sub.folio_os,
+       sub.fecha,
+       sub.id_lote,
+       sub.modalidad,
+       sub.estado,
+       sub.estatus,
+       sub.pendiente_firma,
+       sub.es_entrenamiento,
+       sub.id_tecnico,
+       sub.responsable,
+       sub.empresa,
+       sub.tipo_servicio,
+       sub.numero_cca,
+       sub.numero_dve,
+       sub.tiene_pdf,
+       sub.tiene_adjunto,
+       sub.pdf_path,
+       sub.pdf_url
+FROM (
+    SELECT DISTINCT ON (os.folio_os)
+        os.id,
+        os.folio_os,
+        os.fecha,
+        os.id_lote,
+        os.modalidad,
+        os.estado,
+        COALESCE(os.estatus, os.estado) AS estatus,
+        COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+        COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+        os.id_tecnico,
+        COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
+        COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+        COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+        COALESCE(os.numero_cca, '') AS numero_cca,
+        COALESCE(os.numero_dve, '') AS numero_dve,
+        (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+         OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+        EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
+        os.pdf_path,
+        os.pdf_url
+    FROM ordenes_servicio os
+    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts ON os.id_tipo_servicio = ts.id
+    WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
+      AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'
+      AND (os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+      AND (os.estatus IS NULL OR UPPER(TRIM(os.estatus)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+      {extra_where}
+    ORDER BY os.folio_os, os.id DESC
+) sub
+ORDER BY sub.fecha DESC NULLS LAST, sub.id DESC
 LIMIT %s
 """
 
@@ -848,6 +928,8 @@ class ControlRecepcionDesktopRepo:
         if cls._ddl_done:
             return
         with conn.cursor() as cur:
+            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
             cur.execute(DDL_CONTROL_RECEPCION_PG)
             cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)
         conn.commit()
@@ -877,11 +959,11 @@ class ControlRecepcionDesktopRepo:
             if hasta:
                 where_parts.append("os.fecha <= %s")
                 params.append(hasta)
-            where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+            extra_where = ("AND " + " AND ".join(where_parts)) if where_parts else ""
             params.append(int(limit))
 
             with conn.cursor() as cur:
-                cur.execute(_SQL_ORDENES_CONTROL_PG.format(where_sql=where_sql), tuple(params))
+                cur.execute(_SQL_ORDENES_CONTROL_PG.format(extra_where=extra_where), tuple(params))
                 cols = [d[0] for d in cur.description]
                 ordenes_rows = [dict(zip(cols, row)) for row in cur.fetchall()]
 

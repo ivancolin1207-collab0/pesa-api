@@ -73,6 +73,7 @@ class OSListItem(BaseModel):
     firma_recabada_por: Optional[str] = None
     tiene_pdf: Optional[bool] = False
     tiene_firma_cliente: Optional[bool] = False
+    es_entrenamiento: Optional[bool] = False
 
 
 class OSEstadoUpdate(BaseModel):
@@ -187,6 +188,7 @@ async def list_os(
                sub.pendiente_firma, sub.tecnico_recaba_firma_id,
                sub.tecnico_recaba_firma_nombre, sub.firma_recabada_por,
                sub.tiene_pdf, sub.tiene_firma_cliente,
+               sub.es_entrenamiento,
                sub.motivo_cancelacion, sub.cancelada_por, sub.fecha_cancelacion
         FROM (
             SELECT DISTINCT ON (os.folio_os)
@@ -207,6 +209,7 @@ async def list_os(
                    (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
                     OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
                    (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
+                   (COALESCE(os.es_entrenamiento, FALSE) OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%') AS es_entrenamiento,
                    COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
                    COALESCE(os.cancelada_por, '') AS cancelada_por,
                    os.fecha_cancelacion::text AS fecha_cancelacion

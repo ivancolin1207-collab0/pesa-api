@@ -205,7 +205,176 @@ class _OsListScreenState extends State<OsListScreen> {
 
   // ── Vista: Mis Órdenes vs Repositorio de Calibraciones (solo supervisión) ──
   bool _vistaRepositorio = false;
+  // ── Vista Admin: Operación (KPIs reales limpios) vs Entrenamiento (ENT-*) ──
+  bool _vistaEntrenamiento = false;
+  bool _limpiandoEntrenamiento = false;
   int _seqCorreosVisto = 0;
+
+  int get _entrenamientoCount => _all.where(esOrdenEntrenamiento).length;
+
+  Future<void> _limpiarPruebasEntrenamiento(BuildContext ctx) async {
+    final auth = ctx.read<AuthService>();
+    final esAdmin = auth.isAdmin || AuthService.usuarioActual?.isAdmin == true;
+    if (!esAdmin || _limpiandoEntrenamiento) return;
+
+    final int nEnt = _entrenamientoCount;
+    final confirmar = await showDialog<bool>(
+      context: ctx,
+      builder: (dlgCtx) {
+        final dc = PesaColors.of(dlgCtx);
+        return AlertDialog(
+          backgroundColor: dc.surface,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: dc.border),
+          ),
+          title: Text(
+            'Limpiar órdenes de entrenamiento',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: dc.textPrimary),
+          ),
+          content: Text(
+            '¿Eliminar permanentemente las $nEnt orden(es) de Modo Entrenamiento (folios ENT-)?\n\n'
+            'Las órdenes reales de producción NO se verán afectadas.',
+            style: TextStyle(fontSize: 13.5, color: dc.textSecondary, height: 1.4),
+          ),
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.of(dlgCtx).pop(false),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: dc.brandAccent,
+                foregroundColor: Colors.white,
+                elevation: 0,
+              ),
+              onPressed: () => Navigator.of(dlgCtx).pop(true),
+              child: const Text('Limpiar pruebas'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmar != true || !mounted) return;
+
+    setState(() => _limpiandoEntrenamiento = true);
+    int eliminadasSrv = 0;
+    try {
+      final res = await ApiService.instance.limpiarEntrenamiento();
+      eliminadasSrv = int.tryParse('${res['eliminadas'] ?? 0}') ?? 0;
+    } catch (e) {
+      debugPrint('[ENTRENAMIENTO] Limpieza remota aviso: $e');
+    }
+    int eliminadasLoc = 0;
+    try {
+      eliminadasLoc = await LocalDbService.instance.limpiarOrdenesEntrenamientoLocal();
+    } catch (e) {
+      debugPrint('[ENTRENAMIENTO] Limpieza local aviso: $e');
+    }
+    if (mounted) {
+      try {
+        await context.read<SyncService>().cargarOrdenes();
+      } catch (_) {}
+      await _loadLocal();
+      setState(() => _limpiandoEntrenamiento = false);
+      final totalEl = eliminadasSrv > 0 ? eliminadasSrv : eliminadasLoc;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Limpieza completada ($totalEl orden(es) de entrenamiento eliminada(s)). Operación real intacta.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _buildAdminEntrenamientoBar(BuildContext ctx) {
+    final auth = ctx.watch<AuthService>();
+    final bool esAdmin = auth.isAdmin || AuthService.usuarioActual?.isAdmin == true;
+    if (!esAdmin) return const SizedBox.shrink();
+    final c = PesaColors.of(ctx);
+    final int nEnt = _entrenamientoCount;
+    final Color activeBg = c.textPrimary;
+    final Color activeFg = c.isDark ? const Color(0xFF111113) : Colors.white;
+
+    Widget segBtn(String label, bool active, VoidCallback onTap) {
+      return InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: active ? activeBg : c.surface,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: active ? activeBg : c.border),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              color: active ? activeFg : c.textPrimary,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: c.canvas,
+        border: Border(bottom: BorderSide(color: c.border)),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              segBtn('Operación', !_vistaEntrenamiento, () {
+                if (_vistaEntrenamiento) {
+                  setState(() => _vistaEntrenamiento = false);
+                  _applyFilters();
+                }
+              }),
+              const SizedBox(width: 6),
+              segBtn('Entrenamiento ($nEnt)', _vistaEntrenamiento, () {
+                if (!_vistaEntrenamiento) {
+                  setState(() => _vistaEntrenamiento = true);
+                  _applyFilters();
+                }
+              }),
+            ],
+          ),
+          if (_vistaEntrenamiento)
+            OutlinedButton.icon(
+              key: const Key('btn_limpiar_pruebas_ent'),
+              onPressed: _limpiandoEntrenamiento ? null : () => _limpiarPruebasEntrenamiento(ctx),
+              icon: _limpiandoEntrenamiento
+                  ? const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Icon(Icons.cleaning_services_outlined, size: 14, color: c.textPrimary),
+              label: Text(
+                'Limpiar pruebas',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.textPrimary),
+              ),
+              style: OutlinedButton.styleFrom(
+                backgroundColor: c.surface,
+                side: BorderSide(color: c.borderStrong),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 32),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   // ── Selección Master–Detail en Samsung Galaxy Z Fold8 Ultra (>= 600dp) ────
   String? _selectedGroupKey;
@@ -725,6 +894,8 @@ class _OsListScreenState extends State<OsListScreen> {
       isTecnico: isTecnico,
       currentTecnicoNombre: currentNombre,
       currentTecnicoId: currentIdTecnico,
+      soloEntrenamiento: !isTecnico && _vistaEntrenamiento,
+      excluirEntrenamiento: !isTecnico && !_vistaEntrenamiento,
     );
 
     final List<Map<String, dynamic>> result = _all.length > 20
@@ -2433,24 +2604,39 @@ class _OsListScreenState extends State<OsListScreen> {
                             ),
                           ],
                           const SizedBox(height: 8),
-                          Text(
-                            'CC institucional automática: recepcion@basculaspesa.com.mx',
-                            style: TextStyle(fontSize: 11.5, color: dc.textSecondary),
+                          Builder(
+                            builder: (_) {
+                              final bool esEntModal = foliosEnvio.any((f) => f.toUpperCase().startsWith('ENT-'));
+                              return Text(
+                                esEntModal
+                                    ? 'Sin CC a recepción (Modo Entrenamiento)'
+                                    : 'CC institucional automática: recepcion@basculaspesa.com.mx',
+                                style: TextStyle(fontSize: 11.5, color: dc.textSecondary),
+                              );
+                            },
                           ),
                         ] else ...[
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: dc.surfaceMuted,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: dc.borderStrong),
-                            ),
-                            child: Text(
-                              'Envío exclusivo de respaldo a recepcion@basculaspesa.com.mx\n'
-                              'Motivo registrado: $motivoSinCorreoModal',
-                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: dc.textPrimary, height: 1.35),
-                            ),
+                          Builder(
+                            builder: (_) {
+                              final bool esEntModal = foliosEnvio.any((f) => f.toUpperCase().startsWith('ENT-'));
+                              return Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: dc.surfaceMuted,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: dc.borderStrong),
+                                ),
+                                child: Text(
+                                  esEntModal
+                                      ? 'Modo Entrenamiento: respaldo solo al correo del usuario autenticado (Sin CC a recepción)\n'
+                                        'Motivo registrado: $motivoSinCorreoModal'
+                                      : 'Envío exclusivo de respaldo a recepcion@basculaspesa.com.mx\n'
+                                        'Motivo registrado: $motivoSinCorreoModal',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: dc.textPrimary, height: 1.35),
+                                ),
+                              );
+                            },
                           ),
                         ],
                         const SizedBox(height: 6),
@@ -2592,12 +2778,18 @@ class _OsListScreenState extends State<OsListScreen> {
                               final nowStr = (res['fecha_envio_correo']?.toString().trim().isNotEmpty == true)
                                   ? formatearFechaHoraMexico(res['fecha_envio_correo'])
                                   : formatearFechaHoraMexico(DateTime.now().toUtc());
-                              final String ccResp = (res['correo_cc']?.toString().trim().isNotEmpty == true)
-                                  ? res['correo_cc'].toString().trim()
-                                  : 'recepcion@basculaspesa.com.mx';
+                              final bool esEntEnvioResp = res['es_entrenamiento'] == true ||
+                                  confirmados.any((f) => f.toUpperCase().startsWith('ENT-'));
+                              final String ccResp = esEntEnvioResp
+                                  ? (res['correo_cc']?.toString().trim() ?? '')
+                                  : ((res['correo_cc']?.toString().trim().isNotEmpty == true)
+                                      ? res['correo_cc'].toString().trim()
+                                      : 'recepcion@basculaspesa.com.mx');
                               final String destinoMostrar = soloRecepcionModal
-                                  ? 'recepcion@basculaspesa.com.mx (respaldo recepción)'
-                                  : destino;
+                                  ? (esEntEnvioResp
+                                      ? '${(res['correo_destino'] ?? destino).toString()} (Sin CC)'
+                                      : 'recepcion@basculaspesa.com.mx (respaldo recepción)')
+                                  : (esEntEnvioResp ? '$destino (Sin CC)' : destino);
 
                               for (final f in confirmados) {
                                 await LocalDbService.instance.updateEmailStatus(
@@ -3125,6 +3317,8 @@ class _FilterParams {
   final bool isTecnico;
   final String currentTecnicoNombre;
   final int? currentTecnicoId;
+  final bool soloEntrenamiento;
+  final bool excluirEntrenamiento;
 
   const _FilterParams({
     required this.all,
@@ -3142,6 +3336,8 @@ class _FilterParams {
     this.isTecnico = false,
     this.currentTecnicoNombre = '',
     this.currentTecnicoId,
+    this.soloEntrenamiento = false,
+    this.excluirEntrenamiento = false,
   });
 }
 
@@ -3230,19 +3426,24 @@ List<Map<String, dynamic>> _filterIsolate(_FilterParams p) {
   }
 
   final filtered = p.all.where((os) {
+    // 0. Separación Admin Operación vs Entrenamiento (técnicos ven sus órdenes ENT- directamente)
+    final bool esEnt = esOrdenEntrenamiento(os);
+    if (p.soloEntrenamiento && !esEnt) return false;
+    if (p.excluirEntrenamiento && esEnt) return false;
+
     // 1. REGLA ESTRICTA DE AISLAMIENTO POR TÉCNICO:
     // No mostrar bajo ninguna circunstancia órdenes de otros técnicos en la vista del técnico
     if (p.isTecnico) {
       final userNorm = normalizarTexto(p.currentTecnicoNombre);
       final idTec = int.tryParse(os['id_tecnico']?.toString() ?? '');
+      final idRecaba = int.tryParse(os['tecnico_recaba_firma_id']?.toString() ?? '');
       final myId  = p.currentTecnicoId;
 
       // ── Caso A: La orden tiene id_tecnico válido ──────────────────────────
       if (idTec != null && idTec > 0) {
         if (myId != null && myId > 0) {
-          // Ambos IDs conocidos: comparación directa, SIN fallback a nombre.
-          // Si los IDs difieren → excluir siempre.
-          if (idTec != myId) return false;
+          // Ambos IDs conocidos: incluir si es técnico responsable O asignado para recabar firma.
+          if (idTec != myId && idRecaba != myId) return false;
           // IDs iguales → incluir; ir directo a los demás filtros.
         } else if (userNorm.isNotEmpty) {
           // No tenemos ID de usuario en sesión → comparar por nombre normalizado
@@ -3281,7 +3482,7 @@ List<Map<String, dynamic>> _filterIsolate(_FilterParams p) {
     }
 
     // 2. REPARACIÓN DEL FILTRO TEMPORAL (HOY / SEMANA / MES / TODO)
-    if (p.periodo != 'Todo') {
+    if (!p.soloEntrenamiento && p.periodo != 'Todo') {
       final fechaStr = (os['fecha'] as String? ?? '').trim();
       if (!coincidePeriodo(fechaStr, p.periodo, now)) {
         return false;
@@ -3514,6 +3715,9 @@ class _MobilePhoneDashboard extends StatelessWidget {
               ],
             ),
           ),
+
+          // ── 1.4 CONTROL SEGMENTADO ADMIN: Operación | Entrenamiento (N) ──
+          state._buildAdminEntrenamientoBar(context),
 
           // ── 1.5 BARRA DE ESTADO DE SINCRONIZACIÓN + ACCIÓN MANUAL ────────
           Container(
@@ -4029,15 +4233,39 @@ class _MobileOsCard extends StatelessWidget {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          folioStr.isNotEmpty ? folioStr : '—',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                            color: isCancelada ? c.textTertiary : c.textPrimary,
-                            decoration: isCancelada ? TextDecoration.lineThrough : null,
-                            height: 1.25,
-                          ),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              folioStr.isNotEmpty ? folioStr : '—',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: isCancelada ? c.textTertiary : c.textPrimary,
+                                decoration: isCancelada ? TextDecoration.lineThrough : null,
+                                height: 1.25,
+                              ),
+                            ),
+                            if (esOrdenEntrenamiento(os))
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: c.surfaceMuted,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(color: c.borderStrong),
+                                ),
+                                child: Text(
+                                  'Entrenamiento',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                         if (ccaVal.isNotEmpty || dveVal.isNotEmpty) ...[
                           const SizedBox(height: 4),
@@ -4717,6 +4945,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
           vistaRepositorio: vistaRepositorio,
           onToggleRepositorio: onToggleRepositorio,
         ),
+        state._buildAdminEntrenamientoBar(context),
         if (state._searchingRemote)
           LinearProgressIndicator(
             minHeight: 2,

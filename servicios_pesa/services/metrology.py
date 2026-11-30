@@ -801,15 +801,35 @@ def formatear_info_envio_correo(orden: dict) -> str:
             destino = cand
             break
 
-    cc_raw = orden.get("correo_cc") or ""
+    es_ent = (
+        bool(orden.get("es_entrenamiento"))
+        or str(orden.get("folio_os") or orden.get("folio") or "").strip().upper().startswith("ENT-")
+    )
+    cc_raw = orden.get("correo_cc")
     cc = str(cc_raw or "").strip()
-    if not cc or cc.lower() in ("none", "null"):
-        cc = "recepcion@basculaspesa.com.mx"
+    if cc.lower() in ("none", "null"):
+        cc = ""
 
     encabezado = f"Enviado el {fecha_str}" if fecha_str else "Enviado"
-    if destino:
+    if es_ent:
+        if cc:
+            if destino:
+                return f"{encabezado} | Para: {destino} | CC: {cc}"
+            return f"{encabezado} | CC: {cc}"
+        if destino:
+            return f"{encabezado} | Para: {destino} (Sin CC)"
+        return f"{encabezado} (Sin CC)"
+
+    if not cc and cc_raw is None:
+        cc = "recepcion@basculaspesa.com.mx"
+
+    if destino and cc:
         return f"{encabezado} | Para: {destino} | CC: {cc}"
-    return f"{encabezado} | CC: {cc}"
+    if destino:
+        return f"{encabezado} | Para: {destino} (Sin CC)"
+    if cc:
+        return f"{encabezado} | CC: {cc}"
+    return encabezado
 
 
 

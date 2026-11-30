@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS ordenes_servicio (
     asignado_firma_por      TEXT,
     fecha_asignacion_firma  TEXT,
     firma_recabada_por      TEXT,
+    es_entrenamiento        INTEGER DEFAULT 0,
     sync_status             TEXT NOT NULL DEFAULT 'PENDING',
     updated_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     created_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
@@ -250,6 +251,7 @@ class SyncManager:
                 ("asignado_firma_por", "TEXT"),
                 ("fecha_asignacion_firma", "TEXT"),
                 ("firma_recabada_por", "TEXT"),
+                ("es_entrenamiento", "INTEGER DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     try:

@@ -1523,9 +1523,51 @@ class BatchGeneratorWidget(QWidget):
 
     def apply_theme(self, is_dark: bool) -> None:
         """Refresca propiedades dinámicas y repinta tarjetas al cambiar entre Claro y Oscuro."""
+        self._style_entrenamiento_banner()
         repolish_widget(self)
         for child in self.findChildren(QWidget):
             repolish_widget(child)
+
+    def _usuario_es_admin(self) -> bool:
+        try:
+            from auth.session_context import es_admin, session
+            if session and session.is_authenticated:
+                return es_admin(session)
+        except Exception:
+            pass
+        return True
+
+    def _es_modo_entrenamiento(self) -> bool:
+        return bool(
+            self._usuario_es_admin()
+            and hasattr(self, "_chk_modo_entrenamiento")
+            and self._chk_modo_entrenamiento.isChecked()
+        )
+
+    def _style_entrenamiento_banner(self) -> None:
+        if not hasattr(self, "_banner_entrenamiento"):
+            return
+        from ui.theme import PALETTE as _P
+        self._banner_entrenamiento.setStyleSheet(
+            f"QFrame#banner_modo_entrenamiento {{"
+            f" background-color: {_P['surface']};"
+            f" border: 1px solid {_P['border_strong']};"
+            f" border-radius: 9px;"
+            f"}}"
+        )
+        self._dot_entrenamiento.setStyleSheet(
+            f"background-color: {_P['brand_accent']}; border-radius: 3px; border: none;"
+        )
+        self._lbl_banner_entrenamiento.setStyleSheet(
+            f"font-size: 12px; font-weight: 500; color: {_P['text_primary']};"
+            f" background: transparent; border: none;"
+        )
+
+    def _on_modo_entrenamiento_toggled(self, checked: bool) -> None:
+        activo = bool(checked) and self._usuario_es_admin()
+        if hasattr(self, "_banner_entrenamiento"):
+            self._banner_entrenamiento.setVisible(activo)
+        self.actualizar_consecutivo()
 
     @property
     def cards_instrumentos(self) -> list:
@@ -1555,14 +1597,53 @@ class BatchGeneratorWidget(QWidget):
         scroll.setWidget(inner)
         root.addWidget(scroll)
 
-        # ── Título de página ──────────────────────────────────────────────────
+        # ── Título de página + Switch Modo Entrenamiento (solo Admin) ─────────
+        hdr_top_row = QHBoxLayout()
+        hdr_top_row.setContentsMargins(0, 0, 0, 0)
+        hdr_top_row.setSpacing(12)
+
+        hdr_title_col = QVBoxLayout()
+        hdr_title_col.setContentsMargins(0, 0, 0, 0)
+        hdr_title_col.setSpacing(2)
         self._lbl_title = QLabel("Asistente de Generación de Formatos")
         self._lbl_title.setProperty("role", "pageTitle")
-        self._main_lay.addWidget(self._lbl_title)
+        hdr_title_col.addWidget(self._lbl_title)
 
         self._lbl_sub = QLabel("Completa los pasos guiados para reservar folios y generar o asignar los documentos.")
         self._lbl_sub.setProperty("role", "muted")
-        self._main_lay.addWidget(self._lbl_sub)
+        hdr_title_col.addWidget(self._lbl_sub)
+        hdr_top_row.addLayout(hdr_title_col, 1)
+
+        self._chk_modo_entrenamiento = QCheckBox("Modo Entrenamiento")
+        self._chk_modo_entrenamiento.setObjectName("chk_modo_entrenamiento")
+        self._chk_modo_entrenamiento.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chk_modo_entrenamiento.setChecked(False)
+        self._chk_modo_entrenamiento.setToolTip(
+            "Genera folios ENT- aislados de pruebas sin afectar Control de Recepción ni copiar a recepción."
+        )
+        self._chk_modo_entrenamiento.toggled.connect(self._on_modo_entrenamiento_toggled)
+        self._chk_modo_entrenamiento.setVisible(self._usuario_es_admin())
+        hdr_top_row.addWidget(self._chk_modo_entrenamiento, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._main_lay.addLayout(hdr_top_row)
+
+        # Barra informativa monocromática (visible únicamente cuando Modo Entrenamiento está ON)
+        self._banner_entrenamiento = QFrame()
+        self._banner_entrenamiento.setObjectName("banner_modo_entrenamiento")
+        b_ent_lay = QHBoxLayout(self._banner_entrenamiento)
+        b_ent_lay.setContentsMargins(14, 10, 14, 10)
+        b_ent_lay.setSpacing(8)
+        self._dot_entrenamiento = QLabel()
+        self._dot_entrenamiento.setFixedSize(6, 6)
+        b_ent_lay.addWidget(self._dot_entrenamiento, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._lbl_banner_entrenamiento = QLabel(
+            "Modo Entrenamiento activo · Usa folios ENT-, no afecta Control de Recepción "
+            "y envía correos sin CC a recepción"
+        )
+        self._lbl_banner_entrenamiento.setWordWrap(True)
+        b_ent_lay.addWidget(self._lbl_banner_entrenamiento, 1)
+        self._banner_entrenamiento.setVisible(False)
+        self._main_lay.addWidget(self._banner_entrenamiento)
+        self._style_entrenamiento_banner()
 
         # ── PASO 1: Modalidad ─────────────────────────────────────────────────
         self._main_lay.addWidget(self._build_step1())
@@ -2877,28 +2958,67 @@ class BatchGeneratorWidget(QWidget):
     def _obtener_siguiente_folio(self, tipo_doc="OS") -> str:
         """Consulta el siguiente folio disponible SIN consumirlo (solo para previsualizar).
 
-        Estrategia de doble consulta para máxima robustez:
-        1. Lee control_folios.ultimo_consecutivo (fuente principal, actualizada en _reservar_folios).
-        2. Lee MAX(consecutivo) de ordenes_servicio (fuente de respaldo, refleja la realidad real de BD).
-        3. Usa el MAYOR de ambos + 1 como siguiente sugerido.
-
-        Esto garantiza que el campo siempre avanza, incluso si control_folios estuvo desincronizado.
+        - Si Modo Entrenamiento está activo (solo Admin): devuelve la serie aislada
+          `ENT-{TIPO}-{AA}-{NNN}` sin leer ni modificar `control_folios`.
+        - En operación normal: toma el mayor entre `control_folios` y `ordenes_servicio`
+          excluyendo estrictamente registros `es_entrenamiento = TRUE` y folios `ENT-%`.
         """
+        es_ent = self._es_modo_entrenamiento()
+        tipo_clean = str(tipo_doc or "OS").strip().upper()
+        if tipo_clean.startswith("ENT-"):
+            tipo_clean = tipo_clean[4:]
+        anio = QDate.currentDate().year()
+        anio2 = str(anio)[2:]
+
+        if es_ent:
+            max_ent = 0
+            try:
+                if _HAS_DB and _db_pool:
+                    conn = _db_pool.get_connection()
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                SELECT GREATEST(
+                                    COALESCE((
+                                        SELECT MAX(CAST(SPLIT_PART(folio_os, '-', 4) AS INT))
+                                        FROM ordenes_servicio
+                                        WHERE UPPER(folio_os) LIKE %s
+                                          AND SPLIT_PART(folio_os, '-', 4) ~ '^[0-9]+$'
+                                    ), 0),
+                                    COALESCE((
+                                        SELECT MAX(consecutivo)
+                                        FROM ordenes_servicio
+                                        WHERE COALESCE(es_entrenamiento, FALSE) = TRUE
+                                          AND UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s
+                                          AND EXTRACT(YEAR FROM fecha) = %s
+                                    ), 0)
+                                )
+                                """,
+                                (f"ENT-{tipo_clean}-{anio2}-%", tipo_clean, anio),
+                            )
+                            row = cur.fetchone()
+                            max_ent = int(row[0]) if row and row[0] is not None else 0
+                        conn.commit()
+                    finally:
+                        _db_pool.release_connection(conn)
+            except Exception as e_ent:
+                logger.debug("Lookup folio entrenamiento omitido: %s", e_ent)
+            return f"ENT-{tipo_clean}-{anio2}-{max_ent + 1:03d}"
+
         try:
             if _HAS_DB and _db_pool:
-                anio = QDate.currentDate().year()
-                anio2 = str(anio)[2:]
                 max_control = 0
                 max_os = 0
 
                 # 1. Leer de control_folios
                 try:
                     from models.folio_manager import FolioManager
-                    max_control = FolioManager.get_current_consecutivo(tipo_doc, anio)
+                    max_control = FolioManager.get_current_consecutivo(tipo_clean, anio)
                 except Exception as e_fm:
                     logger.warning("FolioManager no disponible: %s", e_fm)
 
-                # 2. Leer MAX(consecutivo) real de ordenes_servicio (respaldo)
+                # 2. Leer MAX(consecutivo) real de ordenes_servicio excluyendo entrenamiento
                 try:
                     conn = _db_pool.get_connection()
                     try:
@@ -2907,10 +3027,12 @@ class BatchGeneratorWidget(QWidget):
                                 """
                                 SELECT COALESCE(MAX(consecutivo), 0)
                                 FROM ordenes_servicio
-                                WHERE tipo_documento = %s
+                                WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s
                                   AND EXTRACT(YEAR FROM fecha) = %s
+                                  AND COALESCE(es_entrenamiento, FALSE) = FALSE
+                                  AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%%'
                                 """,
-                                (tipo_doc, anio)
+                                (tipo_clean, anio)
                             )
                             row = cur.fetchone()
                             max_os = int(row[0]) if row else 0
@@ -2923,10 +3045,10 @@ class BatchGeneratorWidget(QWidget):
                 # 3. Usar el mayor de las dos fuentes
                 ultimo = max(max_control, max_os)
                 siguiente = ultimo + 1
-                if str(tipo_doc).upper() in ("OSOB", "OSOCC"):
-                    folio_preview = f"{str(tipo_doc).upper()}-{anio2}-{siguiente:03d}"
+                if tipo_clean in ("OSOB", "OSOCC"):
+                    folio_preview = f"{tipo_clean}-{anio2}-{siguiente:03d}"
                 else:
-                    folio_preview = f"{tipo_doc}-{anio2}-{siguiente}"
+                    folio_preview = f"{tipo_clean}-{anio2}-{siguiente}"
                 logger.debug(
                     "Folio sugerido: %s (control_folios=%d, os_max=%d → siguiente=%d)",
                     folio_preview, max_control, max_os, siguiente
@@ -2935,10 +3057,9 @@ class BatchGeneratorWidget(QWidget):
         except Exception:
             pass
         # Fallback genérico si no hay BD
-        anio2 = str(QDate.currentDate().year())[2:]
-        if str(tipo_doc).upper() in ("OSOB", "OSOCC"):
-            return f"{str(tipo_doc).upper()}-{anio2}-001"
-        return f"{tipo_doc}-{anio2}-1"
+        if tipo_clean in ("OSOB", "OSOCC"):
+            return f"{tipo_clean}-{anio2}-001"
+        return f"{tipo_clean}-{anio2}-1"
 
     def _actualizar_resumen(self):
         """Actualiza el bloque 4 (Confirmar y Ejecutar) con el resumen y el folio."""
@@ -4007,10 +4128,12 @@ class BatchGeneratorWidget(QWidget):
             id_tipo_inst_1 = equipos[0].get("id_tipo_instrumento")
             tipo_inst_nom_1 = equipos[0].get("tipo_instrumento") or ""
 
+        es_ent = self._es_modo_entrenamiento()
         cantidad = self.spn_cantidad.value()
         if cantidad > 1:
             import uuid
-            id_lote_nuevo = f"LOTE-{uuid.uuid4().hex[:8].upper()}"
+            pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
+            id_lote_nuevo = f"{pref_lote}{uuid.uuid4().hex[:8].upper()}"
         else:
             id_lote_nuevo = None  # FORMATOS INDIVIDUALES NUNCA LLEVAN ID DE LOTE
         self.id_lote_actual = id_lote_nuevo
@@ -4024,6 +4147,7 @@ class BatchGeneratorWidget(QWidget):
         datos_formato = {
             "modalidad":             self._modalidad,
             "tipo_doc":              self._tipo_doc or "OS",
+            "es_entrenamiento":      es_ent,
             "id_lote":               id_lote_nuevo,
             "cliente":               cliente_nom,
             "id_cliente":            id_cliente,
@@ -4133,8 +4257,10 @@ class BatchGeneratorWidget(QWidget):
             estado = "ASIGNADA"
 
         import uuid
+        es_ent_res = bool(datos.get("es_entrenamiento")) or str(datos.get("folio_base") or "").strip().upper().startswith("ENT-")
         if cant > 1:
-            id_lote = datos.get("id_lote") or f"LOTE-{uuid.uuid4().hex[:8].upper()}"
+            pref_lote = "ENT-LOTE-" if es_ent_res else "LOTE-"
+            id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:8].upper()}"
         else:
             id_lote = None  # FORMATOS INDIVIDUALES NUNCA LLEVAN ID DE LOTE
         self.id_lote_actual = id_lote
@@ -4187,7 +4313,13 @@ class BatchGeneratorWidget(QWidget):
                                        folio_base, prefix, consec_base)
 
                     # Calcular rango_lote una sola vez (antes del loop)
-                    _is_osob_fmt = (str(tipo).upper() in ("OSOB", "OSOCC")) or prefix.upper().startswith(("OSOB", "OSOCC"))
+                    _is_osob_fmt = (
+                        es_ent_res
+                        or (str(tipo).upper() in ("OSOB", "OSOCC"))
+                        or prefix.upper().startswith(("OSOB", "OSOCC", "ENT-"))
+                    )
+                    if es_ent_res and not prefix.upper().startswith("ENT-"):
+                        prefix = f"ENT-{prefix}"
                     if cant > 1:
                         folio_ini = f"{prefix}-{consec_base:03d}" if _is_osob_fmt else f"{prefix}-{consec_base}"
                         folio_fin = f"{prefix}-{consec_base + cant - 1:03d}" if _is_osob_fmt else f"{prefix}-{consec_base + cant - 1}"
@@ -4518,8 +4650,21 @@ class BatchGeneratorWidget(QWidget):
                             except Exception:
                                 pass
 
-                        # Persistir marcas y modelos capturados en catalogo_marcas_modelos
-                        if _equipos:
+                        # Persistir bandera es_entrenamiento cuando aplica
+                        if es_ent_res:
+                            try:
+                                cur.execute(
+                                    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE"
+                                )
+                                cur.execute(
+                                    "UPDATE ordenes_servicio SET es_entrenamiento = TRUE WHERE folio_os = %s",
+                                    (folio,),
+                                )
+                            except Exception:
+                                pass
+
+                        # Persistir marcas y modelos capturados en catalogo_marcas_modelos (nunca en entrenamiento)
+                        if _equipos and not es_ent_res:
                             for eq in _equipos:
                                 eq_m = str(eq.get("marca") or "").strip()
                                 eq_mod = str(eq.get("modelo") or "").strip()
@@ -4533,35 +4678,34 @@ class BatchGeneratorWidget(QWidget):
                                     except Exception:
                                         pass
 
-                    # Calcular el último consecutivo usado (necesario para control_folios)
-                    ultimo_consec_usado = consec_base + cant - 1
-
-                    # Actualizar control_folios sin ON CONFLICT: SELECT + UPDATE/INSERT
-                    cur.execute(
-                        "SELECT id FROM control_folios WHERE tipo_folio = %s AND anio = %s",
-                        (tipo, anio)
-                    )
-                    cf_row = cur.fetchone()
-                    if cf_row:
+                    # Actualizar control_folios ÚNICAMENTE para producción (jamás en Modo Entrenamiento)
+                    if not es_ent_res:
+                        ultimo_consec_usado = consec_base + cant - 1
                         cur.execute(
-                            """
-                            UPDATE control_folios
-                            SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s),
-                                updated_at = NOW()
-                            WHERE tipo_folio = %s AND anio = %s
-                            """,
-                            (ultimo_consec_usado, tipo, anio)
+                            "SELECT id FROM control_folios WHERE tipo_folio = %s AND anio = %s",
+                            (tipo, anio)
                         )
-                    else:
-                        cur.execute(
-                            """
-                            INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
-                            VALUES (%s, %s, %s, NOW())
-                            """,
-                            (tipo, anio, ultimo_consec_usado)
-                        )
-                    logger.info("[RESERVAR] control_folios actualizado: tipo=%s, anio=%s, ultimo_consecutivo=%d",
-                                tipo, anio, ultimo_consec_usado)
+                        cf_row = cur.fetchone()
+                        if cf_row:
+                            cur.execute(
+                                """
+                                UPDATE control_folios
+                                SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s),
+                                    updated_at = NOW()
+                                WHERE tipo_folio = %s AND anio = %s
+                                """,
+                                (ultimo_consec_usado, tipo, anio)
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+                                VALUES (%s, %s, %s, NOW())
+                                """,
+                                (tipo, anio, ultimo_consec_usado)
+                            )
+                        logger.info("[RESERVAR] control_folios actualizado: tipo=%s, anio=%s, ultimo_consecutivo=%d",
+                                    tipo, anio, ultimo_consec_usado)
 
                 conn.commit()
             finally:
@@ -5297,8 +5441,14 @@ class BatchGeneratorWidget(QWidget):
           8. Resetear Instrumentos / Básculas dejando solo Instrumento 1 limpio
           9. Recalcular y actualizar en pantalla el Folio Inicial (Consecutivo)
         """
-        # 1. Destruir cualquier referencia al lote anterior
+        # 1. Destruir cualquier referencia al lote anterior y resetear Modo Entrenamiento a OFF
         self.id_lote_actual = None
+        if hasattr(self, "_chk_modo_entrenamiento"):
+            self._chk_modo_entrenamiento.blockSignals(True)
+            self._chk_modo_entrenamiento.setChecked(False)
+            self._chk_modo_entrenamiento.blockSignals(False)
+        if hasattr(self, "_banner_entrenamiento"):
+            self._banner_entrenamiento.setVisible(False)
 
         # 2. Limpiar Cliente / Razón Social (índice 0 y texto vacío)
         if hasattr(self, "cmb_cliente"):

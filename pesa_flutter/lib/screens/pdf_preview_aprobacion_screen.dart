@@ -150,6 +150,34 @@ class PdfPreviewAprobacionScreen extends StatelessWidget {
         ),
         body: Column(
           children: [
+            if (cleanFolio.toUpperCase().startsWith('ENT-'))
+              Container(
+                width: double.infinity,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isCompact ? 14 : 24,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surfaceMuted,
+                  border: Border(bottom: BorderSide(color: c.borderStrong)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(color: c.brandAccent, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'MODO ENTRENAMIENTO — Folio $cleanFolio, envío sin CC a recepción',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             // Banner informativo sobrio
             Container(
               width: double.infinity,

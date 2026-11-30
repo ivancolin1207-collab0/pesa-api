@@ -194,8 +194,10 @@ class PdfService {
     }
 
     doc.addPage(pw.Page(
-      pageFormat: PdfPageFormat.letter,
-      margin: const pw.EdgeInsets.fromLTRB(26, 12, 26, 12),
+      pageTheme: buildPageThemeEntrenamiento(
+        osData: osData,
+        margin: const pw.EdgeInsets.fromLTRB(26, 12, 26, 12),
+      ),
       build: (ctx) => _buildPage(
         osData: osData, repRows: repRows, excRows: excRows, exacRows: exacRows,
         logoPesa: logoPesa, logoRl: logoRl,
@@ -206,6 +208,51 @@ class PdfService {
 
     final bytes = await doc.save();
     return bytes;
+  }
+
+  static const String marcaAguaEntrenamientoTexto = 'MODO ENTRENAMIENTO - SIN VALIDEZ OFICIAL';
+
+  static bool esOrdenEntrenamientoPdf(Map<String, dynamic> data) {
+    final flag = data['es_entrenamiento'] ?? data['entrenamiento'];
+    if (flag == true || flag == 1 || flag == '1' || flag?.toString().toLowerCase() == 'true') {
+      return true;
+    }
+    for (final k in const ['folio_os', 'folio', 'folio_rma', 'id_lote']) {
+      final v = (data[k] ?? '').toString().trim().toUpperCase();
+      if (v.startsWith('ENT-')) return true;
+    }
+    return false;
+  }
+
+  static pw.PageTheme buildPageThemeEntrenamiento({
+    required Map<String, dynamic> osData,
+    required pw.EdgeInsets margin,
+    PdfPageFormat pageFormat = PdfPageFormat.letter,
+  }) {
+    final bool esEnt = esOrdenEntrenamientoPdf(osData);
+    return pw.PageTheme(
+      pageFormat: pageFormat,
+      margin: margin,
+      buildForeground: esEnt
+          ? (pw.Context ctx) => pw.Center(
+                child: pw.Opacity(
+                  opacity: 0.12,
+                  child: pw.Transform.rotate(
+                    angle: 0.68,
+                    child: pw.Text(
+                      marcaAguaEntrenamientoTexto,
+                      textAlign: pw.TextAlign.center,
+                      style: pw.TextStyle(
+                        fontSize: 25,
+                        fontWeight: pw.FontWeight.bold,
+                        color: PdfColor.fromHex('#3A3A3C'),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+          : null,
+    );
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -2095,8 +2142,10 @@ class PdfService {
 
     doc.addPage(
       pw.Page(
-        pageFormat: PdfPageFormat.letter,
-        margin: const pw.EdgeInsets.fromLTRB(20, 15, 20, 15),
+        pageTheme: buildPageThemeEntrenamiento(
+          osData: rvData,
+          margin: const pw.EdgeInsets.fromLTRB(20, 15, 20, 15),
+        ),
         build: (ctx) {
           return pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.stretch,
@@ -3110,8 +3159,10 @@ class PdfService {
 
     doc.addPage(
       pw.MultiPage(
-        pageFormat: PdfPageFormat.letter,
-        margin: const pw.EdgeInsets.fromLTRB(22, 14, 22, 14),
+        pageTheme: buildPageThemeEntrenamiento(
+          osData: osData,
+          margin: const pw.EdgeInsets.fromLTRB(22, 14, 22, 14),
+        ),
         build: (ctx) => [
           // Cabecera con logos y título oficial
           pw.Row(
@@ -3637,8 +3688,10 @@ class PdfService {
 
     doc.addPage(
       pw.MultiPage(
-        pageFormat: PdfPageFormat.letter,
-        margin: const pw.EdgeInsets.fromLTRB(22, 14, 22, 14),
+        pageTheme: buildPageThemeEntrenamiento(
+          osData: osData,
+          margin: const pw.EdgeInsets.fromLTRB(22, 14, 22, 14),
+        ),
         build: (ctx) => [
           // Cabecera con logos y título oficial
           pw.Row(

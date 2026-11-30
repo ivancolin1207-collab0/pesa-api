@@ -147,6 +147,8 @@ class RePdfGenerator:
             y = self._draw_funcionalidad_re(canvas_obj, y, n_celdas, rv_data)
             y = self._draw_section(canvas_obj, 5, "OBSERVACIONES Y FIRMAS", y)
             self._draw_firmas(canvas_obj, y, rv_data)
+            from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+            dibujar_marca_agua_entrenamiento(canvas_obj, rv_data, width=self.W, height=self.H)
 
         # ── Página 1 — Original ────────────────────────────────────────────
         _render_all(c)

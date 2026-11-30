@@ -143,6 +143,13 @@ class RmaPdfGenerator:
         y = self._draw_observaciones(c, y, rma_data)
         y = self._draw_firmas(c, y, rma_data)
         self._draw_footer_bar(c)
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        dibujar_marca_agua_entrenamiento(
+            c,
+            rma_data if rma_data.get("folio_os") or rma_data.get("es_entrenamiento") else {**rma_data, "folio_os": rma_data.get("folio_rma", "")},
+            width=self.W,
+            height=self.H,
+        )
 
     def _draw_observaciones(self, c, y: float, rma_data: dict) -> float:
         from reportlab.lib.utils import simpleSplit

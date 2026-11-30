@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from pesa_api.core.config import settings
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
+    es_admin,
     get_current_user,
     get_optional_user,
     id_tecnico_de,
@@ -126,6 +127,8 @@ class CrearOrdenBody(BaseModel):
     unidad_medida:           Optional[str] = "kg"
     correo_destino:          Optional[str] = None
     correo_cliente:          Optional[str] = None
+    entrenamiento:           Optional[bool] = False
+    es_entrenamiento:        Optional[bool] = False
     # Lista por instrumento para lotes 1:1 con Windows (Instrumento 1 .. N)
     equipos:                 Optional[list[dict]] = None
 
@@ -527,6 +530,8 @@ async def obtener_clientes_con_sucursales_reales(
                    COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS correo_raw
             FROM ordenes_servicio
             WHERE COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) LIKE '%@%'
+              AND COALESCE(es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
             ORDER BY fecha_envio_correo DESC NULLS LAST, updated_at DESC NULLS LAST, id DESC
             LIMIT 1500
             """
@@ -664,6 +669,8 @@ async def obtener_correos_frecuentes_cliente(
                 SELECT COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS correo
                 FROM ordenes_servicio
                 WHERE sucursal_id = $1
+                  AND COALESCE(es_entrenamiento, FALSE) = FALSE
+                  AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
                   AND COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) LIKE '%@%'
                 ORDER BY fecha_envio_correo DESC NULLS LAST, updated_at DESC NULLS LAST, id DESC
                 LIMIT 20
@@ -691,6 +698,8 @@ async def obtener_correos_frecuentes_cliente(
                 SELECT COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS correo
                 FROM ordenes_servicio
                 WHERE id_cliente = $1
+                  AND COALESCE(es_entrenamiento, FALSE) = FALSE
+                  AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
                   AND COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) LIKE '%@%'
                 ORDER BY fecha_envio_correo DESC NULLS LAST, updated_at DESC NULLS LAST, id DESC
                 LIMIT 30
@@ -708,9 +717,11 @@ async def obtener_correos_frecuentes_cliente(
                 """
                 SELECT COALESCE(NULLIF(TRIM(os.correo_destino), ''), NULLIF(TRIM(os.correo_cliente), '')) AS correo
                 FROM ordenes_servicio os
-                LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+                LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
                 WHERE (LOWER(TRIM(COALESCE(os.cliente, ''))) = LOWER(TRIM($1))
                        OR LOWER(TRIM(COALESCE(cl.razon_social, ''))) = LOWER(TRIM($1)))
+                  AND COALESCE(os.es_entrenamiento, FALSE) = FALSE
+                  AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
                   AND COALESCE(NULLIF(TRIM(os.correo_destino), ''), NULLIF(TRIM(os.correo_cliente), '')) LIKE '%@%'
                 ORDER BY os.fecha_envio_correo DESC NULLS LAST, os.updated_at DESC NULLS LAST, os.id DESC
                 LIMIT 30
@@ -936,7 +947,14 @@ async def get_ordenes(
             COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_destino,
             COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
-            COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+            CASE
+                WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                  OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%'
+                THEN COALESCE(os.correo_cc, '')
+                ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+            END AS correo_cc,
+            (COALESCE(os.es_entrenamiento, FALSE)
+              OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%') AS es_entrenamiento,
             COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,
             COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
             COALESCE(os.cancelada_por, '') AS cancelada_por,
@@ -1167,26 +1185,82 @@ async def get_ordenes(
 _VALID_TIPOS_FOLIO = ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC")
 
 
-def _formatear_folio_consecutivo(tipo: str, anio2: str, consec: int) -> str:
+def _formatear_folio_consecutivo(tipo: str, anio2: str, consec: int, entrenamiento: bool = False) -> str:
     t = str(tipo or "OS").strip().upper()
+    if entrenamiento:
+        return f"ENT-{t}-{anio2}-{int(consec):03d}"
     if t in ("OSOB", "OSOCC"):
         return f"{t}-{anio2}-{int(consec):03d}"
     return f"{t}-{anio2}-{int(consec)}"
 
 
-async def _calcular_siguiente_folio(db, tipo: str = "OS", anio: Optional[int] = None) -> dict:
+async def _calcular_siguiente_folio(
+    db,
+    tipo: str = "OS",
+    anio: Optional[int] = None,
+    entrenamiento: bool = False,
+) -> dict:
     """
-    Replica exactamente `_obtener_siguiente_folio()` de Windows:
-      1. Lee `control_folios.ultimo_consecutivo` (tipo_folio = tipo AND anio = anio).
-      2. Lee `MAX(consecutivo)` en `ordenes_servicio` para (tipo_documento, anio).
-      3. Lee `MAX` numérico del tercer segmento de `folio_os` (`{TIPO}-{ANIO2}-%`).
-      4. Toma el mayor de las 3 fuentes + 1 para garantizar que nunca se retrasa ni colisiona.
+    Calcula el siguiente folio consecutivo desde PostgreSQL:
+      - Cuando `entrenamiento=True`: serie 100% aislada `ENT-{TIPO}-{AA}-{NNN}` (empieza en 001),
+        consultando únicamente registros `ENT-` / `es_entrenamiento = TRUE` sin tocar `control_folios`.
+      - Cuando `entrenamiento=False`: replica `_obtener_siguiente_folio()` de Windows ignorando
+        estrictamente cualquier registro con `es_entrenamiento = TRUE` o folio `ENT-%`.
     """
     pref = str(tipo or "OS").strip().upper()
+    if pref.startswith("ENT-"):
+        pref = pref[4:]
     if pref not in _VALID_TIPOS_FOLIO:
         pref = "OS"
     anio_eff = int(anio or date.today().year)
     anio2 = str(anio_eff)[-2:]
+
+    if entrenamiento:
+        max_ent_parsed = 0
+        max_ent_consec = 0
+        try:
+            row_e1 = await db.fetchrow(
+                """
+                SELECT COALESCE(MAX(CAST(SPLIT_PART(folio_os, '-', 4) AS INT)), 0) AS mp
+                FROM ordenes_servicio
+                WHERE UPPER(folio_os) LIKE $1
+                  AND SPLIT_PART(folio_os, '-', 4) ~ '^[0-9]+$'
+                """,
+                f"ENT-{pref}-{anio2}-%",
+            )
+            if row_e1 and row_e1["mp"] is not None:
+                max_ent_parsed = int(row_e1["mp"])
+        except Exception as e_e1:
+            logger.debug("[FOLIOS ENT] folio_os parse omitido: %s", e_e1)
+        try:
+            row_e2 = await db.fetchrow(
+                """
+                SELECT COALESCE(MAX(consecutivo), 0) AS mo
+                FROM ordenes_servicio
+                WHERE COALESCE(es_entrenamiento, FALSE) = TRUE
+                  AND UPPER(TRIM(COALESCE(tipo_documento, ''))) = $1
+                  AND EXTRACT(YEAR FROM fecha) = $2
+                """,
+                pref,
+                anio_eff,
+            )
+            if row_e2 and row_e2["mo"] is not None:
+                max_ent_consec = int(row_e2["mo"])
+        except Exception as e_e2:
+            logger.debug("[FOLIOS ENT] consecutivo lookup omitido: %s", e_e2)
+
+        ultimo = max(max_ent_parsed, max_ent_consec)
+        siguiente = ultimo + 1
+        folio_str = _formatear_folio_consecutivo(pref, anio2, siguiente, entrenamiento=True)
+        return {
+            "tipo": pref,
+            "anio": anio_eff,
+            "entrenamiento": True,
+            "es_entrenamiento": True,
+            "folio_inicial": folio_str,
+            "consecutivo": siguiente,
+            "ultimo_consecutivo": ultimo,
+        }
 
     max_control = 0
     max_os_consec = 0
@@ -1214,6 +1288,8 @@ async def _calcular_siguiente_folio(db, tipo: str = "OS", anio: Optional[int] = 
             FROM ordenes_servicio
             WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = $1
               AND EXTRACT(YEAR FROM fecha) = $2
+              AND COALESCE(es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
             """,
             pref,
             anio_eff,
@@ -1230,6 +1306,8 @@ async def _calcular_siguiente_folio(db, tipo: str = "OS", anio: Optional[int] = 
             FROM ordenes_servicio
             WHERE UPPER(folio_os) LIKE $1
               AND SPLIT_PART(folio_os, '-', 3) ~ '^[0-9]+$'
+              AND COALESCE(es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
             """,
             f"{pref}-{anio2}-%",
         )
@@ -1240,10 +1318,12 @@ async def _calcular_siguiente_folio(db, tipo: str = "OS", anio: Optional[int] = 
 
     ultimo = max(max_control, max_os_consec, max_os_parsed)
     siguiente = ultimo + 1
-    folio_str = _formatear_folio_consecutivo(pref, anio2, siguiente)
+    folio_str = _formatear_folio_consecutivo(pref, anio2, siguiente, entrenamiento=False)
     return {
         "tipo": pref,
         "anio": anio_eff,
+        "entrenamiento": False,
+        "es_entrenamiento": False,
         "folio_inicial": folio_str,
         "consecutivo": siguiente,
         "ultimo_consecutivo": ultimo,
@@ -1258,14 +1338,17 @@ async def _calcular_siguiente_folio(db, tipo: str = "OS", anio: Optional[int] = 
 async def get_siguiente_folio(
     tipo: str = "OS",
     anio: Optional[int] = None,
+    entrenamiento: bool = False,
     db=Depends(get_db),
-    _=Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Devuelve el folio inicial consecutivo real desde PostgreSQL para cualquier
     tipo de formato (OS, RMA, RE, LP, LV, OSOB, OSOCC) con paridad 1:1 con Windows.
+    Si `entrenamiento=true` y el usuario es Administrador, devuelve la serie aislada `ENT-*`.
     """
-    return await _calcular_siguiente_folio(db, tipo=tipo, anio=anio)
+    ent_ok = bool(entrenamiento) and es_admin(current_user)
+    return await _calcular_siguiente_folio(db, tipo=tipo, anio=anio, entrenamiento=ent_ok)
 
 
 # ── Crear Orden de Servicio ────────────────────────────────────────────────────
@@ -1302,41 +1385,63 @@ async def crear_orden(
     year_full = fecha_orden.year
     year_short = str(year_full)[-2:]
 
+    # [SEC] Modo Entrenamiento: únicamente permitido para Administrador; si no es Admin, forzar False.
+    es_entrenamiento_val = bool(body.entrenamiento or body.es_entrenamiento) and es_admin(current_user)
+
     # [SEC] Un técnico solo puede crear OS asignadas a sí mismo; Admin/Logística a cualquiera.
     id_tecnico_asignado = body.id_tecnico
     if not tiene_visibilidad_global(current_user):
         id_tecnico_asignado = id_tecnico_de(current_user)
 
     pref = (body.tipo_documento or "OS").strip().upper()
+    if pref.startswith("ENT-"):
+        pref = pref[4:]
     if pref not in _VALID_TIPOS_FOLIO:
         pref = "OS"
 
     # Determinar folio inicial: respetar folio_inicial/folio_base manual o calcular vivo desde PostgreSQL
     folio_req = str(body.folio_inicial or body.folio_base or "").strip()
-    prefix_eff = f"{pref}-{year_short}"
+    if es_entrenamiento_val:
+        prefix_eff = f"ENT-{pref}-{year_short}"
+    else:
+        prefix_eff = f"{pref}-{year_short}"
     siguiente: Optional[int] = None
     if folio_req:
-        parts = folio_req.split("-")
+        parts = folio_req.upper().split("-")
         if len(parts) >= 2 and parts[-1].isdigit():
-            siguiente = int(parts[-1])
-            prefix_eff = "-".join(parts[:-1]).upper()
+            cand_prefix = "-".join(parts[:-1]).upper()
+            if es_entrenamiento_val:
+                if not cand_prefix.startswith("ENT-"):
+                    cand_prefix = f"ENT-{cand_prefix}"
+                siguiente = int(parts[-1])
+                prefix_eff = cand_prefix
+            elif not cand_prefix.startswith("ENT-"):
+                siguiente = int(parts[-1])
+                prefix_eff = cand_prefix
 
     if siguiente is None:
-        seq_info = await _calcular_siguiente_folio(db, tipo=pref, anio=year_full)
+        seq_info = await _calcular_siguiente_folio(
+            db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
+        )
         siguiente = int(seq_info["consecutivo"])
-        prefix_eff = f"{pref}-{year_short}"
+        prefix_eff = f"ENT-{pref}-{year_short}" if es_entrenamiento_val else f"{pref}-{year_short}"
 
     cantidad = max(1, min(100, int(body.cantidad or 1)))
     if str(body.tipo or "").strip().lower() == "individual" and not (body.equipos and len(body.equipos) > 1):
         cantidad = max(1, cantidad)
 
-    is_padded_3 = pref in ("OSOB", "OSOCC") or prefix_eff.startswith(("OSOB", "OSOCC"))
+    is_padded_3 = (
+        es_entrenamiento_val
+        or pref in ("OSOB", "OSOCC")
+        or prefix_eff.startswith(("OSOB", "OSOCC", "ENT-"))
+    )
     folios_creados = [
         f"{prefix_eff}-{siguiente + i:03d}" if is_padded_3 else f"{prefix_eff}-{siguiente + i}"
         for i in range(cantidad)
     ]
 
-    id_lote_val = f"LOTE-{uuid.uuid4().hex[:10].upper()}" if cantidad > 1 else None
+    lote_prefix = "ENT-LOTE-" if es_entrenamiento_val else "LOTE-"
+    id_lote_val = f"{lote_prefix}{uuid.uuid4().hex[:10].upper()}" if cantidad > 1 else None
     rango_lote_val = f"{folios_creados[0]} al {folios_creados[-1]}" if cantidad > 1 else None
 
     modalidad_norm = _normalizar_modalidad(body.modalidad) or "DIGITAL"
@@ -1590,6 +1695,7 @@ async def crear_orden(
                 "unidad_medida": f_unidad,
                 "correo_destino": correo_in,
                 "correo_cliente": correo_in,
+                "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
             }.items()
             if v is not None and v != ""
         }
@@ -1613,7 +1719,7 @@ async def crear_orden(
                     usa_sustitucion, aplica_enlaces_sustitucion, cantidad_enlaces,
                     id_lote, rango_lote, datos_tecnicos_json,
                     correo_destino, correo_cliente,
-                    observaciones, sync_check_status, sync_version, updated_at
+                    observaciones, es_entrenamiento, sync_check_status, sync_version, updated_at
                 ) VALUES (
                     $1, $2, $3, $4,
                     'PROCESO', 'Asignada', $5, $6,
@@ -1629,7 +1735,7 @@ async def crear_orden(
                     $34, $35, $36,
                     $37, $38, $39,
                     $40, $41,
-                    $42, 'ASIGNADA', 1, NOW()
+                    $42, $43, 'ASIGNADA', 1, NOW()
                 )
                 ON CONFLICT (folio_os) DO NOTHING
                 """,
@@ -1675,6 +1781,7 @@ async def crear_orden(
                 correo_in,
                 correo_in,
                 body.observaciones or "",
+                es_entrenamiento_val,
             )
         except Exception as exc_ins:
             logger.warning("[CREAR ORDEN] INSERT extendido falló (%s), aplicando fallback compatible", exc_ins)
@@ -1772,13 +1879,14 @@ async def crear_orden(
             "rango_lote": rango_lote_val,
             "correo_destino": correo_in or "",
             "correo_cliente": correo_in or "",
+            "es_entrenamiento": es_entrenamiento_val,
             "datos_tecnicos_json": f_dt,
             "observaciones": body.observaciones or "",
         }
         orden_dict["etiqueta_instrumento"] = _construir_etiqueta_instrumento_dict(orden_dict)
         ordenes_creadas.append(orden_dict)
 
-        if f_marca and f_modelo:
+        if f_marca and f_modelo and not es_entrenamiento_val:
             try:
                 await db.execute(
                     "INSERT INTO catalogo_marcas_modelos (marca, modelo) VALUES ($1, $2) ON CONFLICT (marca, modelo) DO NOTHING",
@@ -1788,38 +1896,40 @@ async def crear_orden(
             except Exception:
                 pass
 
-    # Actualizar control_folios atómicamente para paridad 1:1 con Windows
-    ultimo_usado = siguiente + len(folios_creados) - 1
-    try:
-        updated_cf = await db.execute(
-            """
-            UPDATE control_folios
-            SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, $1),
-                updated_at = NOW()
-            WHERE UPPER(TRIM(tipo_folio)) = $2 AND anio = $3
-            """,
-            ultimo_usado,
-            pref,
-            year_full,
-        )
-        if str(updated_cf or "").strip().endswith(" 0"):
-            await db.execute(
+    # Actualizar control_folios atómicamente ÚNICAMENTE para producción (jamás en Modo Entrenamiento)
+    if not es_entrenamiento_val:
+        ultimo_usado = siguiente + len(folios_creados) - 1
+        try:
+            updated_cf = await db.execute(
                 """
-                INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
-                VALUES ($1, $2, $3, NOW())
+                UPDATE control_folios
+                SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, $1),
+                    updated_at = NOW()
+                WHERE UPPER(TRIM(tipo_folio)) = $2 AND anio = $3
                 """,
+                ultimo_usado,
                 pref,
                 year_full,
-                ultimo_usado,
             )
-    except Exception as e_cf_up:
-        logger.debug("[CREAR ORDEN] No se pudo actualizar control_folios: %s", e_cf_up)
+            if str(updated_cf or "").strip().endswith(" 0"):
+                await db.execute(
+                    """
+                    INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+                    VALUES ($1, $2, $3, NOW())
+                    """,
+                    pref,
+                    year_full,
+                    ultimo_usado,
+                )
+        except Exception as e_cf_up:
+            logger.debug("[CREAR ORDEN] No se pudo actualizar control_folios: %s", e_cf_up)
 
     folio_resumen = (
         f"{folios_creados[0]} al {folios_creados[-1]}" if len(folios_creados) > 1 else folios_creados[0]
     )
     return {
         "ok": True,
+        "es_entrenamiento": es_entrenamiento_val,
         "folio": folio_resumen,
         "folio_os": folio_resumen,
         "folios": folios_creados,
@@ -2732,6 +2842,28 @@ async def _aplicar_ordenes_meta_previo_correo(db, ordenes_meta: Optional[List[Di
             logger.warning("[EMAIL META] No se pudo actualizar meta previa de %s: %s", fol, e_meta)
 
 
+async def _resolver_correo_usuario_actual(db, current_user: Optional[dict]) -> Optional[str]:
+    """Obtiene el correo del usuario autenticado para fallback en Modo Entrenamiento (nunca recepción)."""
+    if not isinstance(current_user, dict):
+        return None
+    for k in ("email", "correo"):
+        v = str(current_user.get(k) or "").strip()
+        if "@" in v and v.lower() != "recepcion@basculaspesa.com.mx":
+            return v
+    uid = current_user.get("id_tecnico") or current_user.get("id")
+    if uid:
+        try:
+            r = await db.fetchrow(
+                "SELECT COALESCE(email, correo, '') AS em FROM cat_tecnicos WHERE id = $1 LIMIT 1",
+                int(uid),
+            )
+            if r and "@" in str(r["em"] or "") and str(r["em"]).strip().lower() != "recepcion@basculaspesa.com.mx":
+                return str(r["em"]).strip()
+        except Exception:
+            pass
+    return None
+
+
 @router.post(
     "/ordenes/{folio}/enviar-email",
     summary="Enviar o reintentar el envío por correo del PDF de la orden",
@@ -2751,6 +2883,7 @@ async def api_enviar_email_orden(
     forzar = body.forzar if body else False
     sin_correo = bool(body.sin_correo_cliente) if body else False
     motivo_sc = body.motivo_sin_correo if body else None
+    usuario_em = await _resolver_correo_usuario_actual(db, current_user)
     resultado = await enviar_email_orden(
         db,
         folio,
@@ -2758,6 +2891,7 @@ async def api_enviar_email_orden(
         forzar=forzar,
         sin_correo_cliente=sin_correo,
         motivo_sin_correo=motivo_sc,
+        usuario_email=usuario_em,
     )
     if not resultado.get("ok"):
         raise HTTPException(
@@ -2786,6 +2920,7 @@ async def api_enviar_email_lote(
     forzar = body.forzar if body else True
     sin_correo = bool(body.sin_correo_cliente) if body else False
     motivo_sc = body.motivo_sin_correo if body else None
+    usuario_em = await _resolver_correo_usuario_actual(db, current_user)
     folios_in = body.folios if (body and body.folios) else None
     if folios_in:
         folios_in = list(dict.fromkeys([str(f).strip() for f in folios_in if str(f).strip()]))
@@ -2800,6 +2935,7 @@ async def api_enviar_email_lote(
             folios_lista=folios_in,
             sin_correo_cliente=sin_correo,
             motivo_sin_correo=motivo_sc,
+            usuario_email=usuario_em,
         )
         if not resultado.get("ok"):
             raise HTTPException(
@@ -2819,7 +2955,7 @@ async def api_enviar_email_lote(
         lote_id,
     )
     if not row:
-        clean = lote_id.replace("LOTE-", "").strip()
+        clean = lote_id.replace("ENT-LOTE-", "").replace("LOTE-", "").strip()
         row = await db.fetchrow(
             "SELECT folio_os FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1 LIMIT 1",
             clean,
@@ -2834,6 +2970,7 @@ async def api_enviar_email_lote(
         forzar=forzar,
         sin_correo_cliente=sin_correo,
         motivo_sin_correo=motivo_sc,
+        usuario_email=usuario_em,
     )
     if not resultado.get("ok"):
         raise HTTPException(
@@ -2902,6 +3039,7 @@ async def api_enviar_correo_universal(
     if not folio_ref:
         raise HTTPException(status_code=422, detail="Debe indicar 'folio', 'lote_id' o 'folios'")
 
+    usuario_em = await _resolver_correo_usuario_actual(db, current_user)
     resultado = await enviar_email_orden(
         db,
         folio_ref,
@@ -2910,6 +3048,7 @@ async def api_enviar_correo_universal(
         folios_lista=folios_in,
         sin_correo_cliente=bool(body.sin_correo_cliente),
         motivo_sin_correo=body.motivo_sin_correo,
+        usuario_email=usuario_em,
     )
     if not resultado.get("ok"):
         raise HTTPException(

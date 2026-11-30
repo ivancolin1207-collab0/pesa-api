@@ -145,6 +145,7 @@ class LocalDbService {
       asignado_firma_por     TEXT,
       fecha_asignacion_firma TEXT,
       firma_recabada_por     TEXT,
+      es_entrenamiento       INTEGER DEFAULT 0,
       updated_at             TEXT
     )
   ''';
@@ -474,6 +475,7 @@ class LocalDbService {
             'asignado_firma_por': 'TEXT',
             'fecha_asignacion_firma': 'TEXT',
             'firma_recabada_por': 'TEXT',
+            'es_entrenamiento': 'INTEGER DEFAULT 0',
           };
           for (final entry in requiredCols.entries) {
             if (!existingCols.contains(entry.key.toLowerCase())) {
@@ -1147,6 +1149,12 @@ class LocalDbService {
             'fecha_asignacion_firma': raw['fecha_asignacion_firma'].toString(),
           if (raw['firma_recabada_por'] != null)
             'firma_recabada_por': raw['firma_recabada_por'].toString(),
+          'es_entrenamiento': (raw['es_entrenamiento'] == true ||
+                  raw['es_entrenamiento'] == 1 ||
+                  raw['es_entrenamiento'] == '1' ||
+                  folio.toUpperCase().startsWith('ENT-'))
+              ? 1
+              : 0,
           'tipo_documento':    (raw['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.startsWith('RMA') ? 'RMA' : (folio.startsWith('RE') ? 'RE' : (folio.startsWith('LP') ? 'LP' : (folio.startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
           'datos_tecnicos_json': raw['datos_tecnicos_json']?.toString(),
           'partidas':          raw['partidas'] is String
@@ -1692,6 +1700,12 @@ class LocalDbService {
         'fecha_asignacion_firma': data['fecha_asignacion_firma'].toString(),
       if (data['firma_recabada_por'] != null)
         'firma_recabada_por': data['firma_recabada_por'].toString(),
+      'es_entrenamiento': (data['es_entrenamiento'] == true ||
+              data['es_entrenamiento'] == 1 ||
+              data['es_entrenamiento'] == '1' ||
+              folio.toUpperCase().startsWith('ENT-'))
+          ? 1
+          : 0,
     };
 
     try {
@@ -1970,6 +1984,30 @@ class LocalDbService {
     if (v is int) return v.toDouble();
     if (v is String) return double.tryParse(v);
     return null;
+  }
+
+  /// Elimina ÚNICAMENTE las órdenes de Modo Entrenamiento en SQLite local (y sus borradores/PDFs ENT-).
+  /// Jamás borra ni altera registros con `es_entrenamiento = 0`.
+  Future<int> limpiarOrdenesEntrenamientoLocal() async {
+    final db = await _ensureInit();
+    final entRows = await db.rawQuery(
+      "SELECT folio_os FROM ordenes_servicio WHERE COALESCE(es_entrenamiento, 0) = 1 OR UPPER(COALESCE(folio_os, '')) LIKE 'ENT-%'",
+    );
+    for (final r in entRows) {
+      final f = (r['folio_os'] ?? '').toString().trim();
+      if (f.toUpperCase().startsWith('ENT-')) {
+        try {
+          await deleteDraft(f);
+        } catch (_) {}
+        try {
+          await deletePdfFromDisk(f);
+        } catch (_) {}
+      }
+    }
+    return await db.delete(
+      'ordenes_servicio',
+      where: "COALESCE(es_entrenamiento, 0) = 1 OR UPPER(COALESCE(folio_os, '')) LIKE 'ENT-%'",
+    );
   }
 
   /// Borra TODAS las órdenes locales (usado antes de un pull completo).
@@ -5467,16 +5505,22 @@ class LocalDbService {
   }
 
   /// Fallback offline: calcula el siguiente folio consecutivo revisando SQLite local.
-  Future<Map<String, dynamic>> calcularSiguienteFolioLocal(String tipo) async {
-    final t = tipo.trim().toUpperCase().isEmpty ? 'OS' : tipo.trim().toUpperCase();
+  Future<Map<String, dynamic>> calcularSiguienteFolioLocal(
+    String tipo, {
+    bool entrenamiento = false,
+  }) async {
+    var t = tipo.trim().toUpperCase().isEmpty ? 'OS' : tipo.trim().toUpperCase();
+    if (t.startsWith('ENT-')) t = t.substring(4);
     final anio = DateTime.now().year;
     final yy = (anio % 100).toString().padLeft(2, '0');
-    final prefix = '$t-$yy-';
+    final prefix = entrenamiento ? 'ENT-$t-$yy-' : '$t-$yy-';
     int maxNum = 0;
     try {
       final db = await _ensureInit();
       final rows = await db.rawQuery(
-        'SELECT folio_os FROM ordenes_servicio WHERE UPPER(folio_os) LIKE ?',
+        entrenamiento
+            ? 'SELECT folio_os FROM ordenes_servicio WHERE UPPER(folio_os) LIKE ?'
+            : "SELECT folio_os FROM ordenes_servicio WHERE UPPER(folio_os) LIKE ? AND COALESCE(es_entrenamiento, 0) = 0 AND UPPER(folio_os) NOT LIKE 'ENT-%'",
         ['$prefix%'],
       );
       for (final r in rows) {
@@ -5493,12 +5537,14 @@ class LocalDbService {
       debugPrint('[LocalDB] calcularSiguienteFolioLocal error: $e');
     }
     final nextNum = maxNum + 1;
-    final numStr = (t == 'OSOB' || t == 'OSOCC')
+    final numStr = (entrenamiento || t == 'OSOB' || t == 'OSOCC')
         ? nextNum.toString().padLeft(3, '0')
         : nextNum.toString();
     return {
       'tipo': t,
       'anio': anio,
+      'entrenamiento': entrenamiento,
+      'es_entrenamiento': entrenamiento,
       'folio_inicial': '$prefix$numStr',
       'consecutivo': nextNum,
       'ultimo_consecutivo': maxNum,

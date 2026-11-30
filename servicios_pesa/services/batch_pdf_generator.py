@@ -104,18 +104,21 @@ class BatchPdfGenerator:
             "OSOCC": self._draw_osocc_page,
         }.get(tipo.upper(), self._draw_os_page)
 
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
         total = len(folios)
         for idx, folio in enumerate(folios, start=1):
             # ── Página ORIGINAL (Calca 1) ─────────────────────────────────────
             draw_fn(c, folio, cliente_nombre, cliente_direccion, tecnico_nombre, fecha)
             self._draw_page_counter(c, idx, total, "")
             self._draw_footer(c)
+            dibujar_marca_agua_entrenamiento(c, folio, width=self.W, height=self.H)
             c.showPage()
 
             # ── Página COPIA (Calca 2) ────────────────────────────────────────
             draw_fn(c, folio, cliente_nombre, cliente_direccion, tecnico_nombre, fecha)
             self._draw_page_counter(c, idx, total, "")
             self._draw_footer(c)
+            dibujar_marca_agua_entrenamiento(c, folio, width=self.W, height=self.H)
             c.showPage()
 
         c.save()

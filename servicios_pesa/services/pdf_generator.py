@@ -178,6 +178,8 @@ class PdfGenerator:
         y = self._draw_pruebas(c, y, rep, exc, exac, os_data)
         y = self._draw_observaciones(c, y, os_data)
         self._draw_footer(c, os_data, tecnico_nombre)
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        dibujar_marca_agua_entrenamiento(c, os_data, width=self.W, height=self.H)
 
     # ── SECCIÓN 1: Encabezado ─────────────────────────────────────────────────
 

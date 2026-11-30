@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../services/api_service.dart';
+import '../services/auth_service.dart';
 import '../services/local_db_service.dart';
 import '../services/metrology_helper.dart';
 import '../services/sync_service.dart';
@@ -268,6 +269,9 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   // ── Estado Paso 1 y 2 ─────────────────────────────────────────────────────
   String _modalidad = 'Digital';
   String _tipoDoc = 'OS';
+  bool _modoEntrenamiento = false;
+
+  bool get _esAdminActual => AuthService.usuarioActual?.isAdmin == true;
 
   // ── Estado Paso 3 ─────────────────────────────────────────────────────────
   int? _clienteId;
@@ -360,6 +364,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     setState(() {
       _modalidad = 'Digital';
       _tipoDoc = 'OS';
+      _modoEntrenamiento = false;
       _clienteId = null;
       _clienteNombre = '';
       _sucursalId = null;
@@ -386,6 +391,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   }
 
   Future<void> _cargarSiguienteFolio(String tipo) async {
+    final bool entActivo = _modoEntrenamiento && _esAdminActual;
     if (mounted) {
       setState(() {
         _loadingFolio = true;
@@ -393,12 +399,12 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     }
     Map<String, dynamic>? resp;
     try {
-      resp = await ApiService.instance.getSiguienteFolio(tipo);
+      resp = await ApiService.instance.getSiguienteFolio(tipo, entrenamiento: entActivo);
     } catch (_) {}
 
     if (resp == null || (resp['folio_inicial'] ?? '').toString().trim().isEmpty) {
       try {
-        resp = await LocalDbService.instance.calcularSiguienteFolioLocal(tipo);
+        resp = await LocalDbService.instance.calcularSiguienteFolioLocal(tipo, entrenamiento: entActivo);
       } catch (_) {}
     }
 
@@ -406,14 +412,14 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     final folioStr = (resp?['folio_inicial'] ?? '').toString().trim();
     final origen = (resp?['origen'] ?? '').toString() == 'offline_sqlite'
         ? 'Offline (SQLite)'
-        : 'Consecutivo en vivo';
+        : (entActivo ? 'Entrenamiento aislado' : 'Consecutivo en vivo');
     setState(() {
       if (folioStr.isNotEmpty) {
         _folioInicialCtrl.text = folioStr;
       } else {
         final yy = (DateTime.now().year % 100).toString().padLeft(2, '0');
-        final suffix = (tipo == 'OSOB' || tipo == 'OSOCC') ? '001' : '1';
-        _folioInicialCtrl.text = '$tipo-$yy-$suffix';
+        final suffix = (entActivo || tipo == 'OSOB' || tipo == 'OSOCC') ? '001' : '1';
+        _folioInicialCtrl.text = entActivo ? 'ENT-$tipo-$yy-$suffix' : '$tipo-$yy-$suffix';
       }
       _folioOrigen = origen;
       _loadingFolio = false;
@@ -970,12 +976,15 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       final eq0 = equiposPayload.first;
       final correoVal = _correoCtrl.text.trim();
 
+      final bool entActivo = _modoEntrenamiento && _esAdminActual;
       final payload = <String, dynamic>{
         'tipo_documento': _tipoDoc,
         'tipo': _cantidad > 1 ? 'Lote' : 'Individual',
         'cantidad': _cantidad,
         'modalidad': _modalidad,
         'folio_inicial': _folioInicialCtrl.text.trim().toUpperCase(),
+        'entrenamiento': entActivo,
+        'es_entrenamiento': entActivo,
         'id_cliente': _clienteId,
         'sucursal_id': _sucursalId,
         'sucursal': _sucursalCtrl.text.trim(),
@@ -1144,23 +1153,105 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Text(
-                                    'Asistente de Generación de Formatos',
-                                    style: TextStyle(
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w800,
-                                      color: c.textPrimary,
-                                      letterSpacing: -0.3,
-                                    ),
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
+                                    children: [
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              'Asistente de Generación de Formatos',
+                                              style: TextStyle(
+                                                fontSize: 20,
+                                                fontWeight: FontWeight.w800,
+                                                color: c.textPrimary,
+                                                letterSpacing: -0.3,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              'Completa los pasos guiados para reservar folios y generar o asignar los documentos.',
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                color: c.textSecondary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      if (_esAdminActual) ...[
+                                        const SizedBox(width: 12),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                          decoration: BoxDecoration(
+                                            color: c.surface,
+                                            borderRadius: BorderRadius.circular(9),
+                                            border: Border.all(
+                                              color: _modoEntrenamiento ? c.brandAccent : c.border,
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                'Modo Entrenamiento',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: c.textPrimary,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Switch.adaptive(
+                                                key: const Key('switch_modo_entrenamiento'),
+                                                value: _modoEntrenamiento,
+                                                activeTrackColor: c.brandAccent,
+                                                onChanged: (v) {
+                                                  setState(() => _modoEntrenamiento = v);
+                                                  _cargarSiguienteFolio(_tipoDoc);
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    'Completa los pasos guiados para reservar folios y generar o asignar los documentos.',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: c.textSecondary,
+                                  if (_modoEntrenamiento && _esAdminActual) ...[
+                                    const SizedBox(height: 12),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                      decoration: BoxDecoration(
+                                        color: c.surface,
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(color: c.borderStrong),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Container(
+                                            width: 6,
+                                            height: 6,
+                                            decoration: BoxDecoration(
+                                              color: c.brandAccent,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              'Modo Entrenamiento activo · Usa folios ENT-, no afecta Control de Recepción y envía correos sin CC a recepción',
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w500,
+                                                color: c.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                   if (_error != null) ...[
                                     const SizedBox(height: 12),
                                     Container(

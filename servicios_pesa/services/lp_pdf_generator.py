@@ -99,6 +99,8 @@ class LPPdfGenerator:
         c.setTitle(f"Levantamiento de Proyecto - {folio}")
 
         self._draw_page(c, os_data)
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        dibujar_marca_agua_entrenamiento(c, os_data, width=self.W, height=self.H)
 
         c.save()
         logger.info("PDF LP generado en: %s", output_path)

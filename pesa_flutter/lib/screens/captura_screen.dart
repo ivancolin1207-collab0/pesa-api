@@ -1216,6 +1216,31 @@ class _CapturaScreenState extends State<CapturaScreen>
           ),
           body: Column(
             children: [
+              if (esOrdenEntrenamiento(_os))
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: c.surface,
+                    border: Border(bottom: BorderSide(color: c.borderStrong)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(color: c.brandAccent, shape: BoxShape.circle),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'MODO ENTRENAMIENTO — Folio ${(_os['folio_os'] ?? _os['folio'] ?? '').toString()}, envío sin CC a recepción',
+                          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (SyncService.esModoRecabarFirmaParaUsuario(_os))
                 Container(
                   width: double.infinity,

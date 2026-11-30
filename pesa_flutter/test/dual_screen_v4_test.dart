@@ -820,15 +820,19 @@ void main() {
               expect(find.text('Thor Químicos'), findsOneWidget);
 
               if (mode == ThemeMode.dark) {
-                final whiteContainers = find.byWidgetPredicate((w) {
+                final whiteCardContainers = find.byWidgetPredicate((w) {
                   if (w is Container && w.decoration is BoxDecoration) {
                     final col = (w.decoration as BoxDecoration).color;
-                    return col == const Color(0xFFFFFFFF) || col == const Color(0xFFF5F5F7);
+                    final isWhite = col == const Color(0xFFFFFFFF) || col == const Color(0xFFF5F5F7);
+                    if (!isWhite) return false;
+                    // Excluir el checkbox minimalista 18x18 marcado en Modo Oscuro
+                    final maxW = w.constraints?.maxWidth ?? 999.0;
+                    return maxW > 24.0;
                   }
                   return false;
                 });
                 expect(
-                  whiteContainers.evaluate(),
+                  whiteCardContainers.evaluate(),
                   isEmpty,
                   reason: 'ControlRecepcionScreen no debe renderizar tarjetas blancas en Dark Mode',
                 );
@@ -840,5 +844,59 @@ void main() {
         );
       }
     }
+  });
+
+  group('v4.1.2 Modo Entrenamiento (folios ENT-, correo Sin CC y marca de agua PDF)', () {
+    test('esOrdenEntrenamiento y formatearInfoEnvioCorreo omiten CC en ENT-', () {
+      expect(esOrdenEntrenamiento({'folio_os': 'ENT-OS-26-001'}), isTrue);
+      expect(esOrdenEntrenamiento({'folio_os': 'OS-26-891', 'es_entrenamiento': true}), isTrue);
+      expect(esOrdenEntrenamiento({'folio_os': 'OS-26-891', 'es_entrenamiento': false}), isFalse);
+
+      final infoEnt = formatearInfoEnvioCorreo({
+        'folio_os': 'ENT-OS-26-001',
+        'es_entrenamiento': true,
+        'correo_enviado': 1,
+        'correo_destino': 'prueba@ejemplo.com',
+        'correo_cc': '',
+        'fecha_envio_correo': '30/11/2026 16:00',
+      });
+      expect(infoEnt, contains('Para: prueba@ejemplo.com (Sin CC)'));
+      expect(infoEnt, isNot(contains('recepcion@basculaspesa.com.mx')));
+
+      final infoReal = formatearInfoEnvioCorreo({
+        'folio_os': 'OS-26-891',
+        'es_entrenamiento': false,
+        'correo_enviado': 1,
+        'correo_destino': 'cliente@empresa.com',
+        'correo_cc': '',
+        'fecha_envio_correo': '30/11/2026 16:00',
+      });
+      expect(infoReal, contains('CC: recepcion@basculaspesa.com.mx'));
+    });
+
+    test('PdfService.buildPdfBytes genera marca de agua en Modo Entrenamiento', () async {
+      final bytesEnt = await PdfService.instance.buildPdfBytes(
+        osData: {
+          'folio_os': 'ENT-OS-26-001',
+          'es_entrenamiento': true,
+          'fecha': '2026-11-30',
+          'cliente': 'Sandbox PESA',
+          'tipo_servicio': 'Ajuste',
+          'marca': 'Mettler Toledo',
+          'modelo': 'IND560',
+          'ns': 'SN-01',
+          'capacidad_maxima': '500',
+          'division_minima': '0.1',
+          'unidad_medida': 'kg',
+        },
+        repRows: const [],
+        excRows: const [],
+        exacRows: const [],
+        modoPreviewSinFirma: true,
+      );
+      expect(bytesEnt.length, greaterThan(1000));
+      expect(PdfService.esOrdenEntrenamientoPdf({'folio_os': 'ENT-OS-26-001'}), isTrue);
+      expect(PdfService.esOrdenEntrenamientoPdf({'folio_os': 'OS-26-891'}), isFalse);
+    });
   });
 }

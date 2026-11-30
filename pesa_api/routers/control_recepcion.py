@@ -51,6 +51,8 @@ class ControlRecepcionPatchBody(BaseModel):
 
 async def _asegurar_tabla_control_recepcion(db) -> None:
     try:
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
         await db.execute(DDL_CONTROL_RECEPCION_PG)
         await db.execute(DDL_CONTROL_RECEPCION_IDX_PG)
     except Exception as exc:
@@ -76,7 +78,12 @@ async def ejecutar_get_control_recepcion(
 
     await _asegurar_tabla_control_recepcion(db)
 
-    where_parts: list[str] = []
+    where_parts: list[str] = [
+        "COALESCE(os.es_entrenamiento, FALSE) = FALSE",
+        "UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'",
+        "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
+        "(os.estatus IS NULL OR UPPER(TRIM(os.estatus)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
+    ]
     params: list[Any] = []
     idx = 1
     if desde and desde.strip():
@@ -87,41 +94,68 @@ async def ejecutar_get_control_recepcion(
         where_parts.append(f"os.fecha <= ${idx}::date")
         params.append(hasta.strip())
         idx += 1
-    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    where_sql = "WHERE " + " AND ".join(where_parts)
     params.append(max(1, min(int(limit), 3000)))
 
+    # Deduplicación estricta: cat_clientes tiene IDs repetidos en BD, por lo que
+    # cada catálogo se reduce con DISTINCT ON (id) y la consulta externa garantiza
+    # DISTINCT ON (os.folio_os) para que ningún folio se cuente dos veces.
     sql = f"""
-        SELECT
-            os.id,
-            os.folio_os,
-            os.fecha::text AS fecha,
-            os.id_lote,
-            os.modalidad,
-            os.estado,
-            COALESCE(os.estatus, os.estado) AS estatus,
-            COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
-            os.id_tecnico,
-            COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
-            COALESCE(
-                cl.razon_social,
-                CASE WHEN os.folio_os ILIKE 'OSOCC-%'
-                     THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
-                     ELSE 'Sin cliente' END
-            ) AS empresa,
-            COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
-            COALESCE(os.numero_cca, '') AS numero_cca,
-            COALESCE(os.numero_dve, '') AS numero_dve,
-            (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
-             OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
-            EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
-            os.pdf_path,
-            os.pdf_url
-        FROM ordenes_servicio os
-        LEFT JOIN cat_clientes      cl ON os.id_cliente       = cl.id
-        LEFT JOIN cat_tecnicos      tc ON os.id_tecnico       = tc.id
-        LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
-        {where_sql}
-        ORDER BY os.fecha DESC NULLS LAST, os.id DESC
+        SELECT sub.id,
+               sub.folio_os,
+               sub.fecha,
+               sub.id_lote,
+               sub.modalidad,
+               sub.estado,
+               sub.estatus,
+               sub.pendiente_firma,
+               sub.es_entrenamiento,
+               sub.id_tecnico,
+               sub.responsable,
+               sub.empresa,
+               sub.tipo_servicio,
+               sub.numero_cca,
+               sub.numero_dve,
+               sub.tiene_pdf,
+               sub.tiene_adjunto,
+               sub.pdf_path,
+               sub.pdf_url
+        FROM (
+            SELECT DISTINCT ON (os.folio_os)
+                os.id,
+                os.folio_os,
+                os.fecha AS _fecha_sort,
+                os.fecha::text AS fecha,
+                os.id_lote,
+                os.modalidad,
+                os.estado,
+                COALESCE(os.estatus, os.estado) AS estatus,
+                COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                os.id_tecnico,
+                COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
+                COALESCE(
+                    cl.razon_social,
+                    CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+                         THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
+                         ELSE 'Sin cliente' END
+                ) AS empresa,
+                COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                COALESCE(os.numero_cca, '') AS numero_cca,
+                COALESCE(os.numero_dve, '') AS numero_dve,
+                (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+                 OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+                EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
+                os.pdf_path,
+                os.pdf_url
+            FROM ordenes_servicio os
+            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts ON os.id_tipo_servicio = ts.id
+            {where_sql}
+            ORDER BY os.folio_os, os.id DESC
+        ) sub
+        ORDER BY sub._fecha_sort DESC NULLS LAST, sub.id DESC
         LIMIT ${idx}
     """
     rows_raw = await db.fetch(sql, *params)

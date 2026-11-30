@@ -58,8 +58,13 @@ def formatear_fecha_hora_mexico(raw_val: Any) -> str:
         return s
 
 
-def normalizar_cc_correo(cc: Optional[str] = None) -> str:
-    """Garantiza que recepcion@basculaspesa.com.mx esté siempre presente en la lista CC."""
+def normalizar_cc_correo(cc: Optional[str] = None, es_entrenamiento: bool = False) -> str:
+    """
+    Garantiza que recepcion@basculaspesa.com.mx esté siempre presente en la lista CC
+    en operación normal; en Modo Entrenamiento devuelve siempre cadena vacía (sin CC).
+    """
+    if es_entrenamiento:
+        return ""
     cc_parts = [c.strip() for c in (cc or "").split(",") if c.strip()]
     if "recepcion@basculaspesa.com.mx" not in [c.lower() for c in cc_parts]:
         cc_parts.append("recepcion@basculaspesa.com.mx")
@@ -90,6 +95,7 @@ async def _ensure_email_columns(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS sin_correo_cliente BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_os_estado",
         "ALTER TABLE cliente_sucursales ADD COLUMN IF NOT EXISTS email TEXT",
     )
@@ -125,6 +131,8 @@ async def _ensure_email_columns(conn) -> None:
                     COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS correo_real
                 FROM ordenes_servicio
                 WHERE id_cliente IS NOT NULL
+                  AND COALESCE(es_entrenamiento, FALSE) = FALSE
+                  AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
                   AND COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) LIKE '%@%'
                 ORDER BY id_cliente, fecha_envio_correo DESC NULLS LAST, updated_at DESC NULLS LAST
             ) sub
@@ -145,10 +153,16 @@ async def _ensure_email_columns(conn) -> None:
                     (SELECT COALESCE(NULLIF(TRIM(o2.correo_destino), ''), NULLIF(TRIM(o2.correo_cliente), ''))
                      FROM ordenes_servicio o2
                      WHERE o2.id_cliente = os.id_cliente
+                       AND COALESCE(o2.es_entrenamiento, FALSE) = FALSE
                        AND COALESCE(NULLIF(TRIM(o2.correo_destino), ''), NULLIF(TRIM(o2.correo_cliente), '')) LIKE '%@%'
                      ORDER BY o2.fecha_envio_correo DESC NULLS LAST, o2.updated_at DESC NULLS LAST LIMIT 1)
                 ),
-                correo_cc          = COALESCE(NULLIF(TRIM(os.correo_cc), ''), 'recepcion@basculaspesa.com.mx'),
+                correo_cc          = CASE
+                    WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                      OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%'
+                    THEN NULL
+                    ELSE COALESCE(NULLIF(TRIM(os.correo_cc), ''), 'recepcion@basculaspesa.com.mx')
+                END,
                 fecha_envio_correo = COALESCE(os.fecha_envio_correo, os.fecha_envio_email)
             WHERE COALESCE(os.correo_enviado, os.email_enviado, FALSE) = TRUE
             """
@@ -398,6 +412,8 @@ def armar_correo_institucional(
 
 def _nombre_tipo_documento_correo(folios: List[str]) -> str:
     f0 = (folios[0] if folios else "").strip().upper()
+    if f0.startswith("ENT-"):
+        f0 = f0[4:]
     if f0.startswith("OSOCC-"):
         return "Diagnóstico de Celda de Carga"
     if f0.startswith("OSOB-"):
@@ -433,6 +449,7 @@ def construir_asunto_y_cuerpo_correo(
     es_lote: bool = False,
     solo_recepcion: bool = False,
     motivo_sin_correo: str = "",
+    es_entrenamiento: bool = False,
 ) -> tuple[str, str, str, List[str]]:
     """
     Genera (asunto, cuerpo_html, cuerpo_texto, folios) con:
@@ -466,12 +483,17 @@ def construir_asunto_y_cuerpo_correo(
     n = len(filas_ordenadas)
     tipo_titulo = _nombre_tipo_documento_correo(folios)
 
+    es_ent = bool(es_entrenamiento) or any(str(f).strip().upper().startswith("ENT-") for f in folios)
+
     if len(folios) == 1:
         asunto = f"{tipo_titulo} {folios[0]} - {cliente_limpio} | Básculas PESA"
     elif len(folios) >= 2:
         asunto = f"{tipo_titulo} {folios[0]} a {folios[-1]} - {cliente_limpio} | Básculas PESA"
     else:
         asunto = f"{tipo_titulo} - {cliente_limpio} | Básculas PESA"
+
+    if es_ent and not asunto.startswith("[ENTRENAMIENTO] "):
+        asunto = f"[ENTRENAMIENTO] {asunto}"
 
     tiene_cca = any(bool(f["cca"]) for f in filas_ordenadas)
     tiene_dve = any(bool(f["dve"]) for f in filas_ordenadas)
@@ -577,8 +599,20 @@ def construir_asunto_y_cuerpo_correo(
             f'</div>'
         )
 
+    aviso_entrenamiento_txt = ""
+    aviso_entrenamiento_html = ""
+    if es_ent:
+        aviso_entrenamiento_txt = "\nNOTA: Documento generado en Modo Entrenamiento (sin validez oficial).\n"
+        aviso_entrenamiento_html = (
+            '<div style="margin: 0 0 16px 0; padding: 11px 14px; background-color: #F5F5F7; '
+            'border: 1px solid #D2D2D7; border-left: 3px solid #1D1D1F; border-radius: 8px; '
+            'font-size: 12.5px; color: #1D1D1F;">'
+            '<strong>Modo Entrenamiento:</strong> Documento generado en Modo Entrenamiento (sin validez oficial).'
+            '</div>'
+        )
+
     cuerpo_texto = f"""Estimado cliente ({cliente_limpio}):
-{aviso_sin_correo_txt}
+{aviso_entrenamiento_txt}{aviso_sin_correo_txt}
 Hacemos entrega de los reportes digitales correspondientes ({n} {'documento' if n == 1 else 'documentos'}):
 
 {lineas_txt}
@@ -598,6 +632,7 @@ recepcion@basculaspesa.com.mx
                             <h1 style="color: #FFFFFF; margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.2px;">Básculas PESA</h1>
                         </div>
                         <div style="padding: 24px; background-color: #FFFFFF;">
+                            {aviso_entrenamiento_html}
                             {aviso_sin_correo_html}
                             <p style="margin-top: 0; font-size: 14.5px; color: #1D1D1F;">Estimado cliente <strong>{cliente_esc}</strong>,</p>
                             <p style="font-size: 14px; color: #6E6E73;">{intro_html}</p>
@@ -971,12 +1006,28 @@ def construir_nombre_pdf(folio: str, cliente: str = "", id_equipo: str = "", ser
     return f"{'-'.join(partes)}.pdf"
 
 
-def _enviar_smtp_sync(destinatario: str, cc: str, asunto: str, cuerpo_html: str, cuerpo_texto: str, adjuntos: List[tuple[str, bytes]]) -> bool:
-    """Envío síncrono por SMTP TLS con autenticación Gmail."""
-    cc_parts = [c.strip() for c in (cc or "").split(",") if c.strip()]
-    if "recepcion@basculaspesa.com.mx" not in [c.lower() for c in cc_parts]:
-        cc_parts.append("recepcion@basculaspesa.com.mx")
-    cc = ", ".join(cc_parts)
+def _enviar_smtp_sync(
+    destinatario: str,
+    cc: str,
+    asunto: str,
+    cuerpo_html: str,
+    cuerpo_texto: str,
+    adjuntos: List[tuple[str, bytes]],
+    es_entrenamiento: bool = False,
+) -> bool:
+    """
+    Envío síncrono por SMTP TLS con autenticación Gmail.
+    En Modo Entrenamiento (es_entrenamiento=True):
+      - Respeta el destinatario (To) capturado.
+      - Deja CC completamente vacío (sin header Cc y sin recepcion@basculaspesa.com.mx en SMTP).
+    """
+    if es_entrenamiento:
+        cc = ""
+    else:
+        cc_parts = [c.strip() for c in (cc or "").split(",") if c.strip()]
+        if "recepcion@basculaspesa.com.mx" not in [c.lower() for c in cc_parts]:
+            cc_parts.append("recepcion@basculaspesa.com.mx")
+        cc = ", ".join(cc_parts)
 
     msg = MIMEMultipart("mixed")
     msg["From"] = f"Básculas PESA <{settings.EMAIL_USER}>"
@@ -1000,7 +1051,7 @@ def _enviar_smtp_sync(destinatario: str, cc: str, asunto: str, cuerpo_html: str,
     recipientes = [d.strip() for d in re.split(r"[,;]+", str(destinatario or "")) if d.strip() and "@" in d]
     if not recipientes and destinatario and "@" in str(destinatario):
         recipientes = [str(destinatario).strip()]
-    if cc:
+    if cc and not es_entrenamiento:
         for c in re.split(r"[,;]+", cc):
             c_clean = c.strip()
             if c_clean and "@" in c_clean and c_clean.lower() not in [r.lower() for r in recipientes]:
@@ -1011,7 +1062,10 @@ def _enviar_smtp_sync(destinatario: str, cc: str, asunto: str, cuerpo_html: str,
         server.starttls()
         server.login(settings.EMAIL_USER, settings.EMAIL_PASS)
         server.sendmail(settings.EMAIL_USER, recipientes, msg.as_string())
-        logger.info("[EMAIL] Correo enviado exitosamente a %s (CC: %s) con %d adjunto(s)", destinatario, cc, len(adjuntos))
+        logger.info(
+            "[EMAIL] Correo enviado exitosamente a %s (CC: %s, entrenamiento=%s) con %d adjunto(s)",
+            destinatario, cc or "(Sin CC)", es_entrenamiento, len(adjuntos),
+        )
         return True
     finally:
         try:
@@ -1029,6 +1083,7 @@ async def enviar_email_orden(
     auto: bool = False,
     sin_correo_cliente: bool = False,
     motivo_sin_correo: Optional[str] = None,
+    usuario_email: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Envía por correo el PDF de una orden (o lote de 1 hasta N documentos terminados).
@@ -1068,6 +1123,7 @@ async def enviar_email_orden(
                    COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                    COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
                    COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
+                   COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                    COALESCE(cl.razon_social, os.cliente, '') AS cliente,
                    COALESCE(ts.nombre, os.tipo_servicio, '') AS srv_nombre
             FROM ordenes_servicio os
@@ -1117,6 +1173,7 @@ async def enviar_email_orden(
                        os.numero_cca, os.numero_dve,
                        os.fecha, os.dictamen, os.datos_tecnicos_json, os.has_pdf,
                        COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
+                       COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                        COALESCE(cl.razon_social, os.cliente, '') AS cliente,
                        COALESCE(ts.nombre, os.tipo_servicio, '') AS srv_nombre
                 FROM ordenes_servicio os
@@ -1151,6 +1208,7 @@ async def enviar_email_orden(
                        COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                        COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
                        COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
+                       COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                        COALESCE(cl.razon_social, os.cliente, '') AS cliente,
                        COALESCE(ts.nombre, os.tipo_servicio, '') AS srv_nombre
                 FROM ordenes_servicio os
@@ -1333,8 +1391,26 @@ async def enviar_email_orden(
                 except Exception:
                     pass
 
+            es_entrenamiento_lote = (
+                bool(row.get("es_entrenamiento"))
+                or str(folio or "").strip().upper().startswith("ENT-")
+                or str(id_lote or "").strip().upper().startswith("ENT-")
+                or any(
+                    bool(r.get("es_entrenamiento")) or str(r.get("folio_os") or "").strip().upper().startswith("ENT-")
+                    for r in lote_rows
+                )
+            )
             if es_solo_recepcion_lote and not destinatario:
-                destinatario = "recepcion@basculaspesa.com.mx"
+                if es_entrenamiento_lote:
+                    u_em = str(usuario_email or "").strip()
+                    if "@" in u_em and u_em.lower() != "recepcion@basculaspesa.com.mx":
+                        destinatario = u_em
+                    elif "@" in str(settings.EMAIL_USER or "") and str(settings.EMAIL_USER).strip().lower() != "recepcion@basculaspesa.com.mx":
+                        destinatario = str(settings.EMAIL_USER).strip()
+                    else:
+                        return {"ok": False, "motivo": "En Modo Entrenamiento sin correo del cliente debe existir correo del usuario autenticado (nunca recepción)."}
+                else:
+                    destinatario = "recepcion@basculaspesa.com.mx"
 
             if not destinatario:
                 logger.warning("[EMAIL] No se encontró correo de cliente para el lote %s", id_lote)
@@ -1420,13 +1496,19 @@ async def enviar_email_orden(
                 ordenes_lote_correo,
                 empresa_lote,
                 es_lote=True,
-                solo_recepcion=es_solo_recepcion_lote,
+                solo_recepcion=(es_solo_recepcion_lote and not es_entrenamiento_lote),
                 motivo_sin_correo=motivo_sin_lote,
+                es_entrenamiento=es_entrenamiento_lote,
             )
 
-            cc_efectivo = "" if es_solo_recepcion_lote else normalizar_cc_correo(settings.EMAIL_CC)
-            destino_bd = "PENDIENTE (Solo recepción)" if es_solo_recepcion_lote else destinatario
-            cc_bd = "recepcion@basculaspesa.com.mx" if es_solo_recepcion_lote else cc_efectivo
+            if es_entrenamiento_lote:
+                cc_efectivo = ""
+                destino_bd = destinatario
+                cc_bd = None
+            else:
+                cc_efectivo = "" if es_solo_recepcion_lote else normalizar_cc_correo(settings.EMAIL_CC)
+                destino_bd = "PENDIENTE (Solo recepción)" if es_solo_recepcion_lote else destinatario
+                cc_bd = "recepcion@basculaspesa.com.mx" if es_solo_recepcion_lote else cc_efectivo
             loop = asyncio.get_running_loop()
             ok = await loop.run_in_executor(
                 None,
@@ -1437,6 +1519,7 @@ async def enviar_email_orden(
                 cuerpo_html,
                 cuerpo_texto,
                 adjuntos,
+                es_entrenamiento_lote,
             )
 
             if ok:
@@ -1464,7 +1547,7 @@ async def enviar_email_orden(
                     es_solo_recepcion_lote,
                     motivo_sin_lote,
                 )
-                if not es_solo_recepcion_lote and "@" in destino_bd:
+                if not es_entrenamiento_lote and not es_solo_recepcion_lote and "@" in destino_bd:
                     try:
                         await conn.execute(
                             """
@@ -1490,7 +1573,8 @@ async def enviar_email_orden(
                     "destinatario": destino_bd,
                     "correo_enviado": True,
                     "correo_destino": destino_bd,
-                    "correo_cc": cc_bd,
+                    "correo_cc": cc_bd or "",
+                    "es_entrenamiento": es_entrenamiento_lote,
                     "sin_correo_cliente": es_solo_recepcion_lote,
                     "fecha_envio_correo": fecha_mx_str,
                     "asunto": asunto,
@@ -1531,8 +1615,21 @@ async def enviar_email_orden(
                     destinatario = str(r_cli["correo_cat"]).strip()
             except Exception:
                 pass
+        es_entrenamiento_ind = (
+            bool(row.get("es_entrenamiento"))
+            or str(folio or "").strip().upper().startswith("ENT-")
+        )
         if es_solo_recepcion_ind and not destinatario:
-            destinatario = "recepcion@basculaspesa.com.mx"
+            if es_entrenamiento_ind:
+                u_em = str(usuario_email or "").strip()
+                if "@" in u_em and u_em.lower() != "recepcion@basculaspesa.com.mx":
+                    destinatario = u_em
+                elif "@" in str(settings.EMAIL_USER or "") and str(settings.EMAIL_USER).strip().lower() != "recepcion@basculaspesa.com.mx":
+                    destinatario = str(settings.EMAIL_USER).strip()
+                else:
+                    return {"ok": False, "motivo": "En Modo Entrenamiento sin correo del cliente debe existir correo del usuario autenticado (nunca recepción)."}
+            else:
+                destinatario = "recepcion@basculaspesa.com.mx"
         if not destinatario:
             logger.info("[EMAIL] Orden %s no tiene correo_cliente definido. Envío omitido.", folio)
             return {"ok": False, "motivo": "Sin correo de cliente especificado"}
@@ -1588,13 +1685,19 @@ async def enviar_email_orden(
             [orden_consolidada],
             cliente_mostrar,
             es_lote=False,
-            solo_recepcion=es_solo_recepcion_ind,
+            solo_recepcion=(es_solo_recepcion_ind and not es_entrenamiento_ind),
             motivo_sin_correo=motivo_sin_ind,
+            es_entrenamiento=es_entrenamiento_ind,
         )
 
-        cc_efectivo = "" if es_solo_recepcion_ind else normalizar_cc_correo(settings.EMAIL_CC)
-        destino_ind_bd = "PENDIENTE (Solo recepción)" if es_solo_recepcion_ind else destinatario
-        cc_ind_bd = "recepcion@basculaspesa.com.mx" if es_solo_recepcion_ind else cc_efectivo
+        if es_entrenamiento_ind:
+            cc_efectivo = ""
+            destino_ind_bd = destinatario
+            cc_ind_bd = None
+        else:
+            cc_efectivo = "" if es_solo_recepcion_ind else normalizar_cc_correo(settings.EMAIL_CC)
+            destino_ind_bd = "PENDIENTE (Solo recepción)" if es_solo_recepcion_ind else destinatario
+            cc_ind_bd = "recepcion@basculaspesa.com.mx" if es_solo_recepcion_ind else cc_efectivo
         loop = asyncio.get_running_loop()
         ok = await loop.run_in_executor(
             None,
@@ -1605,6 +1708,7 @@ async def enviar_email_orden(
             cuerpo_html,
             cuerpo_texto,
             [(nombre_adj, content_pdf)],
+            es_entrenamiento_ind,
         )
 
         if ok:
@@ -1632,7 +1736,7 @@ async def enviar_email_orden(
                 es_solo_recepcion_ind,
                 motivo_sin_ind,
             )
-            if not es_solo_recepcion_ind and "@" in destino_ind_bd:
+            if not es_entrenamiento_ind and not es_solo_recepcion_ind and "@" in destino_ind_bd:
                 try:
                     await conn.execute(
                         """
@@ -1655,7 +1759,8 @@ async def enviar_email_orden(
                 "destinatario": destino_ind_bd,
                 "correo_enviado": True,
                 "correo_destino": destino_ind_bd,
-                "correo_cc": cc_ind_bd,
+                "correo_cc": cc_ind_bd or "",
+                "es_entrenamiento": es_entrenamiento_ind,
                 "sin_correo_cliente": es_solo_recepcion_ind,
                 "fecha_envio_correo": fecha_mx_str,
                 "asunto": asunto,

@@ -291,6 +291,31 @@ class _FirmaScreenState extends State<FirmaScreen>
         bottom: true,
         child: Column(
           children: [
+            if (PdfService.esOrdenEntrenamientoPdf(widget.capturaData))
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: BoxDecoration(
+                  color: c.surface,
+                  border: Border(bottom: BorderSide(color: c.borderStrong)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(color: c.brandAccent, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'MODO ENTRENAMIENTO — Folio $folio, envío sin CC a recepción',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             _buildResumenBar(),
             Expanded(
               child: Form(
@@ -627,6 +652,7 @@ class _FirmaScreenState extends State<FirmaScreen>
                 ClienteCorreoPokaYokeCard(
                   controller: _correoCtrl,
                   loteId: loteId,
+                  esEntrenamiento: PdfService.esOrdenEntrenamientoPdf(widget.capturaData),
                 ),
 
                 // Si la firma ya fue sincronizada previamente, mostrar estado validado

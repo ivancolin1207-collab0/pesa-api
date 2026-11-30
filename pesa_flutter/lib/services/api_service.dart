@@ -1592,11 +1592,16 @@ class ApiService {
 
   /// Consulta en vivo el siguiente folio consecutivo real en PostgreSQL
   /// para el [tipo] solicitado (OS, RMA, RE, LP, LV, OSOB, OSOCC).
-  Future<Map<String, dynamic>?> getSiguienteFolio(String tipo) async {
+  /// Si [entrenamiento] es true (solo Admin), devuelve la serie aislada `ENT-*`.
+  Future<Map<String, dynamic>?> getSiguienteFolio(
+    String tipo, {
+    bool entrenamiento = false,
+  }) async {
     final t = Uri.encodeQueryComponent(tipo.trim().toUpperCase());
+    final entQ = entrenamiento ? '&entrenamiento=true' : '';
     final paths = <String>[
-      '/api/folios/siguiente?tipo=$t',
-      '/api/v1/folios/siguiente?tipo=$t',
+      '/api/folios/siguiente?tipo=$t$entQ',
+      '/api/v1/folios/siguiente?tipo=$t$entQ',
     ];
     for (final path in paths) {
       try {
@@ -1615,6 +1620,54 @@ class ApiService {
       }
     }
     return null;
+  }
+
+  /// Elimina ÚNICAMENTE todas las órdenes de Modo Entrenamiento (`es_entrenamiento = TRUE`)
+  /// en PostgreSQL (exclusivo Administrador). Nunca toca órdenes reales.
+  Future<Map<String, dynamic>> limpiarEntrenamiento() async {
+    final paths = <String>[
+      '/api/admin/entrenamiento/limpiar',
+      '/api/v1/admin/entrenamiento/limpiar',
+    ];
+    HttpException? lastErr;
+    for (final path in paths) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await http
+            .delete(uri, headers: _authHeaders)
+            .timeout(const Duration(seconds: 25));
+        if (resp.statusCode == 401) {
+          final ok = await _renovarSesionSilenciosa();
+          if (ok) {
+            resp = await http
+                .delete(uri, headers: _authHeaders)
+                .timeout(const Duration(seconds: 25));
+          }
+        }
+        if (resp.statusCode == 200 || resp.statusCode == 204) {
+          if (resp.bodyBytes.isEmpty) {
+            return {'ok': true, 'eliminadas': 0};
+          }
+          final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+          if (decoded is Map) {
+            return Map<String, dynamic>.from(decoded);
+          }
+          return {'ok': true, 'eliminadas': 0};
+        }
+        if (resp.statusCode == 404) {
+          lastErr = HttpException('HTTP 404 en $path');
+          continue;
+        }
+        throw HttpException('HTTP ${resp.statusCode}: ${resp.body}');
+      } catch (e) {
+        if (e is HttpException && e.message.contains('404')) {
+          lastErr = e;
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw lastErr ?? const HttpException('Endpoint de limpieza de entrenamiento no disponible');
   }
 
   // ── Rehacer Orden (desbloqueo, limpieza de firma previa e invalidación PDF) ─

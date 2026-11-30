@@ -52,6 +52,7 @@ all_hidden = sorted(list(set(
         'services.rma_pdf_generator',
         'services.scanner_service',
         'services.control_recepcion_service',
+        'services.entrenamiento_utils',
         'services.tipo_servicio_rules',
         'database',
         'database.connection',

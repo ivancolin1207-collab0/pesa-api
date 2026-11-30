@@ -138,6 +138,9 @@ async def lifespan(app: FastAPI):
                     updated_by             TEXT
                 )""",
                 "CREATE INDEX IF NOT EXISTS idx_control_recepcion_updated_at ON control_recepcion (updated_at DESC)",
+                # v4.1.2: Modo Entrenamiento (sandbox aislado de pruebas con folios ENT-*)
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE",
+                "CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio (es_entrenamiento, fecha DESC)",
             ]:
                 await conn.execute(ddl)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")

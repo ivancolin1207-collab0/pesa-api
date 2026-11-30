@@ -892,6 +892,19 @@ bool _esCorreoDestinoValido(String cand) {
 
 /// Construye la etiqueta institucional de trazabilidad de envío de correo:
 ///   `Enviado el DD/MM/YYYY HH:mm | Para: correo@cliente.com | CC: recepcion@basculaspesa.com.mx`
+/// Detecta de forma segura si una orden pertenece a Modo Entrenamiento (folio ENT-* o flag).
+bool esOrdenEntrenamiento(Map<String, dynamic> orden) {
+  final flag = orden['es_entrenamiento'] ?? orden['entrenamiento'];
+  if (flag == true || flag == 1 || flag == '1' || flag?.toString().toLowerCase() == 'true') {
+    return true;
+  }
+  final folio = (orden['folio_os'] ?? orden['folio'] ?? '').toString().trim().toUpperCase();
+  if (folio.startsWith('ENT-')) return true;
+  final lote = (orden['id_lote'] ?? orden['lote'] ?? '').toString().trim().toUpperCase();
+  if (lote.startsWith('ENT-')) return true;
+  return false;
+}
+
 String formatearInfoEnvioCorreo(Map<String, dynamic> orden) {
   if (!esCorreoEnviadoOrden(orden)) return '';
 
@@ -904,8 +917,12 @@ String formatearInfoEnvioCorreo(Map<String, dynamic> orden) {
     }
   }
 
+  final bool esEnt = esOrdenEntrenamiento(orden);
   String cc = (orden['correo_cc'] ?? '').toString().trim();
-  if (cc.isEmpty || cc.toLowerCase() == 'null' || cc.toLowerCase() == 'none') {
+  if (cc.toLowerCase() == 'null' || cc.toLowerCase() == 'none') {
+    cc = '';
+  }
+  if (!esEnt && cc.isEmpty) {
     cc = 'recepcion@basculaspesa.com.mx';
   }
 
@@ -913,16 +930,21 @@ String formatearInfoEnvioCorreo(Map<String, dynamic> orden) {
     orden['fecha_envio_correo'] ?? orden['fecha_envio_email'],
   );
 
-  if (fechaTxt.isNotEmpty && destino.isNotEmpty) {
-    return 'Enviado el $fechaTxt | Para: $destino | CC: $cc';
+  final enc = fechaTxt.isNotEmpty ? 'Enviado el $fechaTxt' : 'Enviado';
+  if (esEnt) {
+    if (cc.isNotEmpty) {
+      return destino.isNotEmpty ? '$enc | Para: $destino | CC: $cc' : '$enc | CC: $cc';
+    }
+    return destino.isNotEmpty ? '$enc | Para: $destino (Sin CC)' : '$enc (Sin CC)';
   }
-  if (fechaTxt.isNotEmpty) {
-    return 'Enviado el $fechaTxt | CC: $cc';
+
+  if (destino.isNotEmpty && cc.isNotEmpty) {
+    return '$enc | Para: $destino | CC: $cc';
   }
   if (destino.isNotEmpty) {
-    return 'Enviado | Para: $destino | CC: $cc';
+    return '$enc | Para: $destino (Sin CC)';
   }
-  return 'Enviado | CC: $cc';
+  return cc.isNotEmpty ? '$enc | CC: $cc' : enc;
 }
 
 /// Construye la etiqueta de trazabilidad de correo para la cabecera de un lote.
@@ -931,9 +953,10 @@ String formatearInfoEnvioCorreoLote(List<Map<String, dynamic>> items) {
   final enviados = items.where(esCorreoEnviadoOrden).toList();
   if (enviados.isEmpty) return '';
 
+  final bool esEnt = items.any(esOrdenEntrenamiento);
   String destino = '';
   dynamic fechaRaw;
-  String cc = 'recepcion@basculaspesa.com.mx';
+  String cc = esEnt ? '' : 'recepcion@basculaspesa.com.mx';
 
   for (final o in enviados) {
     if (destino.isEmpty) {
@@ -969,6 +992,8 @@ String formatearInfoEnvioCorreoLote(List<Map<String, dynamic>> items) {
   }
 
   final base = formatearInfoEnvioCorreo({
+    'folio_os': items.first['folio_os'] ?? items.first['folio'] ?? '',
+    'es_entrenamiento': esEnt,
     'correo_enviado': 1,
     'correo_destino': destino,
     'correo_cc': cc,

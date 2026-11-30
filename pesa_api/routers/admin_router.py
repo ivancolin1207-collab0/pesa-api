@@ -7,11 +7,13 @@ Endpoints de administración y mantenimiento de datos.
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from pesa_api.core.database import get_db
-from pesa_api.core.security import get_current_user, require_roles
+from pesa_api.core.security import es_admin, get_current_user, require_roles
 
 router = APIRouter()
 logger = logging.getLogger("pesa_api.admin")
@@ -397,6 +399,8 @@ async def obtener_catalogos_admin(
                OR COALESCE(TRIM(os.ns), '') <> ''
                OR COALESCE(TRIM(os.id_equipo::text), '') <> '')
               AND COALESCE(UPPER(TRIM(os.estado)), '') <> 'CANCELADA'
+              AND COALESCE(os.es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
             ORDER BY os.updated_at DESC NULLS LAST, os.id DESC
             LIMIT 2500
             """
@@ -418,3 +422,107 @@ async def obtener_catalogos_admin(
         "tipos_instrumento": tipos_inst_list,
         "historial_instrumentos": historial,
     }
+
+
+# ---------------------------------------------------------------------------
+# DELETE /api/admin/entrenamiento/limpiar  y  /api/v1/admin/entrenamiento/limpiar
+# ---------------------------------------------------------------------------
+async def ejecutar_limpiar_entrenamiento(db, current_user: dict) -> dict:
+    """
+    Lógica central de limpieza masiva segura de órdenes de Modo Entrenamiento.
+    - Exclusiva para Administrador (HTTP 403 para técnicos y recepción).
+    - Jamás toca ni modifica registros con es_entrenamiento = FALSE.
+    """
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: la limpieza de Modo Entrenamiento es exclusiva para Administrador.",
+        )
+
+    try:
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+    except Exception:
+        pass
+
+    rows = await db.fetch(
+        """
+        SELECT id, folio_os, id_lote, pdf_path
+        FROM ordenes_servicio
+        WHERE COALESCE(es_entrenamiento, FALSE) = TRUE
+        """
+    )
+    ids_ent = [int(r["id"]) for r in rows if r and r.get("id") is not None]
+    folios_ent = [str(r["folio_os"]).strip() for r in rows if r and str(r.get("folio_os") or "").strip()]
+    lotes_ent = list({str(r["id_lote"]).strip() for r in rows if r and str(r.get("id_lote") or "").strip()})
+
+    # Limpiar PDFs temporales EXCLUSIVAMENTE si su nombre comienza con 'ENT-'
+    upload_dir = Path(os.environ.get("UPLOAD_DIR", "uploads")).resolve()
+    pdfs_limpiados = 0
+    for r in rows:
+        folio_r = str(r.get("folio_os") or "").strip()
+        if not folio_r.upper().startswith("ENT-"):
+            continue
+        for cand in [
+            Path(str(r.get("pdf_path") or "")),
+            upload_dir / f"{folio_r}.pdf",
+        ]:
+            try:
+                if str(cand).strip() and cand.is_file() and cand.name.upper().startswith("ENT-"):
+                    cand.unlink(missing_ok=True)
+                    pdfs_limpiados += 1
+            except Exception:
+                pass
+
+    # Limpiar tablas hijas huérfanas asociadas únicamente a los IDs de entrenamiento
+    if ids_ent:
+        for child_sql in (
+            "DELETE FROM det_repetibilidad WHERE id_os = ANY($1::int[])",
+            "DELETE FROM det_excentricidad WHERE id_os = ANY($1::int[])",
+            "DELETE FROM det_exactitud WHERE id_os = ANY($1::int[])",
+            "DELETE FROM adjuntos_os WHERE id_os = ANY($1::int[])",
+        ):
+            try:
+                await db.execute(child_sql, ids_ent)
+            except Exception:
+                pass
+
+    keys_ctrl = [k for k in (folios_ent + lotes_ent) if k.upper().startswith("ENT-")]
+    if keys_ctrl:
+        try:
+            await db.execute(
+                "DELETE FROM control_recepcion WHERE grupo_key = ANY($1::text[])",
+                keys_ctrl,
+            )
+        except Exception:
+            pass
+
+    # Eliminación estrictamente acotada: NUNCA borra es_entrenamiento = FALSE
+    res_del = await db.execute("DELETE FROM ordenes_servicio WHERE es_entrenamiento = TRUE")
+    eliminadas = len(ids_ent)
+    try:
+        if isinstance(res_del, str) and res_del.startswith("DELETE "):
+            eliminadas = int(res_del.split()[-1])
+    except Exception:
+        pass
+
+    logger.info(
+        "[ADMIN entrenamiento/limpiar] Eliminadas=%d (pdfs_tmp=%d) por %s",
+        eliminadas, pdfs_limpiados, current_user.get("username"),
+    )
+    return {
+        "ok": True,
+        "eliminadas": eliminadas,
+        "folios": folios_ent,
+        "pdfs_limpiados": pdfs_limpiados,
+    }
+
+
+@router.delete(
+    "/entrenamiento/limpiar",
+    summary="Eliminar únicamente todas las órdenes de Modo Entrenamiento (solo Administrador)",
+)
+async def limpiar_entrenamiento(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_limpiar_entrenamiento(db=db, current_user=current_user)

@@ -107,6 +107,8 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS asignado_firma_por TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_asignacion_firma TIMESTAMP",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE",
+        "CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio (es_entrenamiento, fecha DESC)",
         "ALTER TABLE cliente_sucursales ADD COLUMN IF NOT EXISTS email TEXT",
         "CREATE INDEX IF NOT EXISTS idx_os_fecha_id_desc ON ordenes_servicio (fecha DESC, id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_os_estado ON ordenes_servicio (estado)",
@@ -1108,6 +1110,8 @@ class _DashboardLoader(QThread):
 
     # Resultados de KPIs: (total, proceso, terminadas, fisicos_pend)
     kpis_ready   = pyqtSignal(int, int, int, int)
+    # Conteo total de órdenes en Modo Entrenamiento (para pestaña Entrenamiento (N))
+    ent_count_ready = pyqtSignal(int)
     # Resultados de filtros: list[tuple[int, str]] tecnicos
     filters_ready = pyqtSignal(list)
     # Resultados de tabla: list de tuplas
@@ -1124,6 +1128,7 @@ class _DashboardLoader(QThread):
         combo_tec_id,
         combo_estado: str | None,
         load_filters: bool = False,
+        modo_entrenamiento: bool = False,
         parent=None,
     ):
         super().__init__(parent if isinstance(parent, QWidget) else None)
@@ -1134,6 +1139,7 @@ class _DashboardLoader(QThread):
         self._tec_filter  = combo_tec_id
         self._estado_filt = combo_estado
         self._load_filters = load_filters
+        self._modo_entrenamiento = bool(modo_entrenamiento)
 
     # ------------------------------------------------------------------
     def run(self) -> None:
@@ -1241,13 +1247,20 @@ class _DashboardLoader(QThread):
             conds.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
             params.extend([self._fd, self._fh])
 
-        # RBAC: técnicos de campo ven sus OS y las asignadas para recabar firma
+        # RBAC: técnicos de campo ven sus OS (incluyendo entrenamiento asignado)
+        # Admin/Logística/Recepción separan Operación (es_entrenamiento=FALSE) vs Entrenamiento (TRUE)
         _FULL_ACCESS = {"admin", "logistica", "recepcion"}
-        if not (self._roles & _FULL_ACCESS):
+        es_global = bool(self._roles & _FULL_ACCESS) or not self._roles
+        if not es_global:
             if (("servicio" in self._roles or "calibrador" in self._roles
                     or "inspector" in self._roles) and self._id_tecnico):
                 conds.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
                 params.extend([self._id_tecnico, self._id_tecnico])
+        else:
+            if self._modo_entrenamiento:
+                conds.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%')")
+            else:
+                conds.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'")
 
         # Filtro de técnico del combo — idéntico a _run_table
         if self._tec_filter:
@@ -1256,7 +1269,17 @@ class _DashboardLoader(QThread):
 
         where_sql = " AND ".join(conds) if conds else "TRUE"
 
+        ent_total = 0
         with conn.cursor() as cur:
+            try:
+                cur.execute(
+                    "SELECT COUNT(*) FROM ordenes_servicio "
+                    "WHERE COALESCE(es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(folio_os, ''))) LIKE 'ENT-%%'"
+                )
+                ent_row = cur.fetchone()
+                ent_total = int(ent_row[0] or 0) if ent_row else 0
+            except Exception:
+                ent_total = 0
             cur.execute(f"""
                 SELECT
                     COUNT(*)                                                            AS total_periodo,
@@ -1282,6 +1305,7 @@ class _DashboardLoader(QThread):
                 WHERE {where_sql}
             """, params)
             row = cur.fetchone()
+        self.ent_count_ready.emit(ent_total)
         if row:
             self.kpis_ready.emit(
                 int(row[0] or 0), int(row[1] or 0),
@@ -1312,9 +1336,10 @@ class _DashboardLoader(QThread):
         conditions: list = []
         params: list = []
 
-        # RBAC: técnico ve sus propias OS y las asignadas para recabar firma
+        # RBAC: técnico ve sus propias OS y las asignadas para recabar firma (incluye entrenamiento)
         _FULL_ACCESS = {"admin", "logistica", "recepcion"}
-        if not (self._roles & _FULL_ACCESS):
+        es_global = bool(self._roles & _FULL_ACCESS) or not self._roles
+        if not es_global:
             if (("servicio" in self._roles or "calibrador" in self._roles
                     or "inspector" in self._roles) and self._id_tecnico):
                 conditions.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
@@ -1325,7 +1350,12 @@ class _DashboardLoader(QThread):
             where_clause = "AND (" + " OR ".join(conditions) + ")"
 
         where_extra: list = []
-        if self._fd and self._fh:
+        if es_global:
+            if self._modo_entrenamiento:
+                where_extra.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%')")
+            else:
+                where_extra.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'")
+        if self._fd and self._fh and not self._modo_entrenamiento:
             where_extra.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
             params.extend([self._fd, self._fh])
         if self._tec_filter:
@@ -1432,7 +1462,12 @@ class _DashboardLoader(QThread):
                     COALESCE(os.ubicacion, '')                            AS ubicacion_equipo,
                     COALESCE(os.numero_cca, '')                           AS numero_cca,
                     COALESCE(os.numero_dve, '')                           AS numero_dve,
-                    COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+                    CASE
+                        WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                          OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%'
+                        THEN COALESCE(os.correo_cc, '')
+                        ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+                    END AS correo_cc,
                     COALESCE(os.motivo_cancelacion, '')                   AS motivo_cancelacion,
                     COALESCE(os.cancelada_por, '')                        AS cancelada_por,
                     os.fecha_cancelacion::text                            AS fecha_cancelacion,
@@ -1504,7 +1539,12 @@ class _DashboardLoader(QThread):
                     COALESCE(os.ubicacion, '') AS ubicacion_equipo,
                     COALESCE(os.numero_cca, '') AS numero_cca,
                     COALESCE(os.numero_dve, '') AS numero_dve,
-                    COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+                    CASE
+                        WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                          OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%'
+                        THEN COALESCE(os.correo_cc, '')
+                        ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+                    END AS correo_cc,
                     COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
                     COALESCE(os.cancelada_por, '') AS cancelada_por,
                     os.fecha_cancelacion::text AS fecha_cancelacion,
@@ -1799,7 +1839,12 @@ class _SearchWorker(QThread):
                         COALESCE(os.ubicacion, '') AS ubicacion_equipo,
                         COALESCE(os.numero_cca, '') AS numero_cca,
                         COALESCE(os.numero_dve, '') AS numero_dve,
-                        COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx') AS correo_cc,
+                        CASE
+                        WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                          OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%'
+                        THEN COALESCE(os.correo_cc, '')
+                        ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+                    END AS correo_cc,
                         COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
                         COALESCE(os.cancelada_por, '') AS cancelada_por,
                         os.fecha_cancelacion,
@@ -1922,6 +1967,8 @@ class DashboardWidget(QWidget):
         self._all_loaded_rows: list = []
         self._date_preset  = "mes"
         self._active_kpi_filter: str = "all"
+        self._modo_entrenamiento: bool = False
+        self._ent_count: int = 0
         self._filters_loaded = False
 
         # ── Caché en memoria para navegación instantánea entre pestañas ──────
@@ -1969,6 +2016,11 @@ class DashboardWidget(QWidget):
 
         # 1. Header de bienvenida
         self._inner_lay.addWidget(self._build_header())
+
+        # 1b. Control segmentado discreto para Admin: Operación | Entrenamiento (N) + Limpiar pruebas
+        self._ent_bar = self._build_entrenamiento_bar()
+        if self._ent_bar is not None:
+            self._inner_lay.addWidget(self._ent_bar)
 
         # 2. KPI Cards (4 tarjetas interactivas con filtro rápido al clic)
         kpi_row = QHBoxLayout()
@@ -2150,6 +2202,187 @@ class DashboardWidget(QWidget):
             lay.addWidget(self.btn_nueva_os)
 
         return w
+
+    def _usuario_es_admin_dash(self) -> bool:
+        try:
+            from auth.session_context import es_admin, session
+            if session and session.is_authenticated:
+                return es_admin(session)
+        except Exception:
+            pass
+        return True
+
+    def _build_entrenamiento_bar(self) -> Optional[QFrame]:
+        """Control segmentado discreto exclusivo para Admin: Operación | Entrenamiento (N)."""
+        if not self._usuario_es_admin_dash():
+            return None
+        bar = QFrame()
+        bar.setObjectName("dash_entrenamiento_bar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self._btn_seg_operacion = QPushButton("Operación")
+        self._btn_seg_operacion.setCheckable(True)
+        self._btn_seg_operacion.setChecked(True)
+        self._btn_seg_operacion.setFixedHeight(32)
+        self._btn_seg_operacion.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_seg_operacion.clicked.connect(lambda: self._set_vista_entrenamiento(False))
+        lay.addWidget(self._btn_seg_operacion)
+
+        self._btn_seg_entrenamiento = QPushButton("Entrenamiento (0)")
+        self._btn_seg_entrenamiento.setCheckable(True)
+        self._btn_seg_entrenamiento.setChecked(False)
+        self._btn_seg_entrenamiento.setFixedHeight(32)
+        self._btn_seg_entrenamiento.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_seg_entrenamiento.clicked.connect(lambda: self._set_vista_entrenamiento(True))
+        lay.addWidget(self._btn_seg_entrenamiento)
+
+        lay.addStretch()
+
+        self._btn_limpiar_pruebas = QPushButton("Limpiar pruebas")
+        self._btn_limpiar_pruebas.setObjectName("btn_limpiar_pruebas")
+        self._btn_limpiar_pruebas.setProperty("variant", "secondary")
+        self._btn_limpiar_pruebas.setFixedHeight(32)
+        self._btn_limpiar_pruebas.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_limpiar_pruebas.setVisible(False)
+        self._btn_limpiar_pruebas.clicked.connect(self._on_limpiar_pruebas_clicked)
+        lay.addWidget(self._btn_limpiar_pruebas)
+
+        self._style_entrenamiento_seg()
+        try:
+            from ui.theme import theme_manager as _tm_d
+            _tm_d.theme_changed.connect(lambda _d=False: self._style_entrenamiento_seg())
+        except Exception:
+            pass
+        return bar
+
+    def _style_entrenamiento_seg(self) -> None:
+        if not hasattr(self, "_btn_seg_operacion"):
+            return
+        try:
+            from ui.theme import PALETTE as _P
+        except Exception:
+            return
+        for btn, active in (
+            (self._btn_seg_operacion, not self._modo_entrenamiento),
+            (self._btn_seg_entrenamiento, self._modo_entrenamiento),
+        ):
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['text_primary']}; color: {_P['surface']};"
+                    f" border: 1px solid {_P['text_primary']}; border-radius: 7px;"
+                    f" font-size: 12px; font-weight: 600; padding: 0 14px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_primary']};"
+                    f" border: 1px solid {_P['border']}; border-radius: 7px;"
+                    f" font-size: 12px; font-weight: 500; padding: 0 14px; }}"
+                    f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+                )
+
+    def _set_vista_entrenamiento(self, activo: bool) -> None:
+        self._modo_entrenamiento = bool(activo)
+        if hasattr(self, "_btn_seg_operacion"):
+            self._btn_seg_operacion.setChecked(not self._modo_entrenamiento)
+        if hasattr(self, "_btn_seg_entrenamiento"):
+            self._btn_seg_entrenamiento.setChecked(self._modo_entrenamiento)
+        if hasattr(self, "_btn_limpiar_pruebas"):
+            self._btn_limpiar_pruebas.setVisible(self._modo_entrenamiento)
+        self._style_entrenamiento_seg()
+        self._cache_valid = False
+        self._data_cache.clear()
+        self._async_refresh(load_filters=False, force=True)
+
+    @pyqtSlot(int)
+    def _on_ent_count_ready(self, count: int) -> None:
+        self._ent_count = int(count or 0)
+        if hasattr(self, "_btn_seg_entrenamiento"):
+            self._btn_seg_entrenamiento.setText(f"Entrenamiento ({self._ent_count})")
+
+    def _on_limpiar_pruebas_clicked(self) -> None:
+        if not self._usuario_es_admin_dash():
+            return
+        resp = QMessageBox.question(
+            self,
+            "Limpiar órdenes de entrenamiento",
+            f"¿Eliminar permanentemente las {self._ent_count} orden(es) de Modo Entrenamiento (folios ENT-)?\n\n"
+            "Las órdenes reales de producción NO se verán afectadas.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        eliminadas = 0
+        try:
+            # 1) Intentar vía API REST DELETE /api/admin/entrenamiento/limpiar si hay token
+            api_ok = False
+            try:
+                from services.http_client import http_client
+                if http_client and hasattr(http_client, "delete"):
+                    r = http_client.delete("/api/admin/entrenamiento/limpiar", timeout=20)
+                    if r is not None and getattr(r, "status_code", 0) in (200, 204):
+                        data = r.json() if getattr(r, "content", None) else {}
+                        eliminadas = int(data.get("eliminadas", 0))
+                        api_ok = True
+            except Exception:
+                api_ok = False
+
+            # 2) Respaldo directo seguro sobre PostgreSQL (estrictamente WHERE es_entrenamiento = TRUE)
+            if not api_ok and _DEPS_OK and _db_pool is not None:
+                conn = _db_pool.get_connection()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT id, folio_os, id_lote FROM ordenes_servicio WHERE COALESCE(es_entrenamiento, FALSE) = TRUE"
+                        )
+                        ent_rows = cur.fetchall()
+                        ids_e = [int(r[0]) for r in ent_rows if r[0] is not None]
+                        folios_e = [str(r[1]).strip() for r in ent_rows if r[1]]
+                        lotes_e = list({str(r[2]).strip() for r in ent_rows if r[2]})
+                        if ids_e:
+                            for child_q in (
+                                "DELETE FROM det_repetibilidad WHERE id_os = ANY(%s)",
+                                "DELETE FROM det_excentricidad WHERE id_os = ANY(%s)",
+                                "DELETE FROM det_exactitud WHERE id_os = ANY(%s)",
+                                "DELETE FROM adjuntos_os WHERE id_os = ANY(%s)",
+                            ):
+                                try:
+                                    cur.execute(child_q, (ids_e,))
+                                except Exception:
+                                    pass
+                        keys_e = [k for k in (folios_e + lotes_e) if k.upper().startswith("ENT-")]
+                        if keys_e:
+                            try:
+                                cur.execute("DELETE FROM control_recepcion WHERE grupo_key = ANY(%s)", (keys_e,))
+                            except Exception:
+                                pass
+                        cur.execute("DELETE FROM ordenes_servicio WHERE es_entrenamiento = TRUE")
+                        eliminadas = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(ids_e)
+                    conn.commit()
+                finally:
+                    _db_pool.release_connection(conn)
+
+            # 3) Limpiar también copias en SQLite local si existe
+            if _HAS_SYNC and _sync_manager is not None:
+                try:
+                    with _sync_manager._get_local_conn() as sconn:
+                        sconn.execute("DELETE FROM ordenes_servicio WHERE COALESCE(es_entrenamiento, 0) = 1 OR UPPER(folio_os) LIKE 'ENT-%'")
+                        sconn.commit()
+                except Exception:
+                    pass
+
+            QMessageBox.information(
+                self,
+                "Pruebas limpiadas",
+                f"Se eliminaron {eliminadas} orden(es) de Modo Entrenamiento. La operación real permanece intacta.",
+            )
+            self._cache_valid = False
+            self._data_cache.clear()
+            self._async_refresh(load_filters=False, force=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"No se pudieron limpiar las pruebas:\n{exc}")
 
     # -------------------------------------------------------------------------
     # Barra de filtros unificada (Segmented Toolbar)
@@ -2984,9 +3217,11 @@ class DashboardWidget(QWidget):
             combo_tec_id=combo_tec,
             combo_estado=combo_est,
             load_filters=load_filters and not self._filters_loaded,
+            modo_entrenamiento=self._modo_entrenamiento,
             parent=self,
         )
         self._loader.kpis_ready.connect(self._on_kpis_ready)
+        self._loader.ent_count_ready.connect(self._on_ent_count_ready)
         self._loader.filters_ready.connect(self._on_filters_ready)
         self._loader.rows_ready.connect(self._on_rows_ready)
         self._loader.error.connect(self._on_load_error)
@@ -3317,12 +3552,15 @@ class DashboardWidget(QWidget):
         enviado_flag = bool(row[22]) if len(row) > 22 and row[22] is not None else False
         dest_mail = str(row[23] or "").strip() if len(row) > 23 and row[23] is not None else ""
         fecha_mail = row[24] if len(row) > 24 else None
+        es_ent_row = str(folio or "").strip().upper().startswith("ENT-")
         cc_mail = (
             str(row[30] or "").strip()
             if len(row) > 30 and row[30] is not None and str(row[30]).strip()
-            else "recepcion@basculaspesa.com.mx"
+            else ("" if es_ent_row else "recepcion@basculaspesa.com.mx")
         )
         info_correo = formatear_info_envio_correo({
+            "folio_os": folio,
+            "es_entrenamiento": es_ent_row,
             "correo_enviado": enviado_flag,
             "correo_destino": dest_mail,
             "fecha_envio_correo": fecha_mail,
@@ -3370,9 +3608,10 @@ class DashboardWidget(QWidget):
         if not enviados:
             return ""
 
+        es_ent_lote = any(str(r[0] or "").strip().upper().startswith("ENT-") for r in activas_lote)
         dest_mail = ""
         fecha_mail = None
-        cc_mail = "recepcion@basculaspesa.com.mx"
+        cc_mail = "" if es_ent_lote else "recepcion@basculaspesa.com.mx"
 
         for r in enviados:
             if not dest_mail and len(r) > 23 and r[23] and str(r[23]).strip():
@@ -3389,6 +3628,8 @@ class DashboardWidget(QWidget):
                     break
 
         base_txt = formatear_info_envio_correo({
+            "folio_os": str(activas_lote[0][0] or "") if activas_lote else "",
+            "es_entrenamiento": es_ent_lote,
             "correo_enviado": True,
             "correo_destino": dest_mail,
             "fecha_envio_correo": fecha_mail,
@@ -3434,6 +3675,12 @@ class DashboardWidget(QWidget):
         lbl_folio.setProperty("role", "muted" if is_cancelled else "subSectionTitle")
         lbl_folio.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         top_lay.addWidget(lbl_folio)
+
+        if str(folio_base or "").strip().upper().startswith("ENT-"):
+            lbl_ent = QLabel("Entrenamiento")
+            lbl_ent.setProperty("role", "chip")
+            lbl_ent.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            top_lay.addWidget(lbl_ent)
 
         if is_cancelled:
             lbl_canc = QLabel("Cancelada")
@@ -4252,10 +4499,12 @@ class DashboardWidget(QWidget):
         btn_mail_lote.setFixedSize(112, 28)
         btn_mail_lote.setCursor(Qt.CursorShape.PointingHandCursor)
         if lote_email_enviado:
+            es_ent_tt = any(str(f_it or "").strip().upper().startswith("ENT-") for f_it in (all_folios or []))
+            cc_tt_line = "(Sin CC - Modo Entrenamiento)" if es_ent_tt else "CC: recepcion@basculaspesa.com.mx"
             tt_lote = (
                 f"{info_lote_tt}\n(Clic para reenviar lote)"
                 if info_lote_tt
-                else f"Correo de lote enviado a: {correo_lote or 'Destinatario'}\nCC: recepcion@basculaspesa.com.mx\n(Clic para reenviar lote)"
+                else f"Correo de lote enviado a: {correo_lote or 'Destinatario'}\n{cc_tt_line}\n(Clic para reenviar lote)"
             )
             btn_mail_lote.setToolTip(tt_lote)
         else:

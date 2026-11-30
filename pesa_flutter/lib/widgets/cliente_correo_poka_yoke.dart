@@ -75,6 +75,7 @@ class ClienteCorreoController extends ChangeNotifier {
   bool _esOpcional = false;
   bool _heredadoDeLote = false;
   bool _precargadoDeOficina = false;
+  bool _esEntrenamiento = false;
   List<String> _correosFrecuentes = [];
 
   ClienteCorreoController({bool esOpcional = false}) : _esOpcional = esOpcional {
@@ -87,6 +88,7 @@ class ClienteCorreoController extends ChangeNotifier {
   bool get esOpcional => _esOpcional;
   bool get heredadoDeLote => _heredadoDeLote;
   bool get precargadoDeOficina => _precargadoDeOficina;
+  bool get esEntrenamiento => _esEntrenamiento;
   List<String> get correosFrecuentes => List.unmodifiable(_correosFrecuentes);
 
   set esOpcional(bool value) {
@@ -162,6 +164,11 @@ class ClienteCorreoController extends ChangeNotifier {
     final String clienteNom = (orden['cliente'] ?? orden['cliente_nombre'] ?? orden['razon_social'] ?? '').toString().trim();
     final String sucursalNom = (orden['sucursal'] ?? orden['direccion'] ?? '').toString().trim();
     final String folio = (orden['folio_os'] ?? orden['folio'] ?? '').toString().trim();
+    _esEntrenamiento = orden['es_entrenamiento'] == true ||
+        orden['es_entrenamiento'] == 1 ||
+        orden['es_entrenamiento'] == '1' ||
+        folio.toUpperCase().startsWith('ENT-') ||
+        loteId.toUpperCase().startsWith('ENT-');
 
     // 1. Revisar memoria en vivo del lote
     if (loteId.isNotEmpty) {
@@ -331,12 +338,14 @@ class ClienteCorreoController extends ChangeNotifier {
 class ClienteCorreoPokaYokeCard extends StatelessWidget {
   final ClienteCorreoController controller;
   final String? loteId;
+  final bool esEntrenamiento;
   final EdgeInsetsGeometry margin;
 
   const ClienteCorreoPokaYokeCard({
     super.key,
     required this.controller,
     this.loteId,
+    this.esEntrenamiento = false,
     this.margin = const EdgeInsets.only(bottom: 10),
   });
 
@@ -493,9 +502,13 @@ class ClienteCorreoPokaYokeCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 5),
                 Text(
-                  perteneceALote
-                      ? 'CC automático: recepcion@basculaspesa.com.mx · Se aplicará a todo este lote.'
-                      : 'CC automático: recepcion@basculaspesa.com.mx',
+                  (esEntrenamiento || controller.esEntrenamiento)
+                      ? (perteneceALote
+                          ? 'Sin CC a recepción (Modo Entrenamiento) · Se aplicará a todo este lote.'
+                          : 'Sin CC a recepción (Modo Entrenamiento)')
+                      : (perteneceALote
+                          ? 'CC automático: recepcion@basculaspesa.com.mx · Se aplicará a todo este lote.'
+                          : 'CC automático: recepcion@basculaspesa.com.mx'),
                   style: TextStyle(fontSize: 11, color: c.textSecondary),
                 ),
               ],

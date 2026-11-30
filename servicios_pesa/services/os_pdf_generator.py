@@ -591,6 +591,8 @@ class OsPdfGenerator:
         )
         y = self._draw_nota(c, y_after_firmas)
         self._draw_footer_bar(c)
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        dibujar_marca_agua_entrenamiento(c, os_data, width=self.W, height=self.H)
 
     # --- Helper único de detección de modalidad (normaliza acentos) ----------
 
@@ -3201,12 +3203,15 @@ class OsobPdfGenerator:
         c.setSubject("FORMATO DE INSPECCIÓN Y REVISIÓN DE BÁSCULAS")
 
         try:
+            from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
             if calca and not digital:
                 for copy_label in ("ORIGINAL", "COPIA"):
                     self.draw_on_canvas(c, os_data, digital=False, copy_label=copy_label)
+                    dibujar_marca_agua_entrenamiento(c, os_data)
                     c.showPage()
             else:
                 self.draw_on_canvas(c, os_data, digital=bool(digital), copy_label="")
+                dibujar_marca_agua_entrenamiento(c, os_data)
                 c.showPage()
             c.save()
             _os.replace(tmp_path, output_path)
@@ -4103,10 +4108,12 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.setAuthor("Servicios PESA — Básculas PESA")
         c.setSubject("FORMATO DE DIAGNÓSTICO Y REVISIÓN DE CELDA DE CARGA")
 
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
         is_digital = self._is_digital_filled(d) and not calca
         num_copies = 2 if calca else 1
         for _ in range(num_copies):
             self.draw_on_canvas(c, d, digital=is_digital)
+            dibujar_marca_agua_entrenamiento(c, d)
             c.showPage()
 
         c.save()
@@ -4146,8 +4153,10 @@ class OsoccPdfGenerator(OsobPdfGenerator):
             if equipos_por_folio and folio in equipos_por_folio:
                 row_data.update(equipos_por_folio[folio])
             d = self._normalize_data(row_data)
+            from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
             for _ in range(copies):
                 self.draw_on_canvas(c, d, digital=False)
+                dibujar_marca_agua_entrenamiento(c, d)
                 if total > 1:
                     c.setFillColor(_GRAY_DARK)
                     c.setFont("Helvetica", 6.5)
