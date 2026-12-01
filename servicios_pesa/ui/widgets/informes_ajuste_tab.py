@@ -1,33 +1,35 @@
 # -*- coding: utf-8 -*-
 """Módulo "Informes de Ajuste" (NOM-010-SCFI-1994) para Windows PyQt6.
 
-Incluye:
-  - Bandeja de Informes generados + selección rápida de OS de Ajuste para generar borrador.
-  - Editor vivo de Instrumento, Clase de Exactitud automática NOM-010 y tabla de EMT en servicio (2×).
-  - Multi-selector de Patrones de Referencia (11 juegos oficiales precargados).
-  - Tabla Antes vs. Después con cálculo automático de Error Inicial, Error Final, EMT y Cumplimiento.
-  - Flujo de Revisión/Firma (estampa firma guardada de Admin / Logística / Recepción), vista previa PDF 2 págs
-    y envío por correo obligatorio con CC automático a recepcion@basculaspesa.com.mx.
+Arquitectura Apple/Linear de 2 vistas (QStackedWidget):
+  - Vista 0 (Bandeja — 100% ancho): filtros segmentados, buscador 300ms, tabla paginada <= 35 filas/pág.
+  - Vista 1 (Workspace Split 52% / 48%): editor en 3 sub-pestañas (sin scrolls anidados) +
+    vista previa PDF embebida en tiempo real de 2 páginas (renderizado asíncrono en QThreadPool).
+  - Flujo estricto: BORRADOR -> PENDIENTE_REVISION -> APROBADO (sin auto-aprobación).
+    Solo ADMIN, RECEPCIÓN o LOGÍSTICA pueden aprobar/firmar o devolver a corrección.
 """
 from __future__ import annotations
 
 import logging
 import os
 import tempfile
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QDesktopServices
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
-    QFormLayout,
+    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -35,7 +37,10 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
+    QStackedWidget,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -44,43 +49,203 @@ from PyQt6.QtWidgets import (
 )
 
 from auth.session_context import session
+from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
 from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010
 from services.informe_ajuste_service import (
+    DEFAULT_METODO_AJUSTE,
+    DEFAULT_NORMA_APLICABLE,
     DEFAULT_TRAZABILIDAD,
+    ESTADO_APROBADO,
+    ESTADO_BORRADOR,
+    ESTADO_PENDIENTE_REVISION,
     InformeAjusteDesktopRepo,
+    normalizar_estado_informe,
     puede_revisar_informe,
 )
-from ui.theme import PALETTE, repolish_widget, show_toast, theme_manager
+from ui.theme import PALETTE, show_toast, theme_manager
 
 logger = logging.getLogger("ui.informes_ajuste_tab")
 
 
+def _add_months_iso(base_iso: str, months: int) -> str:
+    try:
+        y, m, d = [int(x) for x in str(base_iso or "")[:10].split("-")]
+        dt = date(y, m, d)
+    except Exception:
+        dt = date.today()
+    tot_m = dt.month - 1 + months
+    ny = dt.year + tot_m // 12
+    nm = (tot_m % 12) + 1
+    import calendar
+    max_d = calendar.monthrange(ny, nm)[1]
+    return date(ny, nm, min(dt.day, max_d)).isoformat()
+
+
+def _safe_float_cell(item: Optional[QTableWidgetItem]) -> Optional[float]:
+    if not item:
+        return None
+    s = item.text().strip().replace(",", "")
+    if not s or s in ("—", "-", "/", "N/A"):
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def _fmt_cell(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    try:
+        f = float(val)
+        return str(int(round(f))) if abs(f - round(f)) < 1e-9 else f"{f:.4f}".rstrip("0").rstrip(".")
+    except Exception:
+        return str(val)
+
+
+def _estado_badge_meta(estado: str) -> tuple[str, str]:
+    est = normalizar_estado_informe(estado)
+    if est == ESTADO_APROBADO:
+        return ("Aprobado", PALETTE.get("dot_green", "#34C759"))
+    if est == ESTADO_PENDIENTE_REVISION:
+        return ("En Revisión", PALETTE.get("brand", "#C8102E"))
+    return ("Borrador", PALETTE.get("dot_neutral", "#8E8E93"))
+
+
+class _SignalsBridge(QObject):
+    list_done = pyqtSignal(int, list, list)
+    list_err = pyqtSignal(int, str)
+    os_done = pyqtSignal(int, list)
+    os_err = pyqtSignal(int, str)
+    preload_done = pyqtSignal(int, dict)
+    preload_err = pyqtSignal(int, str)
+    preview_done = pyqtSignal(int, bytes, list)
+    preview_err = pyqtSignal(int, str)
+
+
+class _ListWorker(QRunnable):
+    def __init__(self, seq: int, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = seq
+        self._repo = repo
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            pats = self._repo.listar_patrones(solo_activos=True)
+            infs = self._repo.listar_informes(limit=500)
+            try:
+                self._bridge.list_done.emit(self._seq, infs, pats)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.list_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
+class _EligibleOSWorker(QRunnable):
+    def __init__(self, seq: int, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = seq
+        self._repo = repo
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            rows = self._repo.listar_os_ajuste_elegibles(incluir_entrenamiento=True, limit=150)
+            try:
+                self._bridge.os_done.emit(self._seq, rows)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.os_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
+class _PreloadOSWorker(QRunnable):
+    def __init__(self, seq: int, folio_os: str, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = seq
+        self._folio = folio_os
+        self._repo = repo
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            borrador = self._repo.preparar_desde_os(self._folio)
+            try:
+                self._bridge.preload_done.emit(self._seq, borrador)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.preload_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
+class _PdfPreviewWorker(QRunnable):
+    def __init__(self, seq: int, payload: Dict[str, Any], scale: float, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = seq
+        self._payload = payload
+        self._scale = scale
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            pdf_bytes = generar_pdf_informe_ajuste(self._payload)
+            imgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
+            try:
+                self._bridge.preview_done.emit(self._seq, pdf_bytes, imgs)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.preview_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
 class SeleccionarOSDailog(QDialog):
-    """Selector de OS existente de Ajuste para generar un Informe de Servicio."""
+    """Selector asíncrono de OS de Ajuste para generar un borrador de Informe."""
 
     def __init__(self, repo: InformeAjusteDesktopRepo, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._repo = repo
+        self._items: List[Dict[str, Any]] = []
+        self._load_seq = 0
+        self._bridge = _SignalsBridge(self)
+        self._bridge.os_done.connect(self._on_loaded)
+        self._bridge.os_err.connect(self._on_error)
         self.folio_elegido: Optional[str] = None
         self.setWindowTitle("Generar Informe de Ajuste desde OS")
-        self.resize(760, 440)
+        self.resize(820, 480)
         self._build_ui()
         self._apply_theme()
-        self._load()
+        self._load_async()
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
 
-        lbl = QLabel("Selecciona una Orden de Servicio para precargar equipo, mediciones y firma del técnico:")
+        lbl = QLabel("Selecciona una Orden de Servicio para precargar equipo, mediciones NOM-010 y firma:")
         lbl.setProperty("role", "muted")
         lay.addWidget(lbl)
 
         self.ed_filtro = QLineEdit()
-        self.ed_filtro.setPlaceholderText("Filtrar por folio OS, cliente o serie...")
+        self.ed_filtro.setPlaceholderText("Filtrar por folio OS, cliente, marca o serie...")
         self.ed_filtro.textChanged.connect(self._render)
         lay.addWidget(self.ed_filtro)
+
+        self.lbl_estado = QLabel("Cargando órdenes disponibles...")
+        self.lbl_estado.setProperty("role", "hint")
+        lay.addWidget(self.lbl_estado)
 
         self.tabla = QTableWidget(0, 6)
         self.tabla.setHorizontalHeaderLabels(["Folio OS", "Fecha", "Cliente", "Servicio", "Equipo", "Técnico"])
@@ -117,30 +282,49 @@ class SeleccionarOSDailog(QDialog):
             f"QHeaderView::section {{ background: {PALETTE['table_header']}; color: {PALETTE['text_secondary']}; padding: 6px; border: none; }}"
         )
 
-    def _load(self) -> None:
-        self._items = self._repo.listar_os_ajuste_elegibles(incluir_entrenamiento=True, limit=120)
+    def _load_async(self) -> None:
+        self._load_seq += 1
+        QThreadPool.globalInstance().start(_EligibleOSWorker(self._load_seq, self._repo, self._bridge))
+
+    def _on_loaded(self, seq: int, rows: list) -> None:
+        if seq != self._load_seq:
+            return
+        self._items = rows or []
+        self.lbl_estado.setText(f"{len(self._items)} órdenes elegibles")
         self._render()
+
+    def _on_error(self, seq: int, msg: str) -> None:
+        if seq != self._load_seq:
+            return
+        self.lbl_estado.setText(f"No se pudieron cargar las órdenes: {msg}")
 
     def _render(self) -> None:
         q = self.ed_filtro.text().strip().lower()
         vis = [
             r for r in self._items
-            if not q or any(q in str(r.get(k) or "").lower() for k in ("folio_os", "cliente_nombre", "serie", "tecnico_nombre"))
+            if not q or any(
+                q in str(r.get(k) or "").lower()
+                for k in ("folio_os", "cliente_nombre", "marca", "modelo", "serie", "tecnico_nombre")
+            )
         ]
-        self.tabla.setRowCount(len(vis))
-        for i, r in enumerate(vis):
-            eq = f"{r.get('marca', '')} {r.get('modelo', '')}".strip() or "—"
-            for c_i, val in enumerate([
-                str(r.get("folio_os") or ""),
-                str(r.get("fecha") or "")[:10],
-                str(r.get("cliente_nombre") or ""),
-                str(r.get("tipo_servicio") or ""),
-                eq,
-                str(r.get("tecnico_nombre") or ""),
-            ]):
-                it = QTableWidgetItem(val)
-                it.setData(Qt.ItemDataRole.UserRole, r.get("folio_os"))
-                self.tabla.setItem(i, c_i, it)
+        self.tabla.setUpdatesEnabled(False)
+        try:
+            self.tabla.setRowCount(len(vis))
+            for i, r in enumerate(vis):
+                eq = f"{r.get('marca', '')} {r.get('modelo', '')}".strip() or "—"
+                for c_i, val in enumerate([
+                    str(r.get("folio_os") or ""),
+                    str(r.get("fecha") or "")[:10],
+                    str(r.get("cliente_nombre") or ""),
+                    str(r.get("tipo_servicio") or ""),
+                    eq,
+                    str(r.get("tecnico_nombre") or ""),
+                ]):
+                    it = QTableWidgetItem(val)
+                    it.setData(Qt.ItemDataRole.UserRole, r.get("folio_os"))
+                    self.tabla.setItem(i, c_i, it)
+        finally:
+            self.tabla.setUpdatesEnabled(True)
 
     def _aceptar(self) -> None:
         row = self.tabla.currentRow()
@@ -152,7 +336,9 @@ class SeleccionarOSDailog(QDialog):
 
 
 class InformesAjusteTab(QWidget):
-    """Módulo completo de Informes de Servicio (Ajuste) con NOM-010-SCFI-1994."""
+    """Módulo Apple/Linear de Informes de Servicio (Ajuste) con Preview PDF embebida."""
+
+    _PAGE_SIZE = 35
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -161,605 +347,1487 @@ class InformesAjusteTab(QWidget):
         self._patrones_cat: List[Dict[str, Any]] = []
         self._current_id: Optional[int] = None
         self._current_data: Dict[str, Any] = {}
+        self._last_pdf_bytes: Optional[bytes] = None
+        self._last_qimages: List[Any] = []
+        self._preview_scale: float = 1.45
+        self._fit_width: bool = True
         self._updating_ui = False
+        self._filtro_estado_tab: str = "TODOS"
+        self._current_page: int = 1
+        self._total_pages: int = 1
+        self._list_seq: int = 0
+        self._preload_seq: int = 0
+        self._preview_seq: int = 0
+
+        self._bridge = _SignalsBridge(self)
+        self._bridge.list_done.connect(self._on_list_done)
+        self._bridge.list_err.connect(self._on_list_err)
+        self._bridge.preload_done.connect(self._on_preload_done)
+        self._bridge.preload_err.connect(self._on_preload_err)
+        self._bridge.preview_done.connect(self._on_preview_done)
+        self._bridge.preview_err.connect(self._on_preview_err)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(300)
+        self._search_timer.timeout.connect(self._on_debounced_search)
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(600)
+        self._preview_timer.timeout.connect(self._trigger_preview_now)
+
         self._build_ui()
         theme_manager.subscribe(lambda _m: self._apply_theme())
         self._apply_theme()
         self.recargar_todo()
 
+    # =========================================================================
+    # Construcción de UI (2 Vistas: Bandeja y Workspace Split)
+    # =========================================================================
     def _build_ui(self) -> None:
         self.setProperty("canvas", True)
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Barra superior
-        top = QHBoxLayout()
+        self._stack = QStackedWidget()
+        self._page_bandeja = self._build_bandeja_view()
+        self._page_workspace = self._build_workspace_view()
+        self._stack.addWidget(self._page_bandeja)
+        self._stack.addWidget(self._page_workspace)
+        self._stack.setCurrentWidget(self._page_bandeja)
+        root.addWidget(self._stack, 1)
+
+    def _build_bandeja_view(self) -> QWidget:
+        page = QWidget()
+        page.setProperty("canvas", True)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+
+        # Cabecera Bandeja
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
         tcol = QVBoxLayout()
         tcol.setSpacing(2)
-        self.lbl_title = QLabel("Informes de Servicio — Ajuste Metrológico")
+        self.lbl_title = QLabel("Informes de Ajuste")
         self.lbl_title.setProperty("role", "pageTitle")
-        self.lbl_sub = QLabel("Evaluación NOM-010-SCFI-1994 (EMT 2× en servicio), firma de revisión y envío PDF (2 hojas).")
+        self.lbl_sub = QLabel("Evaluación NOM-010-SCFI-1994 (EMT 2× en servicio), aprobación y vista previa PDF de 2 páginas.")
         self.lbl_sub.setProperty("role", "muted")
         tcol.addWidget(self.lbl_title)
         tcol.addWidget(self.lbl_sub)
-        top.addLayout(tcol, 1)
+        hdr.addLayout(tcol, 1)
+
+        self.btn_refresh = QPushButton("Actualizar")
+        self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self.recargar_todo)
+        hdr.addWidget(self.btn_refresh)
 
         self.btn_desde_os = QPushButton("+ Nuevo desde OS de Ajuste")
         self.btn_desde_os.setProperty("variant", "primary")
+        self.btn_desde_os.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_desde_os.clicked.connect(self._abrir_selector_os)
-        top.addWidget(self.btn_desde_os)
+        hdr.addWidget(self.btn_desde_os)
+        lay.addLayout(hdr)
 
-        self.btn_refresh = QPushButton("Actualizar")
-        self.btn_refresh.clicked.connect(self.recargar_todo)
-        top.addWidget(self.btn_refresh)
-        root.addLayout(top)
+        # Barra de filtros (buscador 300ms + píldoras segmentadas)
+        fbar = QFrame()
+        fbar.setProperty("card", True)
+        fl = QHBoxLayout(fbar)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(10)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        # Panel izquierdo: Bandeja
-        left_card = QFrame()
-        left_card.setProperty("card", True)
-        l_lay = QVBoxLayout(left_card)
-        l_lay.setContentsMargins(12, 12, 12, 12)
-        l_lay.setSpacing(8)
+        seg = QFrame()
+        seg.setProperty("segmented", True)
+        seg_l = QHBoxLayout(seg)
+        seg_l.setContentsMargins(2, 2, 2, 2)
+        seg_l.setSpacing(3)
+        self._grp_estado = QButtonGroup(self)
+        self._grp_estado.setExclusive(True)
+        for lbl_txt, key in (
+            ("Todos", "TODOS"),
+            ("Borrador", ESTADO_BORRADOR),
+            ("En Revisión", ESTADO_PENDIENTE_REVISION),
+            ("Aprobados", ESTADO_APROBADO),
+        ):
+            btn = QPushButton(lbl_txt)
+            btn.setProperty("segmentBtn", True)
+            btn.setCheckable(True)
+            btn.setChecked(key == "TODOS")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, k=key: self._set_filtro_estado(k))
+            self._grp_estado.addButton(btn)
+            seg_l.addWidget(btn)
+        fl.addWidget(seg)
 
         self.ed_buscar = QLineEdit()
-        self.ed_buscar.setPlaceholderText("Buscar informe, OS, cliente...")
-        self.ed_buscar.textChanged.connect(self._render_bandeja)
-        l_lay.addWidget(self.ed_buscar)
+        self.ed_buscar.setPlaceholderText("Buscar por No. Informe, folio OS, cliente o serie...")
+        self.ed_buscar.textChanged.connect(self._on_search_text_changed)
+        fl.addWidget(self.ed_buscar, 1)
 
-        self.tbl_bandeja = QTableWidget(0, 4)
-        self.tbl_bandeja.setHorizontalHeaderLabels(["Informe", "OS", "Cliente", "Estado"])
+        self.lbl_bandeja_status = QLabel("")
+        self.lbl_bandeja_status.setProperty("role", "muted")
+        fl.addWidget(self.lbl_bandeja_status)
+        lay.addWidget(fbar)
+
+        # Tabla Bandeja 100% ancho (máx 35 filas/página)
+        tcard = QFrame()
+        tcard.setProperty("card", True)
+        tl = QVBoxLayout(tcard)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(0)
+
+        self.tbl_bandeja = QTableWidget(0, 7)
+        self.tbl_bandeja.setHorizontalHeaderLabels([
+            "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Fecha", "Estado", "Acciones",
+        ])
         self.tbl_bandeja.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_bandeja.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tbl_bandeja.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_bandeja.verticalHeader().setVisible(False)
+        self.tbl_bandeja.setShowGrid(False)
+        self.tbl_bandeja.verticalHeader().setDefaultSectionSize(44)
         bh = self.tbl_bandeja.horizontalHeader()
         bh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         bh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        bh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_bandeja.itemSelectionChanged.connect(self._on_seleccion_bandeja)
-        l_lay.addWidget(self.tbl_bandeja, 1)
-        splitter.addWidget(left_card)
+        bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        bh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(6, 110)
+        self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
+        tl.addWidget(self.tbl_bandeja, 1)
 
-        # Panel derecho: Editor scrolleable
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        right_wrap = QWidget()
-        right_wrap.setProperty("canvas", True)
-        r_lay = QVBoxLayout(right_wrap)
-        r_lay.setContentsMargins(6, 0, 6, 12)
-        r_lay.setSpacing(12)
+        # Footer paginación
+        pbar = QWidget()
+        pbar.setProperty("tableHeaderBar", True)
+        pl = QHBoxLayout(pbar)
+        pl.setContentsMargins(16, 8, 16, 8)
+        pl.setSpacing(10)
+        self.lbl_page_summary = QLabel("Mostrando 0 de 0 informes")
+        self.lbl_page_summary.setProperty("role", "muted")
+        pl.addWidget(self.lbl_page_summary)
+        pl.addStretch()
+        self.btn_page_prev = QPushButton("← Anterior")
+        self.btn_page_prev.setProperty("variant", "tableBtn")
+        self.btn_page_prev.setFixedHeight(28)
+        self.btn_page_prev.clicked.connect(self._on_prev_page)
+        pl.addWidget(self.btn_page_prev)
+        self.lbl_page_info = QLabel("Página 1 de 1")
+        self.lbl_page_info.setProperty("role", "subSectionTitle")
+        pl.addWidget(self.lbl_page_info)
+        self.btn_page_next = QPushButton("Siguiente →")
+        self.btn_page_next.setProperty("variant", "tableBtn")
+        self.btn_page_next.setFixedHeight(28)
+        self.btn_page_next.clicked.connect(self._on_next_page)
+        pl.addWidget(self.btn_page_next)
+        tl.addWidget(pbar)
 
-        # Barra de estado y acciones del informe activo
-        act_card = QFrame()
-        act_card.setProperty("card", True)
-        act_lay = QHBoxLayout(act_card)
-        act_lay.setContentsMargins(14, 10, 14, 10)
-        self.lbl_info_badge = QLabel("Selecciona o crea un Informe de Ajuste")
-        self.lbl_info_badge.setProperty("role", "sectionTitle")
-        act_lay.addWidget(self.lbl_info_badge, 1)
+        lay.addWidget(tcard, 1)
+        return page
 
-        self.btn_guardar = QPushButton("Guardar Informe")
-        self.btn_guardar.setProperty("variant", "primary")
-        self.btn_guardar.clicked.connect(self._guardar_informe)
-        act_lay.addWidget(self.btn_guardar)
+    def _build_workspace_view(self) -> QWidget:
+        page = QWidget()
+        page.setProperty("canvas", True)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
 
-        self.btn_firmar = QPushButton("Revisar y Estampar Mi Firma")
-        self.btn_firmar.clicked.connect(self._revisar_y_firmar)
-        act_lay.addWidget(self.btn_firmar)
+        # Top Bar contextual
+        topbar = QFrame()
+        topbar.setProperty("card", True)
+        tb = QHBoxLayout(topbar)
+        tb.setContentsMargins(12, 8, 12, 8)
+        tb.setSpacing(10)
 
-        self.btn_pdf = QPushButton("Abrir PDF (2 págs)")
-        self.btn_pdf.clicked.connect(self._abrir_pdf)
-        act_lay.addWidget(self.btn_pdf)
-        r_lay.addWidget(act_card)
+        self.btn_volver = QPushButton("← Volver a Bandeja")
+        self.btn_volver.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_volver.clicked.connect(self._volver_a_bandeja)
+        tb.addWidget(self.btn_volver)
 
-        # Seccion Cliente e Instrumento + NOM-010
-        eq_card = QFrame()
-        eq_card.setProperty("card", True)
-        eq_lay = QVBoxLayout(eq_card)
-        eq_lay.setContentsMargins(14, 12, 14, 12)
-        eq_lay.setSpacing(8)
-        eq_hdr = QLabel("1. Cliente, Instrumento y Clasificación NOM-010-SCFI-1994")
-        eq_hdr.setProperty("role", "sectionTitle")
-        eq_lay.addWidget(eq_hdr)
+        self.lbl_ws_title = QLabel("Nuevo Informe")
+        self.lbl_ws_title.setProperty("role", "sectionTitle")
+        tb.addWidget(self.lbl_ws_title)
 
-        grid_form = QHBoxLayout()
-        f1 = QFormLayout()
+        self.lbl_ws_estado = QLabel("● Borrador")
+        self.lbl_ws_estado.setProperty("role", "chip")
+        tb.addWidget(self.lbl_ws_estado)
+
+        tb.addStretch()
+
+        self.lbl_tecnico_notice = QLabel("En revisión — solo Admin, Recepción o Logística pueden aprobar")
+        self.lbl_tecnico_notice.setProperty("role", "muted")
+        self.lbl_tecnico_notice.setVisible(False)
+        tb.addWidget(self.lbl_tecnico_notice)
+
+        self.btn_guardar_borrador = QPushButton("Guardar Borrador")
+        self.btn_guardar_borrador.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_guardar_borrador.clicked.connect(lambda: self._guardar_informe(enviar_a_revision=False))
+        tb.addWidget(self.btn_guardar_borrador)
+
+        self.btn_enviar_revision = QPushButton("Guardar y Enviar a Revisión")
+        self.btn_enviar_revision.setProperty("variant", "primary")
+        self.btn_enviar_revision.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_enviar_revision.clicked.connect(lambda: self._guardar_informe(enviar_a_revision=True))
+        tb.addWidget(self.btn_enviar_revision)
+
+        self.btn_devolver_correccion = QPushButton("Devolver a Corrección")
+        self.btn_devolver_correccion.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_devolver_correccion.clicked.connect(self._devolver_a_correccion)
+        tb.addWidget(self.btn_devolver_correccion)
+
+        self.btn_revisar_firmar = QPushButton("Aprobar y Firmar PDF")
+        self.btn_revisar_firmar.setProperty("variant", "primary")
+        self.btn_revisar_firmar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_revisar_firmar.clicked.connect(self._aprobar_y_firmar)
+        tb.addWidget(self.btn_revisar_firmar)
+
+        self.btn_abrir_pdf = QPushButton("Abrir PDF")
+        self.btn_abrir_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_abrir_pdf.clicked.connect(self._abrir_pdf_externo)
+        tb.addWidget(self.btn_abrir_pdf)
+
+        self.btn_descargar_pdf = QPushButton("Descargar PDF Aprobado")
+        self.btn_descargar_pdf.setProperty("variant", "primary")
+        self.btn_descargar_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_descargar_pdf.clicked.connect(self._descargar_pdf_aprobado)
+        tb.addWidget(self.btn_descargar_pdf)
+
+        self.btn_reabrir_admin = QPushButton("Reabrir a Corrección")
+        self.btn_reabrir_admin.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reabrir_admin.clicked.connect(self._devolver_a_correccion)
+        tb.addWidget(self.btn_reabrir_admin)
+
+        lay.addWidget(topbar)
+
+        # Banner discreto de nota de corrección (solo cuando existe)
+        self.frm_nota_correccion = QFrame()
+        self.frm_nota_correccion.setProperty("subCard", True)
+        nl = QHBoxLayout(self.frm_nota_correccion)
+        nl.setContentsMargins(12, 6, 12, 6)
+        self.lbl_nota_correccion = QLabel("")
+        self.lbl_nota_correccion.setProperty("role", "errorText")
+        self.lbl_nota_correccion.setWordWrap(True)
+        nl.addWidget(self.lbl_nota_correccion, 1)
+        self.frm_nota_correccion.setVisible(False)
+        lay.addWidget(self.frm_nota_correccion)
+
+        # Workspace Split: 52% Izq Editor (3 subtabs, sin scroll anidado) / 48% Der Vista Previa PDF
+        self.ws_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.ws_splitter.setChildrenCollapsible(False)
+
+        self.editor_tabs = QTabWidget()
+        self.editor_tabs.addTab(self._build_subtab_equipo(), "1. Equipo y NOM-010")
+        self.editor_tabs.addTab(self._build_subtab_patrones(), "2. Patrones y Trazabilidad")
+        self.editor_tabs.addTab(self._build_subtab_pruebas(), "3. Pruebas (Antes vs. Después)")
+
+        self.preview_panel = self._build_preview_panel()
+
+        self.ws_splitter.addWidget(self.editor_tabs)
+        self.ws_splitter.addWidget(self.preview_panel)
+        self.ws_splitter.setStretchFactor(0, 52)
+        self.ws_splitter.setStretchFactor(1, 48)
+        self.ws_splitter.setSizes([660, 610])
+        lay.addWidget(self.ws_splitter, 1)
+
+        return page
+
+    def _build_subtab_equipo(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+
+        def _lbl(t: str) -> QLabel:
+            lb = QLabel(t)
+            lb.setProperty("role", "fieldLabel")
+            return lb
+
         self.ed_cliente = QLineEdit()
-        self.ed_dir = QLineEdit()
+        self.ed_direccion = QLineEdit()
         self.ed_folio_os = QLineEdit()
         self.ed_folio_os.setReadOnly(True)
+        self.ed_fecha = QLineEdit()
+        self.ed_prox_servicio = QLineEdit()
+        self.ed_prox_servicio.setPlaceholderText("YYYY-MM-DD (opcional)")
+
+        prox_row = QHBoxLayout()
+        prox_row.setSpacing(4)
+        prox_row.addWidget(self.ed_prox_servicio, 1)
+        for tag, m_cnt in (("+1m", 1), ("+3m", 3), ("+6m", 6), ("+1a", 12)):
+            cb = QPushButton(tag)
+            cb.setProperty("variant", "chip")
+            cb.setFixedHeight(26)
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.clicked.connect(lambda _c, m=m_cnt: self._aplicar_chip_prox_servicio(m))
+            prox_row.addWidget(cb)
+
         self.ed_marca = QLineEdit()
         self.ed_modelo = QLineEdit()
-        f1.addRow("Cliente:", self.ed_cliente)
-        f1.addRow("Dirección / Planta:", self.ed_dir)
-        f1.addRow("Folio OS:", self.ed_folio_os)
-        f1.addRow("Marca:", self.ed_marca)
-        f1.addRow("Modelo:", self.ed_modelo)
-
-        f2 = QFormLayout()
         self.ed_serie = QLineEdit()
-        self.ed_id_inst = QLineEdit()
+        self.ed_id_eq = QLineEdit()
+        self.ed_ubicacion = QLineEdit()
+        self.ed_tipo = QLineEdit()
+
         self.ed_cap = QLineEdit()
         self.ed_div_e = QLineEdit()
         self.cmb_unidad = QComboBox()
-        self.cmb_unidad.addItems(["kg", "g", "mg", "t", "lb"])
+        self.cmb_unidad.addItems(["kg", "g", "lb", "t"])
         self.cmb_clase = QComboBox()
-        self.cmb_clase.addItems(["Auto NOM-010", "I", "II", "III", "IIII"])
+        self.cmb_clase.addItem("Automática (NOM-010)", None)
+        self.cmb_clase.addItem("Especial (I)", "I")
+        self.cmb_clase.addItem("Fina (II)", "II")
+        self.cmb_clase.addItem("Media (III)", "III")
+        self.cmb_clase.addItem("Ordinaria (IIII)", "IIII")
 
-        row_cap = QHBoxLayout()
-        row_cap.addWidget(self.ed_cap, 2)
-        row_cap.addWidget(QLabel("e:"))
-        row_cap.addWidget(self.ed_div_e, 1)
-        row_cap.addWidget(self.cmb_unidad, 1)
+        for ed in (
+            self.ed_cliente, self.ed_direccion, self.ed_fecha, self.ed_prox_servicio,
+            self.ed_marca, self.ed_modelo, self.ed_serie, self.ed_id_eq,
+            self.ed_ubicacion, self.ed_tipo,
+        ):
+            ed.textChanged.connect(self._schedule_preview_refresh)
 
-        f2.addRow("No. Serie:", self.ed_serie)
-        f2.addRow("ID / Ubicación:", self.ed_id_inst)
-        f2.addRow("Cap. Máx / e:", row_cap)
-        f2.addRow("Clase NOM-010:", self.cmb_clase)
+        for ed in (self.ed_cap, self.ed_div_e):
+            ed.textChanged.connect(self._recalcular_nom010_en_vivo)
+        self.cmb_unidad.currentIndexChanged.connect(self._recalcular_nom010_en_vivo)
+        self.cmb_clase.currentIndexChanged.connect(self._recalcular_nom010_en_vivo)
 
-        self.ed_cap.textChanged.connect(self._recalcular_nom010_en_vivo)
-        self.ed_div_e.textChanged.connect(self._recalcular_nom010_en_vivo)
-        self.cmb_unidad.currentTextChanged.connect(self._recalcular_nom010_en_vivo)
-        self.cmb_clase.currentTextChanged.connect(self._recalcular_nom010_en_vivo)
+        grid.addWidget(_lbl("Cliente / Razón Social"), 0, 0)
+        grid.addWidget(self.ed_cliente, 1, 0)
+        grid.addWidget(_lbl("Folio OS"), 0, 1)
+        grid.addWidget(self.ed_folio_os, 1, 1)
 
-        grid_form.addLayout(f1, 1)
-        grid_form.addLayout(f2, 1)
-        eq_lay.addLayout(grid_form)
+        grid.addWidget(_lbl("Planta / Dirección"), 2, 0)
+        grid.addWidget(self.ed_direccion, 3, 0)
+        grid.addWidget(_lbl("Fecha Servicio"), 2, 1)
+        grid.addWidget(self.ed_fecha, 3, 1)
 
-        self.lbl_nom_resumen = QLabel("Clase NOM-010: —")
-        self.lbl_nom_resumen.setProperty("role", "muted")
-        eq_lay.addWidget(self.lbl_nom_resumen)
+        grid.addWidget(_lbl("Marca"), 4, 0)
+        grid.addWidget(self.ed_marca, 5, 0)
+        grid.addWidget(_lbl("Próximo Servicio"), 4, 1)
+        grid.addLayout(prox_row, 5, 1)
+
+        grid.addWidget(_lbl("Modelo"), 6, 0)
+        grid.addWidget(self.ed_modelo, 7, 0)
+        grid.addWidget(_lbl("No. de Serie"), 6, 1)
+        grid.addWidget(self.ed_serie, 7, 1)
+
+        grid.addWidget(_lbl("ID / Tag"), 8, 0)
+        grid.addWidget(self.ed_id_eq, 9, 0)
+        grid.addWidget(_lbl("Ubicación"), 8, 1)
+        grid.addWidget(self.ed_ubicacion, 9, 1)
+
+        grid.addWidget(_lbl("Tipo de Instrumento"), 10, 0)
+        grid.addWidget(self.ed_tipo, 11, 0)
+
+        spec_row = QHBoxLayout()
+        spec_row.setSpacing(6)
+        spec_row.addWidget(self.ed_cap, 2)
+        spec_row.addWidget(self.ed_div_e, 2)
+        spec_row.addWidget(self.cmb_unidad, 1)
+        grid.addWidget(_lbl("Cap. Máx.  /  División e  /  Unidad"), 10, 1)
+        grid.addLayout(spec_row, 11, 1)
+
+        grid.addWidget(_lbl("Clase Exactitud NOM-010-SCFI-1994"), 12, 0)
+        grid.addWidget(self.cmb_clase, 13, 0)
+
+        self.lbl_nom_resumen = QLabel("Clase — · n = —")
+        self.lbl_nom_resumen.setProperty("role", "subSectionTitle")
+        grid.addWidget(_lbl("Clasificación y Escalones"), 12, 1)
+        grid.addWidget(self.lbl_nom_resumen, 13, 1)
+
+        lay.addLayout(grid)
 
         self.tbl_emt = QTableWidget(0, 4)
-        self.tbl_emt.setHorizontalHeaderLabels(["Tramo", "Rango en e", "Rango de Carga", "EMT en Servicio (2×)"])
-        self.tbl_emt.setMaximumHeight(130)
-        self.tbl_emt.verticalHeader().setVisible(False)
+        self.tbl_emt.setHorizontalHeaderLabels(["Tramo", "Rango en e", "Rango de Carga", "EMT Servicio (2×)"])
         self.tbl_emt.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_emt.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tbl_emt.verticalHeader().setVisible(False)
+        self.tbl_emt.verticalHeader().setDefaultSectionSize(32)
+        self.tbl_emt.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_emt.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_emt.setFixedHeight(132)
         eh = self.tbl_emt.horizontalHeader()
         eh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        eq_lay.addWidget(self.tbl_emt)
-        r_lay.addWidget(eq_card)
+        lay.addWidget(self.tbl_emt)
+        lay.addStretch(1)
+        return w
 
-        # Patrones de referencia
-        pat_card = QFrame()
-        pat_card.setProperty("card", True)
-        pat_lay = QVBoxLayout(pat_card)
-        pat_lay.setContentsMargins(14, 12, 14, 12)
-        pat_lay.setSpacing(6)
-        pat_hdr = QLabel("2. Patrones de Referencia Utilizados y Trazabilidad")
-        pat_hdr.setProperty("role", "sectionTitle")
-        pat_lay.addWidget(pat_hdr)
+    def _build_subtab_patrones(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
 
-        self.list_patrones = QListWidget()
-        self.list_patrones.setMaximumHeight(150)
-        pat_lay.addWidget(self.list_patrones)
+        top = QHBoxLayout()
+        self.ed_buscar_patron = QLineEdit()
+        self.ed_buscar_patron.setPlaceholderText("Filtrar pesas patrón por certificado, identificador o descripción...")
+        self.ed_buscar_patron.textChanged.connect(self._filtrar_lista_patrones)
+        top.addWidget(self.ed_buscar_patron, 1)
 
-        self.ed_traz = QLineEdit(DEFAULT_TRAZABILIDAD)
-        pat_lay.addWidget(self.ed_traz)
-        r_lay.addWidget(pat_card)
+        self.lbl_patrones_count = QLabel("0 patrones seleccionados")
+        self.lbl_patrones_count.setProperty("role", "chip")
+        top.addWidget(self.lbl_patrones_count)
+        lay.addLayout(top)
 
-        # Mediciones Antes vs Después
-        med_card = QFrame()
-        med_card.setProperty("card", True)
-        med_lay = QVBoxLayout(med_card)
-        med_lay.setContentsMargins(14, 12, 14, 12)
-        med_lay.setSpacing(8)
-        m_top = QHBoxLayout()
-        m_hdr = QLabel("3. Resultados de Ajuste (Antes vs. Después) y Cumplimiento EMT")
-        m_hdr.setProperty("role", "sectionTitle")
-        m_top.addWidget(m_hdr, 1)
-        b_add_pt = QPushButton("+ Punto")
-        b_add_pt.clicked.connect(self._agregar_punto)
-        m_top.addWidget(b_add_pt)
-        med_lay.addLayout(m_top)
+        self.lst_patrones = QListWidget()
+        self.lst_patrones.setMinimumHeight(240)
+        self.lst_patrones.itemChanged.connect(self._on_patron_toggled)
+        lay.addWidget(self.lst_patrones, 1)
 
-        self.tbl_med = QTableWidget(0, 7)
-        self.tbl_med.setHorizontalHeaderLabels([
-            "Punto", "Carga", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "Cumple EMT",
+        form = QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+        lb_m = QLabel("Método de Ajuste")
+        lb_m.setProperty("role", "fieldLabel")
+        lb_n = QLabel("Norma Aplicable")
+        lb_n.setProperty("role", "fieldLabel")
+        lb_t = QLabel("Nota de Trazabilidad Metrológica")
+        lb_t.setProperty("role", "fieldLabel")
+
+        self.ed_metodo = QLineEdit(DEFAULT_METODO_AJUSTE)
+        self.ed_norma = QLineEdit(DEFAULT_NORMA_APLICABLE)
+        self.ed_trazabilidad = QLineEdit(DEFAULT_TRAZABILIDAD)
+        for ed in (self.ed_metodo, self.ed_norma, self.ed_trazabilidad):
+            ed.textChanged.connect(self._schedule_preview_refresh)
+
+        form.addWidget(lb_m, 0, 0)
+        form.addWidget(lb_n, 0, 1)
+        form.addWidget(self.ed_metodo, 1, 0)
+        form.addWidget(self.ed_norma, 1, 1)
+        form.addWidget(lb_t, 2, 0, 1, 2)
+        form.addWidget(self.ed_trazabilidad, 3, 0, 1, 2)
+        lay.addLayout(form)
+        return w
+
+    def _build_subtab_pruebas(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        # Barra segmentada de pruebas + botones +/-
+        top = QHBoxLayout()
+        seg = QFrame()
+        seg.setProperty("segmented", True)
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(2, 2, 2, 2)
+        sl.setSpacing(3)
+        self._grp_pruebas = QButtonGroup(self)
+        self._grp_pruebas.setExclusive(True)
+        self._btn_tab_exa = QPushButton("Exactitud")
+        self._btn_tab_rep = QPushButton("Repetibilidad")
+        self._btn_tab_exc = QPushButton("Excentricidad")
+        for idx, b in enumerate((self._btn_tab_exa, self._btn_tab_rep, self._btn_tab_exc)):
+            b.setProperty("segmentBtn", True)
+            b.setCheckable(True)
+            b.setChecked(idx == 0)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c, i=idx: self._switch_prueba_subtab(i))
+            self._grp_pruebas.addButton(b)
+            sl.addWidget(b)
+        top.addWidget(seg)
+        top.addStretch()
+
+        self.btn_add_fila = QPushButton("+ Fila")
+        self.btn_add_fila.setProperty("variant", "tableBtn")
+        self.btn_add_fila.setFixedHeight(28)
+        self.btn_add_fila.clicked.connect(self._agregar_fila_prueba)
+        top.addWidget(self.btn_add_fila)
+
+        self.btn_del_fila = QPushButton("- Quitar")
+        self.btn_del_fila.setProperty("variant", "tableBtn")
+        self.btn_del_fila.setFixedHeight(28)
+        self.btn_del_fila.clicked.connect(self._quitar_fila_prueba)
+        top.addWidget(self.btn_del_fila)
+        lay.addLayout(top)
+
+        self.pruebas_stack = QStackedWidget()
+
+        # 0: Exactitud
+        self.tbl_mediciones = QTableWidget(0, 8)
+        self.tbl_mediciones.setHorizontalHeaderLabels([
+            "Punto", "Carga", "Ind. Inicial", "Err. Inicial",
+            "Ind. Final", "Err. Final", "EMT (±)", "Cumple",
         ])
-        self.tbl_med.setMinimumHeight(180)
-        self.tbl_med.verticalHeader().setVisible(False)
-        mh = self.tbl_med.horizontalHeader()
-        mh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.tbl_med.cellChanged.connect(self._on_medicion_editada)
-        med_lay.addWidget(self.tbl_med)
+        self.tbl_mediciones.verticalHeader().setVisible(False)
+        self.tbl_mediciones.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_mediciones.itemChanged.connect(self._on_exactitud_cell_changed)
+        self.pruebas_stack.addWidget(self.tbl_mediciones)
 
-        self.lbl_dictamen = QLabel("Dictamen: —")
-        self.lbl_dictamen.setProperty("role", "sectionTitle")
-        med_lay.addWidget(self.lbl_dictamen)
+        # 1: Repetibilidad
+        self.tbl_repetibilidad = QTableWidget(0, 7)
+        self.tbl_repetibilidad.setHorizontalHeaderLabels([
+            "Rep.", "Carga", "Ind. Inicial", "Err. Inicial",
+            "Ind. Final", "Err. Final", "Cumple",
+        ])
+        self.tbl_repetibilidad.verticalHeader().setVisible(False)
+        self.tbl_repetibilidad.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_repetibilidad.itemChanged.connect(self._on_rep_cell_changed)
+        self.pruebas_stack.addWidget(self.tbl_repetibilidad)
 
-        self.ed_obs = QTextEdit()
-        self.ed_obs.setMaximumHeight(68)
-        self.ed_obs.setPlaceholderText("Observaciones técnicas y conclusiones del ajuste...")
-        med_lay.addWidget(self.ed_obs)
-        r_lay.addWidget(med_card)
+        # 2: Excentricidad
+        exc_w = QWidget()
+        exc_l = QVBoxLayout(exc_w)
+        exc_l.setContentsMargins(0, 0, 0, 0)
+        exc_l.setSpacing(6)
+        exc_hdr = QHBoxLayout()
+        self.chk_aplica_exc = QCheckBox("Aplica prueba de excentricidad en este instrumento")
+        self.chk_aplica_exc.setChecked(True)
+        self.chk_aplica_exc.stateChanged.connect(self._on_aplica_exc_toggled)
+        exc_hdr.addWidget(self.chk_aplica_exc)
+        exc_hdr.addStretch()
+        exc_l.addLayout(exc_hdr)
 
-        # Revisión y Envío por Correo
-        env_card = QFrame()
-        env_card.setProperty("card", True)
-        env_lay = QVBoxLayout(env_card)
-        env_lay.setContentsMargins(14, 12, 14, 12)
-        env_lay.setSpacing(8)
-        env_hdr = QLabel("4. Revisión, Firma y Envío Obligatorio por Correo")
-        env_hdr.setProperty("role", "sectionTitle")
-        env_lay.addWidget(env_hdr)
+        self.lbl_no_aplica_exc = QLabel("No aplica prueba de excentricidad para este instrumento.")
+        self.lbl_no_aplica_exc.setProperty("role", "muted")
+        self.lbl_no_aplica_exc.setVisible(False)
+        exc_l.addWidget(self.lbl_no_aplica_exc)
 
-        self.lbl_revisor = QLabel("Revisó: Pendiente de revisión y firma")
-        self.lbl_revisor.setProperty("role", "muted")
-        env_lay.addWidget(self.lbl_revisor)
+        self.tbl_excentricidad = QTableWidget(0, 7)
+        self.tbl_excentricidad.setHorizontalHeaderLabels([
+            "Posición", "Carga", "Ind. Inicial", "Err. Inicial",
+            "Ind. Final", "Err. Final", "Cumple",
+        ])
+        self.tbl_excentricidad.verticalHeader().setVisible(False)
+        self.tbl_excentricidad.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_excentricidad.itemChanged.connect(self._on_exc_cell_changed)
+        exc_l.addWidget(self.tbl_excentricidad, 1)
+        self.pruebas_stack.addWidget(exc_w)
 
-        mail_row = QHBoxLayout()
-        mail_row.addWidget(QLabel("Correo Cliente *:"))
-        self.ed_correo = QLineEdit()
-        self.ed_correo.setPlaceholderText("cliente@empresa.com (obligatorio para enviar)")
-        mail_row.addWidget(self.ed_correo, 2)
-        self.lbl_cc_info = QLabel("CC automático: recepcion@basculaspesa.com.mx")
-        self.lbl_cc_info.setProperty("role", "muted")
-        mail_row.addWidget(self.lbl_cc_info)
-        self.btn_enviar = QPushButton("Enviar Informe PDF")
-        self.btn_enviar.setProperty("variant", "primary")
-        self.btn_enviar.clicked.connect(self._enviar_correo)
-        mail_row.addWidget(self.btn_enviar)
-        env_lay.addLayout(mail_row)
-        r_lay.addWidget(env_card)
+        lay.addWidget(self.pruebas_stack, 1)
 
-        scroll.setWidget(right_wrap)
-        splitter.addWidget(scroll)
-        splitter.setSizes([330, 820])
-        root.addWidget(splitter, 1)
+        self.lbl_dictamen = QLabel("Dictamen: PENDIENTE DE EVALUACIÓN")
+        self.lbl_dictamen.setProperty("role", "subSectionTitle")
+        lay.addWidget(self.lbl_dictamen)
+
+        lb_obs = QLabel("Observaciones Técnicas y Conclusiones")
+        lb_obs.setProperty("role", "fieldLabel")
+        lay.addWidget(lb_obs)
+        self.ed_observaciones = QTextEdit()
+        self.ed_observaciones.setFixedHeight(78)
+        self.ed_observaciones.textChanged.connect(self._schedule_preview_refresh)
+        lay.addWidget(self.ed_observaciones)
+        return w
+
+    def _build_preview_panel(self) -> QFrame:
+        card = QFrame()
+        card.setProperty("card", True)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        lbl = QLabel("Vista Previa PDF (2 hojas)")
+        lbl.setProperty("role", "subSectionTitle")
+        bar.addWidget(lbl)
+        bar.addStretch()
+
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setProperty("variant", "tableBtn")
+        self.btn_zoom_out.setFixedSize(28, 26)
+        self.btn_zoom_out.clicked.connect(lambda: self._cambiar_zoom(-0.2))
+        bar.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_100 = QPushButton("100%")
+        self.btn_zoom_100.setProperty("variant", "tableBtn")
+        self.btn_zoom_100.setFixedHeight(26)
+        self.btn_zoom_100.clicked.connect(self._zoom_100)
+        bar.addWidget(self.btn_zoom_100)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setProperty("variant", "tableBtn")
+        self.btn_zoom_in.setFixedSize(28, 26)
+        self.btn_zoom_in.clicked.connect(lambda: self._cambiar_zoom(0.2))
+        bar.addWidget(self.btn_zoom_in)
+
+        self.btn_zoom_fit = QPushButton("Ajustar ancho")
+        self.btn_zoom_fit.setProperty("variant", "tableBtn")
+        self.btn_zoom_fit.setFixedHeight(26)
+        self.btn_zoom_fit.clicked.connect(self._zoom_ajustar_ancho)
+        bar.addWidget(self.btn_zoom_fit)
+
+        self.btn_refresh_preview = QPushButton("Actualizar Preview")
+        self.btn_refresh_preview.setProperty("variant", "tableBtn")
+        self.btn_refresh_preview.setFixedHeight(26)
+        self.btn_refresh_preview.clicked.connect(self._trigger_preview_now)
+        bar.addWidget(self.btn_refresh_preview)
+
+        self.btn_preview_ext = QPushButton("Visor externo")
+        self.btn_preview_ext.setProperty("variant", "tableBtn")
+        self.btn_preview_ext.setFixedHeight(26)
+        self.btn_preview_ext.clicked.connect(self._abrir_pdf_externo)
+        bar.addWidget(self.btn_preview_ext)
+        lay.addLayout(bar)
+
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+
+        self.preview_canvas = QWidget()
+        self.preview_canvas.setObjectName("pdf_preview_canvas")
+        p_lay = QVBoxLayout(self.preview_canvas)
+        p_lay.setContentsMargins(12, 12, 12, 16)
+        p_lay.setSpacing(14)
+        p_lay.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+
+        self.lbl_preview_status = QLabel("Generando vista previa de 2 hojas...")
+        self.lbl_preview_status.setProperty("role", "muted")
+        self.lbl_preview_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        p_lay.addWidget(self.lbl_preview_status)
+
+        self.lbl_page_1 = QLabel()
+        self.lbl_page_1.setObjectName("pdf_page_sheet")
+        self.lbl_page_1.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_page_2 = QLabel()
+        self.lbl_page_2.setObjectName("pdf_page_sheet")
+        self.lbl_page_2.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        p_lay.addWidget(self.lbl_page_1, 0, Qt.AlignmentFlag.AlignHCenter)
+        p_lay.addWidget(self.lbl_page_2, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.preview_scroll.setWidget(self.preview_canvas)
+        lay.addWidget(self.preview_scroll, 1)
+        return card
 
     def _apply_theme(self) -> None:
-        tbl_qss = (
-            f"QTableWidget {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
-            f"border: 1px solid {PALETTE['border']}; border-radius: 6px; gridline-color: {PALETTE['divider']}; }}"
-            f"QHeaderView::section {{ background: {PALETTE['table_header']}; color: {PALETTE['text_secondary']}; "
-            f"border: none; border-bottom: 1px solid {PALETTE['border']}; padding: 6px; font-weight: 600; }}"
-            f"QTableWidget::item:selected {{ background: {PALETTE['surface_elevated']}; color: {PALETTE['text_primary']}; }}"
-        )
-        self.tbl_bandeja.setStyleSheet(tbl_qss)
-        self.tbl_emt.setStyleSheet(tbl_qss)
-        self.tbl_med.setStyleSheet(tbl_qss)
-        self.list_patrones.setStyleSheet(
-            f"QListWidget {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
-            f"border: 1px solid {PALETTE['border']}; border-radius: 6px; padding: 4px; }}"
-        )
-        repolish_widget(self)
+        is_dark = PALETTE["canvas"] == "#121214"
+        canvas_bg = "#0E0E10" if is_dark else "#EAEAEF"
+        sheet_border = "#38383A" if is_dark else "#D2D2D7"
+        if hasattr(self, "preview_canvas"):
+            self.preview_canvas.setStyleSheet(f"QWidget#pdf_preview_canvas {{ background-color: {canvas_bg}; }}")
+        for pg in (getattr(self, "lbl_page_1", None), getattr(self, "lbl_page_2", None)):
+            if pg is not None:
+                pg.setStyleSheet(f"QLabel#pdf_page_sheet {{ border: 1px solid {sheet_border}; background-color: transparent; }}")
+        if hasattr(self, "_informes") and self._stack.currentWidget() == self._page_bandeja:
+            self._render_bandeja()
+        elif hasattr(self, "_current_data") and self._current_data:
+            self._sync_action_buttons_by_state_and_role()
 
+    # =========================================================================
+    # Bandeja (Vista 0) — Carga asíncrona y paginación <= 35 filas
+    # =========================================================================
     def recargar_todo(self) -> None:
-        try:
-            self._patrones_cat = self._repo.listar_patrones(solo_activos=True)
-        except Exception:
-            self._patrones_cat = []
-        self._poblar_lista_patrones()
+        self._list_seq += 1
+        if hasattr(self, "lbl_bandeja_status"):
+            self.lbl_bandeja_status.setText("Actualizando...")
+        QThreadPool.globalInstance().start(_ListWorker(self._list_seq, self._repo, self._bridge))
 
-        try:
-            self._informes = self._repo.listar_informes(limit=150)
-        except Exception as exc:
-            logger.warning("No se pudieron cargar informes: %s", exc)
-            self._informes = []
+    def _on_list_done(self, seq: int, informes: list, patrones: list) -> None:
+        if seq != self._list_seq:
+            return
+        self._patrones_cat = patrones or []
+        self._informes = informes or []
+        if hasattr(self, "lbl_bandeja_status"):
+            self.lbl_bandeja_status.setText(f"{len(self._informes)} informes")
+        self._poblar_checklist_patrones()
         self._render_bandeja()
-        self.btn_firmar.setVisible(puede_revisar_informe(session.role))
 
-    def _poblar_lista_patrones(self, seleccionados: Optional[List[Dict[str, Any]]] = None) -> None:
-        certs_sel = {str(p.get("numero_certificado") or "").strip() for p in (seleccionados or [])}
-        self.list_patrones.clear()
-        for p in self._patrones_cat:
-            cert = str(p.get("numero_certificado") or "")
-            txt = f"{cert} — {p.get('identificador', '')} · {p.get('descripcion', '')}"
-            it = QListWidgetItem(txt)
-            it.setData(Qt.ItemDataRole.UserRole, p)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if cert in certs_sel else Qt.CheckState.Unchecked)
-            self.list_patrones.addItem(it)
+    def _on_list_err(self, seq: int, msg: str) -> None:
+        if seq != self._list_seq:
+            return
+        if hasattr(self, "lbl_bandeja_status"):
+            self.lbl_bandeja_status.setText(f"Error: {msg}")
+
+    def _set_filtro_estado(self, estado_key: str) -> None:
+        self._filtro_estado_tab = estado_key
+        self._current_page = 1
+        self._render_bandeja()
+
+    def _on_search_text_changed(self, _txt: str = "") -> None:
+        self._current_page = 1
+        self._search_timer.start()
+
+    def _on_debounced_search(self) -> None:
+        self._current_page = 1
+        self._render_bandeja()
+
+    def _on_prev_page(self) -> None:
+        if self._current_page > 1:
+            self._current_page -= 1
+            self._render_bandeja()
+
+    def _on_next_page(self) -> None:
+        if self._current_page < self._total_pages:
+            self._current_page += 1
+            self._render_bandeja()
 
     def _render_bandeja(self) -> None:
         q = self.ed_buscar.text().strip().lower()
-        vis = [
-            r for r in self._informes
-            if not q or any(q in str(r.get(k) or "").lower() for k in ("numero_informe", "folio_os", "cliente_nombre", "numero_serie"))
-        ]
-        self.tbl_bandeja.setRowCount(len(vis))
-        for i, inf in enumerate(vis):
-            for c_i, val in enumerate([
-                str(inf.get("numero_informe") or ""),
-                str(inf.get("folio_os") or ""),
-                str(inf.get("cliente_nombre") or ""),
-                str(inf.get("estado") or "Borrador"),
-            ]):
-                it = QTableWidgetItem(val)
-                it.setData(Qt.ItemDataRole.UserRole, inf)
-                self.tbl_bandeja.setItem(i, c_i, it)
-            self.tbl_bandeja.setRowHeight(i, 34)
+        filtrados = []
+        for r in self._informes:
+            est_r = normalizar_estado_informe(r.get("estado"))
+            if self._filtro_estado_tab != "TODOS" and est_r != self._filtro_estado_tab:
+                continue
+            if q and not any(
+                q in str(r.get(k) or "").lower()
+                for k in ("numero_informe", "folio_os", "cliente_nombre", "numero_serie", "marca", "modelo")
+            ):
+                continue
+            filtrados.append(r)
 
-    def _on_seleccion_bandeja(self) -> None:
-        row = self.tbl_bandeja.currentRow()
+        total = len(filtrados)
+        self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
+        self._current_page = max(1, min(self._current_page, self._total_pages))
+        start = (self._current_page - 1) * self._PAGE_SIZE
+        vis = filtrados[start:start + self._PAGE_SIZE]
+
+        if total == 0:
+            self.lbl_page_summary.setText("Sin informes que coincidan")
+        else:
+            self.lbl_page_summary.setText(f"Mostrando {start + 1}–{start + len(vis)} de {total} informes")
+        self.lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
+        self.btn_page_prev.setEnabled(self._current_page > 1)
+        self.btn_page_next.setEnabled(self._current_page < self._total_pages)
+
+        self.tbl_bandeja.setUpdatesEnabled(False)
+        self.tbl_bandeja.blockSignals(True)
+        try:
+            self.tbl_bandeja.setRowCount(len(vis))
+            for i, r in enumerate(vis):
+                num_inf = str(r.get("numero_informe") or "")
+                fol_os = str(r.get("folio_os") or "")
+                cli = str(r.get("cliente_nombre") or "")
+                eq = f"{r.get('marca', '')} {r.get('modelo', '')}".strip()
+                if r.get("numero_serie"):
+                    eq = f"{eq} · S/N {r.get('numero_serie')}".strip(" ·")
+                fecha = str(r.get("fecha_servicio") or r.get("fecha_emision") or "")[:10]
+                est_label, dot_color = _estado_badge_meta(str(r.get("estado") or ESTADO_BORRADOR))
+
+                for c_i, val in enumerate((num_inf, fol_os, cli, eq or "—", fecha)):
+                    it = QTableWidgetItem(val)
+                    it.setData(Qt.ItemDataRole.UserRole, r.get("id"))
+                    if c_i == 0:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                    self.tbl_bandeja.setItem(i, c_i, it)
+
+                # Celda monocromática de estado (sin fondos pastel)
+                est_wrap = QWidget()
+                est_wrap.setObjectName("inf_estado_cell")
+                est_wrap.setStyleSheet("QWidget#inf_estado_cell { background: transparent; border: none; }")
+                el = QHBoxLayout(est_wrap)
+                el.setContentsMargins(8, 0, 8, 0)
+                el.setSpacing(6)
+                dot = QLabel()
+                dot.setFixedSize(7, 7)
+                dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 3.5px; border: none;")
+                lbl_e = QLabel(est_label)
+                lbl_e.setStyleSheet(f"color: {PALETTE['text_primary']}; font-size: 12px; font-weight: 600; background: transparent;")
+                el.addWidget(dot)
+                el.addWidget(lbl_e)
+                el.addStretch()
+                self.tbl_bandeja.setCellWidget(i, 5, est_wrap)
+
+                act_wrap = QWidget()
+                act_wrap.setObjectName("inf_act_cell")
+                act_wrap.setStyleSheet("QWidget#inf_act_cell { background: transparent; border: none; }")
+                al = QHBoxLayout(act_wrap)
+                al.setContentsMargins(6, 0, 6, 0)
+                btn_open = QPushButton("Abrir")
+                btn_open.setProperty("variant", "tableBtn")
+                btn_open.setFixedHeight(26)
+                btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_open.clicked.connect(lambda _c, inf_dict=r: self._abrir_informe_en_workspace(inf_dict))
+                al.addWidget(btn_open)
+                self.tbl_bandeja.setCellWidget(i, 6, act_wrap)
+        finally:
+            self.tbl_bandeja.blockSignals(False)
+            self.tbl_bandeja.setUpdatesEnabled(True)
+
+    def _on_bandeja_double_click(self, index) -> None:
+        row = index.row()
         if row < 0:
             return
         it = self.tbl_bandeja.item(row, 0)
-        inf = it.data(Qt.ItemDataRole.UserRole) if it else None
-        if isinstance(inf, dict):
-            self._cargar_en_editor(inf, inf.get("id"))
+        if not it:
+            return
+        inf_id = it.data(Qt.ItemDataRole.UserRole)
+        found = next((x for x in self._informes if x.get("id") == inf_id), None)
+        if found:
+            self._abrir_informe_en_workspace(found)
 
+    # =========================================================================
+    # Transición entre Bandeja <-> Workspace & Precarga desde OS
+    # =========================================================================
     def _abrir_selector_os(self) -> None:
         dlg = SeleccionarOSDailog(self._repo, self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.folio_elegido:
             self.cargar_desde_os(dlg.folio_elegido)
 
     def cargar_desde_os(self, folio_os: str) -> None:
-        try:
-            borrador = self._repo.preparar_desde_os(folio_os)
-            self._cargar_en_editor(borrador, None)
-            show_toast(self, f"Borrador precargado desde {folio_os}. Selecciona patrones y guarda.", level="success")
-        except Exception as exc:
-            QMessageBox.warning(self, "Error al precargar OS", str(exc))
+        folio = str(folio_os or "").strip()
+        if not folio:
+            return
+        self._preload_seq += 1
+        self._stack.setCurrentWidget(self._page_workspace)
+        self.lbl_ws_title.setText(f"Cargando {folio}...")
+        self.lbl_preview_status.setText("Precargando datos de la orden y generando vista previa...")
+        self.lbl_preview_status.setVisible(True)
+        QThreadPool.globalInstance().start(_PreloadOSWorker(self._preload_seq, folio, self._repo, self._bridge))
 
-    def _cargar_en_editor(self, data: Dict[str, Any], informe_id: Optional[int]) -> None:
+    def _on_preload_done(self, seq: int, borrador: dict) -> None:
+        if seq != self._preload_seq:
+            return
+        self._abrir_informe_en_workspace(borrador, is_new=True)
+        show_toast(self, f"Datos precargados desde {borrador.get('folio_os')}", level="success")
+
+    def _on_preload_err(self, seq: int, msg: str) -> None:
+        if seq != self._preload_seq:
+            return
+        QMessageBox.warning(self, "Error", f"No se pudo precargar la OS:\n{msg}")
+        self._volver_a_bandeja()
+
+    def _abrir_informe_en_workspace(self, inf: Dict[str, Any], is_new: bool = False) -> None:
+        self._cargar_en_formulario(inf, is_new=is_new)
+        self._stack.setCurrentWidget(self._page_workspace)
+        self._trigger_preview_now()
+
+    def _volver_a_bandeja(self) -> None:
+        self._stack.setCurrentWidget(self._page_bandeja)
+        self._render_bandeja()
+
+    # =========================================================================
+    # Carga de formulario, Patrones, NOM-010 y Sub-pruebas
+    # =========================================================================
+    def _poblar_checklist_patrones(self) -> None:
+        prev_sel = self._patrones_seleccionados_certs()
+        filtro = self.ed_buscar_patron.text().strip().lower() if hasattr(self, "ed_buscar_patron") else ""
         self._updating_ui = True
         try:
-            self._current_id = informe_id
-            self._current_data = dict(data)
-            num = data.get("numero_informe") or "NUEVO BORRADOR"
-            est = data.get("estado") or "Borrador"
-            self.lbl_info_badge.setText(f"Informe: {num}  ·  Estado: {est}")
-
-            self.ed_cliente.setText(str(data.get("cliente_nombre") or ""))
-            self.ed_dir.setText(str(data.get("cliente_direccion") or ""))
-            self.ed_folio_os.setText(str(data.get("folio_os") or ""))
-            self.ed_marca.setText(str(data.get("marca") or ""))
-            self.ed_modelo.setText(str(data.get("modelo") or ""))
-            self.ed_serie.setText(str(data.get("numero_serie") or ""))
-            self.ed_id_inst.setText(str(data.get("id_instrumento") or data.get("ubicacion") or ""))
-            self.ed_cap.setText(str(data.get("capacidad_maxima") or ""))
-            self.ed_div_e.setText(str(data.get("division_e") or ""))
-            u = str(data.get("unidad_medida") or "kg")
-            idx_u = self.cmb_unidad.findText(u)
-            if idx_u >= 0:
-                self.cmb_unidad.setCurrentIndex(idx_u)
-            self.cmb_clase.setCurrentIndex(0)
-
-            self.ed_traz.setText(str(data.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD))
-            self.ed_obs.setPlainText(str(data.get("observaciones") or ""))
-            self.ed_correo.setText(str(data.get("correo_destino") or ""))
-
-            es_ent = bool(data.get("es_entrenamiento")) or str(data.get("numero_informe") or "").startswith("ENT-")
-            self.lbl_cc_info.setText(
-                "Modo Entrenamiento: SIN CC a recepción" if es_ent else "CC automático: recepcion@basculaspesa.com.mx"
-            )
-
-            rev_nom = data.get("reviso_nombre")
-            if rev_nom:
-                self.lbl_revisor.setText(
-                    f"Revisó y firmó: {rev_nom} ({data.get('reviso_puesto', '')}) · {str(data.get('reviso_fecha') or '')[:16]}"
-                )
-            else:
-                self.lbl_revisor.setText("Revisó: Pendiente de revisión y firma")
-
-            self._poblar_lista_patrones(data.get("patrones_utilizados") or [])
-            self._cargar_tabla_mediciones(data.get("mediciones") or [])
+            self.lst_patrones.clear()
+            for p in self._patrones_cat:
+                cert = str(p.get("numero_certificado") or "")
+                ident = str(p.get("identificador") or "")
+                desc = str(p.get("descripcion") or "")
+                if filtro and not any(filtro in s.lower() for s in (cert, ident, desc)):
+                    continue
+                txt = f"{cert}  —  {ident}  ·  {desc}"
+                it = QListWidgetItem(txt)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked if cert in prev_sel else Qt.CheckState.Unchecked)
+                it.setData(Qt.ItemDataRole.UserRole, p)
+                self.lst_patrones.addItem(it)
+            self._actualizar_contador_patrones()
         finally:
             self._updating_ui = False
-        self._recalcular_nom010_en_vivo()
 
-    def _cargar_tabla_mediciones(self, puntos: List[Dict[str, Any]]) -> None:
-        self.tbl_med.blockSignals(True)
-        try:
-            self.tbl_med.setRowCount(len(puntos))
-            for i, p in enumerate(puntos):
-                vals = [
-                    str(p.get("punto") or i + 1),
-                    str(p.get("carga_conocida") if p.get("carga_conocida") is not None else ""),
-                    str(p.get("indicacion_inicial") if p.get("indicacion_inicial") is not None else ""),
-                    str(p.get("error_inicial") if p.get("error_inicial") is not None else ""),
-                    str(p.get("indicacion_final") if p.get("indicacion_final") is not None else ""),
-                    str(p.get("error_final") if p.get("error_final") is not None else ""),
-                    "CUMPLE" if p.get("cumple") is True else ("NO CUMPLE" if p.get("cumple") is False else "—"),
-                ]
-                for c_i, v in enumerate(vals):
-                    it = QTableWidgetItem(v)
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if c_i in (0, 3, 5, 6):
-                        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    self.tbl_med.setItem(i, c_i, it)
-        finally:
-            self.tbl_med.blockSignals(False)
+    def _filtrar_lista_patrones(self, _txt: str = "") -> None:
+        self._poblar_checklist_patrones()
 
-    def _agregar_punto(self) -> None:
-        r = self.tbl_med.rowCount()
-        self.tbl_med.blockSignals(True)
-        self.tbl_med.insertRow(r)
-        for c_i, val in enumerate([str(r + 1), "0", "0", "0", "0", "0", "—"]):
-            it = QTableWidgetItem(val)
-            it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if c_i in (0, 3, 5, 6):
-                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.tbl_med.setItem(r, c_i, it)
-        self.tbl_med.blockSignals(False)
-        self._recalcular_nom010_en_vivo()
-
-    def _on_medicion_editada(self, _r: int, _c: int) -> None:
-        if not self._updating_ui:
-            self._recalcular_nom010_en_vivo()
-
-    def _leer_puntos_tabla(self) -> List[Dict[str, Any]]:
-        pts: List[Dict[str, Any]] = []
-        for r in range(self.tbl_med.rowCount()):
-            def _txt(c: int) -> str:
-                it = self.tbl_med.item(r, c)
-                return it.text().strip() if it else ""
-
-            pts.append({
-                "punto": r + 1,
-                "carga_conocida": _txt(1),
-                "indicacion_inicial": _txt(2),
-                "indicacion_final": _txt(4),
-            })
-        return pts
-
-    def _recalcular_nom010_en_vivo(self) -> None:
+    def _on_patron_toggled(self, _item: QListWidgetItem) -> None:
         if self._updating_ui:
             return
-        clase_sel = self.cmb_clase.currentText()
-        clase_forzada = None if clase_sel.startswith("Auto") else clase_sel
-        u = self.cmb_unidad.currentText() or "kg"
+        self._actualizar_contador_patrones()
+        self._schedule_preview_refresh()
+
+    def _actualizar_contador_patrones(self) -> None:
+        cnt = len(self._patrones_seleccionados_objs())
+        if hasattr(self, "lbl_patrones_count"):
+            self.lbl_patrones_count.setText(f"{cnt} {'patrón seleccionado' if cnt == 1 else 'patrones seleccionados'}")
+
+    def _patrones_seleccionados_certs(self) -> set:
+        out = set()
+        if not hasattr(self, "lst_patrones"):
+            return out
+        for i in range(self.lst_patrones.count()):
+            it = self.lst_patrones.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                p = it.data(Qt.ItemDataRole.UserRole) or {}
+                out.add(str(p.get("numero_certificado") or ""))
+        return out
+
+    def _patrones_seleccionados_objs(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        if not hasattr(self, "lst_patrones"):
+            return out
+        for i in range(self.lst_patrones.count()):
+            it = self.lst_patrones.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                out.append(dict(it.data(Qt.ItemDataRole.UserRole) or {}))
+        return out
+
+    def _cargar_en_formulario(self, d: Dict[str, Any], is_new: bool = False) -> None:
+        self._updating_ui = True
+        try:
+            self._current_id = None if is_new else d.get("id")
+            self._current_data = dict(d)
+            est = normalizar_estado_informe(d.get("estado"))
+            self._current_data["estado"] = est
+
+            num_inf = str(d.get("numero_informe") or "Nuevo Borrador")
+            fol_os = str(d.get("folio_os") or "—")
+            self.lbl_ws_title.setText(f"{num_inf}  ·  {fol_os}")
+
+            est_txt, dot_hex = _estado_badge_meta(est)
+            self.lbl_ws_estado.setText(f"● {est_txt}")
+            self.lbl_ws_estado.setStyleSheet(
+                f"color: {dot_hex}; background-color: {PALETTE['surface_elevated']}; "
+                f"border: 1px solid {PALETTE['border']}; border-radius: 8px; padding: 2px 10px; font-weight: 700; font-size: 11px;"
+            )
+
+            nota_corr = str(d.get("nota_correccion") or "").strip()
+            self.frm_nota_correccion.setVisible(bool(nota_corr))
+            self.lbl_nota_correccion.setText(f"Nota de corrección: {nota_corr}" if nota_corr else "")
+
+            self.ed_cliente.setText(str(d.get("cliente_nombre") or ""))
+            self.ed_direccion.setText(str(d.get("cliente_direccion") or ""))
+            self.ed_folio_os.setText(fol_os)
+            self.ed_fecha.setText(str(d.get("fecha_servicio") or date.today().isoformat())[:10])
+            self.ed_prox_servicio.setText(str(d.get("fecha_proximo_servicio") or "")[:10])
+            self.ed_marca.setText(str(d.get("marca") or ""))
+            self.ed_modelo.setText(str(d.get("modelo") or ""))
+            self.ed_serie.setText(str(d.get("numero_serie") or ""))
+            self.ed_id_eq.setText(str(d.get("id_instrumento") or ""))
+            self.ed_ubicacion.setText(str(d.get("ubicacion") or ""))
+            self.ed_tipo.setText(str(d.get("tipo_instrumento") or ""))
+
+            self.ed_cap.setText(_fmt_cell(d.get("capacidad_maxima") or 0))
+            self.ed_div_e.setText(_fmt_cell(d.get("division_e") or 1))
+            unid = str(d.get("unidad_medida") or "kg")
+            idx_u = self.cmb_unidad.findText(unid)
+            if idx_u >= 0:
+                self.cmb_unidad.setCurrentIndex(idx_u)
+            cls_val = d.get("clase_exactitud")
+            idx_c = self.cmb_clase.findData(cls_val)
+            self.cmb_clase.setCurrentIndex(idx_c if idx_c >= 0 else 0)
+
+            self.ed_metodo.setText(str(d.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE))
+            self.ed_norma.setText(str(d.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE))
+            self.ed_trazabilidad.setText(str(d.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD))
+            self.ed_observaciones.setPlainText(str(d.get("observaciones") or ""))
+
+            # Marcar patrones
+            certs_sel = {str(p.get("numero_certificado") or "") for p in (d.get("patrones_utilizados") or [])}
+            self.ed_buscar_patron.clear()
+            for i in range(self.lst_patrones.count()):
+                it = self.lst_patrones.item(i)
+                p = it.data(Qt.ItemDataRole.UserRole) or {}
+                it.setCheckState(Qt.CheckState.Checked if str(p.get("numero_certificado") or "") in certs_sel else Qt.CheckState.Unchecked)
+            self._actualizar_contador_patrones()
+
+            self._poblar_tabla_exactitud(d.get("mediciones") or [])
+            self._poblar_tabla_subprueba(self.tbl_repetibilidad, d.get("repetibilidad") or [], "rep")
+            aplica_exc = bool(d.get("aplica_excentricidad", True))
+            self.chk_aplica_exc.setChecked(aplica_exc)
+            self._sync_exc_visibility(aplica_exc)
+            self._poblar_tabla_subprueba(self.tbl_excentricidad, d.get("excentricidad") or [], "exc")
+        finally:
+            self._updating_ui = False
+
+        self._recalcular_nom010_en_vivo(schedule_preview=False)
+        self._sync_action_buttons_by_state_and_role()
+
+    def _aplicar_chip_prox_servicio(self, months: int) -> None:
+        self.ed_prox_servicio.setText(_add_months_iso(self.ed_fecha.text().strip(), months))
+
+    def _sync_action_buttons_by_state_and_role(self) -> None:
+        est = normalizar_estado_informe(self._current_data.get("estado"))
+        rol_actual = str(getattr(session, "role", "") or getattr(session, "rol", "") or "")
+        es_revisor = puede_revisar_informe(rol_actual)
+        es_admin_user = "admin" in rol_actual.strip().lower()
+        editable = est != ESTADO_APROBADO
+
+        # Bloqueo/Edición de campos
+        for ed in (
+            self.ed_cliente, self.ed_direccion, self.ed_fecha, self.ed_prox_servicio,
+            self.ed_marca, self.ed_modelo, self.ed_serie, self.ed_id_eq,
+            self.ed_ubicacion, self.ed_tipo, self.ed_cap, self.ed_div_e,
+            self.ed_metodo, self.ed_norma, self.ed_trazabilidad, self.ed_observaciones,
+        ):
+            ed.setReadOnly(not editable)
+        self.cmb_unidad.setEnabled(editable)
+        self.cmb_clase.setEnabled(editable)
+        self.lst_patrones.setEnabled(editable)
+        self.chk_aplica_exc.setEnabled(editable)
+        self.btn_add_fila.setEnabled(editable)
+        self.btn_del_fila.setEnabled(editable)
+        trig = QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed if editable else QAbstractItemView.EditTrigger.NoEditTriggers
+        self.tbl_mediciones.setEditTriggers(trig)
+        self.tbl_repetibilidad.setEditTriggers(trig)
+        self.tbl_excentricidad.setEditTriggers(trig)
+
+        # Botones contextuales por estado y rol
+        self.btn_guardar_borrador.setVisible(est in (ESTADO_BORRADOR, ESTADO_PENDIENTE_REVISION))
+        self.btn_guardar_borrador.setText("Guardar Cambios" if est == ESTADO_PENDIENTE_REVISION else "Guardar Borrador")
+        self.btn_enviar_revision.setVisible(est == ESTADO_BORRADOR)
+
+        self.btn_devolver_correccion.setVisible(est == ESTADO_PENDIENTE_REVISION and es_revisor and bool(self._current_id))
+        self.btn_revisar_firmar.setVisible(est == ESTADO_PENDIENTE_REVISION and es_revisor)
+        self.btn_revisar_firmar.setEnabled(est == ESTADO_PENDIENTE_REVISION and es_revisor)
+        self.lbl_tecnico_notice.setVisible(est == ESTADO_PENDIENTE_REVISION and not es_revisor)
+
+        self.btn_abrir_pdf.setVisible(bool(self._last_pdf_bytes or self._current_id))
+        self.btn_descargar_pdf.setVisible(est == ESTADO_APROBADO)
+        self.btn_reabrir_admin.setVisible(est == ESTADO_APROBADO and es_admin_user and bool(self._current_id))
+
+    # =========================================================================
+    # Cálculo en vivo NOM-010 & tablas de mediciones
+    # =========================================================================
+    def _recalcular_nom010_en_vivo(self, schedule_preview: bool = True) -> None:
+        if self._updating_ui:
+            return
+        cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
+        div_e = _safe_float_cell_txt(self.ed_div_e.text()) or 1.0
+        unidad = self.cmb_unidad.currentText()
+        cls_forzada = self.cmb_clase.currentData()
+
         nom = clasificar_instrumento_nom010(
-            capacidad_maxima=self.ed_cap.text() or 0,
-            division_e=self.ed_div_e.text() or 1,
-            unidad_capacidad=u,
-            unidad_division=u,
-            clase_forzada=clase_forzada,
+            capacidad_maxima=cap,
+            division_e=div_e,
+            unidad_capacidad=unidad,
+            unidad_division=unidad,
+            clase_forzada=cls_forzada,
         )
-        self.lbl_nom_resumen.setText(
-            f"Clase NOM-010: {nom['clase_etiqueta']}  |  n = {nom['n_divisiones']}  |  EMT en servicio = 2× Tabla 4 (±1.0e, ±2.0e, ±3.0e)"
-        )
-        tramos = nom["tramos"]
+        n_txt = f"{nom['n_escalones']:,.0f}" if nom.get("n_escalones") else "—"
+        self.lbl_nom_resumen.setText(f"Clase {nom['clase_etiqueta']} · n = {n_txt} · EMT en servicio 2× NOM-010-SCFI-1994")
+
+        tramos = nom["tramos"][:3]
         self.tbl_emt.setRowCount(len(tramos))
         for i, tr in enumerate(tramos):
-            for c_i, val in enumerate([
+            for c_i, val in enumerate((
                 f"Tramo {tr['tramo']}",
                 tr["rango_e"],
                 tr["rango_carga"],
                 f"{tr['emt_label']} ({tr['emt_texto']})",
-            ]):
+            )):
                 it = QTableWidgetItem(val)
                 it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.tbl_emt.setItem(i, c_i, it)
 
-        pts = self._leer_puntos_tabla()
-        ev = evaluar_mediciones_nom010(
-            clase=nom["clase"],
-            division_e=nom["division_e"] or 1,
-            puntos=pts,
-            unidad_carga=u,
-            unidad_division=u,
-        )
-        self.tbl_med.blockSignals(True)
+        # Recalcular tabla Exactitud en vivo
+        self._recalcular_exactitud_en_tabla(nom["clase"], div_e, unidad)
+        if schedule_preview and self._stack.currentWidget() == self._page_workspace:
+            self._schedule_preview_refresh()
+
+    def _poblar_tabla_exactitud(self, puntos: List[Dict[str, Any]]) -> None:
+        self._updating_ui = True
         try:
-            for r_i, p in enumerate(ev["puntos"]):
-                if r_i >= self.tbl_med.rowCount():
-                    break
-                for c_i, v in ((3, p.get("error_inicial")), (5, p.get("error_final"))):
-                    it = self.tbl_med.item(r_i, c_i)
-                    if it:
-                        it.setText("—" if v is None else f"{v}")
-                it_c = self.tbl_med.item(r_i, 6)
-                if it_c:
-                    cumple = p.get("cumple")
-                    it_c.setText("CUMPLE" if cumple is True else ("NO CUMPLE" if cumple is False else "—"))
+            self.tbl_mediciones.setRowCount(len(puntos))
+            for i, pt in enumerate(puntos):
+                self._set_row_medicion(i, pt)
         finally:
-            self.tbl_med.blockSignals(False)
+            self._updating_ui = False
 
-        if ev["todos_cumplen"] is True:
-            dict_txt = f"CUMPLE CON EMT EN SERVICIO (Err. Máx Final: {ev['max_error_final']} {u})"
-        elif ev["todos_cumplen"] is False:
-            dict_txt = f"NO CUMPLE CON EMT EN SERVICIO ({ev['puntos_no_cumplen']} punto(s) fuera de tolerancia)"
+    def _set_row_medicion(self, row: int, pt: Dict[str, Any]) -> None:
+        vals = [
+            str(pt.get("punto") or row + 1),
+            _fmt_cell(pt.get("carga_conocida")),
+            _fmt_cell(pt.get("indicacion_inicial")),
+            _fmt_cell(pt.get("error_inicial")),
+            _fmt_cell(pt.get("indicacion_final")),
+            _fmt_cell(pt.get("error_final")),
+            f"±{_fmt_cell(pt.get('emt_valor'))}" if pt.get("emt_valor") is not None else "—",
+            "CUMPLE" if pt.get("cumple") is True else ("NO CUMPLE" if pt.get("cumple") is False else "—"),
+        ]
+        for c_i, v in enumerate(vals):
+            it = QTableWidgetItem(v)
+            it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if c_i in (3, 5, 6, 7):
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if c_i == 7:
+                if pt.get("cumple") is True:
+                    it.setForeground(QColor(PALETTE.get("dot_green", "#34C759")))
+                elif pt.get("cumple") is False:
+                    it.setForeground(QColor(PALETTE.get("dot_red", "#C8102E")))
+            self.tbl_mediciones.setItem(row, c_i, it)
+
+    def _recalcular_exactitud_en_tabla(self, clase: str, div_e: float, unidad: str) -> None:
+        self._updating_ui = True
+        try:
+            pts = self._leer_tabla_exactitud()
+            ev = evaluar_mediciones_nom010(clase, div_e, pts, unidad_carga=unidad, unidad_division=unidad)
+            for i, pt in enumerate(ev["puntos"]):
+                self._set_row_medicion(i, pt)
+            if ev["todos_cumplen"] is True:
+                dictamen = "CUMPLE CON EMT EN SERVICIO (NOM-010-SCFI-1994)"
+                col = PALETTE.get("dot_green", "#34C759")
+            elif ev["todos_cumplen"] is False:
+                dictamen = "NO CUMPLE CON EMT EN SERVICIO"
+                col = PALETTE.get("dot_red", "#C8102E")
+            else:
+                dictamen = "PENDIENTE DE EVALUACIÓN"
+                col = PALETTE.get("text_secondary", "#6E6E73")
+            self.lbl_dictamen.setText(f"Dictamen: {dictamen}")
+            self.lbl_dictamen.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 13px; background: transparent;")
+        finally:
+            self._updating_ui = False
+
+    def _on_exactitud_cell_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_ui or item.column() not in (0, 1, 2, 4):
+            return
+        self._recalcular_nom010_en_vivo()
+
+    def _leer_tabla_exactitud(self) -> List[Dict[str, Any]]:
+        pts: List[Dict[str, Any]] = []
+        for r in range(self.tbl_mediciones.rowCount()):
+            p_it = self.tbl_mediciones.item(r, 0)
+            c_it = self.tbl_mediciones.item(r, 1)
+            ii_it = self.tbl_mediciones.item(r, 2)
+            if_it = self.tbl_mediciones.item(r, 4)
+            carga = _safe_float_cell(c_it)
+            if carga is None and _safe_float_cell(ii_it) is None and _safe_float_cell(if_it) is None:
+                continue
+            pts.append({
+                "punto": (p_it.text().strip() if p_it else "") or (r + 1),
+                "carga_conocida": carga if carga is not None else 0.0,
+                "indicacion_inicial": _safe_float_cell(ii_it),
+                "indicacion_final": _safe_float_cell(if_it),
+            })
+        return pts
+
+    def _poblar_tabla_subprueba(self, tbl: QTableWidget, rows: List[Dict[str, Any]], kind: str) -> None:
+        self._updating_ui = True
+        try:
+            tbl.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                lbl_0 = str(r.get("posicion") or r.get("punto") or (i + 1)) if kind == "exc" else str(r.get("punto") or (i + 1))
+                vals = [
+                    lbl_0,
+                    _fmt_cell(r.get("carga_conocida")),
+                    _fmt_cell(r.get("indicacion_inicial")),
+                    _fmt_cell(r.get("error_inicial")),
+                    _fmt_cell(r.get("indicacion_final")),
+                    _fmt_cell(r.get("error_final")),
+                    "CUMPLE" if r.get("cumple") is True else ("NO CUMPLE" if r.get("cumple") is False else "—"),
+                ]
+                for c_i, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if c_i in (3, 5, 6):
+                        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    tbl.setItem(i, c_i, it)
+        finally:
+            self._updating_ui = False
+
+    def _leer_tabla_subprueba(self, tbl: QTableWidget, kind: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
+        div_e = _safe_float_cell_txt(self.ed_div_e.text()) or 1.0
+        unidad = self.cmb_unidad.currentText()
+        cls = clasificar_instrumento_nom010(cap, div_e, unidad, unidad, self.cmb_clase.currentData())["clase"]
+        raw_pts: List[Dict[str, Any]] = []
+        for r in range(tbl.rowCount()):
+            lbl = (tbl.item(r, 0).text().strip() if tbl.item(r, 0) else "") or str(r + 1)
+            carga = _safe_float_cell(tbl.item(r, 1))
+            ind_i = _safe_float_cell(tbl.item(r, 2))
+            ind_f = _safe_float_cell(tbl.item(r, 4))
+            if carga is None and ind_i is None and ind_f is None:
+                continue
+            raw_pts.append({
+                "punto": lbl,
+                "posicion": lbl if kind == "exc" else str(r + 1),
+                "carga_conocida": carga if carga is not None else (ind_f or 0.0),
+                "indicacion_inicial": ind_i,
+                "indicacion_final": ind_f,
+            })
+        if not raw_pts:
+            return out
+        ev = evaluar_mediciones_nom010(cls, div_e, raw_pts, unidad, unidad)
+        for orig, calc in zip(raw_pts, ev["puntos"]):
+            m = dict(calc)
+            m["posicion"] = orig["posicion"]
+            out.append(m)
+        return out
+
+    def _on_rep_cell_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_ui or item.column() not in (0, 1, 2, 4):
+            return
+        rows = self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep")
+        self._poblar_tabla_subprueba(self.tbl_repetibilidad, rows, "rep")
+        self._schedule_preview_refresh()
+
+    def _on_exc_cell_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_ui or item.column() not in (0, 1, 2, 4):
+            return
+        rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
+        self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc")
+        self._schedule_preview_refresh()
+
+    def _switch_prueba_subtab(self, idx: int) -> None:
+        self.pruebas_stack.setCurrentIndex(idx)
+
+    def _on_aplica_exc_toggled(self, state: int) -> None:
+        aplica = state == Qt.CheckState.Checked.value
+        self._sync_exc_visibility(aplica)
+        if not self._updating_ui:
+            self._schedule_preview_refresh()
+
+    def _sync_exc_visibility(self, aplica: bool) -> None:
+        self.lbl_no_aplica_exc.setVisible(not aplica)
+        self.tbl_excentricidad.setVisible(aplica)
+
+    def _agregar_fila_prueba(self) -> None:
+        idx = self.pruebas_stack.currentIndex()
+        if idx == 0:
+            self._updating_ui = True
+            r = self.tbl_mediciones.rowCount()
+            self.tbl_mediciones.insertRow(r)
+            self._set_row_medicion(r, {"punto": r + 1, "carga_conocida": 0, "indicacion_inicial": 0, "indicacion_final": 0})
+            self._updating_ui = False
+        elif idx == 1:
+            self._updating_ui = True
+            r = self.tbl_repetibilidad.rowCount()
+            self.tbl_repetibilidad.insertRow(r)
+            for c_i, val in enumerate((str(r + 1), "0", "0", "0", "0", "0", "—")):
+                it = QTableWidgetItem(val)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.tbl_repetibilidad.setItem(r, c_i, it)
+            self._updating_ui = False
         else:
-            dict_txt = "PENDIENTE DE EVALUACIÓN"
-        self.lbl_dictamen.setText(f"Dictamen: {dict_txt}")
+            if not self.chk_aplica_exc.isChecked():
+                self.chk_aplica_exc.setChecked(True)
+            self._updating_ui = True
+            r = self.tbl_excentricidad.rowCount()
+            self.tbl_excentricidad.insertRow(r)
+            for c_i, val in enumerate((f"Punto {r + 1}", "0", "0", "0", "0", "0", "—")):
+                it = QTableWidgetItem(val)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.tbl_excentricidad.setItem(r, c_i, it)
+            self._updating_ui = False
+        self._schedule_preview_refresh()
 
+    def _quitar_fila_prueba(self) -> None:
+        idx = self.pruebas_stack.currentIndex()
+        tbl = (self.tbl_mediciones, self.tbl_repetibilidad, self.tbl_excentricidad)[idx]
+        r = tbl.currentRow()
+        if r >= 0:
+            tbl.removeRow(r)
+        elif tbl.rowCount() > 0:
+            tbl.removeRow(tbl.rowCount() - 1)
+        if idx == 0:
+            self._recalcular_nom010_en_vivo()
+        else:
+            self._schedule_preview_refresh()
+
+    # =========================================================================
+    # Payload, Vista Previa PDF Embebida en QThreadPool y Guardado / Aprobación
+    # =========================================================================
     def _recolectar_payload(self) -> Dict[str, Any]:
-        patrones_sel: List[Dict[str, Any]] = []
-        for i in range(self.list_patrones.count()):
-            it = self.list_patrones.item(i)
-            if it and it.checkState() == Qt.CheckState.Checked:
-                p = it.data(Qt.ItemDataRole.UserRole)
-                if isinstance(p, dict):
-                    patrones_sel.append(p)
-
-        clase_sel = self.cmb_clase.currentText()
         payload = dict(self._current_data)
         payload.update({
-            "folio_os": self.ed_folio_os.text().strip() or payload.get("folio_os") or "SIN-OS",
             "cliente_nombre": self.ed_cliente.text().strip(),
-            "cliente_direccion": self.ed_dir.text().strip(),
+            "cliente_direccion": self.ed_direccion.text().strip(),
+            "folio_os": self.ed_folio_os.text().strip(),
+            "fecha_servicio": self.ed_fecha.text().strip() or date.today().isoformat(),
+            "fecha_proximo_servicio": self.ed_prox_servicio.text().strip(),
             "marca": self.ed_marca.text().strip(),
             "modelo": self.ed_modelo.text().strip(),
             "numero_serie": self.ed_serie.text().strip(),
-            "id_instrumento": self.ed_id_inst.text().strip(),
-            "capacidad_maxima": self.ed_cap.text().strip() or 0,
-            "division_e": self.ed_div_e.text().strip() or 1,
-            "unidad_medida": self.cmb_unidad.currentText() or "kg",
-            "clase_exactitud": None if clase_sel.startswith("Auto") else clase_sel,
-            "patrones_utilizados": patrones_sel,
-            "trazabilidad_nota": self.ed_traz.text().strip() or DEFAULT_TRAZABILIDAD,
-            "mediciones": self._leer_puntos_tabla(),
-            "observaciones": self.ed_obs.toPlainText().strip(),
-            "correo_destino": self.ed_correo.text().strip(),
+            "id_instrumento": self.ed_id_eq.text().strip(),
+            "ubicacion": self.ed_ubicacion.text().strip(),
+            "tipo_instrumento": self.ed_tipo.text().strip(),
+            "capacidad_maxima": _safe_float_cell_txt(self.ed_cap.text()) or 0.0,
+            "division_e": _safe_float_cell_txt(self.ed_div_e.text()) or 1.0,
+            "unidad_medida": self.cmb_unidad.currentText(),
+            "clase_exactitud": self.cmb_clase.currentData(),
+            "patrones_utilizados": self._patrones_seleccionados_objs(),
+            "metodo_ajuste": self.ed_metodo.text().strip() or DEFAULT_METODO_AJUSTE,
+            "norma_aplicable": self.ed_norma.text().strip() or DEFAULT_NORMA_APLICABLE,
+            "trazabilidad_nota": self.ed_trazabilidad.text().strip() or DEFAULT_TRAZABILIDAD,
+            "mediciones": self._leer_tabla_exactitud(),
+            "repetibilidad": self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep"),
+            "excentricidad": self._leer_tabla_subprueba(self.tbl_excentricidad, "exc") if self.chk_aplica_exc.isChecked() else [],
+            "aplica_excentricidad": self.chk_aplica_exc.isChecked(),
+            "observaciones": self.ed_observaciones.toPlainText().strip(),
         })
         return payload
 
-    def _guardar_informe(self) -> Optional[Dict[str, Any]]:
-        if not self.ed_cliente.text().strip():
-            QMessageBox.warning(self, "Datos incompletos", "Selecciona una OS o captura el nombre del cliente.")
+    def _schedule_preview_refresh(self) -> None:
+        if self._updating_ui:
+            return
+        self._preview_timer.start()
+
+    def _trigger_preview_now(self) -> None:
+        if not self._current_data and not self.ed_folio_os.text().strip():
+            return
+        payload = self._recolectar_payload()
+        self._preview_seq += 1
+        self.lbl_preview_status.setText("Renderizando vista previa PDF (2 páginas)...")
+        self.lbl_preview_status.setVisible(True)
+        QThreadPool.globalInstance().start(
+            _PdfPreviewWorker(self._preview_seq, payload, max(1.2, self._preview_scale), self._bridge)
+        )
+
+    def _on_preview_done(self, seq: int, pdf_bytes: bytes, qimages: list) -> None:
+        if seq != self._preview_seq:
+            return
+        self._last_pdf_bytes = pdf_bytes
+        self._last_qimages = qimages or []
+        self.lbl_preview_status.setVisible(False)
+        self._render_preview_pixmaps()
+        self._sync_action_buttons_by_state_and_role()
+
+    def _on_preview_err(self, seq: int, msg: str) -> None:
+        if seq != self._preview_seq:
+            return
+        self.lbl_preview_status.setText(f"No se pudo renderizar preview: {msg}")
+        self.lbl_preview_status.setVisible(True)
+
+    def _render_preview_pixmaps(self) -> None:
+        sheets = (self.lbl_page_1, self.lbl_page_2)
+        if not self._last_qimages:
+            for sh in sheets:
+                sh.clear()
+                sh.setVisible(False)
+            return
+        vp_w = max(360, self.preview_scroll.viewport().width() - 36)
+        for idx, sh in enumerate(sheets):
+            if idx < len(self._last_qimages):
+                qimg = self._last_qimages[idx]
+                pix = QPixmap.fromImage(qimg)
+                if self._fit_width:
+                    pix = pix.scaledToWidth(vp_w, Qt.TransformationMode.SmoothTransformation)
+                else:
+                    target_w = max(280, int(540 * self._preview_scale / 1.45))
+                    pix = pix.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+                sh.setPixmap(pix)
+                sh.setVisible(True)
+            else:
+                sh.clear()
+                sh.setVisible(False)
+
+    def _cambiar_zoom(self, delta: float) -> None:
+        self._fit_width = False
+        self._preview_scale = max(0.7, min(2.4, self._preview_scale + delta))
+        self._render_preview_pixmaps()
+
+    def _zoom_100(self) -> None:
+        self._fit_width = False
+        self._preview_scale = 1.45
+        self._render_preview_pixmaps()
+
+    def _zoom_ajustar_ancho(self) -> None:
+        self._fit_width = True
+        self._render_preview_pixmaps()
+
+    def _guardar_informe(self, enviar_a_revision: bool = False) -> Optional[Dict[str, Any]]:
+        payload = self._recolectar_payload()
+        if not payload["cliente_nombre"] or not payload["folio_os"]:
+            QMessageBox.warning(self, "Campos requeridos", "Selecciona o captura primero Cliente y Folio OS.")
             return None
         try:
-            guardado = self._repo.guardar_informe(
-                self._recolectar_payload(),
+            user = getattr(session, "username", None) or getattr(session, "nombre_completo", None) or "Desktop"
+            saved = self._repo.guardar_informe(
+                payload,
                 informe_id=self._current_id,
-                usuario_actual=session.username,
+                usuario_actual=user,
+                enviar_a_revision=enviar_a_revision,
             )
-            self._cargar_en_editor(guardado, guardado.get("id"))
+            self._cargar_en_formulario(saved)
             self.recargar_todo()
-            show_toast(self, f"Informe {guardado.get('numero_informe')} guardado correctamente.", level="success")
-            return guardado
+            self._trigger_preview_now()
+            msg = (
+                f"Informe {saved.get('numero_informe')} enviado a Revisión (PENDIENTE_REVISION)."
+                if enviar_a_revision
+                else f"Borrador {saved.get('numero_informe')} guardado."
+            )
+            show_toast(self, msg, level="success")
+            return saved
         except Exception as exc:
-            QMessageBox.critical(self, "Error al guardar", str(exc))
+            QMessageBox.critical(self, "Error", f"No se pudo guardar el informe:\n{exc}")
             return None
 
-    def _revisar_y_firmar(self) -> None:
+    def _devolver_a_correccion(self) -> None:
         if not self._current_id:
-            guardado = self._guardar_informe()
-            if not guardado:
-                return
-        if not session.user_id:
-            QMessageBox.warning(self, "Sesión", "No se detectó ID del usuario en sesión.")
+            return
+        rol = str(getattr(session, "role", "") or getattr(session, "rol", "") or "")
+        if not puede_revisar_informe(rol):
+            QMessageBox.warning(self, "Acceso restringido", "Solo Administrador, Recepción o Logística pueden devolver un informe.")
+            return
+        nota, ok = QInputDialog.getText(
+            self,
+            "Devolver a Corrección",
+            "Indica el motivo o ajuste necesario para devolver a Borrador:",
+        )
+        if not ok or not nota.strip():
             return
         try:
-            actualizado = self._repo.revisar_y_firmar_informe(
-                informe_id=int(self._current_id),
-                revisor_id=int(session.user_id),
-                revisor_rol=session.role,
-            )
-            self._cargar_en_editor(actualizado, actualizado.get("id"))
+            updated = self._repo.devolver_a_correccion(self._current_id, nota.strip(), rol)
+            self._cargar_en_formulario(updated)
             self.recargar_todo()
-            show_toast(self, f"Informe {actualizado.get('numero_informe')} revisado y firmado automáticamente.", level="success")
+            self._trigger_preview_now()
+            show_toast(self, "Informe devuelto a Borrador con nota de corrección.", level="warning")
         except Exception as exc:
-            QMessageBox.warning(self, "Revisión y Firma", str(exc))
+            QMessageBox.critical(self, "Error", f"No se pudo devolver el informe:\n{exc}")
 
-    def _abrir_pdf(self) -> None:
+    def _aprobar_y_firmar(self) -> None:
+        rol = str(getattr(session, "role", "") or getattr(session, "rol", "") or "")
+        if not puede_revisar_informe(rol):
+            QMessageBox.warning(
+                self,
+                "Acceso restringido",
+                "Solo Administrador, Recepción o Logística pueden aprobar y estampar su firma en el PDF.",
+            )
+            return
         if not self._current_id:
-            guardado = self._guardar_informe()
-            if not guardado:
+            saved = self._guardar_informe(enviar_a_revision=True)
+            if not saved:
                 return
+        uid = getattr(session, "id_tecnico", None) or getattr(session, "user_id", None)
+        if not uid:
+            QMessageBox.warning(self, "Sesión", "No se identificó el usuario autenticado para estampar su firma.")
+            return
         try:
-            pdf_bytes, fname = self._repo.obtener_pdf_bytes(int(self._current_id))
+            updated = self._repo.revisar_y_firmar_informe(int(self._current_id), int(uid), rol)
+            self._cargar_en_formulario(updated)
+            self.recargar_todo()
+            self._trigger_preview_now()
+            show_toast(
+                self,
+                f"Informe {updated.get('numero_informe')} APROBADO con firma de {updated.get('reviso_nombre')}.",
+                level="success",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Aprobación y Firma", str(exc))
+
+    def _abrir_pdf_externo(self) -> None:
+        try:
+            if self._last_pdf_bytes:
+                pdf_bytes = self._last_pdf_bytes
+            else:
+                pdf_bytes = generar_pdf_informe_ajuste(self._recolectar_payload())
+            num = str(self._current_data.get("numero_informe") or "BORRADOR")
+            fol = str(self._current_data.get("folio_os") or "OS")
             out_dir = os.path.join(tempfile.gettempdir(), "Pesa_Informes")
             os.makedirs(out_dir, exist_ok=True)
-            path = os.path.join(out_dir, fname)
-            with open(path, "wb") as f:
+            fname = f"Informe_Ajuste_{num}_{fol}.pdf".replace(" ", "_")
+            fpath = os.path.join(out_dir, fname)
+            with open(fpath, "wb") as f:
                 f.write(pdf_bytes)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(fpath))
         except Exception as exc:
-            QMessageBox.critical(self, "PDF", f"No se pudo generar el PDF:\n{exc}")
+            QMessageBox.warning(self, "PDF", f"No se pudo abrir el PDF:\n{exc}")
 
-    def _enviar_correo(self) -> None:
-        dest = self.ed_correo.text().strip()
-        if "@" not in dest:
-            QMessageBox.warning(self, "Correo obligatorio", "Captura un correo electrónico válido del cliente antes de enviar.")
-            return
-        if not self._current_id:
-            guardado = self._guardar_informe()
-            if not guardado:
-                return
+    def _descargar_pdf_aprobado(self) -> None:
         try:
-            res = self._repo.enviar_informe_por_correo(int(self._current_id), dest)
-            if res.get("informe"):
-                self._cargar_en_editor(res["informe"], self._current_id)
-            self.recargar_todo()
-            QMessageBox.information(self, "Correo Enviado", str(res.get("mensaje") or "Informe enviado correctamente."))
+            if self._current_id:
+                pdf_bytes, fname = self._repo.obtener_pdf_bytes(int(self._current_id))
+            else:
+                pdf_bytes = generar_pdf_informe_ajuste(self._recolectar_payload())
+                fname = f"Informe_Ajuste_{self._current_data.get('numero_informe', 'P')}.pdf"
+            dest, _ = QFileDialog.getSaveFileName(self, "Guardar PDF Aprobado", fname, "PDF (*.pdf)")
+            if not dest:
+                return
+            with open(dest, "wb") as f:
+                f.write(pdf_bytes)
+            show_toast(self, f"PDF guardado en {os.path.basename(dest)}", level="success")
         except Exception as exc:
-            QMessageBox.critical(self, "Error SMTP", str(exc))
+            QMessageBox.warning(self, "Descargar PDF", f"No se pudo guardar el PDF:\n{exc}")
+
+
+def _safe_float_cell_txt(raw: str) -> Optional[float]:
+    s = str(raw or "").strip().replace(",", "")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return None

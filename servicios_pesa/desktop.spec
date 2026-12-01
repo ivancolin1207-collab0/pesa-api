@@ -75,6 +75,7 @@ all_hidden = sorted(list(set(
         'PIL',
         'pypdf',
         'fitz',
+        'pymupdf',
         'openpyxl',
     ]
 )))

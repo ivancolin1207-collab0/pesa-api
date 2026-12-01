@@ -492,6 +492,26 @@ QPushButton[variant="tableBtn"]:disabled {{
     color: {text_muted};
     border-color: {border};
 }}
+QPushButton#btn_action_capturar {{
+    background-color: {brand};
+    color: #FFFFFF;
+    border: 1px solid {brand};
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 0px 10px;
+    min-height: 26px;
+}}
+QPushButton#btn_action_capturar:hover {{
+    background-color: {brand_hover};
+    border-color: {brand_hover};
+    color: #FFFFFF;
+}}
+QPushButton#btn_action_capturar:pressed {{
+    background-color: {brand_pressed};
+    border-color: {brand_pressed};
+    color: #FFFFFF;
+}}
 QPushButton[variant="tableDanger"] {{
     background-color: {elevated if is_dark else surface};
     color: {brand_active};
@@ -1048,14 +1068,16 @@ QProgressBar::chunk {{
 /* ─── QMenu ──────────────────────────────────────────────────────────────── */
 QMenu {{
     background-color: {surface};
-    border: 1px solid {border};
+    color: {text_primary};
+    border: 1px solid {border_strong};
     border-radius: 10px;
     padding: 4px;
     font-size: 12.5px;
 }}
 QMenu::item {{
+    background-color: transparent;
     padding: 7px 14px;
-    border-radius: 8px;
+    border-radius: 6px;
     color: {text_primary};
 }}
 QMenu::item:selected {{
@@ -1063,6 +1085,7 @@ QMenu::item:selected {{
     color: {text_primary};
 }}
 QMenu::item:disabled {{
+    background-color: transparent;
     color: {text_muted};
 }}
 QMenu::separator {{

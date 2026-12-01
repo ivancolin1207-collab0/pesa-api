@@ -3210,5 +3210,424 @@ class TestV432ValidacionObligatoriaREYGlifosPDF(unittest.TestCase):
             theme_manager.apply(prev, persist=False)
 
 
+class TestV433DashboardPerfInformesPreviewYFlujo(unittest.TestCase):
+    """v4.3.3: Dashboard <=35 filas + QMenu claro + Capturar contraste + Precarga PDF OS-26-846 + Flujo estricto + Preview 2 págs."""
+
+    def test_01_precarga_os_pdf_y_bd_tipo_os_26_846(self) -> None:
+        from services.os_pdf_generator import OsPdfGenerator
+        from services.informe_ajuste_service import ESTADO_BORRADOR, construir_borrador_desde_os
+
+        # Simular caso real OS-26-846: columnas capacidad/división vacías y sin det_* pero CON PDF de la OS
+        os_846 = {
+            "id": 846,
+            "folio_os": "OS-26-846",
+            "fecha": "2026-11-24",
+            "cliente": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "tipo_servicio": "Ajuste",
+            "tipo_instrumento": "Báscula tolva",
+            "marca": "Rice Lake",
+            "modelo": "880 2A",
+            "ns": "1981900131",
+            "id_equipo": "Aditivos Menores",
+            "ubicacion": "Mezclas",
+            "alcance_max": "100 kg",
+            "div_minima": "0.2 kg",
+            "observaciones": "Ajuste tolva mezclas",
+        }
+        rep_846 = [
+            {"valor_kg": 60.0, "lectura_inicial": 56.8, "lectura_final": 60.0, "error": 0.0},
+            {"valor_kg": 60.0, "lectura_inicial": 56.8, "lectura_final": 60.0, "error": 0.0},
+            {"valor_kg": 60.0, "lectura_inicial": 56.8, "lectura_final": 60.0, "error": 0.0},
+        ]
+        exa_846 = [
+            {"valor_nominal": 20.0, "lectura_inicial": 17.2, "lectura_final": 20.0, "error": 0.0},
+            {"valor_nominal": 40.0, "lectura_inicial": 37.2, "lectura_final": 40.0, "error": 0.0},
+            {"valor_nominal": 60.0, "lectura_inicial": 56.8, "lectura_final": 60.0, "error": 0.0},
+            {"valor_nominal": 80.0, "lectura_inicial": 75.6, "lectura_final": 80.0, "error": 0.0},
+            {"valor_nominal": 100.0, "lectura_inicial": 95.0, "lectura_final": 100.0, "error": 0.0},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "OS-26-846.pdf"
+            OsPdfGenerator().generate_os_pdf(
+                os_846,
+                repetibilidad=rep_846,
+                excentricidad=[],
+                exactitud=exa_846,
+                output_path=str(pdf_path),
+                digital=True,
+                force=True,
+            )
+            pdf_bytes = pdf_path.read_bytes()
+
+        os_vacia_cols = {
+            "id": 846,
+            "folio_os": "OS-26-846",
+            "fecha": "2026-11-24",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "tecnico_nombre": "Néstor Arias",
+            "capacidad_maxima": "",
+            "division_minima": "",
+            "unidad_medida": "kg",
+            "datos_tecnicos_json": '{"aplica_excentricidad": true}',
+        }
+        b = construir_borrador_desde_os(os_vacia_cols, det_exactitud=[], pdf_bytes=pdf_bytes)
+        self.assertEqual(b["estado"], ESTADO_BORRADOR)
+        self.assertAlmostEqual(b["capacidad_maxima"], 100.0)
+        self.assertAlmostEqual(b["division_e"], 0.2)
+        self.assertEqual(b["clase_exactitud"], "III")
+        self.assertEqual(len(b["repetibilidad"]), 3)
+        self.assertEqual(len(b["mediciones"]), 5)
+        self.assertAlmostEqual(b["mediciones"][0]["carga_conocida"], 20.0)
+        self.assertAlmostEqual(b["mediciones"][0]["indicacion_inicial"], 17.2)
+        self.assertAlmostEqual(b["mediciones"][0]["indicacion_final"], 20.0)
+        self.assertAlmostEqual(b["mediciones"][0]["emt_valor"], 0.2)
+        self.assertTrue(b["mediciones"][0]["cumple"])
+
+    def test_02_flujo_estricto_borrador_revision_aprobado_y_rbac_403(self) -> None:
+        import asyncio
+        import base64
+        import io
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fastapi import HTTPException
+        from PIL import Image
+        from pydantic import BaseModel
+        from pypdf import PdfReader
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.informes_ajuste_router import (
+            InformeAjusteBody,
+            crear_informe_ajuste,
+            ejecutar_devolver_correccion_informe,
+            ejecutar_enviar_a_revision_informe,
+            ejecutar_revisar_y_firmar_informe,
+        )
+        from services.informe_ajuste_service import (
+            ESTADO_APROBADO,
+            ESTADO_BORRADOR,
+            ESTADO_PENDIENTE_REVISION,
+            SEED_PATRONES_OFICIALES,
+        )
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (120, 40), (0, 0, 0, 255)).save(buf, format="PNG")
+        sig_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        class _FakeInfDB:
+            def __init__(self) -> None:
+                self.row = {}
+                self.user_revisor = {
+                    "id": 7,
+                    "nombre_completo": "Jessica Colin",
+                    "rol": "Logística",
+                    "puesto": "Coordinadora Logística",
+                    "firma_b64": sig_b64,
+                }
+
+            async def fetch(self, sql, *args):
+                if "select numero_informe from informes_servicio" in sql.lower():
+                    return []
+                return []
+
+            async def fetchrow(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "insert into informes_servicio" in sl:
+                    self.row = {
+                        "id": 101,
+                        "numero_informe": args[0],
+                        "os_id": args[1],
+                        "folio_os": args[2],
+                        "cliente_nombre": args[5],
+                        "cliente_direccion": args[6],
+                        "fecha_servicio": args[7],
+                        "fecha_emision": args[8],
+                        "fecha_proximo_servicio": args[9],
+                        "marca": args[10],
+                        "modelo": args[11],
+                        "numero_serie": args[12],
+                        "id_instrumento": args[13],
+                        "ubicacion": args[14],
+                        "tipo_instrumento": args[15],
+                        "capacidad_maxima": args[16],
+                        "division_e": args[17],
+                        "unidad_medida": args[18],
+                        "clase_exactitud": args[19],
+                        "tramos_emt_json": args[20],
+                        "patrones_json": args[21],
+                        "metodo_ajuste": args[22],
+                        "norma_aplicable": args[23],
+                        "trazabilidad_nota": args[24],
+                        "mediciones_json": args[25],
+                        "repetibilidad_json": args[26],
+                        "excentricidad_json": args[27],
+                        "aplica_excentricidad": args[28],
+                        "observaciones": args[29],
+                        "dictamen": args[30],
+                        "max_error_inicial": args[31],
+                        "max_error_final": args[32],
+                        "tecnico_id": args[33],
+                        "tecnico_nombre": args[34],
+                        "firma_tecnico_b64": args[35],
+                        "estado": args[36],
+                        "nota_correccion": "",
+                        "es_entrenamiento": args[37],
+                        "reviso_usuario_id": None,
+                        "reviso_nombre": None,
+                        "reviso_puesto": None,
+                        "reviso_firma_b64": None,
+                        "reviso_fecha": None,
+                        "pdf_base64": args[40],
+                    }
+                    return {"id": 101}
+                if "from cat_tecnicos" in sl:
+                    return dict(self.user_revisor)
+                if "from informes_servicio where id = $1" in sl:
+                    return dict(self.row)
+                return None
+
+            async def execute(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "set estado = $1, pdf_base64 = $2" in sl:
+                    self.row["estado"] = args[0]
+                    self.row["pdf_base64"] = args[1]
+                elif "set estado = $1, nota_correccion = $2" in sl:
+                    self.row["estado"] = args[0]
+                    self.row["nota_correccion"] = args[1]
+                    self.row["reviso_usuario_id"] = None
+                    self.row["reviso_nombre"] = None
+                    self.row["reviso_puesto"] = None
+                    self.row["reviso_firma_b64"] = None
+                    self.row["reviso_fecha"] = None
+                    self.row["pdf_base64"] = args[2]
+                elif "set reviso_usuario_id = $1" in sl:
+                    self.row["reviso_usuario_id"] = args[0]
+                    self.row["reviso_nombre"] = args[1]
+                    self.row["reviso_puesto"] = args[2]
+                    self.row["reviso_firma_b64"] = args[3]
+                    self.row["reviso_fecha"] = args[4]
+                    self.row["estado"] = args[5]
+                    self.row["nota_correccion"] = ""
+                    self.row["pdf_base64"] = args[6]
+                return "OK"
+
+        async def _run():
+            db = _FakeInfDB()
+            usr_tec = {"id": 9, "rol": "Técnico", "username": "nestor"}
+            usr_log = {"id": 7, "rol": "Logística", "username": "jessica"}
+
+            body = InformeAjusteBody(
+                folio_os="OS-26-846",
+                cliente_nombre="Plastics Technology",
+                capacidad_maxima=100,
+                division_e=0.2,
+                unidad_medida="kg",
+                patrones_utilizados=SEED_PATRONES_OFICIALES[:2],
+                mediciones=[{"punto": 1, "carga_conocida": 20, "indicacion_inicial": 17.2, "indicacion_final": 20}],
+            )
+            creado = await crear_informe_ajuste(body, db=db, current_user=usr_tec)
+            self.assertEqual(creado["estado"], ESTADO_BORRADOR)
+
+            en_rev = await ejecutar_enviar_a_revision_informe(101, db=db, current_user=usr_tec)
+            self.assertEqual(en_rev["estado"], ESTADO_PENDIENTE_REVISION)
+            txt_rev = "\n".join(
+                (p.extract_text() or "")
+                for p in PdfReader(io.BytesIO(generar_pdf_informe_ajuste(en_rev))).pages
+            )
+            self.assertIn("PENDIENTE DE APROBACIÓN", txt_rev)
+            self.assertIn("Pendiente de revisión y aprobación", txt_rev)
+
+            # Técnico recibe HTTP 403 al intentar aprobar o devolver
+            with self.assertRaises(HTTPException) as ctx403_a:
+                await ejecutar_revisar_y_firmar_informe(101, db=db, current_user=usr_tec)
+            self.assertEqual(ctx403_a.exception.status_code, 403)
+            with self.assertRaises(HTTPException) as ctx403_d:
+                await ejecutar_devolver_correccion_informe(101, "Falta patrón", db=db, current_user=usr_tec)
+            self.assertEqual(ctx403_d.exception.status_code, 403)
+
+            # Devolver a corrección -> BORRADOR con nota
+            dev = await ejecutar_devolver_correccion_informe(101, "Falta número de serie", db=db, current_user=usr_log)
+            self.assertEqual(dev["estado"], ESTADO_BORRADOR)
+            self.assertEqual(dev["nota_correccion"], "Falta número de serie")
+
+            # Reenviar y Aprobar -> APROBADO, firma estampada y SIN marca de agua de revisión
+            await ejecutar_enviar_a_revision_informe(101, db=db, current_user=usr_tec)
+            apr = await ejecutar_revisar_y_firmar_informe(101, db=db, current_user=usr_log)
+            self.assertEqual(apr["estado"], ESTADO_APROBADO)
+            self.assertEqual(apr["reviso_nombre"], "Jessica Colin")
+
+            pdf_final = generar_pdf_informe_ajuste(apr)
+            r_final = PdfReader(io.BytesIO(pdf_final))
+            self.assertEqual(len(r_final.pages), 2)
+            txt_final = "\n".join((p.extract_text() or "") for p in r_final.pages)
+            self.assertNotIn("PENDIENTE DE APROBACIÓN", txt_final)
+            self.assertIn("Jessica Colin", txt_final)
+
+        asyncio.run(_run())
+
+    def test_03_render_preview_pdf_2_paginas_rapido(self) -> None:
+        import time
+        from PyQt6.QtGui import QGuiApplication
+        from PyQt6.QtWidgets import QApplication
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
+        from services.informe_ajuste_service import ESTADO_BORRADOR, SEED_PATRONES_OFICIALES
+
+        _app = QApplication.instance() or QGuiApplication([])
+        datos = {
+            "numero_informe": "P2936",
+            "folio_os": "OS-26-846",
+            "cliente_nombre": "Plastics Technology",
+            "capacidad_maxima": 100,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "estado": ESTADO_BORRADOR,
+            "patrones_utilizados": SEED_PATRONES_OFICIALES[:2],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 20, "indicacion_inicial": 17.2, "indicacion_final": 20.0},
+                {"punto": 2, "carga_conocida": 100, "indicacion_inicial": 95.0, "indicacion_final": 100.0},
+            ],
+        }
+        t0 = time.perf_counter()
+        pdf_bytes = generar_pdf_informe_ajuste(datos)
+        imgs = render_pdf_pages_to_qimages(pdf_bytes, scale=1.5)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(imgs), 2)
+        self.assertGreater(imgs[0].width(), 200)
+        self.assertGreater(imgs[1].height(), 200)
+        self.assertLess(elapsed_ms, 2500.0)
+
+    def test_04_dashboard_paginacion_35_qmenu_claro_y_contraste_capturar(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.styles.theme import generate_stylesheet
+        from ui.theme import theme_manager
+        from ui.widgets.dashboard_widget import DashboardWidget
+
+        _app = QApplication.instance() or QApplication([])
+        qss_light = generate_stylesheet("light")
+        self.assertIn("QMenu", qss_light)
+        self.assertIn("background-color: #FFFFFF", qss_light)
+        self.assertIn("color: #1D1D1F", qss_light)
+        self.assertIn("QPushButton#btn_action_capturar", qss_light)
+
+        prev = getattr(theme_manager, "_preference", "light")
+        try:
+            theme_manager.apply("light", persist=False)
+            dash = DashboardWidget()
+            dash._on_search_changed("Plastics")
+            self.assertEqual(dash._search_debounce_timer.interval(), 300)
+
+            rows = []
+            for idx in range(1, 91):
+                rows.append((
+                    f"OS-26-{800 + idx}",
+                    "2026-11-30",
+                    "Plastics Technology",
+                    "Planta 1",
+                    "Néstor Arias",
+                    "Ajuste",
+                    "DIGITAL",
+                    "EN_PROCESO",
+                    idx,
+                    None,
+                    False,
+                    "SYNCED",
+                    None,
+                    "ASIGNADA",
+                    False,
+                    None,
+                    None,
+                    None,
+                    "EN_PROCESO",
+                ))
+            dash._all_loaded_rows = rows
+            dash._data_cache["rows"] = rows
+            dash._fill_table_rows(rows)
+            self.assertLessEqual(dash._table.topLevelItemCount(), 35)
+            self.assertEqual(dash._total_pages, 3)
+            self.assertIn("Página 1 de 3", dash._lbl_page_info.text())
+            self.assertFalse(dash._btn_mostrar_todos.isVisible())
+
+            w_cell = dash._table.itemWidget(dash._table.topLevelItem(0), dash._COL_ACCIONES)
+            self.assertIsNotNone(w_cell)
+            self.assertEqual(w_cell.objectName(), "dash_action_cell")
+            self.assertIn("QWidget#dash_action_cell", w_cell.styleSheet())
+            btn_cap = w_cell.findChild(type(dash._btn_page_prev), "btn_action_capturar")
+            self.assertIsNotNone(btn_cap)
+            self.assertIn("#C8102E", btn_cap.styleSheet())
+            self.assertIn("#FFFFFF", btn_cap.styleSheet())
+        finally:
+            theme_manager.apply(prev, persist=False)
+
+    def test_05_informes_tab_offscreen_2_vistas_cero_correos_light_dark(self) -> None:
+        from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
+        from auth.session_context import session
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        prev_roles = list(getattr(session, "_roles", ["admin"]) or ["admin"])
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                inf = InformesAjusteTab()
+                self.assertEqual(inf._stack.count(), 2)
+                self.assertEqual(inf.editor_tabs.count(), 3)
+                self.assertEqual(inf.tbl_emt.columnCount(), 4)
+                self.assertEqual(inf._search_timer.interval(), 300)
+
+                # CERO UI de correo en InformesAjusteTab
+                forbidden = ("correo cliente", "cc automático", "enviar informe pdf")
+                for cls in (QLabel, QPushButton, QLineEdit):
+                    for w in inf.findChildren(cls):
+                        txt_all = f"{w.text()} {w.placeholderText() if hasattr(w, 'placeholderText') else ''}".lower()
+                        for bad in forbidden:
+                            self.assertNotIn(bad, txt_all, f"Control de correo prohibido en InformesAjusteTab: {txt_all}")
+
+                # Precarga NOM-010: n=500 -> 1 tramo; n=3000 -> 3 tramos sin recorte
+                inf.ed_cap.setText("100")
+                inf.ed_div_e.setText("0.2")
+                inf._recalcular_nom010_en_vivo(schedule_preview=False)
+                self.assertIn("Media (III)", inf.lbl_nom_resumen.text())
+                self.assertEqual(inf.tbl_emt.rowCount(), 1)
+
+                inf.ed_cap.setText("3000")
+                inf.ed_div_e.setText("1")
+                inf._recalcular_nom010_en_vivo(schedule_preview=False)
+                self.assertEqual(inf.tbl_emt.rowCount(), 3)
+
+                # RBAC: PENDIENTE_REVISION -> Técnico NO ve botón Aprobar; Admin SÍ
+                inf._current_id = 55
+                inf._current_data = {"id": 55, "estado": "PENDIENTE_REVISION", "numero_informe": "P2936", "folio_os": "OS-26-846"}
+                session._roles = ["servicio"]
+                inf._sync_action_buttons_by_state_and_role()
+                self.assertFalse(inf.btn_revisar_firmar.isEnabled())
+                self.assertFalse(inf.btn_devolver_correccion.isVisible())
+
+                session._roles = ["admin"]
+                inf._sync_action_buttons_by_state_and_role()
+                self.assertTrue(inf.btn_revisar_firmar.isEnabled())
+                self.assertFalse(inf.lbl_tecnico_notice.isVisible())
+        finally:
+            session._roles = prev_roles
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

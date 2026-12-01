@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pesa_api.core.database import get_db
 from pesa_api.core.email_service import _enviar_smtp_sync, RECEPCION_EMAIL
@@ -28,7 +28,12 @@ if _SERVICIOS_DIR not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR)
 
 from services.informe_ajuste_service import (  # noqa: E402
+    DEFAULT_METODO_AJUSTE,
+    DEFAULT_NORMA_APLICABLE,
     DEFAULT_TRAZABILIDAD,
+    ESTADO_APROBADO,
+    ESTADO_BORRADOR,
+    ESTADO_PENDIENTE_REVISION,
     _hidrata_row_informe,
     _json_dumps_safe,
     _recalcular_y_normalizar_payload,
@@ -36,6 +41,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     construir_borrador_desde_os,
     construir_cuerpo_correo_informe_html,
     generar_siguiente_numero_informe_async,
+    normalizar_estado_informe,
 )
 from informe_ajuste_pdf import generar_pdf_informe_ajuste  # noqa: E402
 
@@ -65,6 +71,7 @@ class InformeAjusteBody(BaseModel):
     cliente_direccion: Optional[str] = ""
     fecha_servicio: Optional[str] = None
     fecha_emision: Optional[str] = None
+    fecha_proximo_servicio: Optional[str] = None
     marca: Optional[str] = ""
     modelo: Optional[str] = ""
     numero_serie: Optional[str] = ""
@@ -76,8 +83,13 @@ class InformeAjusteBody(BaseModel):
     unidad_medida: Optional[str] = "kg"
     clase_exactitud: Optional[str] = None
     patrones_utilizados: Optional[List[Dict[str, Any]]] = None
+    metodo_ajuste: Optional[str] = DEFAULT_METODO_AJUSTE
+    norma_aplicable: Optional[str] = DEFAULT_NORMA_APLICABLE
     trazabilidad_nota: Optional[str] = DEFAULT_TRAZABILIDAD
     mediciones: Optional[List[Dict[str, Any]]] = None
+    repetibilidad: Optional[List[Dict[str, Any]]] = None
+    excentricidad: Optional[List[Dict[str, Any]]] = None
+    aplica_excentricidad: Optional[bool] = True
     observaciones: Optional[str] = ""
     dictamen: Optional[str] = None
     tecnico_id: Optional[int] = None
@@ -85,6 +97,11 @@ class InformeAjusteBody(BaseModel):
     firma_tecnico_b64: Optional[str] = ""
     es_entrenamiento: bool = False
     correo_destino: Optional[str] = ""
+    enviar_a_revision: bool = False
+
+
+class DevolverCorreccionBody(BaseModel):
+    nota: str = Field(..., min_length=3, max_length=1000)
 
 
 class EnviarInformeBody(BaseModel):
@@ -353,7 +370,71 @@ async def precargar_desde_os(
         """,
         os_row["id"],
     )
-    return construir_borrador_desde_os(dict(os_row), [dict(r) for r in det])
+    det_rep = []
+    try:
+        det_rep = await db.fetch(
+            "SELECT num_lectura AS punto, carga_kg AS carga_conocida, lectura_inicial, lectura_final, error_fila "
+            "FROM det_repetibilidad WHERE id_os = $1 ORDER BY num_lectura ASC",
+            os_row["id"],
+        )
+    except Exception:
+        det_rep = []
+
+    det_exc = []
+    try:
+        det_exc = await db.fetch(
+            "SELECT posicion, lectura_inicial, lectura_final, error_fila "
+            "FROM det_excentricidad WHERE id_os = $1 ORDER BY id ASC",
+            os_row["id"],
+        )
+    except Exception:
+        det_exc = []
+
+    pdf_bytes = None
+    if not det or not os_row.get("capacidad_maxima") or not os_row.get("division_minima"):
+        try:
+            pr = await db.fetchrow(
+                "SELECT COALESCE(pdf_base64, pdf_b64, '') AS pdf_b64 FROM ordenes_servicio WHERE id = $1",
+                os_row["id"],
+            )
+            raw_b64 = str((pr or {}).get("pdf_b64") or "").strip()
+            if raw_b64:
+                pdf_bytes = base64.b64decode(raw_b64.split(",", 1)[-1].strip())
+        except Exception:
+            pdf_bytes = None
+
+    eq_fb = None
+    if (not os_row.get("capacidad_maxima") or not os_row.get("division_minima")) and os_row.get("id_cliente"):
+        try:
+            er = await db.fetchrow(
+                """
+                SELECT id, marca, modelo, numero_serie, id_equipo, ubicacion, capacidad_max, division_min
+                FROM equipos_cliente
+                WHERE id_cliente = $1
+                  AND (
+                      (COALESCE($2, '') <> '' AND LOWER(numero_serie) = LOWER($2))
+                      OR (COALESCE($3, '') <> '' AND LOWER(id_equipo) = LOWER($3))
+                  )
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                os_row["id_cliente"],
+                os_row.get("serie") or "",
+                os_row.get("id_equipo") or "",
+            )
+            if er:
+                eq_fb = dict(er)
+        except Exception:
+            eq_fb = None
+
+    return construir_borrador_desde_os(
+        dict(os_row),
+        det_exactitud=[dict(r) for r in det],
+        det_repetibilidad=[dict(r) for r in det_rep],
+        det_excentricidad=[dict(r) for r in det_exc],
+        pdf_bytes=pdf_bytes,
+        equipo_fallback=eq_fb,
+    )
 
 
 @router.get("/informes-ajuste", summary="Listar Informes de Servicio (Ajuste)")
@@ -375,8 +456,13 @@ async def listar_informes_ajuste(
             f"(numero_informe ILIKE ${idx} OR folio_os ILIKE ${idx} OR cliente_nombre ILIKE ${idx} OR COALESCE(numero_serie,'') ILIKE ${idx})"
         )
     if estado.strip():
-        params.append(estado.strip())
-        clauses.append(f"LOWER(estado) = LOWER(${len(params)})")
+        est_norm = normalizar_estado_informe(estado.strip())
+        if est_norm == ESTADO_APROBADO:
+            clauses.append("UPPER(COALESCE(estado, '')) IN ('APROBADO', 'REVISADO Y FIRMADO', 'REVISADO_Y_FIRMADO', 'ENVIADO')")
+        elif est_norm == ESTADO_PENDIENTE_REVISION:
+            clauses.append("UPPER(COALESCE(estado, '')) IN ('PENDIENTE_REVISION', 'PENDIENTE DE REVISIÓN', 'PENDIENTE DE REVISION', 'EN REVISIÓN', 'EN REVISION')")
+        else:
+            clauses.append("UPPER(COALESCE(estado, '')) IN ('BORRADOR', '')")
     if es_entrenamiento is True:
         clauses.append("(COALESCE(es_entrenamiento, FALSE) = TRUE OR numero_informe LIKE 'ENT-%')")
     elif es_entrenamiento is False:
@@ -386,14 +472,16 @@ async def listar_informes_ajuste(
     rows = await db.fetch(
         f"""
         SELECT id, numero_informe, os_id, folio_os, cliente_nombre, cliente_direccion,
-               fecha_servicio, fecha_emision, marca, modelo, numero_serie, id_instrumento,
+               fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
-               clase_exactitud, tramos_emt_json, patrones_json, trazabilidad_nota,
-               mediciones_json, observaciones, dictamen, max_error_inicial, max_error_final,
+               clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
+               mediciones_json, repetibilidad_json, excentricidad_json, COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+               observaciones, dictamen, max_error_inicial, max_error_final,
                tecnico_id, tecnico_nombre,
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
                (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
-               estado, es_entrenamiento, correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+               estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
+               correo_destino, correo_cc, correo_enviado, fecha_envio_correo
         FROM informes_servicio
         WHERE {' AND '.join(clauses)}
         ORDER BY id DESC
@@ -436,7 +524,11 @@ async def crear_informe_ajuste(
     payload = body.model_dump()
     es_ent = bool(payload.get("es_entrenamiento")) or str(payload.get("folio_os") or "").upper().startswith("ENT-")
     payload["es_entrenamiento"] = es_ent
+    enviar_rev = bool(payload.pop("enviar_a_revision", False))
+    estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_rev else ESTADO_BORRADOR
+    payload["estado"] = estado_inicial
     norm = _recalcular_y_normalizar_payload(payload)
+    norm["estado"] = estado_inicial
     num = payload.get("numero_informe") or await generar_siguiente_numero_informe_async(db, es_entrenamiento=es_ent)
     norm["numero_informe"] = num
 
@@ -445,39 +537,54 @@ async def crear_informe_ajuste(
 
     f_serv = date.fromisoformat(norm["fecha_servicio"][:10]) if norm.get("fecha_servicio") else date.today()
     f_emis = date.fromisoformat(norm["fecha_emision"][:10]) if norm.get("fecha_emision") else date.today()
+    f_prox = None
+    if norm.get("fecha_proximo_servicio"):
+        try:
+            f_prox = date.fromisoformat(str(norm["fecha_proximo_servicio"])[:10])
+        except Exception:
+            f_prox = None
 
     row = await db.fetchrow(
         """
         INSERT INTO informes_servicio (
             numero_informe, os_id, folio_os, equipo_id, cliente_id, cliente_nombre, cliente_direccion,
-            fecha_servicio, fecha_emision, marca, modelo, numero_serie, id_instrumento, ubicacion,
+            fecha_servicio, fecha_emision, fecha_proximo_servicio,
+            marca, modelo, numero_serie, id_instrumento, ubicacion,
             tipo_instrumento, capacidad_maxima, division_e, unidad_medida, clase_exactitud,
-            tramos_emt_json, patrones_json, trazabilidad_nota, mediciones_json, observaciones,
-            dictamen, max_error_inicial, max_error_final, tecnico_id, tecnico_nombre, firma_tecnico_b64,
-            estado, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by
+            tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
+            mediciones_json, repetibilidad_json, excentricidad_json, aplica_excentricidad,
+            observaciones, dictamen, max_error_inicial, max_error_final,
+            tecnico_id, tecnico_nombre, firma_tecnico_b64,
+            estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
-            $8, $9, $10, $11, $12, $13, $14,
-            $15, $16, $17, $18, $19,
-            $20, $21, $22, $23, $24,
-            $25, $26, $27, $28, $29, $30,
-            'Pendiente de Revisión', $31, $32, $33, $34, $35
+            $8, $9, $10,
+            $11, $12, $13, $14, $15,
+            $16, $17, $18, $19, $20,
+            $21, $22, $23, $24, $25,
+            $26, $27, $28, $29,
+            $30, $31, $32, $33,
+            $34, $35, $36,
+            $37, '', $38, $39, $40, $41, $42
         )
         RETURNING id
         """,
         num, norm.get("os_id"), norm.get("folio_os") or "", norm.get("equipo_id"), norm.get("cliente_id"),
         norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "",
-        f_serv, f_emis,
+        f_serv, f_emis, f_prox,
         norm.get("marca") or "", norm.get("modelo") or "", norm.get("numero_serie") or "",
         norm.get("id_instrumento") or "", norm.get("ubicacion") or "", norm.get("tipo_instrumento") or "",
         float(norm["capacidad_maxima"]), float(norm["division_e"]), norm["unidad_medida"], norm["clase_exactitud"],
         _json_dumps_safe(norm["tramos_emt"]), _json_dumps_safe(norm["patrones_utilizados"]),
+        norm.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE, norm.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE,
         norm.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD, _json_dumps_safe(norm["mediciones"]),
+        _json_dumps_safe(norm.get("repetibilidad") or []), _json_dumps_safe(norm.get("excentricidad") or []),
+        bool(norm.get("aplica_excentricidad", True)),
         norm.get("observaciones") or "", norm.get("dictamen") or "",
         float(norm["max_error_inicial"]), float(norm["max_error_final"]),
         norm.get("tecnico_id"), norm.get("tecnico_nombre") or "", norm.get("firma_tecnico_b64") or "",
-        es_ent, norm.get("correo_destino") or "", "" if es_ent else RECEPCION_EMAIL,
+        estado_inicial, es_ent, norm.get("correo_destino") or "", "" if es_ent else RECEPCION_EMAIL,
         pdf_b64, str(current_user.get("username") or ""),
     )
     out = await _fetch_informe_full(db, row["id"])
@@ -494,39 +601,139 @@ async def actualizar_informe_ajuste(
 ):
     await asegurar_tablas_informes_async(db)
     actual = await _fetch_informe_full(db, informe_id)
-    merged = dict(actual, **body.model_dump(exclude_unset=True))
+    if normalizar_estado_informe(actual.get("estado")) == ESTADO_APROBADO:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="El informe ya está APROBADO. Devuélvelo a corrección antes de editarlo.",
+        )
+    upd_dict = body.model_dump(exclude_unset=True)
+    enviar_rev = bool(upd_dict.pop("enviar_a_revision", False))
+    estado_dest = ESTADO_PENDIENTE_REVISION if enviar_rev else normalizar_estado_informe(actual.get("estado"))
+    merged = dict(actual, **upd_dict)
+    merged["estado"] = estado_dest
     norm = _recalcular_y_normalizar_payload(merged)
+    norm["estado"] = estado_dest
     pdf_bytes = generar_pdf_informe_ajuste(norm)
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
     f_serv = date.fromisoformat(str(norm["fecha_servicio"])[:10]) if norm.get("fecha_servicio") else date.today()
+    f_prox = None
+    if norm.get("fecha_proximo_servicio"):
+        try:
+            f_prox = date.fromisoformat(str(norm["fecha_proximo_servicio"])[:10])
+        except Exception:
+            f_prox = None
     await db.execute(
         """
         UPDATE informes_servicio
-        SET cliente_nombre = $1, cliente_direccion = $2, fecha_servicio = $3,
-            marca = $4, modelo = $5, numero_serie = $6, id_instrumento = $7, ubicacion = $8,
-            tipo_instrumento = $9, capacidad_maxima = $10, division_e = $11, unidad_medida = $12,
-            clase_exactitud = $13, tramos_emt_json = $14, patrones_json = $15, trazabilidad_nota = $16,
-            mediciones_json = $17, observaciones = $18, dictamen = $19,
-            max_error_inicial = $20, max_error_final = $21,
-            tecnico_nombre = $22, firma_tecnico_b64 = $23, correo_destino = $24,
-            pdf_base64 = $25, updated_at = NOW()
-        WHERE id = $26
+        SET cliente_nombre = $1, cliente_direccion = $2, fecha_servicio = $3, fecha_proximo_servicio = $4,
+            marca = $5, modelo = $6, numero_serie = $7, id_instrumento = $8, ubicacion = $9,
+            tipo_instrumento = $10, capacidad_maxima = $11, division_e = $12, unidad_medida = $13,
+            clase_exactitud = $14, tramos_emt_json = $15, patrones_json = $16,
+            metodo_ajuste = $17, norma_aplicable = $18, trazabilidad_nota = $19,
+            mediciones_json = $20, repetibilidad_json = $21, excentricidad_json = $22, aplica_excentricidad = $23,
+            observaciones = $24, dictamen = $25,
+            max_error_inicial = $26, max_error_final = $27,
+            tecnico_nombre = $28, firma_tecnico_b64 = $29, correo_destino = $30,
+            estado = $31, pdf_base64 = $32, updated_at = NOW()
+        WHERE id = $33
         """,
-        norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "", f_serv,
+        norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "", f_serv, f_prox,
         norm.get("marca") or "", norm.get("modelo") or "", norm.get("numero_serie") or "",
         norm.get("id_instrumento") or "", norm.get("ubicacion") or "", norm.get("tipo_instrumento") or "",
         float(norm["capacidad_maxima"]), float(norm["division_e"]), norm["unidad_medida"],
         norm["clase_exactitud"], _json_dumps_safe(norm["tramos_emt"]),
-        _json_dumps_safe(norm["patrones_utilizados"]), norm.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD,
-        _json_dumps_safe(norm["mediciones"]), norm.get("observaciones") or "", norm.get("dictamen") or "",
+        _json_dumps_safe(norm["patrones_utilizados"]),
+        norm.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE, norm.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE,
+        norm.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD,
+        _json_dumps_safe(norm["mediciones"]),
+        _json_dumps_safe(norm.get("repetibilidad") or []),
+        _json_dumps_safe(norm.get("excentricidad") or []),
+        bool(norm.get("aplica_excentricidad", True)),
+        norm.get("observaciones") or "", norm.get("dictamen") or "",
         float(norm["max_error_inicial"]), float(norm["max_error_final"]),
         norm.get("tecnico_nombre") or "", norm.get("firma_tecnico_b64") or "", norm.get("correo_destino") or "",
-        pdf_b64, int(informe_id),
+        estado_dest, pdf_b64, int(informe_id),
     )
     out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)
     return out
+
+
+async def ejecutar_enviar_a_revision_informe(informe_id: int, db, current_user: dict) -> dict:
+    """Transiciona un informe BORRADOR -> PENDIENTE_REVISION y regenera su PDF con marca de revisión."""
+    await asegurar_tablas_informes_async(db)
+    inf = await _fetch_informe_full(db, informe_id)
+    if normalizar_estado_informe(inf.get("estado")) == ESTADO_APROBADO:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="El informe ya está APROBADO.")
+    inf["estado"] = ESTADO_PENDIENTE_REVISION
+    pdf_bytes = generar_pdf_informe_ajuste(inf)
+    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    await db.execute(
+        "UPDATE informes_servicio SET estado = $1, pdf_base64 = $2, updated_at = NOW() WHERE id = $3",
+        ESTADO_PENDIENTE_REVISION, pdf_b64, int(informe_id),
+    )
+    out = await _fetch_informe_full(db, informe_id)
+    out.pop("pdf_base64", None)
+    return out
+
+
+@router.post("/informes-ajuste/{informe_id}/enviar-revision", summary="Enviar Informe de Ajuste a Revisión (PENDIENTE_REVISION)")
+async def enviar_a_revision_informe(
+    informe_id: int,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_enviar_a_revision_informe(informe_id=informe_id, db=db, current_user=current_user)
+
+
+async def ejecutar_devolver_correccion_informe(informe_id: int, nota: str, db, current_user: dict) -> dict:
+    """Devuelve un informe a BORRADOR con nota de corrección. Solo Admin, Recepción o Logística."""
+    if not puede_revisar_informe(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Logística o Recepción pueden devolver un informe a corrección.",
+        )
+    nota_clean = str(nota or "").strip()
+    if len(nota_clean) < 3:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La nota de corrección es obligatoria.")
+    await asegurar_tablas_informes_async(db)
+    inf = await _fetch_informe_full(db, informe_id)
+    inf["estado"] = ESTADO_BORRADOR
+    inf["nota_correccion"] = nota_clean
+    inf["reviso_usuario_id"] = None
+    inf["reviso_nombre"] = ""
+    inf["reviso_puesto"] = ""
+    inf["reviso_firma_b64"] = ""
+    inf["reviso_fecha"] = None
+    pdf_bytes = generar_pdf_informe_ajuste(inf)
+    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    await db.execute(
+        """
+        UPDATE informes_servicio
+        SET estado = $1, nota_correccion = $2,
+            reviso_usuario_id = NULL, reviso_nombre = NULL, reviso_puesto = NULL,
+            reviso_firma_b64 = NULL, reviso_fecha = NULL,
+            pdf_base64 = $3, updated_at = NOW()
+        WHERE id = $4
+        """,
+        ESTADO_BORRADOR, nota_clean, pdf_b64, int(informe_id),
+    )
+    out = await _fetch_informe_full(db, informe_id)
+    out.pop("pdf_base64", None)
+    return out
+
+
+@router.post("/informes-ajuste/{informe_id}/devolver-correccion", summary="Devolver Informe de Ajuste a corrección (BORRADOR)")
+async def devolver_correccion_informe(
+    informe_id: int,
+    body: DevolverCorreccionBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_devolver_correccion_informe(
+        informe_id=informe_id, nota=body.nota, db=db, current_user=current_user
+    )
 
 
 async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: dict) -> dict:
@@ -561,7 +768,8 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
     inf["reviso_puesto"] = u_row["puesto"]
     inf["reviso_firma_b64"] = u_row["firma_b64"]
     inf["reviso_fecha"] = now_dt.isoformat()
-    inf["estado"] = "Revisado y Firmado"
+    inf["nota_correccion"] = ""
+    inf["estado"] = ESTADO_APROBADO
 
     pdf_bytes = generar_pdf_informe_ajuste(inf)
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
@@ -570,12 +778,12 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
         """
         UPDATE informes_servicio
         SET reviso_usuario_id = $1, reviso_nombre = $2, reviso_puesto = $3,
-            reviso_firma_b64 = $4, reviso_fecha = $5, estado = 'Revisado y Firmado',
-            pdf_base64 = $6, updated_at = NOW()
-        WHERE id = $7
+            reviso_firma_b64 = $4, reviso_fecha = $5, estado = $6,
+            nota_correccion = '', pdf_base64 = $7, updated_at = NOW()
+        WHERE id = $8
         """,
         u_row["id"], u_row["nombre_completo"], u_row["puesto"],
-        u_row["firma_b64"], now_dt, pdf_b64, int(informe_id),
+        u_row["firma_b64"], now_dt, ESTADO_APROBADO, pdf_b64, int(informe_id),
     )
     out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)

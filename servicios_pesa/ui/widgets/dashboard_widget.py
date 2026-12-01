@@ -1971,6 +1971,9 @@ class DashboardWidget(QWidget):
         self._sig_os_email_result.connect(self._on_os_email_finished)
         self._sync_worker: Optional[_SyncWorker]       = None
         self._loader:      Optional[_DashboardLoader]   = None
+        self._load_seq:    int                          = 0
+        self._search_seq:  int                          = 0
+        self._pending_force_reload: bool                = False
         self._all_loaded_rows: list = []
         self._date_preset  = "mes"
         self._active_kpi_filter: str = "all"
@@ -2124,9 +2127,8 @@ class DashboardWidget(QWidget):
 
         self._data_cache['rows'] = rows
         self._cache_valid = True
+        self._current_page = 1
         self._fill_table_rows(rows)
-        if hasattr(self, "_search_global") and self._search_global.text().strip():
-            self._apply_search_filter()
 
     # -------------------------------------------------------------------------
     # Header de bienvenida
@@ -2202,7 +2204,7 @@ class DashboardWidget(QWidget):
                 "QPushButton#btn_nueva_os:pressed { background-color: #880B20; border-color: #880B20; }"
                 "QPushButton#btn_nueva_os::menu-indicator { image: none; width: 0px; }"
             )
-            menu = QMenu(self.btn_nueva_os)
+            menu = QMenu(self)
             act_os    = menu.addAction("Orden de Servicio (OS)")
             act_rma   = menu.addAction("Remisión (RMA)")
             act_re    = menu.addAction("Revisión (RE)")
@@ -2450,7 +2452,8 @@ class DashboardWidget(QWidget):
 
         # -- Fechas personalizadas (ocultas por defecto) ----------------------
         self._widget_custom_dates = QWidget()
-        self._widget_custom_dates.setStyleSheet("background: transparent;")
+        self._widget_custom_dates.setObjectName("dash_custom_dates")
+        self._widget_custom_dates.setStyleSheet("QWidget#dash_custom_dates { background: transparent; border: none; }")
         cd = QHBoxLayout(self._widget_custom_dates)
         cd.setContentsMargins(0, 0, 0, 0)
         cd.setSpacing(4)
@@ -2650,11 +2653,11 @@ class DashboardWidget(QWidget):
         btn_ver_todas.clicked.connect(lambda: self._navigate_to("buscar_os"))
 
         self._show_all_rows = False
-        self._page_size = 40
+        self._page_size = 35
         self._current_page = 1
         self._total_pages = 1
-        self._visible_limit = 40
-        self._btn_cargar_mas = QPushButton("Ver más (+40)")
+        self._visible_limit = 35
+        self._btn_cargar_mas = QPushButton("Ver más (+35)")
         self._btn_cargar_mas.setVisible(False)
         self._btn_cargar_mas.setFixedHeight(28)
         self._btn_cargar_mas.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2667,13 +2670,11 @@ class DashboardWidget(QWidget):
         self._btn_mostrar_todos.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_mostrar_todos.setProperty("variant", "tableBtn")
         self._btn_mostrar_todos.clicked.connect(self._on_mostrar_todos_clicked)
-        thead_lay.addWidget(self._btn_cargar_mas)
-        thead_lay.addWidget(self._btn_mostrar_todos)
         thead_lay.addWidget(btn_ver_todas)
 
         lay.addWidget(thead)
 
-        # -- QTreeWidget (paginado a 40 filas/página + hijos lazy) -------------
+        # -- QTreeWidget (paginado estricto a 35 filas/página + hijos lazy) ---
         self._table = QTreeWidget()
         from PyQt6.QtWidgets import QSizePolicy
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -2835,16 +2836,11 @@ class DashboardWidget(QWidget):
             self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
 
     def _on_cargar_mas_clicked(self) -> None:
-        self._page_size = min(200, int(getattr(self, "_page_size", 40) or 40) + 40)
-        self._visible_limit = self._page_size
-        self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
+        self._on_next_page_clicked()
 
     def _on_mostrar_todos_clicked(self) -> None:
-        self._show_all_rows = True
-        if hasattr(self, "_btn_cargar_mas"):
-            self._btn_cargar_mas.setVisible(False)
-        if hasattr(self, "_btn_mostrar_todos"):
-            self._btn_mostrar_todos.setVisible(False)
+        self._show_all_rows = False
+        self._page_size = 35
         self._fill_table_rows(self._data_cache.get("rows", self._all_loaded_rows))
 
     def _get_date_range(self) -> tuple:
@@ -2878,8 +2874,8 @@ class DashboardWidget(QWidget):
         self._data_cache.clear()
         self._show_all_rows = False
         self._current_page = 1
-        self._page_size = 40
-        self._visible_limit = 40
+        self._page_size = 35
+        self._visible_limit = 35
         self._async_refresh(load_filters=False, force=True)
 
     def _on_search_changed(self, text: str = None) -> None:
@@ -2889,65 +2885,60 @@ class DashboardWidget(QWidget):
             elif hasattr(self, "search_input"):
                 text = self.search_input.text()
         self._pending_search_text = (text or "").strip()
+        self._current_page = 1
+        self._search_seq += 1
 
         if not hasattr(self, "_search_debounce_timer") or self._search_debounce_timer is None:
             self._search_debounce_timer = QTimer(self)
             self._search_debounce_timer.setSingleShot(True)
-            self._search_debounce_timer.setInterval(250)
+            self._search_debounce_timer.setInterval(300)
             self._search_debounce_timer.timeout.connect(self._execute_debounced_search)
 
         self._search_debounce_timer.start()
 
     def _execute_debounced_search(self) -> None:
         text = getattr(self, "_pending_search_text", "")
-        # Aplicar filtro visual sobre las filas ya cargadas
-        self._apply_search_filter()
+        self._current_page = 1
+        rows_src = self._data_cache.get("rows", self._all_loaded_rows)
+        self._fill_table_rows(rows_src)
 
         if not text:
             return
 
-        # ── Si no hay coincidencias en los datos ya cargados, relanzar la
-        # consulta SQL con ILIKE para superar el caché local ─────────────────
-        root = self._table.invisibleRootItem()
-        any_visible = any(
-            not root.child(i).isHidden()
-            for i in range(root.childCount())
-        )
-        if not any_visible:
+        # Si no hay coincidencias en caché local, lanzar query SQL ILIKE con control de secuencia
+        if self._table.topLevelItemCount() == 0:
             self._search_refresh_from_db(text)
 
     def _search_refresh_from_db(self, search_text: str) -> None:
         """Lanza una query SQL con ILIKE cuando el texto no se encontró en el
-        caché local de 500 filas. Busca en folio, cliente y sucursal.
-        Se ejecuta en un hilo separado (QThread) para no congelar la UI.
+        caché local. Cancela resultados obsoletos mediante token _search_seq.
         """
-        if not search_text:
+        if not search_text or not _DEPS_OK or _db_pool is None:
             return
 
+        self._search_seq += 1
+        req_seq = self._search_seq
         tec_id_filter = None
         if hasattr(self, "_combo_tec_bar"):
             tec_id_filter = self._combo_tec_bar.currentData()
 
-        self._search_worker = _SearchWorker(search_text, tec_id_filter, self)
-        self._search_worker.rows_ready.connect(self._on_search_worker_done)
-        self._search_worker.error.connect(lambda e: logger.error(f"Search error: {e}"))
-        self._search_worker.start()
+        worker = _SearchWorker(search_text, tec_id_filter, self)
+        worker._search_req_seq = req_seq
+        self._search_worker = worker
+        worker.rows_ready.connect(lambda rows, s=req_seq: self._on_search_worker_done(rows, s))
+        worker.error.connect(lambda e: logger.error(f"Search error: {e}"))
+        worker.start()
 
-    def _on_search_worker_done(self, rows: list) -> None:
+    def _on_search_worker_done(self, rows: list, req_seq: Optional[int] = None) -> None:
+        if req_seq is not None and req_seq != getattr(self, "_search_seq", 0):
+            return
         if rows:
-            existing_folios = {
-                str(
-                    self._table.invisibleRootItem().child(i).data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_RAW_FOLIO)
-                    or self._table.invisibleRootItem().child(i).text(self._COL_FOLIO).split(" - ")[0]
-                ).strip()
-                for i in range(self._table.invisibleRootItem().childCount())
-            }
-            new_rows = [r for r in rows if r[0] not in existing_folios]
+            existing_folios = {str(r[0] or "").strip() for r in (self._all_loaded_rows or []) if r and r[0]}
+            new_rows = [r for r in rows if r and str(r[0] or "").strip() not in existing_folios]
             if new_rows:
                 combined = list(self._all_loaded_rows) + list(new_rows)
                 self._all_loaded_rows = combined
-                self._fill_table_rows(combined)
-                self._apply_search_filter()
+                self._apply_active_filters_to_loaded_rows()
 
 
     # =========================================================================
@@ -3198,13 +3189,12 @@ class DashboardWidget(QWidget):
 
     def _async_refresh(self, load_filters: bool = False, force: bool = False) -> None:
         """
-        Inicia el loader en background.
-        Muestra un overlay sutil y no congela el hilo principal.
-        Si hay cache válida para el mismo preset, la sirve instantáneamente
-        sin tocar la red/BD (carga instantánea al volver a la pestaña).
+        Inicia el loader en background con cancelación lógica de solicitudes obsoletas.
         """
         if self._loader and self._loader.isRunning():
-            return  # ya hay una carga en progreso
+            if force:
+                self._pending_force_reload = True
+            return
 
         # ── Servir desde caché si el preset no cambió ─────────────────────────
         if self._cache_valid and not force:
@@ -3218,6 +3208,8 @@ class DashboardWidget(QWidget):
                     return
 
         self._show_loading(True)
+        self._load_seq += 1
+        req_seq = self._load_seq
 
         # Recoger parámetros del filtro UI (en hilo principal, antes del thread)
         fecha_desde, fecha_hasta = self._get_date_range()
@@ -3225,9 +3217,8 @@ class DashboardWidget(QWidget):
         id_tecnico  = getattr(session, "id_tecnico", None) if _HAS_SESSION and session else None
         combo_tec   = self._combo_tec_bar.currentData()       if hasattr(self, "_combo_tec_bar")   else None
         combo_est   = self._combo_estado_global.currentData() if hasattr(self, "_combo_estado_global") else None
-        combo_modal = self._combo_modal_bar.currentData()     if hasattr(self, "_combo_modal_bar")  else None
 
-        self._loader = _DashboardLoader(
+        loader = _DashboardLoader(
             fecha_desde=fecha_desde,
             fecha_hasta=fecha_hasta,
             roles=roles,
@@ -3238,13 +3229,32 @@ class DashboardWidget(QWidget):
             modo_entrenamiento=self._modo_entrenamiento,
             parent=self,
         )
-        self._loader.kpis_ready.connect(self._on_kpis_ready)
-        self._loader.ent_count_ready.connect(self._on_ent_count_ready)
-        self._loader.filters_ready.connect(self._on_filters_ready)
-        self._loader.rows_ready.connect(self._on_rows_ready)
-        self._loader.error.connect(self._on_load_error)
-        self._loader.finished.connect(lambda: self._show_loading(False))
-        self._loader.start()
+        loader._req_seq = req_seq
+        self._loader = loader
+        loader.kpis_ready.connect(
+            lambda t, p, ter, f, s=req_seq: self._on_kpis_ready(t, p, ter, f) if s == self._load_seq else None
+        )
+        loader.ent_count_ready.connect(
+            lambda c, s=req_seq: self._on_ent_count_ready(c) if s == self._load_seq else None
+        )
+        loader.filters_ready.connect(
+            lambda tecs, s=req_seq: self._on_filters_ready(tecs) if s == self._load_seq else None
+        )
+        loader.rows_ready.connect(
+            lambda rows, s=req_seq: self._on_rows_ready(rows) if s == self._load_seq else None
+        )
+        loader.error.connect(
+            lambda err, s=req_seq: self._on_load_error(err) if s == self._load_seq else None
+        )
+
+        def _on_loader_finished():
+            self._show_loading(False)
+            if self._pending_force_reload:
+                self._pending_force_reload = False
+                QTimer.singleShot(0, lambda: self._async_refresh(load_filters=False, force=True))
+
+        loader.finished.connect(_on_loader_finished)
+        loader.start()
 
     # ── Slots de resultados (ejecutan en hilo PRINCIPAL) ──────────────────────
 
@@ -3467,7 +3477,8 @@ class DashboardWidget(QWidget):
     def _make_chk_widget(self, folios: list[str], os_ids: list, is_batch: bool = False) -> QWidget:
         """Crea el widget de checkbox para una fila (simple o lote)."""
         chk_widget = QWidget()
-        chk_widget.setStyleSheet("background: transparent;")
+        chk_widget.setObjectName("dash_chk_cell")
+        chk_widget.setStyleSheet("QWidget#dash_chk_cell { background: transparent; border: none; }")
         chk_lay = QHBoxLayout(chk_widget)
         chk_lay.setContentsMargins(0, 0, 0, 0)
         chk_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3679,7 +3690,8 @@ class DashboardWidget(QWidget):
              'Enviado el DD/MM/YYYY HH:mm a: correo@cliente.com (CC: recepcion@basculaspesa.com.mx)'
         """
         cell_widget = QWidget()
-        cell_widget.setStyleSheet("background: transparent; border: none;")
+        cell_widget.setObjectName("dash_folio_cell")
+        cell_widget.setStyleSheet("QWidget#dash_folio_cell { background: transparent; border: none; }")
         v_lay = QVBoxLayout(cell_widget)
         v_lay.setContentsMargins(6, 4, 6, 4)
         v_lay.setSpacing(3)
@@ -4104,7 +4116,9 @@ class DashboardWidget(QWidget):
                     singles.extend(_lrows)
 
             def _make_chk(folios, os_ids, is_batch=False, pdf_flags=None):
-                w = QWidget(); w.setStyleSheet("background: transparent;")
+                w = QWidget()
+                w.setObjectName("dash_chk_cell")
+                w.setStyleSheet("QWidget#dash_chk_cell { background: transparent; border: none; }")
                 hl = QHBoxLayout(w); hl.setContentsMargins(0, 0, 0, 0)
                 hl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 c = QCheckBox()
@@ -4123,47 +4137,49 @@ class DashboardWidget(QWidget):
 
             self._make_chk_fn = _make_chk
 
-            # ── Paginación real (40 registros por página -> render < 80 ms) ──
+            # ── Paginación real SIEMPRE (máx. 35 registros/página incluso buscando) ──
             top_entries: list[tuple[str, object]] = (
                 [("batch", (lid, grp)) for lid, grp in all_groups.items() if grp]
                 + [("single", r) for r in singles]
             )
-            _total_top = len(top_entries)
-            _q_active = hasattr(self, "_search_global") and bool(self._search_global.text().strip())
-            _show_all = bool(getattr(self, "_show_all_rows", False)) or _q_active
-            _page_size = max(10, int(getattr(self, "_page_size", 40) or 40))
+            search_active = (
+                self._search_global.text().strip().lower()
+                if hasattr(self, "_search_global") and self._search_global is not None
+                else ""
+            )
+            filtered_entries = self._filter_top_entries_by_search(top_entries, search_active)
+            _total_top = len(filtered_entries)
+            _total_os_visibles = sum(
+                len(payload[1]) if kind == "batch" else 1
+                for kind, payload in filtered_entries
+            )
+            _page_size = 35
+            self._page_size = _page_size
             self._total_pages = max(1, (_total_top + _page_size - 1) // _page_size)
             self._current_page = max(1, min(int(getattr(self, "_current_page", 1) or 1), self._total_pages))
 
-            if _show_all:
-                visible_entries = top_entries
-                start_idx = 0
-            else:
-                start_idx = (self._current_page - 1) * _page_size
-                visible_entries = top_entries[start_idx:start_idx + _page_size]
+            start_idx = (self._current_page - 1) * _page_size
+            visible_entries = filtered_entries[start_idx:start_idx + _page_size]
 
-            _ocultos = max(0, _total_top - (start_idx + len(visible_entries))) if not _show_all else 0
             if hasattr(self, "_btn_cargar_mas"):
-                self._btn_cargar_mas.setVisible(_ocultos > 0)
-                if _ocultos > 0:
-                    self._btn_cargar_mas.setText(f"Ver más (+{min(40, _ocultos)})")
+                self._btn_cargar_mas.setVisible(False)
             if hasattr(self, "_btn_mostrar_todos"):
-                self._btn_mostrar_todos.setVisible(_ocultos > 0)
-                if _ocultos > 0:
-                    self._btn_mostrar_todos.setText(f"Mostrar todos ({_total_top})")
+                self._btn_mostrar_todos.setVisible(False)
             if hasattr(self, "_lbl_page_summary"):
                 if _total_top == 0:
-                    self._lbl_page_summary.setText("Sin registros en el periodo")
+                    self._lbl_page_summary.setText(
+                        "Sin coincidencias en el periodo" if search_active else "Sin registros en el periodo"
+                    )
                 else:
                     self._lbl_page_summary.setText(
-                        f"Mostrando {start_idx + 1}–{start_idx + len(visible_entries)} de {_total_top} grupos/órdenes ({len(rows)} OS)"
+                        f"Mostrando {start_idx + 1}–{start_idx + len(visible_entries)} de {_total_top} grupos/órdenes ({_total_os_visibles} OS)"
                     )
             if hasattr(self, "_lbl_page_info"):
                 self._lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
             if hasattr(self, "_btn_page_prev"):
-                self._btn_page_prev.setEnabled(not _show_all and self._current_page > 1)
+                self._btn_page_prev.setEnabled(self._current_page > 1)
             if hasattr(self, "_btn_page_next"):
-                self._btn_page_next.setEnabled(not _show_all and self._current_page < self._total_pages)
+                self._btn_page_next.setEnabled(self._current_page < self._total_pages)
 
             for kind, payload in visible_entries:
                 if kind == "batch":
@@ -4477,7 +4493,8 @@ class DashboardWidget(QWidget):
         y un menú contextual discreto [⋯] para acciones secundarias (Modalidad, Reenviar, Eliminar).
         """
         container = QWidget()
-        container.setStyleSheet("background: transparent;")
+        container.setObjectName("dash_action_cell")
+        container.setStyleSheet("QWidget#dash_action_cell { background: transparent; border: none; }")
         lay = QHBoxLayout(container)
         lay.setContentsMargins(6, 0, 4, 0)
         lay.setSpacing(6)
@@ -4540,7 +4557,7 @@ class DashboardWidget(QWidget):
         btn_more.setObjectName("btn_action_more")
         btn_more.setFixedSize(30, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
-        menu_more = QMenu(btn_more)
+        menu_more = QMenu(self)
 
         def _populate_lote_menu():
             menu_more.clear()
@@ -4836,7 +4853,8 @@ class DashboardWidget(QWidget):
         El menú [ ⋯ ] agrupa Reenviar/Enviar Correo, Rehacer, Cambiar Modalidad, Editar y Eliminar.
         """
         container = QWidget()
-        container.setStyleSheet("background: transparent;")
+        container.setObjectName("dash_action_cell")
+        container.setStyleSheet("QWidget#dash_action_cell { background: transparent; border: none; }")
         lay = QHBoxLayout(container)
         lay.setContentsMargins(6, 0, 4, 0)
         lay.setSpacing(6)
@@ -4892,6 +4910,14 @@ class DashboardWidget(QWidget):
             btn_cap = QPushButton("Capturar")
             btn_cap.setObjectName("btn_action_capturar")
             btn_cap.setProperty("variant", "primary")
+            btn_cap.setStyleSheet(
+                "QPushButton#btn_action_capturar {"
+                " background-color: #C8102E; color: #FFFFFF; border: 1px solid #C8102E;"
+                " border-radius: 6px; font-size: 11.5px; font-weight: 700; padding: 0px 10px; min-height: 26px;"
+                "}"
+                "QPushButton#btn_action_capturar:hover { background-color: #A60D26; border-color: #A60D26; color: #FFFFFF; }"
+                "QPushButton#btn_action_capturar:pressed { background-color: #880B20; border-color: #880B20; color: #FFFFFF; }"
+            )
             btn_cap.setFixedSize(92, 28)
             btn_cap.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_cap.setToolTip(f"Capturar datos metrológicos de {folio}")
@@ -4911,7 +4937,7 @@ class DashboardWidget(QWidget):
         btn_more.setObjectName("btn_action_more")
         btn_more.setFixedSize(30, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
-        menu_more = QMenu(btn_more)
+        menu_more = QMenu(self)
 
         def _populate_single_menu():
             menu_more.clear()
@@ -7120,142 +7146,89 @@ class DashboardWidget(QWidget):
 
 
     # =========================================================================
-    # Filtrado de busqueda
+    # Filtrado de busqueda (sobre top_entries antes de paginar a 35 filas)
     # =========================================================================
-    def _apply_search_filter(self) -> None:
-        """
-        Filtrado jerárquico sobre el QTreeWidget de lotes.
+    def _filter_top_entries_by_search(self, top_entries: list, search_term: str) -> list:
+        """Filtra lotes y órdenes individuales preservando reglas inteligentes de folio vs texto."""
+        term = str(search_term or "").strip().lower()
+        if not term:
+            return top_entries
 
-        Reglas:
-          1. Si un HIJO (folio individual) coincide → el padre se muestra y se expande.
-          2. Si el PADRE (rango del lote / cliente) coincide → el grupo completo se muestra.
-          3. Las ramas sin ninguna coincidencia se ocultan.
-          4. Sin texto → todos los ítems visibles (sin modificar expansión del usuario).
-        """
-        if not hasattr(self, "_table"):
-            return
-
-        search_term = ""
-        if hasattr(self, "_search_global"):
-            search_term = self._search_global.text().strip().lower()
-
-        root = self._table.invisibleRootItem()
-        n_top = root.childCount()
-
-        if not search_term:
-            # Sin filtro: mostrar todo, restaurar estado colapsado por defecto
-            for i in range(n_top):
-                parent_item = root.child(i)
-                parent_item.setHidden(False)
-                for j in range(parent_item.childCount()):
-                    parent_item.child(j).setHidden(False)
-            return
-
-        words = search_term.split()
-
-        # ── Detección de modo de búsqueda ────────────────────────────────────
-        # Numérico puro (ej. "624") → solo buscar en FOLIO (columna 0).
-        # Evita que códigos postales, teléfonos o números en direcciones
-        # hagan falso-positivo.
-        _is_numeric_search = search_term.isdigit()
-
-        # Prefijo de folio (ej. "OS-26", "RMA-26") → solo folio.
-        _FOLIO_PREFIXES = ("os-", "rma-", "re-", "lp-", "lv-", "osob-", "osocc-")
-        _is_folio_prefix = any(search_term.startswith(p) for p in _FOLIO_PREFIXES)
-
+        words = term.split()
+        _is_numeric_search = term.isdigit()
+        _FOLIO_PREFIXES = ("os-", "rma-", "re-", "lp-", "lv-", "osob-", "osocc-", "ent-")
+        _is_folio_prefix = any(term.startswith(p) for p in _FOLIO_PREFIXES)
         _folio_only = _is_numeric_search or _is_folio_prefix
 
-        def _matches_folio_only(folio_text: str) -> bool:
-            """Coincidencia de subcadena SOLO sobre el texto del folio.
-            No evalúa sucursal ni dirección → evita falsos positivos con CPs.
-            '624' → True para 'OS-26-624', False para sucursal con '76246'
-            porque la sucursal NUNCA se evalúa en este modo.
-            """
-            return search_term in folio_text.lower().strip()
+        def _row_matches_folio(r) -> bool:
+            folio_s = str(r[0] or "").lower()
+            rango_s = str(r[12] or "").lower() if len(r) > 12 and r[12] else ""
+            cca_s = str(r[28] or "").lower() if len(r) > 28 and r[28] else ""
+            dve_s = str(r[29] or "").lower() if len(r) > 29 and r[29] else ""
+            combined = f"{folio_s} {rango_s} {cca_s} {dve_s}"
+            return term in combined
 
-        def _matches_all_fields(text: str) -> bool:
-            """Búsqueda general: todas las palabras deben aparecer en algún campo."""
-            t = text.lower()
-            return all(w in t for w in words)
-
-        def _item_searchable_text(it: QTreeWidgetItem) -> str:
+        def _row_matches_general(r) -> bool:
             parts = [
-                str(it.text(col) or "")
-                for col in (
-                    self._COL_FOLIO,
-                    self._COL_CLIENTE,
-                    self._COL_SUCURSAL,
-                    self._COL_TECNICO,
-                    self._COL_SERVICIO,
+                str(r[0] or ""),
+                str(r[2] or ""),
+                str(r[3] or ""),
+                str(r[4] or ""),
+                str(r[5] or ""),
+                str(r[12] or "") if len(r) > 12 and r[12] else "",
+                str(r[20] or "") if len(r) > 20 and r[20] else "",
+                str(r[21] or "") if len(r) > 21 and r[21] else "",
+                str(r[25] or "") if len(r) > 25 and r[25] else "",
+                str(r[26] or "") if len(r) > 26 and r[26] else "",
+                str(r[27] or "") if len(r) > 27 and r[27] else "",
+                str(r[28] or "") if len(r) > 28 and r[28] else "",
+                str(r[29] or "") if len(r) > 29 and r[29] else "",
+                str(r[31] or "") if len(r) > 31 and r[31] else "",
+                str(r[36] or "") if len(r) > 36 and r[36] else "",
+            ]
+            txt = " ".join(parts).lower()
+            return all(w in txt for w in words)
+
+        result = []
+        for kind, payload in top_entries:
+            if kind == "batch":
+                _lid, grp = payload
+                rows_grp = grp or []
+                matched = any(
+                    (_row_matches_folio(r) if _folio_only else _row_matches_general(r))
+                    for r in rows_grp
                 )
-            ]
-            for role in (
-                FolioInstrumentoDelegate.ROLE_RAW_FOLIO,
-                FolioInstrumentoDelegate.ROLE_SPECS_TEXT,
-                FolioInstrumentoDelegate.ROLE_CCA,
-                FolioInstrumentoDelegate.ROLE_DVE,
-            ):
-                val = it.data(self._COL_FOLIO, role)
-                if val:
-                    parts.append(str(val))
-            return " ".join(parts)
-
-        def _matches_folio_or_specs(it: QTreeWidgetItem) -> bool:
-            parts = [
-                str(it.text(self._COL_FOLIO) or ""),
-                str(it.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_RAW_FOLIO) or ""),
-                str(it.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_SPECS_TEXT) or ""),
-                str(it.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_CCA) or ""),
-                str(it.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_DVE) or ""),
-            ]
-            return search_term in " ".join(parts).lower()
-
-        for i in range(n_top):
-            parent_item = root.child(i)
-            child_count = parent_item.childCount()
-            range_tuple = parent_item.data(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 2)
-            any_child_match = False
-
-            if _folio_only:
-                parent_match = _matches_folio_or_specs(parent_item)
-                if not parent_match and _is_numeric_search and range_tuple:
-                    min_c, max_c = range_tuple
-                    if min_c is not None and max_c is not None:
+                if not matched and _is_numeric_search and rows_grp:
+                    consecs = [
+                        c for c in (self._extraer_consecutivo(str(r[0] or "")) for r in rows_grp)
+                        if c is not None
+                    ]
+                    if consecs:
                         try:
-                            s_num = int(search_term)
-                            if min_c <= s_num <= max_c:
-                                parent_match = True
+                            s_num = int(term)
+                            if min(consecs) <= s_num <= max(consecs):
+                                matched = True
                         except ValueError:
                             pass
+                if matched:
+                    result.append((kind, payload))
             else:
-                parent_match = _matches_all_fields(_item_searchable_text(parent_item))
-
-            for j in range(child_count):
-                child = parent_item.child(j)
+                r = payload
                 if _folio_only:
-                    child_match = _matches_folio_or_specs(child)
+                    if _row_matches_folio(r):
+                        result.append((kind, payload))
                 else:
-                    child_match = _matches_all_fields(_item_searchable_text(child))
+                    if _row_matches_general(r):
+                        result.append((kind, payload))
+        return result
 
-                if child_match:
-                    any_child_match = True
-                    child.setHidden(False)
-                else:
-                    if not _folio_only and parent_match:
-                        child.setHidden(False)
-                    else:
-                        child.setHidden(True)
-
-            # El padre se muestra si él mismo o algún hijo coincide
-            show_parent = parent_match or any_child_match
-            parent_item.setHidden(not show_parent)
-
-            # Si hay coincidencia y el padre está visible, expandir el grupo automáticamente
-            if show_parent:
-                if any_child_match or child_count > 0:
-                    parent_item.setExpanded(True)
-            else:
-                parent_item.setExpanded(False)
+    def _apply_search_filter(self) -> None:
+        """Reaplica el filtro de búsqueda con paginación estricta (máx. 35 filas/página)."""
+        if not hasattr(self, "_table"):
+            return
+        self._current_page = 1
+        rows_src = self._data_cache.get("rows", self._all_loaded_rows)
+        self._fill_table_rows(rows_src)
 
 
 

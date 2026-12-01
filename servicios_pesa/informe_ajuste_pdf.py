@@ -33,6 +33,7 @@ BG_TINT_RED = colors.HexColor("#FDF2F4")
 GREEN_OK = colors.HexColor("#15803D")
 RED_FAIL = colors.HexColor("#B91C1C")
 WATERMARK_COLOR = colors.Color(0.78, 0.06, 0.18, alpha=0.14)
+REVIEW_WATERMARK_COLOR = colors.Color(0.42, 0.08, 0.14, alpha=0.10)
 
 
 def _resolver_recurso_img(nombre: str) -> Optional[str]:
@@ -124,6 +125,18 @@ def _draw_training_watermark(c: canvas.Canvas, w: float, h: float) -> None:
     c.drawCentredString(0, 18, "MODO ENTRENAMIENTO")
     c.setFont("Helvetica-Bold", 18)
     c.drawCentredString(0, -10, "SIN VALIDEZ OFICIAL")
+    c.restoreState()
+
+
+def _draw_review_watermark(c: canvas.Canvas, w: float, h: float) -> None:
+    c.saveState()
+    c.translate(w / 2.0, h / 2.0)
+    c.rotate(34)
+    c.setFillColor(REVIEW_WATERMARK_COLOR)
+    c.setFont("Helvetica-Bold", 22)
+    c.drawCentredString(0, 14, "EN REVISIÓN")
+    c.setFont("Helvetica-Bold", 14)
+    c.drawCentredString(0, -8, "PENDIENTE DE APROBACIÓN")
     c.restoreState()
 
 
@@ -280,6 +293,13 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     )
     puntos = eval_res["puntos"]
 
+    est_raw = str(datos.get("estado") or "").strip().upper()
+    tiene_firma_rev = bool(str(datos.get("reviso_firma_b64") or "").strip())
+    esta_aprobado = (
+        est_raw in ("APROBADO", "REVISADO Y FIRMADO", "ENVIADO")
+        or (not est_raw and tiene_firma_rev)
+    )
+
     # ==================== PÁGINA 1 ====================
     c.setFillColor(colors.white)
     c.rect(0, 0, w, h, stroke=0, fill=1)
@@ -287,6 +307,13 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Sección 1: Cliente y Servicio
     y = _draw_section_bar(c, margin, y, usable_w, "1. DATOS DEL CLIENTE Y SERVICIO")
+    prox_raw = str(datos.get("fecha_proximo_servicio") or "").strip()
+    fila2_sec1 = [
+        ("Dirección / Planta / Sucursal", str(datos.get("cliente_direccion") or datos.get("sucursal_nombre") or "—")),
+        ("Fecha de Servicio", _fmt_fecha(datos.get("fecha_servicio"))),
+    ]
+    if prox_raw:
+        fila2_sec1.append(("Próximo Servicio", _fmt_fecha(prox_raw)))
     y = _draw_kv_grid(
         c,
         margin,
@@ -294,7 +321,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         usable_w,
         [
             [("Cliente / Razón Social", str(datos.get("cliente_nombre") or "—")), ("Folio OS Asociada", str(datos.get("folio_os") or "—"))],
-            [("Dirección / Planta / Sucursal", str(datos.get("cliente_direccion") or datos.get("sucursal_nombre") or "—")), ("Fecha de Servicio", _fmt_fecha(datos.get("fecha_servicio")))],
+            fila2_sec1,
         ],
     )
 
@@ -458,32 +485,34 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.setFillColor(TEXT_MUTED)
     c.setFont("Helvetica-Bold", 7.0)
     c.drawCentredString(rx + sig_w / 2.0, sig_top - 4 * mm, "REVISÓ Y AUTORIZÓ (CONTROL DE CALIDAD)")
-    rev_img = _decode_b64_image(datos.get("reviso_firma_b64"))
-    if rev_img:
+    rev_img = _decode_b64_image(datos.get("reviso_firma_b64")) if esta_aprobado else None
+    if esta_aprobado and rev_img:
         try:
             c.drawImage(rev_img, rx + 12 * mm, sig_top - 22 * mm, width=sig_w - 24 * mm, height=16 * mm, preserveAspectRatio=True, mask="auto")
         except Exception:
             pass
     else:
         c.setFillColor(TEXT_MUTED)
-        c.setFont("Helvetica-Oblique", 7.5)
-        c.drawCentredString(rx + sig_w / 2.0, sig_top - 14.5 * mm, "Pendiente de revisión y firma")
+        c.setFont("Helvetica-Oblique", 7.2)
+        c.drawCentredString(rx + sig_w / 2.0, sig_top - 14.5 * mm, "Pendiente de revisión y aprobación")
 
     c.setStrokeColor(TEXT_DARK)
     c.line(rx + 10 * mm, sig_top - 23.5 * mm, rx + sig_w - 10 * mm, sig_top - 23.5 * mm)
     c.setFillColor(TEXT_DARK)
     c.setFont("Helvetica-Bold", 8.0)
-    rev_nom = str(datos.get("reviso_nombre") or "Pendiente de Revisión")
+    rev_nom = str(datos.get("reviso_nombre") or "Pendiente de Revisión") if esta_aprobado else "Pendiente de revisión y aprobación"
     c.drawCentredString(rx + sig_w / 2.0, sig_top - 27.5 * mm, rev_nom)
     c.setFillColor(TEXT_MUTED)
     c.setFont("Helvetica", 6.8)
-    rev_puesto = str(datos.get("reviso_puesto") or "Logística / Recepción / Admin")
-    rev_fecha = _fmt_fecha(datos.get("reviso_fecha")) if datos.get("reviso_fecha") else ""
+    rev_puesto = str(datos.get("reviso_puesto") or "Logística / Recepción / Admin") if esta_aprobado else "Admin / Recepción / Logística"
+    rev_fecha = _fmt_fecha(datos.get("reviso_fecha")) if (esta_aprobado and datos.get("reviso_fecha")) else ""
     sub_rev = f"{rev_puesto} · {rev_fecha}".strip(" ·") if rev_fecha else rev_puesto
     c.drawCentredString(rx + sig_w / 2.0, sig_top - 31 * mm, sub_rev)
 
     if es_ent:
         _draw_training_watermark(c, w, h)
+    elif not esta_aprobado:
+        _draw_review_watermark(c, w, h)
     _draw_footer(c, w, margin, 1, 2)
     c.showPage()
 
@@ -549,7 +578,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             "cumple": None,
         }]
 
-    pt_rh = 5.8 * mm
+    pt_rh = 4.7 * mm if len(puntos) > 12 else 5.6 * mm
     for idx_pt, pt in enumerate(puntos[:22]):
         fill_c = BG_SUBTLE if idx_pt % 2 == 1 else colors.white
         cumple = pt.get("cumple")
@@ -579,11 +608,11 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             else:
                 c.setFillColor(TEXT_DARK)
                 c.setFont("Helvetica-Bold" if col_i in (5, 7) else "Helvetica", 7.3)
-            c.drawCentredString(cx + cw / 2.0, y - pt_rh + 1.7 * mm, vtxt)
+            c.drawCentredString(cx + cw / 2.0, y - pt_rh + 1.5 * mm, vtxt)
             cx += cw
         y -= pt_rh
 
-    # Resumen de errores máximos y dictamen global
+    # Resumen de errores máximos, Repetibilidad / Excentricidad y dictamen global
     y -= 2.0 * mm
     dictamen = datos.get("dictamen")
     if not dictamen:
@@ -594,22 +623,49 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         else:
             dictamen = "PENDIENTE DE EVALUACIÓN"
 
+    rep_rows = datos.get("repetibilidad") or []
+    exc_rows = datos.get("excentricidad") or []
+    aplica_exc = datos.get("aplica_excentricidad")
+    kv_resumen = [[
+        ("Error Máximo Inicial (Antes)", _fmt_num(eval_res["max_error_inicial"], unidad_med)),
+        ("Error Máximo Final (Después)", _fmt_num(eval_res["max_error_final"], unidad_med)),
+        ("Dictamen Metrológico", str(dictamen)),
+    ]]
+    if rep_rows or exc_rows or aplica_exc is False:
+        rep_txt = "Sin registros"
+        if rep_rows:
+            max_r = max(
+                (abs(float(r.get("error_final"))) for r in rep_rows if r.get("error_final") is not None),
+                default=0.0,
+            )
+            rep_txt = f"{len(rep_rows)} lecturas · Err. máx final: {_fmt_num(max_r, unidad_med)}"
+        if aplica_exc is False:
+            exc_txt = "No aplica para este instrumento"
+        elif exc_rows:
+            max_e = max(
+                (abs(float(r.get("error_final"))) for r in exc_rows if r.get("error_final") is not None),
+                default=0.0,
+            )
+            exc_txt = f"{len(exc_rows)} puntos · Err. máx final: {_fmt_num(max_e, unidad_med)}"
+        else:
+            exc_txt = "Sin registros"
+        kv_resumen.append([
+            ("Repetibilidad", rep_txt),
+            ("Excentricidad", exc_txt),
+        ])
+
     y = _draw_kv_grid(
         c,
         margin,
         y,
         usable_w,
-        [[
-            ("Error Máximo Inicial (Antes)", _fmt_num(eval_res["max_error_inicial"], unidad_med)),
-            ("Error Máximo Final (Después)", _fmt_num(eval_res["max_error_final"], unidad_med)),
-            ("Dictamen Metrológico", str(dictamen)),
-        ]],
-        row_h=6.8 * mm,
+        kv_resumen,
+        row_h=6.2 * mm,
     )
 
     # Sección 7: Observaciones Técnicas
     y = _draw_section_bar(c, margin, y, usable_w, "7. OBSERVACIONES TÉCNICAS Y CONCLUSIONES DEL AJUSTE")
-    obs_h = max(24 * mm, min(42 * mm, y - 30 * mm))
+    obs_h = max(20 * mm, min(38 * mm, y - 24 * mm))
     c.setStrokeColor(BORDER_GRAY)
     c.setFillColor(colors.white)
     c.rect(margin, y - obs_h, usable_w, obs_h, stroke=1, fill=1)
@@ -625,6 +681,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     if es_ent:
         _draw_training_watermark(c, w, h)
+    elif not esta_aprobado:
+        _draw_review_watermark(c, w, h)
     _draw_footer(c, w, margin, 2, 2)
     c.showPage()
     c.save()
@@ -636,3 +694,59 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         with open(output_path, "wb") as f:
             f.write(pdf_bytes)
     return pdf_bytes
+
+
+def render_pdf_pages_to_qimages(pdf_bytes: bytes, scale: float = 1.6) -> List[Any]:
+    """Renderiza bytes de PDF en una lista de QImage independientes (thread-safe).
+
+    Prioriza `pypdfium2` si está instalado y utiliza `pymupdf` (`fitz`) como respaldo
+    nativo ya empaquetado en la distribución Windows.
+    """
+    if not pdf_bytes:
+        return []
+    from PyQt6.QtGui import QImage
+
+    eff_scale = max(0.5, min(3.0, float(scale or 1.6)))
+    images: List[Any] = []
+
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            for idx in range(len(doc)):
+                page = doc[idx]
+                bitmap = page.render(scale=eff_scale)
+                pil_img = bitmap.to_pil().convert("RGBA")
+                raw = pil_img.tobytes("raw", "RGBA")
+                qimg = QImage(
+                    raw, pil_img.width, pil_img.height,
+                    pil_img.width * 4, QImage.Format.Format_RGBA8888,
+                ).copy()
+                images.append(qimg)
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        return images
+    except ImportError:
+        pass
+
+    try:
+        import pymupdf as fitz  # type: ignore
+    except ImportError:
+        import fitz  # type: ignore
+
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        mat = fitz.Matrix(eff_scale, eff_scale)
+        for page in doc:
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            qimg = QImage(
+                pix.samples, pix.width, pix.height, pix.stride,
+                QImage.Format.Format_RGB888,
+            ).copy()
+            images.append(qimg)
+    finally:
+        doc.close()
+    return images
