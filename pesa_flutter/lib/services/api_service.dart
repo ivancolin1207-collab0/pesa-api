@@ -1095,6 +1095,8 @@ class ApiService {
     List<Map<String, dynamic>>? ordenesMeta,
     bool sinCorreoCliente = false,
     String? motivoSinCorreo,
+    Map<String, String>? motivosNoUtilizadas,
+    List<String>? foliosNoUtilizadas,
     Duration timeout = const Duration(seconds: 20),
   }) async {
     final cleanLote = loteId.trim();
@@ -1107,6 +1109,8 @@ class ApiService {
       if (ordenesMeta != null && ordenesMeta.isNotEmpty) 'ordenes_meta': ordenesMeta,
       if (sinCorreoCliente) 'sin_correo_cliente': true,
       if (motivoSinCorreo != null && motivoSinCorreo.trim().isNotEmpty) 'motivo_sin_correo': motivoSinCorreo.trim(),
+      if (motivosNoUtilizadas != null && motivosNoUtilizadas.isNotEmpty) 'motivos_no_utilizadas': motivosNoUtilizadas,
+      if (foliosNoUtilizadas != null && foliosNoUtilizadas.isNotEmpty) 'folios_no_utilizadas': foliosNoUtilizadas,
     }, timeout: timeout);
   }
 
@@ -1119,11 +1123,14 @@ class ApiService {
     Duration timeout = const Duration(seconds: 15),
   }) async {
     final f = Uri.encodeComponent(folio.trim());
+    final cleanMot = motivo.trim();
     final payload = jsonEncode({
-      'motivo': motivo.trim().isNotEmpty ? motivo.trim() : 'Se asignaron folios de más',
+      'motivo_no_utilizada': cleanMot,
+      'motivo': cleanMot,
       if (usuario != null && usuario.trim().isNotEmpty) 'usuario': usuario.trim(),
     });
     final paths = [
+      '/api/ordenes/$f/no-utilizada',
       '/api/ordenes/$f/cancelar',
       '/api/v1/ordenes/$f/cancelar',
       '/api/v1/os/$f/cancelar',

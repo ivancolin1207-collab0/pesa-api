@@ -93,6 +93,10 @@ async def _ensure_email_columns(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cancelada_por TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS sin_correo_cliente BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE",
@@ -429,6 +433,25 @@ def _nombre_tipo_documento_correo(folios: List[str]) -> str:
     return "Orden de Servicio"
 
 
+MIN_CHARS_MOTIVO_NO_UTILIZADA = 5
+RECEPCION_EMAIL = "recepcion@basculaspesa.com.mx"
+
+
+def validar_motivo_no_utilizada(folio: str, motivo: Any) -> str:
+    """
+    Valida que el motivo por el cual no se realizó un formato tenga al menos
+    5 caracteres útiles tras .strip(). Lanza ValueError con mensaje claro si falta.
+    """
+    f_lbl = str(folio or "").strip() or "(sin folio)"
+    limpio = re.sub(r"\s+", " ", str(motivo or "")).strip()
+    utiles = len(re.sub(r"\s+", "", limpio))
+    if len(limpio) < MIN_CHARS_MOTIVO_NO_UTILIZADA or utiles < MIN_CHARS_MOTIVO_NO_UTILIZADA:
+        raise ValueError(
+            f"Debes escribir el motivo por el cual no se realizó el formato {f_lbl} (mínimo 5 caracteres)."
+        )
+    return limpio
+
+
 def _es_cancelada_orden(r: Any) -> bool:
     """Retorna True si la orden fue marcada como CANCELADA / no utilizada en lote."""
     if not r:
@@ -438,9 +461,165 @@ def _es_cancelada_orden(r: Any) -> bool:
             v = str(r[k] if isinstance(r, dict) or hasattr(r, "__getitem__") else getattr(r, k, "") or "").strip().upper()
         except Exception:
             v = ""
-        if v in ("CANCELADA", "CANCELADO", "ELIMINADA", "ELIMINADO"):
+        if v in ("CANCELADA", "CANCELADO", "NO_UTILIZADA", "NO UTILIZADA", "ELIMINADA", "ELIMINADO"):
             return True
     return False
+
+
+def construir_aviso_interno_no_utilizadas(
+    *,
+    id_lote: str,
+    cliente: str,
+    sucursal: str = "",
+    fecha: str = "",
+    tecnico: str = "",
+    realizadas_count: int = 0,
+    no_utilizadas: List[Dict[str, Any]],
+    es_entrenamiento: bool = False,
+) -> tuple[str, str, str]:
+    """
+    Construye (asunto, cuerpo_html, cuerpo_texto) para el CORREO 2 — Aviso Interno
+    exclusivamente para recepcion@basculaspesa.com.mx con los formatos no realizados.
+    Estilo Apple monocromático Básculas PESA (sin colores pastel).
+    """
+    import html as _html
+
+    cliente_limpio = re.sub(r"[\r\n]+", " ", str(cliente or "Cliente")).strip() or "Cliente"
+    sucursal_limpia = re.sub(r"[\r\n]+", " ", str(sucursal or "")).strip() or "—"
+    fecha_limpia = re.sub(r"[\r\n]+", " ", str(fecha or "")).strip() or "—"
+    tecnico_limpio = re.sub(r"[\r\n]+", " ", str(tecnico or "")).strip() or "Sin asignar"
+    lote_lbl = re.sub(r"[\r\n]+", " ", str(id_lote or "")).strip()
+    if not lote_lbl and no_utilizadas:
+        lote_lbl = str(no_utilizadas[0].get("folio") or "Individual").strip()
+    lote_lbl = lote_lbl or "Sin lote"
+
+    n_no_real = len(no_utilizadas or [])
+    n_real = max(0, int(realizadas_count or 0))
+    es_ent = (
+        bool(es_entrenamiento)
+        or lote_lbl.upper().startswith("ENT-")
+        or any(str(x.get("folio") or "").strip().upper().startswith("ENT-") for x in (no_utilizadas or []))
+    )
+
+    asunto = f"Aviso Interno: Formatos no realizados en lote {lote_lbl} — {cliente_limpio}"
+    if es_ent and not asunto.startswith("[ENTRENAMIENTO] "):
+        asunto = f"[ENTRENAMIENTO] {asunto}"
+
+    th_style = (
+        "border: 1px solid #E5E5EA; padding: 10px 12px; background-color: #F5F5F7; "
+        "color: #1D1D1F; font-weight: 700; font-size: 12px; text-align: left;"
+    )
+    td_style = (
+        "border: 1px solid #E5E5EA; padding: 9px 12px; font-size: 13px; "
+        "color: #1D1D1F; vertical-align: top;"
+    )
+
+    filas_html: List[str] = []
+    lineas_txt: List[str] = []
+    for idx, item in enumerate(no_utilizadas or [], start=1):
+        folio_i = str(item.get("folio") or item.get("folio_os") or "").strip()
+        motivo_i = str(item.get("motivo") or item.get("motivo_no_utilizada") or item.get("motivo_cancelacion") or "").strip() or "Sin motivo registrado"
+        por_i = str(item.get("por") or item.get("motivo_no_utilizada_por") or item.get("cancelada_por") or tecnico_limpio).strip()
+        fecha_i = str(item.get("fecha") or item.get("motivo_no_utilizada_fecha") or "").strip()
+        bg = "#FFFFFF" if idx % 2 == 1 else "#F5F5F7"
+        reg_lbl = f"{por_i}" + (f" · {fecha_i}" if fecha_i else "")
+        filas_html.append(
+            f'<tr style="background-color: {bg};">'
+            f'<td style="{td_style} text-align: center; font-weight: 600; color: #6E6E73; width: 38px;">{idx}</td>'
+            f'<td style="{td_style} font-weight: 700; color: #1D1D1F; white-space: nowrap;">{_html.escape(folio_i)}</td>'
+            f'<td style="{td_style}">{_html.escape(motivo_i)}</td>'
+            f'<td style="{td_style} color: #6E6E73; font-size: 12px;">{_html.escape(reg_lbl)}</td>'
+            f"</tr>"
+        )
+        lineas_txt.append(f"{idx}. {folio_i} — Motivo: {motivo_i} (Registrado por: {reg_lbl})")
+
+    aviso_ent_html = ""
+    aviso_ent_txt = ""
+    if es_ent:
+        aviso_ent_txt = "\nNOTA: Aviso generado en Modo Entrenamiento (sin envío a recepción).\n"
+        aviso_ent_html = (
+            '<div style="margin: 0 0 16px 0; padding: 11px 14px; background-color: #F5F5F7; '
+            'border: 1px solid #D2D2D7; border-left: 3px solid #1D1D1F; border-radius: 8px; '
+            'font-size: 12.5px; color: #1D1D1F;">'
+            '<strong>Modo Entrenamiento:</strong> Aviso interno de prueba (no enviado a recepción).'
+            '</div>'
+        )
+
+    resumen_txt = f"{n_real} realizadas · {n_no_real} no realizadas"
+    cuerpo_texto = (
+        f"AVISO INTERNO RECEPCIÓN — BÁSCULAS PESA\n"
+        f"{aviso_ent_txt}\n"
+        f"Cliente: {cliente_limpio}\n"
+        f"Sucursal / Planta: {sucursal_limpia}\n"
+        f"Fecha: {fecha_limpia}\n"
+        f"Técnico Responsable: {tecnico_limpio}\n"
+        f"Lote: {lote_lbl}\n"
+        f"Resumen: {resumen_txt}\n\n"
+        f"Formatos no realizados y explicación del técnico:\n"
+        + "\n".join(lineas_txt)
+        + "\n\nAviso exclusivo de uso interno para Recepción Básculas PESA. No se envía ni se copia al cliente.\n"
+    )
+
+    cuerpo_html = f"""
+    <html>
+    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, Helvetica, sans-serif; color: #1D1D1F; line-height: 1.55; margin: 0; padding: 16px; background-color: #F5F5F7;">
+        <div style="max-width: 820px; margin: 0 auto; background-color: #FFFFFF; border-radius: 10px; overflow: hidden; border: 1px solid #E5E5EA;">
+            <div style="background-color: #1D1D1F; padding: 18px 24px; border-bottom: 3px solid #C8102E;">
+                <div style="color: #98989D; font-size: 11px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase;">Básculas PESA · Aviso Interno de Recepción</div>
+                <h1 style="color: #FFFFFF; margin: 4px 0 0 0; font-size: 19px; font-weight: 700;">Formatos no realizados en lote {_html.escape(lote_lbl)}</h1>
+            </div>
+            <div style="padding: 24px; background-color: #FFFFFF;">
+                {aviso_ent_html}
+                <table style="border-collapse: collapse; width: 100%; margin-bottom: 18px; border: 1px solid #E5E5EA;">
+                    <tr>
+                        <td style="padding: 8px 12px; background-color: #F5F5F7; color: #6E6E73; font-size: 12px; font-weight: 600; width: 170px; border: 1px solid #E5E5EA;">Cliente</td>
+                        <td style="padding: 8px 12px; color: #1D1D1F; font-size: 13px; font-weight: 600; border: 1px solid #E5E5EA;">{_html.escape(cliente_limpio)}</td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 8px 12px; background-color: #F5F5F7; color: #6E6E73; font-size: 12px; font-weight: 600; border: 1px solid #E5E5EA;">Sucursal / Planta</td>
+                        <td style="padding: 8px 12px; color: #1D1D1F; font-size: 13px; border: 1px solid #E5E5EA;">{_html.escape(sucursal_limpia)}</td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 8px 12px; background-color: #F5F5F7; color: #6E6E73; font-size: 12px; font-weight: 600; border: 1px solid #E5E5EA;">Fecha</td>
+                        <td style="padding: 8px 12px; color: #1D1D1F; font-size: 13px; border: 1px solid #E5E5EA;">{_html.escape(fecha_limpia)}</td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 8px 12px; background-color: #F5F5F7; color: #6E6E73; font-size: 12px; font-weight: 600; border: 1px solid #E5E5EA;">Técnico Responsable</td>
+                        <td style="padding: 8px 12px; color: #1D1D1F; font-size: 13px; border: 1px solid #E5E5EA;">{_html.escape(tecnico_limpio)}</td>
+                    </tr>
+                    <tr>
+                        <td style="padding: 8px 12px; background-color: #F5F5F7; color: #6E6E73; font-size: 12px; font-weight: 600; border: 1px solid #E5E5EA;">Lote / Resumen</td>
+                        <td style="padding: 8px 12px; color: #1D1D1F; font-size: 13px; font-weight: 600; border: 1px solid #E5E5EA;">{_html.escape(lote_lbl)} &nbsp;·&nbsp; {_html.escape(resumen_txt)}</td>
+                    </tr>
+                </table>
+
+                <p style="margin: 0 0 10px 0; font-size: 13px; font-weight: 700; color: #1D1D1F;">Detalle de formatos no realizados</p>
+                <div style="overflow-x: auto; margin-bottom: 18px;">
+                    <table style="border-collapse: collapse; width: 100%; border: 1px solid #E5E5EA;">
+                        <thead>
+                            <tr>
+                                <th style="{th_style} text-align: center; width: 38px;">#</th>
+                                <th style="{th_style} width: 130px;">Folio</th>
+                                <th style="{th_style}">Motivo reportado por el técnico</th>
+                                <th style="{th_style} width: 180px;">Registro</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {''.join(filas_html)}
+                        </tbody>
+                    </table>
+                </div>
+
+                <hr style="border: none; border-top: 1px solid #E5E5EA; margin: 20px 0;">
+                <p style="font-size: 12px; color: #6E6E73; margin: 0;">
+                    Aviso interno exclusivo para <strong>Recepción Básculas PESA</strong>. Este mensaje no se envía ni se copia al cliente.
+                </p>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    return asunto, cuerpo_html, cuerpo_texto
 
 
 def construir_asunto_y_cuerpo_correo(
@@ -1014,20 +1193,25 @@ def _enviar_smtp_sync(
     cuerpo_texto: str,
     adjuntos: List[tuple[str, bytes]],
     es_entrenamiento: bool = False,
+    incluir_cc_recepcion: bool = True,
 ) -> bool:
     """
     Envío síncrono por SMTP TLS con autenticación Gmail.
     En Modo Entrenamiento (es_entrenamiento=True):
-      - Respeta el destinatario (To) capturado.
+      - Respeta el destinatario (To) capturado (nunca recepcion@basculaspesa.com.mx).
       - Deja CC completamente vacío (sin header Cc y sin recepcion@basculaspesa.com.mx en SMTP).
+    Con incluir_cc_recepcion=False (aviso interno directo a recepción):
+      - No inyecta cabecera Cc ni destinatarios adicionales.
     """
     if es_entrenamiento:
         cc = ""
-    else:
+    elif incluir_cc_recepcion:
         cc_parts = [c.strip() for c in (cc or "").split(",") if c.strip()]
-        if "recepcion@basculaspesa.com.mx" not in [c.lower() for c in cc_parts]:
-            cc_parts.append("recepcion@basculaspesa.com.mx")
+        if RECEPCION_EMAIL not in [c.lower() for c in cc_parts]:
+            cc_parts.append(RECEPCION_EMAIL)
         cc = ", ".join(cc_parts)
+    else:
+        cc = ", ".join([c.strip() for c in (cc or "").split(",") if c.strip()])
 
     msg = MIMEMultipart("mixed")
     msg["From"] = f"Básculas PESA <{settings.EMAIL_USER}>"
@@ -1056,6 +1240,11 @@ def _enviar_smtp_sync(
             c_clean = c.strip()
             if c_clean and "@" in c_clean and c_clean.lower() not in [r.lower() for r in recipientes]:
                 recipientes.append(c_clean)
+    if es_entrenamiento:
+        recipientes = [r for r in recipientes if r.lower() != RECEPCION_EMAIL]
+        if not recipientes:
+            logger.info("[EMAIL ENTRENAMIENTO] Envío omitido: destinatario exclusivo de recepción bloqueado.")
+            return False
 
     server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30)
     try:
@@ -1074,6 +1263,204 @@ def _enviar_smtp_sync(
             pass
 
 
+async def enviar_aviso_interno_no_utilizadas(
+    conn,
+    *,
+    id_lote: Optional[str] = None,
+    folios_ref: Optional[List[str]] = None,
+    realizadas_count: int = 0,
+    es_entrenamiento: bool = False,
+    usuario_email: Optional[str] = None,
+    forzar_aviso: bool = False,
+) -> Dict[str, Any]:
+    """
+    CORREO 2 — Aviso interno EXCLUSIVAMENTE a recepcion@basculaspesa.com.mx (To único,
+    Cc=[], Bcc=[], cero mención del correo del cliente) detallando formatos no realizados
+    y su motivo exacto.
+    Si es_entrenamiento=True, NUNCA envía a recepcion@basculaspesa.com.mx.
+    """
+    await _ensure_email_columns(conn)
+    clean_lote = str(id_lote or "").strip()
+    clean_folios = list(dict.fromkeys([str(f).strip() for f in (folios_ref or []) if str(f).strip()]))
+
+    if not clean_lote and not clean_folios:
+        return {"enviado": False, "folios_no_utilizados": []}
+
+    rows = []
+    if clean_lote:
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT ON (os.folio_os)
+                   os.id, os.folio_os, os.id_lote, os.fecha::text AS fecha,
+                   COALESCE(os.estatus, '') AS estatus,
+                   COALESCE(os.estado, '') AS estado,
+                   COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+                   COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha,
+                   COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS aviso_no_utilizada_enviado,
+                   COALESCE(cl.razon_social, os.cliente, '') AS cliente,
+                   COALESCE(s.nombre_sucursal, s.direccion, os.ubicacion, '') AS sucursal,
+                   COALESCE(tc.nombre_completo, 'Sin asignar') AS tecnico
+            FROM ordenes_servicio os
+            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) s ON os.sucursal_id = s.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+            WHERE os.id_lote = $1
+            ORDER BY os.folio_os, os.id DESC
+            """,
+            clean_lote,
+        )
+    elif clean_folios:
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT ON (os.folio_os)
+                   os.id, os.folio_os, os.id_lote, os.fecha::text AS fecha,
+                   COALESCE(os.estatus, '') AS estatus,
+                   COALESCE(os.estado, '') AS estado,
+                   COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+                   COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha,
+                   COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS aviso_no_utilizada_enviado,
+                   COALESCE(cl.razon_social, os.cliente, '') AS cliente,
+                   COALESCE(s.nombre_sucursal, s.direccion, os.ubicacion, '') AS sucursal,
+                   COALESCE(tc.nombre_completo, 'Sin asignar') AS tecnico
+            FROM ordenes_servicio os
+            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) s ON os.sucursal_id = s.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+            WHERE os.folio_os = ANY($1::text[])
+            ORDER BY os.folio_os, os.id DESC
+            """,
+            clean_folios,
+        )
+
+    no_util_todas = [dict(r) for r in rows if _es_cancelada_orden(r)]
+    if not no_util_todas:
+        return {"enviado": False, "folios_no_utilizados": []}
+
+    pendientes = (
+        no_util_todas
+        if forzar_aviso
+        else [r for r in no_util_todas if not bool(r.get("aviso_no_utilizada_enviado"))]
+    )
+    if not pendientes:
+        return {
+            "enviado": False,
+            "ya_enviado": True,
+            "folios_no_utilizados": [str(r.get("folio_os") or "") for r in no_util_todas],
+        }
+
+    # Si no se recibió realizadas_count explícito, calcular de los registros hermanos
+    realizadas_calc = int(realizadas_count or 0)
+    if realizadas_calc == 0 and rows:
+        realizadas_calc = sum(1 for r in rows if not _es_cancelada_orden(r) and _es_finalizada(r))
+
+    first_ref = dict(rows[0]) if rows else pendientes[0]
+    es_ent = (
+        bool(es_entrenamiento)
+        or clean_lote.upper().startswith("ENT-")
+        or any(
+            bool(r.get("es_entrenamiento")) or str(r.get("folio_os") or "").strip().upper().startswith("ENT-")
+            for r in rows
+        )
+    )
+
+    items_aviso = sorted(
+        [
+            {
+                "folio": str(r.get("folio_os") or "").strip(),
+                "motivo": str(r.get("motivo_no_utilizada") or "").strip() or "Sin motivo especificado",
+                "por": str(r.get("motivo_no_utilizada_por") or "").strip() or str(first_ref.get("tecnico") or ""),
+                "fecha": str(r.get("motivo_no_utilizada_fecha") or "").strip()[:16],
+            }
+            for r in pendientes
+        ],
+        key=lambda x: _clave_orden_folio(x["folio"]),
+    )
+    folios_avisados = [x["folio"] for x in items_aviso if x["folio"]]
+
+    asunto_int, html_int, txt_int = construir_aviso_interno_no_utilizadas(
+        id_lote=clean_lote or str(first_ref.get("id_lote") or ""),
+        cliente=str(first_ref.get("cliente") or "Cliente"),
+        sucursal=str(first_ref.get("sucursal") or ""),
+        fecha=str(first_ref.get("fecha") or ""),
+        tecnico=str(first_ref.get("tecnico") or ""),
+        realizadas_count=realizadas_calc,
+        no_utilizadas=items_aviso,
+        es_entrenamiento=es_ent,
+    )
+
+    loop = asyncio.get_running_loop()
+    if es_ent:
+        u_em = str(usuario_email or "").strip()
+        if "@" in u_em and u_em.lower() != RECEPCION_EMAIL:
+            ok_int = await loop.run_in_executor(
+                None,
+                _enviar_smtp_sync,
+                u_em,
+                "",
+                asunto_int,
+                html_int,
+                txt_int,
+                [],
+                True,
+                False,
+            )
+            dest_int = u_em
+        else:
+            logger.info(
+                "[EMAIL ENTRENAMIENTO] Aviso interno de formatos no realizados (%s) omitido para recepción.",
+                folios_avisados,
+            )
+            ok_int = False
+            dest_int = "(Modo Entrenamiento - omitido para recepción)"
+        try:
+            await conn.execute(
+                "UPDATE ordenes_servicio SET aviso_no_utilizada_enviado = TRUE WHERE folio_os = ANY($1::text[])",
+                folios_avisados,
+            )
+        except Exception:
+            pass
+        return {
+            "enviado": bool(ok_int),
+            "destinatario": dest_int,
+            "asunto": asunto_int,
+            "folios_no_utilizados": folios_avisados,
+            "es_entrenamiento": True,
+        }
+
+    ok_int = await loop.run_in_executor(
+        None,
+        _enviar_smtp_sync,
+        RECEPCION_EMAIL,
+        "",
+        asunto_int,
+        html_int,
+        txt_int,
+        [],
+        False,
+        False,
+    )
+    if ok_int and folios_avisados:
+        try:
+            await conn.execute(
+                "UPDATE ordenes_servicio SET aviso_no_utilizada_enviado = TRUE, updated_at = NOW() WHERE folio_os = ANY($1::text[])",
+                folios_avisados,
+            )
+        except Exception as exc_upd:
+            logger.warning("[EMAIL] No se pudo marcar aviso_no_utilizada_enviado: %s", exc_upd)
+
+    return {
+        "enviado": bool(ok_int),
+        "destinatario": RECEPCION_EMAIL,
+        "asunto": asunto_int,
+        "folios_no_utilizados": folios_avisados,
+        "es_entrenamiento": False,
+    }
+
+
 async def enviar_email_orden(
     db=None,
     folio_o_id: Union[str, int] = "",
@@ -1084,6 +1471,9 @@ async def enviar_email_orden(
     sin_correo_cliente: bool = False,
     motivo_sin_correo: Optional[str] = None,
     usuario_email: Optional[str] = None,
+    motivos_no_utilizadas: Optional[Dict[str, str]] = None,
+    folios_no_utilizadas: Optional[List[str]] = None,
+    usuario_nombre: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Envía por correo el PDF de una orden (o lote de 1 hasta N documentos terminados).
@@ -1155,6 +1545,50 @@ async def enviar_email_orden(
                 "folio": folio,
             }
 
+        # ── Validación y registro obligatorio de motivos para formatos no realizados ──
+        folios_desc_extra: List[str] = []
+        if motivos_no_utilizadas or folios_no_utilizadas:
+            mapa_motivos: Dict[str, str] = {}
+            for fk_raw, mv_raw in (motivos_no_utilizadas or {}).items():
+                fk_c = str(fk_raw or "").strip()
+                if fk_c:
+                    mapa_motivos[fk_c] = str(mv_raw or "")
+            for fk_raw in (folios_no_utilizadas or []):
+                fk_c = str(fk_raw or "").strip()
+                if fk_c and fk_c not in mapa_motivos:
+                    mapa_motivos[fk_c] = ""
+            motivos_validados: Dict[str, str] = {}
+            for fk_c, mv_raw in mapa_motivos.items():
+                try:
+                    motivos_validados[fk_c] = validar_motivo_no_utilizada(fk_c, mv_raw)
+                except ValueError as exc_m:
+                    return {"ok": False, "status_code": 400, "motivo": str(exc_m)}
+            now_mx_disc = datetime.now(_obtener_tz_mexico()).replace(tzinfo=None)
+            quien_disc = str(usuario_nombre or "Técnico").strip() or "Técnico"
+            for fk_c, mv_ok in motivos_validados.items():
+                folios_desc_extra.append(fk_c)
+                await conn.execute(
+                    """
+                    UPDATE ordenes_servicio
+                    SET estatus                     = 'CANCELADA',
+                        estado                      = 'CANCELADA',
+                        motivo_no_utilizada         = $1,
+                        motivo_no_utilizada_por     = $2,
+                        motivo_no_utilizada_fecha   = $3,
+                        motivo_cancelacion          = $1,
+                        cancelada_por               = $2,
+                        fecha_cancelacion           = $3,
+                        aviso_no_utilizada_enviado  = FALSE,
+                        sync_version                = COALESCE(sync_version, 0) + 1,
+                        updated_at                  = NOW()
+                    WHERE folio_os = $4
+                    """,
+                    mv_ok,
+                    quien_disc,
+                    now_mx_disc,
+                    fk_c,
+                )
+
         # Deduplicar lista de folios recibida preservando orden
         if folios_lista:
             folios_lista = list(dict.fromkeys([str(f).strip() for f in folios_lista if str(f).strip()]))
@@ -1193,7 +1627,7 @@ async def enviar_email_orden(
                 [rx for rx in lote_rows_dict.values() if not _es_cancelada_orden(rx)],
                 key=lambda rx: _clave_orden_folio(rx["folio_os"]),
             )
-            if len(lote_rows) >= 1:
+            if len(lote_rows) >= 1 or bool(folios_desc_extra) or any(_es_cancelada_orden(rx) for rx in lote_rows_dict.values()):
                 es_agrupacion_lote = True
         elif id_lote and str(id_lote).strip():
             lote_rows = await conn.fetch(
@@ -1227,7 +1661,7 @@ async def enviar_email_orden(
                 if fk and fk not in lote_rows_dict and not _es_cancelada_orden(r):
                     lote_rows_dict[fk] = r
             lote_rows = sorted(lote_rows_dict.values(), key=lambda rx: _clave_orden_folio(rx["folio_os"]))
-            if len(lote_rows) > 1 or (len(lote_rows) == 1 and forzar):
+            if len(lote_rows) > 1 or (len(lote_rows) == 1 and forzar) or (len(lote_rows) == 0 and bool(id_lote)):
                 es_agrupacion_lote = True
 
         # ── Control de Idempotencia contra envíos duplicados automáticos ───────
@@ -1344,6 +1778,37 @@ async def enviar_email_orden(
                 }
 
             if not ordenes_validas:
+                # 0 realizadas en el lote: NO enviar Correo 1 al cliente, pero SÍ enviar
+                # Correo 2 interno a recepción si existen formatos no realizados sin avisar.
+                folios_ref_vacio = list(
+                    dict.fromkeys((folios_lista or []) + folios_desc_extra + ([str(folio).strip()] if folio else []))
+                )
+                es_ent_vacio = (
+                    bool(row.get("es_entrenamiento"))
+                    or str(folio or "").strip().upper().startswith("ENT-")
+                    or str(id_lote or "").strip().upper().startswith("ENT-")
+                )
+                res_aviso_vacio = await enviar_aviso_interno_no_utilizadas(
+                    conn,
+                    id_lote=str(id_lote or "").strip() or None,
+                    folios_ref=folios_ref_vacio,
+                    realizadas_count=0,
+                    es_entrenamiento=es_ent_vacio,
+                    usuario_email=usuario_email,
+                )
+                if res_aviso_vacio.get("folios_no_utilizados"):
+                    return {
+                        "ok": True,
+                        "lote": True,
+                        "count": 0,
+                        "folios": [],
+                        "correo_enviado": False,
+                        "correo_cliente_enviado": False,
+                        "aviso_interno_enviado": bool(res_aviso_vacio.get("enviado")),
+                        "aviso_interno": res_aviso_vacio,
+                        "folios_no_utilizados": res_aviso_vacio.get("folios_no_utilizados") or [],
+                        "es_entrenamiento": es_ent_vacio,
+                    }
                 return {
                     "ok": False,
                     "motivo": "El lote no tiene órdenes firmadas con PDF listas para enviar.",
@@ -1563,6 +2028,19 @@ async def enviar_email_orden(
                         )
                     except Exception:
                         pass
+                # CORREO 2 — Aviso interno separado EXCLUSIVAMENTE a recepción (o bloqueado
+                # si es Modo Entrenamiento) cuando el lote tiene formatos no realizados sin avisar.
+                folios_ref_aviso = list(
+                    dict.fromkeys((folios_lista or []) + folios_lote + folios_desc_extra)
+                )
+                res_aviso_int = await enviar_aviso_interno_no_utilizadas(
+                    conn,
+                    id_lote=str(id_lote or "").strip() or None,
+                    folios_ref=folios_ref_aviso,
+                    realizadas_count=n,
+                    es_entrenamiento=es_entrenamiento_lote,
+                    usuario_email=usuario_email,
+                )
                 return {
                     "ok": True,
                     "lote": True,
@@ -1572,12 +2050,16 @@ async def enviar_email_orden(
                     "omitidas": no_listas,
                     "destinatario": destino_bd,
                     "correo_enviado": True,
+                    "correo_cliente_enviado": True,
                     "correo_destino": destino_bd,
                     "correo_cc": cc_bd or "",
                     "es_entrenamiento": es_entrenamiento_lote,
                     "sin_correo_cliente": es_solo_recepcion_lote,
                     "fecha_envio_correo": fecha_mx_str,
                     "asunto": asunto,
+                    "aviso_interno_enviado": bool(res_aviso_int.get("enviado")),
+                    "aviso_interno": res_aviso_int,
+                    "folios_no_utilizados": res_aviso_int.get("folios_no_utilizados") or [],
                 }
             return {"ok": False, "motivo": "Fallo el envío por SMTP"}
 

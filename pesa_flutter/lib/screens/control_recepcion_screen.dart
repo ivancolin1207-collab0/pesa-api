@@ -345,6 +345,148 @@ class _ControlRecepcionScreenState extends State<ControlRecepcionScreen> {
     ctrlNotas.dispose();
   }
 
+  void _mostrarDetalleEnBlanco(Map<String, dynamic> fila) {
+    final c = PesaColors.of(context);
+    final foliosLbl = (fila['folios_asignados'] ?? fila['grupo_key'] ?? '').toString();
+    final empresa = (fila['empresa'] ?? '').toString();
+    final resp = (fila['responsable'] ?? '').toString();
+    final enBlanco = (fila['no_os_en_blanco'] ?? 0);
+    final pendSinCap = (fila['pendientes_sin_captura_count'] is num)
+        ? (fila['pendientes_sin_captura_count'] as num).toInt()
+        : 0;
+    final rawDet = fila['detalle_no_utilizadas'];
+    final List<Map<String, dynamic>> detalle = (rawDet is List)
+        ? rawDet.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : const [];
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: c.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        final dc = PesaColors.of(ctx);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 14),
+                    decoration: BoxDecoration(
+                      color: dc.borderStrong,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                Text(
+                  'Formatos en blanco ($enBlanco) — $foliosLbl',
+                  style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: dc.textPrimary),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '$empresa  ·  $resp',
+                  style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
+                ),
+                const SizedBox(height: 14),
+                if (detalle.isNotEmpty)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 320),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: detalle.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (_, idx) {
+                        final item = detalle[idx];
+                        final fol = (item['folio'] ?? '').toString().trim();
+                        final mot = (item['motivo'] ?? 'Sin motivo registrado').toString().trim();
+                        final por = (item['por'] ?? '').toString().trim();
+                        final fec = (item['fecha'] ?? '').toString().trim();
+                        final meta = [if (por.isNotEmpty) por, if (fec.isNotEmpty) fec].join(' · ');
+                        return Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: dc.surfaceMuted,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: dc.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      fol.isNotEmpty ? fol : 'Sin folio',
+                                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: dc.textPrimary),
+                                    ),
+                                  ),
+                                  if (meta.isNotEmpty)
+                                    Text(
+                                      meta,
+                                      style: TextStyle(fontSize: 11, color: dc.textSecondary),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Motivo: $mot',
+                                style: TextStyle(fontSize: 13, height: 1.35, color: dc.textPrimary),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                if (pendSinCap > 0) ...[
+                  if (detalle.isNotEmpty) const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: dc.surfaceMuted,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: dc.border),
+                    ),
+                    child: Text(
+                      'Además hay $pendSinCap formato(s) asignado(s) sin captura en campo.',
+                      style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
+                    ),
+                  ),
+                ],
+                if (detalle.isEmpty && pendSinCap <= 0)
+                  Text(
+                    (fila['en_blanco_desglose'] ?? 'Sin motivos registrados.').toString(),
+                    style: TextStyle(fontSize: 13, color: dc.textSecondary),
+                  ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: dc.textPrimary,
+                      side: BorderSide(color: dc.borderStrong),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('Cerrar'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = PesaColors.of(context);
@@ -892,9 +1034,42 @@ class _ControlRecepcionScreenState extends State<ControlRecepcionScreen> {
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.textSecondary),
                   ),
                   const SizedBox(height: 2),
-                  Text(
-                    'Responsable: ${f['responsable'] ?? ''}  ·  Hechas: ${f['no_os_realizadas'] ?? 0}  ·  En blanco: ${f['no_os_en_blanco'] ?? 0}',
-                    style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Responsable: ${f['responsable'] ?? ''}  ·  Hechas: ${f['no_os_realizadas'] ?? 0}',
+                          style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                            ? () => _mostrarDetalleEnBlanco(f)
+                            : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          child: Text(
+                            'En blanco: ${f['no_os_en_blanco'] ?? 0}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              decoration: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                  ? TextDecoration.underline
+                                  : TextDecoration.none,
+                              color: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                  ? c.textPrimary
+                                  : c.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   Divider(height: 1, color: c.border),
@@ -1107,13 +1282,29 @@ class _ControlRecepcionScreenState extends State<ControlRecepcionScreen> {
                             ),
                           ),
                           DataCell(
-                            Text(
-                              '${f['no_os_en_blanco'] ?? 0}',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w400,
-                                color: txtMuted,
-                                fontFeatures: const [FontFeature.tabularFigures()],
+                            InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                  ? () => _mostrarDetalleEnBlanco(f)
+                                  : null,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                child: Text(
+                                  '${f['no_os_en_blanco'] ?? 0}',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    decoration: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                        ? TextDecoration.underline
+                                        : TextDecoration.none,
+                                    color: ((f['no_os_en_blanco'] is num ? (f['no_os_en_blanco'] as num).toInt() : 0) > 0)
+                                        ? txtPrimary
+                                        : txtMuted,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
                               ),
                             ),
                           ),

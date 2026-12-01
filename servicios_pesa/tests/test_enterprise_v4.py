@@ -1300,12 +1300,12 @@ class TestV410ControlRecepcionYRolRecepcion(unittest.TestCase):
             found_headers = False
             found_date_lbl = False
             for r in range(1, ws.max_row + 1):
-                vals = [ws.cell(r, c).value for c in range(1, 12)]
+                vals = [ws.cell(r, c).value for c in range(1, len(EXCEL_COLUMN_HEADERS) + 1)]
                 if vals == EXCEL_COLUMN_HEADERS:
                     found_headers = True
                 if vals[0] == "Fecha" and vals[1] in ("30-nov", "26-nov"):
                     found_date_lbl = True
-            self.assertTrue(found_headers, f"No se encontraron las 11 columnas exactas: {EXCEL_COLUMN_HEADERS}")
+            self.assertTrue(found_headers, f"No se encontraron las columnas exactas: {EXCEL_COLUMN_HEADERS}")
             self.assertTrue(found_date_lbl, "No se encontró el bloque de encabezado de fecha (ej. Fecha | 30-nov)")
             wb.close()
 
@@ -1747,6 +1747,347 @@ class TestV412ModoEntrenamiento(unittest.TestCase):
             self.assertEqual([r["folio_os"] for r in db.rows], ["OS-26-891"])
 
         asyncio.run(_run())
+
+
+class TestV413MotivoNoUtilizadaYDobleCorreo(unittest.TestCase):
+    """Pruebas v4.1.3: motivo obligatorio (>=5 chars), doble correo estricto (0 fugas al cliente),
+    candado de entrenamiento y detalle/Excel en Control de Recepción."""
+
+    def test_1_cancelar_sin_motivo_retorna_http_400(self):
+        import asyncio
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        from fastapi import HTTPException
+        from pesa_api.routers.catalogos import CancelarOrdenBody, ejecutar_cancelar_orden
+
+        class _FakeDB:
+            def __init__(self):
+                self.updated = []
+
+            async def fetchrow(self, sql, *args):
+                return {
+                    "id": 99,
+                    "folio_os": "OS-26-953",
+                    "id_lote": "LOTE-TEST-413",
+                    "id_tecnico": 7,
+                    "estatus": "Asignada",
+                    "estado": "EN_PROCESO",
+                    "es_entrenamiento": False,
+                    "motivo_previo": "",
+                }
+
+            async def fetchval(self, sql, *args):
+                return 3
+
+            async def execute(self, sql, *args):
+                self.updated.append((sql, args))
+                return "UPDATE 1"
+
+        async def _run():
+            db = _FakeDB()
+            usr = {"role": "Administrador", "nombre_completo": "Admin Test", "username": "admin", "id_tecnico": 7}
+            for bad in (None, CancelarOrdenBody(motivo=""), CancelarOrdenBody(motivo="   "), CancelarOrdenBody(motivo_no_utilizada="abc")):
+                with self.assertRaises(HTTPException) as ctx:
+                    await ejecutar_cancelar_orden("OS-26-953", bad, db, usr)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("OS-26-953", str(ctx.exception.detail))
+
+            res = await ejecutar_cancelar_orden(
+                "OS-26-953",
+                CancelarOrdenBody(motivo_no_utilizada="Báscula en mantenimiento"),
+                db,
+                usr,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["motivo_no_utilizada"], "Báscula en mantenimiento")
+            self.assertEqual(res["motivo_no_utilizada_por"], "Admin Test")
+
+        asyncio.run(_run())
+
+    def test_2_lote_4_os_dos_correos_separados_cero_fugas_al_cliente(self):
+        import asyncio
+        import base64
+        from email import message_from_string
+        from email.header import decode_header
+        from unittest.mock import patch
+
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+        import pesa_api.core.email_service as es
+
+        fake_pdf = b"%PDF-1.4\n" + (b"0" * 1200) + b"\n%%EOF"
+        fake_b64 = base64.b64encode(fake_pdf).decode("ascii")
+
+        class _FakeLoteDB:
+            def __init__(self, es_ent: bool = False, cero_realizadas: bool = False):
+                self.es_ent = es_ent
+                pref = "ENT-OS-26-" if es_ent else "OS-26-"
+                lote_id = "ENT-LOTE-950" if es_ent else "LOTE-950"
+                self.rows = []
+                for idx, num in enumerate((950, 951, 952, 953), start=1):
+                    folio = f"{pref}{num}"
+                    es_no_u = (num == 953) or cero_realizadas
+                    self.rows.append({
+                        "id": 900 + idx,
+                        "folio_os": folio,
+                        "id_lote": lote_id,
+                        "correo_cliente": "cliente@empresa.com",
+                        "correo_destino": "cliente@empresa.com",
+                        "email_enviado": False,
+                        "fecha_envio_email": None,
+                        "pdf_path": None,
+                        "pdf_b64": None if es_no_u else fake_b64,
+                        "tipo_servicio": "Ajuste",
+                        "marca": "Mettler Toledo",
+                        "modelo": "IND560",
+                        "id_equipo": f"BASC-{idx}",
+                        "indicador_id": f"BASC-{idx}",
+                        "numero_cca": "",
+                        "numero_dve": "",
+                        "fecha": "2026-11-30",
+                        "dictamen": "Aprobado",
+                        "datos_tecnicos_json": None,
+                        "has_pdf": not es_no_u,
+                        "estatus": "CANCELADA" if es_no_u else "CERRADO",
+                        "estado": "CANCELADA" if es_no_u else "CERRADO",
+                        "sin_correo_cliente": False,
+                        "motivo_sin_correo": "",
+                        "es_entrenamiento": es_ent,
+                        "cliente": "Cliente Industrial S.A.",
+                        "sucursal": "Planta Querétaro",
+                        "tecnico": "Néstor Arias",
+                        "srv_nombre": "Ajuste",
+                        "motivo_no_utilizada": "Báscula en mantenimiento" if es_no_u else "",
+                        "motivo_no_utilizada_por": "Néstor Arias" if es_no_u else "",
+                        "motivo_no_utilizada_fecha": "2026-11-30 14:20" if es_no_u else "",
+                        "aviso_no_utilizada_enviado": False,
+                    })
+
+            async def execute(self, sql, *args):
+                sl = sql.lower()
+                if "set aviso_no_utilizada_enviado = true" in sl and args:
+                    fols = set(args[0])
+                    for r in self.rows:
+                        if r["folio_os"] in fols:
+                            r["aviso_no_utilizada_enviado"] = True
+                return "OK"
+
+            async def fetchrow(self, sql, *args):
+                if args:
+                    target = str(args[0])
+                    for r in self.rows:
+                        if r["folio_os"] == target or str(r["id"]) == target:
+                            return r
+                return self.rows[0] if self.rows else None
+
+            async def fetch(self, sql, *args):
+                sl = sql.lower()
+                if "where os.id_lote = $1" in sl:
+                    lid = str(args[0])
+                    res = [r for r in self.rows if r["id_lote"] == lid]
+                    if "not in ('cancelada'" in sl:
+                        res = [r for r in res if r["estatus"] != "CANCELADA"]
+                    return res
+                if "where os.folio_os = any($1" in sl:
+                    fols = set(args[0])
+                    return [r for r in self.rows if r["folio_os"] in fols]
+                return list(self.rows)
+
+        def _decode_hdr(val: str) -> str:
+            parts = decode_header(val or "")
+            return "".join(
+                p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else str(p)
+                for p, enc in parts
+            )
+
+        def _extract_bodies_and_pdfs(raw_eml: str):
+            msg = message_from_string(raw_eml)
+            bodies = []
+            pdfs = []
+            for part in msg.walk():
+                ctype = part.get_content_type()
+                disp = str(part.get("Content-Disposition") or "")
+                if ctype == "application/pdf" or "attachment" in disp.lower():
+                    pdfs.append(part.get_filename() or "")
+                elif ctype in ("text/plain", "text/html"):
+                    payload = part.get_payload(decode=True) or b""
+                    bodies.append(payload.decode("utf-8", errors="replace"))
+            return msg, _decode_hdr(msg["Subject"]), "\n".join(bodies), pdfs
+
+        sent_real = []
+
+        class _FakeSMTPReal:
+            def __init__(self, *a, **kw):
+                pass
+            def starttls(self):
+                pass
+            def login(self, u, p):
+                pass
+            def sendmail(self, sender, recips, raw):
+                sent_real.append((list(recips), raw))
+            def quit(self):
+                pass
+
+        async def _run_real():
+            es._email_cols_checked = True
+            db = _FakeLoteDB(es_ent=False, cero_realizadas=False)
+            with patch("smtplib.SMTP", _FakeSMTPReal):
+                res = await es.enviar_email_orden(
+                    db,
+                    "OS-26-950",
+                    correo_override="cliente@empresa.com",
+                    forzar=True,
+                )
+            return res, db
+
+        res_real, db_real = asyncio.run(_run_real())
+        self.assertTrue(res_real["ok"])
+        self.assertTrue(res_real["correo_cliente_enviado"])
+        self.assertTrue(res_real["aviso_interno_enviado"])
+        self.assertEqual(len(sent_real), 2, "Deben enviarse EXACTAMENTE 2 correos separados")
+
+        # ── Verificar CORREO 1 (Cliente) ──
+        recips_1, raw_1 = sent_real[0]
+        msg_1, subj_1, body_1, pdfs_1 = _extract_bodies_and_pdfs(raw_1)
+        self.assertIn("cliente@empresa.com", recips_1)
+        self.assertIn("recepcion@basculaspesa.com.mx", [r.lower() for r in recips_1])
+        self.assertEqual(len(pdfs_1), 3, f"Solo 3 PDFs realizados deben adjuntarse: {pdfs_1}")
+        for ok_fol in ("OS-26-950", "OS-26-951", "OS-26-952"):
+            self.assertIn(ok_fol, body_1)
+        # CERO FUGAS AL CLIENTE:
+        for forbidden in ("OS-26-953", "Báscula en mantenimiento", "3/4", "3 de 4", "no utilizada", "no realizada"):
+            self.assertNotIn(forbidden.lower(), subj_1.lower(), f"Fuga en asunto cliente: {forbidden}")
+            self.assertNotIn(forbidden.lower(), body_1.lower(), f"Fuga en cuerpo cliente: {forbidden}")
+            self.assertFalse(any(forbidden.lower() in p.lower() for p in pdfs_1))
+
+        # ── Verificar CORREO 2 (Aviso interno EXCLUSIVO a Recepción) ──
+        recips_2, raw_2 = sent_real[1]
+        msg_2, subj_2, body_2, pdfs_2 = _extract_bodies_and_pdfs(raw_2)
+        self.assertEqual([r.lower() for r in recips_2], ["recepcion@basculaspesa.com.mx"])
+        self.assertEqual(str(msg_2["To"]).strip().lower(), "recepcion@basculaspesa.com.mx")
+        self.assertIsNone(msg_2["Cc"])
+        self.assertIsNone(msg_2["Bcc"])
+        self.assertNotIn("cliente@empresa.com", raw_2.lower())
+        self.assertEqual(len(pdfs_2), 0)
+        self.assertIn("OS-26-953", body_2)
+        self.assertIn("Báscula en mantenimiento", body_2)
+        self.assertIn("3 realizadas", body_2)
+        self.assertTrue(db_real.rows[3]["aviso_no_utilizada_enviado"])
+
+        # ── Escenario 3: Mismo lote en MODO ENTRENAMIENTO (es_entrenamiento=True) ──
+        sent_ent = []
+
+        class _FakeSMTPEnt:
+            def __init__(self, *a, **kw):
+                pass
+            def starttls(self):
+                pass
+            def login(self, u, p):
+                pass
+            def sendmail(self, sender, recips, raw):
+                sent_ent.append((list(recips), raw))
+            def quit(self):
+                pass
+
+        async def _run_ent():
+            es._email_cols_checked = True
+            db_e = _FakeLoteDB(es_ent=True, cero_realizadas=False)
+            with patch("smtplib.SMTP", _FakeSMTPEnt):
+                return await es.enviar_email_orden(
+                    db_e,
+                    "ENT-OS-26-950",
+                    correo_override="admin_prueba@empresa.com",
+                    forzar=True,
+                    usuario_email="admin_prueba@empresa.com",
+                )
+
+        res_ent = asyncio.run(_run_ent())
+        self.assertTrue(res_ent["ok"])
+        self.assertGreaterEqual(len(sent_ent), 1)
+        for recips_e, raw_e in sent_ent:
+            self.assertNotIn(
+                "recepcion@basculaspesa.com.mx",
+                [r.lower() for r in recips_e],
+                "En Modo Entrenamiento recepción JAMÁS debe recibir correos",
+            )
+            headers_only = raw_e.split("\n\n", 1)[0].lower()
+            self.assertNotIn("recepcion@basculaspesa.com.mx", headers_only)
+
+        # ── Escenario 4: 0 realizadas (todas descartadas) -> NO correo cliente, SÍ aviso interno ──
+        sent_zero = []
+
+        class _FakeSMTPZero:
+            def __init__(self, *a, **kw):
+                pass
+            def starttls(self):
+                pass
+            def login(self, u, p):
+                pass
+            def sendmail(self, sender, recips, raw):
+                sent_zero.append((list(recips), raw))
+            def quit(self):
+                pass
+
+        async def _run_zero():
+            es._email_cols_checked = True
+            db_z = _FakeLoteDB(es_ent=False, cero_realizadas=True)
+            with patch("smtplib.SMTP", _FakeSMTPZero):
+                return await es.enviar_email_orden(
+                    db_z,
+                    "OS-26-950",
+                    correo_override="cliente@empresa.com",
+                    forzar=True,
+                )
+
+        res_zero = asyncio.run(_run_zero())
+        self.assertTrue(res_zero["ok"])
+        self.assertFalse(res_zero["correo_cliente_enviado"])
+        self.assertTrue(res_zero["aviso_interno_enviado"])
+        self.assertEqual(len(sent_zero), 1)
+        self.assertEqual([r.lower() for r in sent_zero[0][0]], ["recepcion@basculaspesa.com.mx"])
+        self.assertNotIn("cliente@empresa.com", sent_zero[0][1].lower())
+
+    def test_3_control_recepcion_detalle_no_utilizadas_y_excel(self):
+        import openpyxl
+        from services.control_recepcion_service import (
+            agrupar_ordenes_control_recepcion,
+            exportar_control_recepcion_xlsx,
+        )
+
+        ordenes = [
+            {
+                "id": 1, "folio_os": "OS-26-950", "fecha": "2026-11-30", "id_lote": "LOTE-950",
+                "empresa": "Cliente Industrial", "tipo_servicio": "Ajuste", "responsable": "Néstor Arias",
+                "modalidad": "Digital", "estado": "CERRADO", "estatus": "CERRADO", "tiene_pdf": True,
+            },
+            {
+                "id": 2, "folio_os": "OS-26-953", "fecha": "2026-11-30", "id_lote": "LOTE-950",
+                "empresa": "Cliente Industrial", "tipo_servicio": "Ajuste", "responsable": "Néstor Arias",
+                "modalidad": "Digital", "estado": "CANCELADA", "estatus": "CANCELADA", "tiene_pdf": False,
+                "motivo_no_utilizada": "Báscula en mantenimiento",
+                "motivo_no_utilizada_por": "Néstor Arias",
+                "motivo_no_utilizada_fecha": "2026-11-30 14:20",
+            },
+        ]
+        filas = agrupar_ordenes_control_recepcion(ordenes, {})
+        self.assertEqual(len(filas), 1)
+        det = filas[0]["detalle_no_utilizadas"]
+        self.assertEqual(len(det), 1)
+        self.assertEqual(det[0]["folio"], "OS-26-953")
+        self.assertEqual(det[0]["motivo"], "Báscula en mantenimiento")
+        self.assertIn("OS-26-953: Báscula en mantenimiento", filas[0]["observacion_en_blanco"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xlsx = exportar_control_recepcion_xlsx(filas, Path(tmpdir) / "control_v413.xlsx")
+            wb = openpyxl.load_workbook(xlsx)
+            ws = wb.active
+            all_vals = [
+                str(ws.cell(row=r, column=c).value or "")
+                for r in range(1, ws.max_row + 1)
+                for c in range(1, ws.max_column + 1)
+            ]
+            self.assertIn("Observación OS en blanco", all_vals)
+            self.assertIn("OS-26-953: Báscula en mantenimiento", all_vals)
 
 
 if __name__ == "__main__":

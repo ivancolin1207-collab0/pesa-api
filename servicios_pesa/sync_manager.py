@@ -252,6 +252,10 @@ class SyncManager:
                 ("fecha_asignacion_firma", "TEXT"),
                 ("firma_recabada_por", "TEXT"),
                 ("es_entrenamiento", "INTEGER DEFAULT 0"),
+                ("motivo_no_utilizada", "TEXT"),
+                ("motivo_no_utilizada_por", "TEXT"),
+                ("motivo_no_utilizada_fecha", "TEXT"),
+                ("aviso_no_utilizada_enviado", "INTEGER DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     try:

@@ -2133,13 +2133,19 @@ class _OsListScreenState extends State<OsListScreen> {
       return;
     }
 
-    // ── CIERRE INTELIGENTE EN 1 TOQUE (completadas > 0 y pendientes > 0 en Lote) ──
+    // ── MODAL POKA-YOKE DE JUSTIFICACIÓN OBLIGATORIA (completadas > 0 y pendientes > 0 en Lote) ──
     if (esLote && completadas.isNotEmpty && pendientes.isNotEmpty) {
       if (!mounted) return;
       final foliosPendientes = pendientes.map(folioDe).where((f) => f.isNotEmpty).toList();
-      String motivoSmart = _motivosCancelacionRapidos.first;
-      final otroSmartCtrl = TextEditingController();
+      final Map<String, TextEditingController> motivoCtrls = {
+        for (final fp in foliosPendientes) fp: TextEditingController(),
+      };
       bool procesandoDescarteMasivo = false;
+
+      bool motivoValido(String raw) {
+        final limpio = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+        return limpio.length >= 5 && limpio.replaceAll(' ', '').length >= 5;
+      }
 
       final bool? descartarYEnviar = await showDialog<bool>(
         context: context,
@@ -2147,10 +2153,8 @@ class _OsListScreenState extends State<OsListScreen> {
         builder: (sCtx) => StatefulBuilder(
           builder: (ctx, setSmartState) {
             final dc = PesaColors.of(ctx);
-            final Color activeChipFg = dc.isDark ? dc.canvas : Colors.white;
-            final bool requiereOtroTxt = motivoSmart == 'Otro motivo';
-            final String motivoEfectivo = requiereOtroTxt ? otroSmartCtrl.text.trim() : motivoSmart;
-            final bool motivoOk = motivoEfectivo.length >= 3;
+            final bool todosValidos = foliosPendientes.isNotEmpty &&
+                foliosPendientes.every((fp) => motivoValido(motivoCtrls[fp]!.text));
 
             return AlertDialog(
               backgroundColor: dc.surface,
@@ -2163,65 +2167,107 @@ class _OsListScreenState extends State<OsListScreen> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '¿Enviar solo las ${completadas.length} órdenes completadas?',
+                      'Justificar ${pendientes.length} formato(s) no realizado(s)',
                       style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, color: dc.textPrimary),
                     ),
                   ),
                 ],
               ),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Quedan ${pendientes.length} orden(es) sin llenar en este lote (${foliosPendientes.join(', ')}). '
-                      'Puedes descartarlas automáticamente sin borrar su consecutivo y enviar únicamente los ${completadas.length} reportes terminados.',
-                      style: TextStyle(fontSize: 13, height: 1.4, color: dc.textSecondary),
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      'Motivo de órdenes no utilizadas (1 toque):',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dc.textPrimary),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: _motivosCancelacionRapidos.map((op) {
-                        final sel = motivoSmart == op;
-                        return ChoiceChip(
-                          label: Text(op),
-                          selected: sel,
-                          showCheckmark: false,
-                          selectedColor: dc.textPrimary,
-                          backgroundColor: dc.surfaceMuted,
-                          side: BorderSide(color: sel ? dc.textPrimary : dc.borderStrong),
-                          labelStyle: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
-                            color: sel ? activeChipFg : dc.textPrimary,
+              content: SizedBox(
+                width: 480,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Antes de enviar las ${completadas.length} orden(es) realizada(s), indica por qué no se realizó cada formato restante (mínimo 5 caracteres):',
+                        style: TextStyle(fontSize: 13, height: 1.4, color: dc.textSecondary),
+                      ),
+                      const SizedBox(height: 12),
+                      for (final fp in foliosPendientes) ...[
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: dc.surfaceMuted,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: dc.border),
                           ),
-                          onSelected: procesandoDescarteMasivo
-                              ? null
-                              : (_) => setSmartState(() => motivoSmart = op),
-                        );
-                      }).toList(),
-                    ),
-                    if (requiereOtroTxt) ...[
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: otroSmartCtrl,
-                        onChanged: (_) => setSmartState(() {}),
-                        decoration: InputDecoration(
-                          labelText: 'Especifica el motivo *',
-                          hintText: 'Ej. Báscula desmontada por mantenimiento',
-                          isDense: true,
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                fp,
+                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: dc.textPrimary),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: _motivosCancelacionRapidos.map((op) {
+                                  final sel = motivoCtrls[fp]!.text.trim() == op;
+                                  return ActionChip(
+                                    label: Text(
+                                      op,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
+                                        color: sel ? (dc.isDark ? dc.canvas : Colors.white) : dc.textPrimary,
+                                      ),
+                                    ),
+                                    backgroundColor: sel ? dc.textPrimary : dc.surface,
+                                    side: BorderSide(color: sel ? dc.textPrimary : dc.borderStrong),
+                                    onPressed: procesandoDescarteMasivo
+                                        ? null
+                                        : () {
+                                            motivoCtrls[fp]!.text = op;
+                                            motivoCtrls[fp]!.selection = TextSelection.fromPosition(
+                                              TextPosition(offset: op.length),
+                                            );
+                                            setSmartState(() {});
+                                          },
+                                  );
+                                }).toList(),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: motivoCtrls[fp],
+                                enabled: !procesandoDescarteMasivo,
+                                onChanged: (_) => setSmartState(() {}),
+                                maxLines: 2,
+                                minLines: 1,
+                                style: TextStyle(fontSize: 13, color: dc.textPrimary),
+                                decoration: InputDecoration(
+                                  labelText: 'Motivo por el que no se realizó *',
+                                  hintText: 'Ej. Báscula en mantenimiento / fuera de planta',
+                                  filled: true,
+                                  fillColor: dc.surface,
+                                  isDense: true,
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                    borderSide: BorderSide(color: dc.borderStrong),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: dc.surfaceMuted,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: dc.border),
+                        ),
+                        child: Text(
+                          'Esta observación es solo uso interno (App y Recepción). El cliente recibirá sus órdenes realizadas y NO verá esta explicación.',
+                          style: TextStyle(fontSize: 12, height: 1.35, color: dc.textSecondary),
                         ),
                       ),
                     ],
-                  ],
+                  ),
                 ),
               ),
               actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
@@ -2249,11 +2295,11 @@ class _OsListScreenState extends State<OsListScreen> {
                             : const Icon(Icons.check_circle_outline_rounded, size: 18),
                         label: Text(
                           procesandoDescarteMasivo
-                              ? 'Descartando sobrantes…'
-                              : 'Descartar ${pendientes.length} sin usar y Enviar ${completadas.length}',
+                              ? 'Registrando motivos…'
+                              : 'Confirmar motivos y Enviar ${completadas.length}',
                           style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
                         ),
-                        onPressed: (procesandoDescarteMasivo || !motivoOk)
+                        onPressed: (procesandoDescarteMasivo || !todosValidos)
                             ? null
                             : () async {
                                 setSmartState(() => procesandoDescarteMasivo = true);
@@ -2266,9 +2312,10 @@ class _OsListScreenState extends State<OsListScreen> {
                                 for (final pOrd in pendientes) {
                                   final fPend = folioDe(pOrd);
                                   if (fPend.isEmpty) continue;
+                                  final motTxt = (motivoCtrls[fPend]?.text ?? '').trim();
                                   await syncSvc.cancelarOrdenYSincronizar(
                                     folio: fPend,
-                                    motivo: motivoEfectivo,
+                                    motivo: motTxt,
                                     usuario: usuarioNom,
                                   );
                                 }
@@ -2302,7 +2349,9 @@ class _OsListScreenState extends State<OsListScreen> {
         ),
       );
 
-      otroSmartCtrl.dispose();
+      for (final ctrl in motivoCtrls.values) {
+        ctrl.dispose();
+      }
       if (descartarYEnviar != true) {
         await _loadLocal();
         return;
@@ -2927,13 +2976,14 @@ class _OsListScreenState extends State<OsListScreen> {
   }
 
   static const List<String> _motivosCancelacionRapidos = [
-    'Se asignaron folios de más',
-    'Equipo fuera de servicio / no disponible',
-    'Cliente canceló servicio de este equipo',
-    'Otro motivo',
+    'Equipo fuera de servicio',
+    'No se encontraba el equipo',
+    'Cliente solicitó menos equipos',
+    'Reprogramado',
   ];
 
-  /// Modal minimalista estilo Apple en 1 toque para marcar una orden sobrante como "No utilizada" (CANCELADA).
+  /// Modal Poka-Yoke estilo Apple para marcar una orden sobrante como "No utilizada" (CANCELADA)
+  /// exigiendo un motivo obligatorio (>= 5 caracteres útiles).
   Future<void> _mostrarModalDescartarOrden(BuildContext context, Map<String, dynamic> os) async {
     final String folio = ((os['folio_os'] ?? os['folio'])?.toString() ?? '').trim();
     if (folio.isEmpty) return;
@@ -2944,17 +2994,15 @@ class _OsListScreenState extends State<OsListScreen> {
       return;
     }
 
-    String motivoSel = _motivosCancelacionRapidos.first;
-    final otroCtrl = TextEditingController();
+    final motivoCtrl = TextEditingController();
 
     final String? motivoConfirmado = await showDialog<String>(
       context: context,
       builder: (dCtx) => StatefulBuilder(
         builder: (ctx, setModalSt) {
           final dc = PesaColors.of(ctx);
-          final bool esOtro = motivoSel == 'Otro motivo';
-          final String motFinal = esOtro ? otroCtrl.text.trim() : motivoSel;
-          final bool valido = motFinal.length >= 3;
+          final String motFinal = motivoCtrl.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+          final bool valido = motFinal.length >= 5 && motFinal.replaceAll(' ', '').length >= 5;
 
           return AlertDialog(
             backgroundColor: dc.surface,
@@ -2972,74 +3020,76 @@ class _OsListScreenState extends State<OsListScreen> {
                 ),
               ],
             ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'El folio conservará su consecutivo para auditoría, se excluirá del correo del lote y no contará como orden pendiente.',
-                    style: TextStyle(fontSize: 12.5, height: 1.4, color: dc.textSecondary),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    'Selecciona el motivo:',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dc.textPrimary),
-                  ),
-                  const SizedBox(height: 8),
-                  for (final op in _motivosCancelacionRapidos)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () => setModalSt(() => motivoSel = op),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                          decoration: BoxDecoration(
-                            color: motivoSel == op ? dc.surfaceMuted : dc.surface,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: motivoSel == op ? dc.brandAccent : dc.border,
-                              width: motivoSel == op ? 1.4 : 1.0,
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'El folio conservará su consecutivo para auditoría, se excluirá del correo del cliente y se notificará internamente a Recepción.',
+                      style: TextStyle(fontSize: 12.5, height: 1.4, color: dc.textSecondary),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Opciones rápidas (editables):',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dc.textPrimary),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: _motivosCancelacionRapidos.map((op) {
+                        final sel = motivoCtrl.text.trim() == op;
+                        return ActionChip(
+                          label: Text(
+                            op,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
+                              color: sel ? (dc.isDark ? dc.canvas : Colors.white) : dc.textPrimary,
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                motivoSel == op ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded,
-                                size: 18,
-                                color: motivoSel == op ? dc.brandAccent : dc.textTertiary,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  op,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: motivoSel == op ? FontWeight.w700 : FontWeight.w500,
-                                    color: dc.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+                          backgroundColor: sel ? dc.textPrimary : dc.surfaceMuted,
+                          side: BorderSide(color: sel ? dc.textPrimary : dc.borderStrong),
+                          onPressed: () {
+                            motivoCtrl.text = op;
+                            motivoCtrl.selection = TextSelection.fromPosition(TextPosition(offset: op.length));
+                            setModalSt(() {});
+                          },
+                        );
+                      }).toList(),
                     ),
-                  if (esOtro) ...[
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 12),
                     TextField(
-                      controller: otroCtrl,
-                      autofocus: true,
+                      controller: motivoCtrl,
                       onChanged: (_) => setModalSt(() {}),
+                      maxLines: 2,
+                      minLines: 1,
+                      style: TextStyle(fontSize: 13, color: dc.textPrimary),
                       decoration: InputDecoration(
-                        labelText: 'Describe brevemente el motivo *',
+                        labelText: 'Motivo por el que no se realizó *',
+                        hintText: 'Escribe al menos 5 caracteres…',
                         isDense: true,
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
                       ),
                     ),
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: dc.surfaceMuted,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: dc.border),
+                      ),
+                      child: Text(
+                        'Esta observación es solo uso interno (App y Recepción). El cliente recibirá sus órdenes realizadas y NO verá esta explicación.',
+                        style: TextStyle(fontSize: 11.5, height: 1.35, color: dc.textSecondary),
+                      ),
+                    ),
                   ],
-                ],
+                ),
               ),
             ),
             actions: [
@@ -3065,7 +3115,7 @@ class _OsListScreenState extends State<OsListScreen> {
       ),
     );
 
-    otroCtrl.dispose();
+    motivoCtrl.dispose();
     if (motivoConfirmado == null || motivoConfirmado.isEmpty || !mounted) return;
 
     final auth = context.read<AuthService>();
@@ -3085,6 +3135,8 @@ class _OsListScreenState extends State<OsListScreen> {
             ...m,
             'estatus': 'CANCELADA',
             'estado': 'CANCELADA',
+            'motivo_no_utilizada': motivoConfirmado,
+            'motivo_no_utilizada_por': usuarioNom,
             'motivo_cancelacion': motivoConfirmado,
             'cancelada_por': usuarioNom,
           };
@@ -4445,7 +4497,7 @@ class _MobileOsCard extends StatelessWidget {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      'No utilizada: ${(os['motivo_cancelacion'] ?? '').toString().trim().isNotEmpty ? os['motivo_cancelacion'].toString().trim() : 'Descartada del lote'}',
+                      'No utilizada · Motivo: ${((os['motivo_no_utilizada'] ?? os['motivo_cancelacion']) ?? '').toString().trim().isNotEmpty ? ((os['motivo_no_utilizada'] ?? os['motivo_cancelacion'])).toString().trim() : 'Descartada del lote'}',
                       style: TextStyle(fontSize: 11.5, color: c.textSecondary, fontWeight: FontWeight.w600),
                     ),
                   ),
@@ -5817,7 +5869,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                             border: Border.all(color: c.border),
                           ),
                           child: Text(
-                            'No utilizada: ${(os['motivo_cancelacion'] ?? '').toString().trim().isNotEmpty ? os['motivo_cancelacion'].toString().trim() : 'Descartada del lote'}',
+                            'No utilizada · Motivo: ${((os['motivo_no_utilizada'] ?? os['motivo_cancelacion']) ?? '').toString().trim().isNotEmpty ? ((os['motivo_no_utilizada'] ?? os['motivo_cancelacion'])).toString().trim() : 'Descartada del lote'}',
                             style: TextStyle(fontSize: 12.5, color: c.textSecondary, fontWeight: FontWeight.w600),
                           ),
                         ),
@@ -7250,7 +7302,7 @@ class _OsRow extends StatelessWidget {
                 children: [
                   if (isCancelada) ...[
                     Text(
-                      'No utilizada: ${(os['motivo_cancelacion'] ?? '').toString().trim().isNotEmpty ? os['motivo_cancelacion'].toString().trim() : 'Descartada del lote'}',
+                      'No utilizada · Motivo: ${((os['motivo_no_utilizada'] ?? os['motivo_cancelacion']) ?? '').toString().trim().isNotEmpty ? ((os['motivo_no_utilizada'] ?? os['motivo_cancelacion'])).toString().trim() : 'Descartada del lote'}',
                       style: TextStyle(fontSize: 11, color: c.textSecondary, fontWeight: FontWeight.w600),
                     ),
                     if (esAdmin)

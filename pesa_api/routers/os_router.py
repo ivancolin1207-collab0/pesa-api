@@ -74,6 +74,12 @@ class OSListItem(BaseModel):
     tiene_pdf: Optional[bool] = False
     tiene_firma_cliente: Optional[bool] = False
     es_entrenamiento: Optional[bool] = False
+    motivo_no_utilizada: Optional[str] = None
+    motivo_no_utilizada_por: Optional[str] = None
+    motivo_no_utilizada_fecha: Optional[str] = None
+    motivo_cancelacion: Optional[str] = None
+    cancelada_por: Optional[str] = None
+    fecha_cancelacion: Optional[str] = None
 
 
 class OSEstadoUpdate(BaseModel):
@@ -189,6 +195,7 @@ async def list_os(
                sub.tecnico_recaba_firma_nombre, sub.firma_recabada_por,
                sub.tiene_pdf, sub.tiene_firma_cliente,
                sub.es_entrenamiento,
+               sub.motivo_no_utilizada, sub.motivo_no_utilizada_por, sub.motivo_no_utilizada_fecha,
                sub.motivo_cancelacion, sub.cancelada_por, sub.fecha_cancelacion
         FROM (
             SELECT DISTINCT ON (os.folio_os)
@@ -210,9 +217,12 @@ async def list_os(
                     OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
                    (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
                    (COALESCE(os.es_entrenamiento, FALSE) OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%') AS es_entrenamiento,
-                   COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-                   COALESCE(os.cancelada_por, '') AS cancelada_por,
-                   os.fecha_cancelacion::text AS fecha_cancelacion
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+                   COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+                   COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion
             FROM ordenes_servicio os
             LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
             LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
@@ -1023,6 +1033,8 @@ async def reset_toma_endpoint(
 
 @router.patch("/{folio_os}/cancelar", summary="Cancelar / descartar orden sobrante de un lote")
 @router.post("/{folio_os}/cancelar", include_in_schema=False)
+@router.patch("/{folio_os}/no-utilizada", summary="Marcar orden sobrante como no utilizada")
+@router.post("/{folio_os}/no-utilizada", include_in_schema=False)
 @_safe_endpoint("CANCELAR OS")
 async def cancelar_os_alias(
     folio_os: str,

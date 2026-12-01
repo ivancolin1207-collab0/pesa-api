@@ -855,6 +855,10 @@ class SyncService extends ChangeNotifier {
       'motivo_cancelacion': motivo,
       'cancelada_por': usuario,
       'fecha_cancelacion': nowFmt,
+      'motivo_no_utilizada': motivo,
+      'motivo_no_utilizada_por': usuario,
+      'motivo_no_utilizada_fecha': nowFmt,
+      'aviso_no_utilizada_enviado': 0,
     });
 
     bool serverOk = false;
@@ -889,6 +893,10 @@ class SyncService extends ChangeNotifier {
       'motivo_cancelacion': '',
       'cancelada_por': '',
       'fecha_cancelacion': null,
+      'motivo_no_utilizada': '',
+      'motivo_no_utilizada_por': '',
+      'motivo_no_utilizada_fecha': null,
+      'aviso_no_utilizada_enviado': 0,
     });
 
     bool serverOk = false;

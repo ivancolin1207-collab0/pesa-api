@@ -169,6 +169,10 @@ class OSCompleta(BaseModel):
     motivo_cancelacion:    Optional[str]   = None
     cancelada_por:         Optional[str]   = None
     fecha_cancelacion:     Optional[str]   = None
+    motivo_no_utilizada:   Optional[str]   = None
+    motivo_no_utilizada_por: Optional[str] = None
+    motivo_no_utilizada_fecha: Optional[str] = None
+    aviso_no_utilizada_enviado: Optional[bool] = False
     sin_correo_cliente:    Optional[bool]  = False
     motivo_sin_correo:     Optional[str]   = None
     pendiente_firma:       Optional[bool]  = False
@@ -288,6 +292,10 @@ class PushPayload(BaseModel):
     motivo_cancelacion:   Optional[str] = None
     cancelada_por:        Optional[str] = None
     fecha_cancelacion:    Optional[str] = None
+    motivo_no_utilizada:  Optional[str] = None
+    motivo_no_utilizada_por: Optional[str] = None
+    motivo_no_utilizada_fecha: Optional[str] = None
+    aviso_no_utilizada_enviado: Optional[bool] = None
     sin_correo_cliente:   Optional[bool] = None
     motivo_sin_correo:    Optional[str] = None
     pendiente_firma:      Optional[bool] = None
@@ -652,9 +660,13 @@ async def sync_pull(
             COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS correo_enviado,
             COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,
             COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_correo_raw,
-            COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-            COALESCE(os.cancelada_por, '') AS cancelada_por,
-            os.fecha_cancelacion::text AS fecha_cancelacion,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+            COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion,
+            COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha,
+            COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS aviso_no_utilizada_enviado,
             COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
             COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
             COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
@@ -1333,26 +1345,33 @@ async def sync_push(
             payload.correo_destino, payload.correo_cliente,
             payload.sin_correo_cliente, payload.motivo_sin_correo,
             payload.motivo_cancelacion, payload.cancelada_por,
+            payload.motivo_no_utilizada, payload.motivo_no_utilizada_por,
         )):
             try:
                 corr_eff = (payload.correo_destino or payload.correo_cliente or "").strip() or None
+                mot_no_u = (payload.motivo_no_utilizada or payload.motivo_cancelacion or "").strip() or None
+                por_no_u = (payload.motivo_no_utilizada_por or payload.cancelada_por or "").strip() or None
                 await db.execute(
                     """
                     UPDATE ordenes_servicio SET
-                        correo_destino     = COALESCE($1, correo_destino),
-                        correo_cliente     = COALESCE($1, correo_cliente),
-                        sin_correo_cliente = COALESCE($2, sin_correo_cliente),
-                        motivo_sin_correo  = COALESCE($3, motivo_sin_correo),
-                        motivo_cancelacion = COALESCE($4, motivo_cancelacion),
-                        cancelada_por      = COALESCE($5, cancelada_por),
-                        fecha_cancelacion  = CASE WHEN $4 IS NOT NULL THEN COALESCE(fecha_cancelacion, NOW()) ELSE fecha_cancelacion END
+                        correo_destino             = COALESCE($1, correo_destino),
+                        correo_cliente             = COALESCE($1, correo_cliente),
+                        sin_correo_cliente         = COALESCE($2, sin_correo_cliente),
+                        motivo_sin_correo          = COALESCE($3, motivo_sin_correo),
+                        motivo_cancelacion         = COALESCE($4, motivo_cancelacion),
+                        cancelada_por              = COALESCE($5, cancelada_por),
+                        fecha_cancelacion          = CASE WHEN $4 IS NOT NULL THEN COALESCE(fecha_cancelacion, NOW()) ELSE fecha_cancelacion END,
+                        motivo_no_utilizada        = COALESCE($4, motivo_no_utilizada),
+                        motivo_no_utilizada_por    = COALESCE($5, motivo_no_utilizada_por),
+                        motivo_no_utilizada_fecha  = CASE WHEN $4 IS NOT NULL THEN COALESCE(motivo_no_utilizada_fecha, NOW()) ELSE motivo_no_utilizada_fecha END,
+                        aviso_no_utilizada_enviado = CASE WHEN $4 IS NOT NULL AND $4 <> COALESCE(motivo_no_utilizada, '') THEN FALSE ELSE aviso_no_utilizada_enviado END
                     WHERE id = $6
                     """,
                     corr_eff,
                     payload.sin_correo_cliente,
                     payload.motivo_sin_correo,
-                    payload.motivo_cancelacion,
-                    payload.cancelada_por,
+                    mot_no_u,
+                    por_no_u,
                     os_id,
                 )
             except Exception as e_mc:

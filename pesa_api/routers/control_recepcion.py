@@ -52,6 +52,10 @@ class ControlRecepcionPatchBody(BaseModel):
 async def _asegurar_tabla_control_recepcion(db) -> None:
     try:
         await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
+        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
         await db.execute(DDL_CONTROL_RECEPCION_PG)
         await db.execute(DDL_CONTROL_RECEPCION_IDX_PG)
@@ -119,7 +123,10 @@ async def ejecutar_get_control_recepcion(
                sub.tiene_pdf,
                sub.tiene_adjunto,
                sub.pdf_path,
-               sub.pdf_url
+               sub.pdf_url,
+               sub.motivo_no_utilizada,
+               sub.motivo_no_utilizada_por,
+               sub.motivo_no_utilizada_fecha
         FROM (
             SELECT DISTINCT ON (os.folio_os)
                 os.id,
@@ -147,7 +154,10 @@ async def ejecutar_get_control_recepcion(
                  OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
                 EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
                 os.pdf_path,
-                os.pdf_url
+                os.pdf_url,
+                COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+                COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+                COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha
             FROM ordenes_servicio os
             LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
             LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id

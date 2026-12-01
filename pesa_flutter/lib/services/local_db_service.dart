@@ -137,6 +137,10 @@ class LocalDbService {
       motivo_cancelacion     TEXT,
       cancelada_por          TEXT,
       fecha_cancelacion      TEXT,
+      motivo_no_utilizada    TEXT,
+      motivo_no_utilizada_por TEXT,
+      motivo_no_utilizada_fecha TEXT,
+      aviso_no_utilizada_enviado INTEGER DEFAULT 0,
       sin_correo_cliente     INTEGER DEFAULT 0,
       motivo_sin_correo      TEXT,
       pendiente_firma        INTEGER DEFAULT 0,
@@ -466,6 +470,10 @@ class LocalDbService {
             'motivo_cancelacion': 'TEXT',
             'cancelada_por': 'TEXT',
             'fecha_cancelacion': 'TEXT',
+            'motivo_no_utilizada': 'TEXT',
+            'motivo_no_utilizada_por': 'TEXT',
+            'motivo_no_utilizada_fecha': 'TEXT',
+            'aviso_no_utilizada_enviado': 'INTEGER DEFAULT 0',
             'sin_correo_cliente': 'INTEGER DEFAULT 0',
             'motivo_sin_correo': 'TEXT',
             'pdf_version': 'INTEGER DEFAULT 1',
@@ -1149,6 +1157,20 @@ class LocalDbService {
             'fecha_asignacion_firma': raw['fecha_asignacion_firma'].toString(),
           if (raw['firma_recabada_por'] != null)
             'firma_recabada_por': raw['firma_recabada_por'].toString(),
+          if ((raw['motivo_no_utilizada'] ?? raw['motivo_cancelacion']) != null) ...{
+            'motivo_no_utilizada': (raw['motivo_no_utilizada'] ?? raw['motivo_cancelacion']).toString(),
+            'motivo_cancelacion': (raw['motivo_no_utilizada'] ?? raw['motivo_cancelacion']).toString(),
+          },
+          if ((raw['motivo_no_utilizada_por'] ?? raw['cancelada_por']) != null) ...{
+            'motivo_no_utilizada_por': (raw['motivo_no_utilizada_por'] ?? raw['cancelada_por']).toString(),
+            'cancelada_por': (raw['motivo_no_utilizada_por'] ?? raw['cancelada_por']).toString(),
+          },
+          if ((raw['motivo_no_utilizada_fecha'] ?? raw['fecha_cancelacion']) != null) ...{
+            'motivo_no_utilizada_fecha': (raw['motivo_no_utilizada_fecha'] ?? raw['fecha_cancelacion']).toString(),
+            'fecha_cancelacion': (raw['motivo_no_utilizada_fecha'] ?? raw['fecha_cancelacion']).toString(),
+          },
+          if (raw['aviso_no_utilizada_enviado'] != null)
+            'aviso_no_utilizada_enviado': (raw['aviso_no_utilizada_enviado'] == true || raw['aviso_no_utilizada_enviado'] == 1) ? 1 : 0,
           'es_entrenamiento': (raw['es_entrenamiento'] == true ||
                   raw['es_entrenamiento'] == 1 ||
                   raw['es_entrenamiento'] == '1' ||
@@ -5296,6 +5318,10 @@ class LocalDbService {
         'motivo_cancelacion': motivo.trim(),
         'cancelada_por': usuario.trim(),
         'fecha_cancelacion': fechaMx,
+        'motivo_no_utilizada': motivo.trim(),
+        'motivo_no_utilizada_por': usuario.trim(),
+        'motivo_no_utilizada_fecha': fechaMx,
+        'aviso_no_utilizada_enviado': 0,
         'updated_at': nowIso,
       },
       where: 'folio_os = ? OR folio = ?',
@@ -5338,6 +5364,10 @@ class LocalDbService {
         'motivo_cancelacion': null,
         'cancelada_por': null,
         'fecha_cancelacion': null,
+        'motivo_no_utilizada': null,
+        'motivo_no_utilizada_por': null,
+        'motivo_no_utilizada_fecha': null,
+        'aviso_no_utilizada_enviado': 0,
         'updated_at': nowIso,
       },
       where: 'folio_os = ? OR folio = ?',

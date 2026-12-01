@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -508,6 +509,117 @@ class _EditarCampoRecepcionDialog(QDialog):
 
     def get_notas(self) -> str:
         return self._inp_notas.text().strip()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Diálogo sobrio de lectura: Detalle de OS en blanco / formatos no realizados
+# ══════════════════════════════════════════════════════════════════════════════
+class _DetalleEnBlancoDialog(QDialog):
+    """Muestra el desglose de formatos no realizados (folio, motivo, quién y cuándo) en estilo Apple."""
+
+    def __init__(self, fila: dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        from ui.theme import PALETTE as _P
+
+        folios_lbl = str(fila.get("folios_asignados") or fila.get("grupo_key") or "").strip()
+        empresa = str(fila.get("empresa") or "").strip()
+        responsable = str(fila.get("responsable") or "").strip()
+        en_blanco = int(fila.get("no_os_en_blanco") or 0)
+        pend_sin_cap = int(fila.get("pendientes_sin_captura_count") or 0)
+        detalle = fila.get("detalle_no_utilizadas") or []
+
+        self.setWindowTitle(f"Detalle de OS en blanco — {folios_lbl}")
+        self.setMinimumWidth(500)
+        self.setMaximumHeight(540)
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {_P['surface']}; color: {_P['text_primary']}; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        lbl_t = QLabel(f"Formatos en blanco ({en_blanco}) — {folios_lbl}")
+        lbl_t.setWordWrap(True)
+        lbl_t.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {_P['text_primary']};")
+        root.addWidget(lbl_t)
+
+        lbl_sub = QLabel(f"{empresa}  ·  Responsable: {responsable}")
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setStyleSheet(f"font-size: 12px; color: {_P['text_secondary']};")
+        root.addWidget(lbl_sub)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        cont = QWidget(scroll)
+        c_lay = QVBoxLayout(cont)
+        c_lay.setContentsMargins(0, 4, 4, 4)
+        c_lay.setSpacing(8)
+
+        if detalle:
+            for item in detalle:
+                if not isinstance(item, dict):
+                    continue
+                fol_i = str(item.get("folio") or "").strip()
+                mot_i = str(item.get("motivo") or "Sin motivo registrado").strip()
+                por_i = str(item.get("por") or "").strip()
+                fec_i = str(item.get("fecha") or "").strip()
+
+                card = QFrame(cont)
+                card.setStyleSheet(
+                    f"QFrame {{ background-color: {_P['surface_muted']}; "
+                    f"border: 1px solid {_P['border']}; border-radius: 8px; }}"
+                )
+                card_l = QVBoxLayout(card)
+                card_l.setContentsMargins(12, 10, 12, 10)
+                card_l.setSpacing(4)
+
+                top_r = QHBoxLayout()
+                lbl_f = QLabel(fol_i or "Sin folio")
+                lbl_f.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {_P['text_primary']}; border: none; background: transparent;")
+                top_r.addWidget(lbl_f)
+                top_r.addStretch()
+                meta_txt = " · ".join([p for p in (por_i, fec_i[:16] if fec_i else "") if p])
+                if meta_txt:
+                    lbl_m = QLabel(meta_txt)
+                    lbl_m.setStyleSheet(f"font-size: 11px; color: {_P['text_secondary']}; border: none; background: transparent;")
+                    top_r.addWidget(lbl_m)
+                card_l.addLayout(top_r)
+
+                lbl_mot = QLabel(f"Motivo: {mot_i}")
+                lbl_mot.setWordWrap(True)
+                lbl_mot.setStyleSheet(f"font-size: 12.5px; color: {_P['text_primary']}; border: none; background: transparent;")
+                card_l.addWidget(lbl_mot)
+                c_lay.addWidget(card)
+
+        if pend_sin_cap > 0:
+            note_p = QLabel(f"Además hay {pend_sin_cap} formato(s) asignado(s) pendiente(s) de captura en campo.")
+            note_p.setWordWrap(True)
+            note_p.setStyleSheet(
+                f"background-color: {_P['surface_muted']}; color: {_P['text_secondary']}; "
+                f"border: 1px solid {_P['border']}; border-radius: 8px; padding: 9px 12px; font-size: 12px;"
+            )
+            c_lay.addWidget(note_p)
+
+        if not detalle and pend_sin_cap <= 0:
+            empty_l = QLabel(str(fila.get("en_blanco_desglose") or "Sin detalles registrados."))
+            empty_l.setWordWrap(True)
+            empty_l.setStyleSheet(f"font-size: 12.5px; color: {_P['text_secondary']};")
+            c_lay.addWidget(empty_l)
+
+        c_lay.addStretch()
+        scroll.setWidget(cont)
+        root.addWidget(scroll, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_close = QPushButton("Cerrar", self)
+        btn_close.setProperty("variant", "secondary")
+        btn_close.setFixedHeight(34)
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(btn_close)
+        root.addLayout(btns)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1072,7 +1184,22 @@ class ControlRecepcionTab(QWidget):
             elif col_i == _COL_ESCANEADA:
                 it.setToolTip("Clic para adjuntar escaneo o alternar validación manual")
             elif col_i == _COL_EN_BLANCO:
-                it.setToolTip(str(f.get("en_blanco_desglose") or ""))
+                n_bl = int(f.get("no_os_en_blanco") or 0)
+                det_nu = f.get("detalle_no_utilizadas") or []
+                if det_nu:
+                    lineas_tt = [
+                        f"{d.get('folio', '')}: {d.get('motivo', '')}"
+                        for d in det_nu
+                        if isinstance(d, dict) and d.get("folio")
+                    ]
+                    tt_bl = "\n".join(lineas_tt)
+                    if n_bl > 0:
+                        tt_bl += "\n(Clic para ver detalle completo)"
+                else:
+                    tt_bl = str(f.get("en_blanco_desglose") or "")
+                    if n_bl > 0:
+                        tt_bl += "\n(Clic para ver detalle)"
+                it.setToolTip(tt_bl)
             elif col_i == _COL_FOLIOS:
                 it.setToolTip(", ".join(f.get("folios_lista") or []))
             self._table.setItem(r_idx, col_i, it)
@@ -1166,6 +1293,10 @@ class ControlRecepcionTab(QWidget):
             # Toggle override manual si el usuario lo desea
             nuevo_chk = not bool(fila.get("check_os_escaneada"))
             self._apply_optimistic_and_save(fila, {"check_escaneada_manual": nuevo_chk})
+
+        elif col == _COL_EN_BLANCO:
+            if int(fila.get("no_os_en_blanco") or 0) > 0:
+                _DetalleEnBlancoDialog(fila, parent=self).exec()
 
     def _apply_optimistic_and_save(self, fila: dict[str, Any], updates: dict[str, Any]) -> None:
         gkey = str(fila.get("grupo_key") or "").strip()

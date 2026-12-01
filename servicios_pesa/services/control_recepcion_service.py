@@ -511,10 +511,31 @@ def agrupar_ordenes_control_recepcion(
         pendientes_firma = 0
         escaneadas = 0
         activas = 0
+        detalle_no_utilizadas: list[dict[str, str]] = []
 
         for x in items_sorted:
             if _es_orden_cancelada(x):
                 canceladas += 1
+                fol_c = str(x.get("folio_os") or x.get("folio") or "").strip()
+                mot_c = str(
+                    x.get("motivo_no_utilizada")
+                    or x.get("motivo_cancelacion")
+                    or ""
+                ).strip()
+                por_c = str(
+                    x.get("motivo_no_utilizada_por")
+                    or x.get("cancelada_por")
+                    or ""
+                ).strip()
+                fec_raw = x.get("motivo_no_utilizada_fecha") or x.get("fecha_cancelacion") or ""
+                fec_c = str(fec_raw).strip()[:16] if fec_raw else ""
+                if fol_c:
+                    detalle_no_utilizadas.append({
+                        "folio": fol_c,
+                        "motivo": mot_c or "Sin motivo registrado",
+                        "por": por_c,
+                        "fecha": fec_c,
+                    })
                 continue
             activas += 1
             if _orden_tiene_escaneo_o_pdf(x):
@@ -536,7 +557,13 @@ def agrupar_ordenes_control_recepcion(
             en_blanco_parts.append(f"{pendientes_sin_captura} asignada(s)/sin captura")
         if pendientes_firma:
             en_blanco_parts.append(f"{pendientes_firma} pendiente(s) de firma")
+        observacion_en_blanco = " | ".join(
+            f"{d['folio']}: {d['motivo']}" for d in detalle_no_utilizadas
+        )
         en_blanco_desglose = " · ".join(en_blanco_parts) if en_blanco_parts else "Sin órdenes en blanco"
+        if detalle_no_utilizadas:
+            lineas_mot = "\n".join(f"• {d['folio']}: {d['motivo']}" for d in detalle_no_utilizadas)
+            en_blanco_desglose = f"{en_blanco_desglose}\n{lineas_mot}"
 
         # Combinar con override administrativo en control_recepcion (buscar por gkey o primer folio)
         ov = overrides.get(gkey) or (overrides.get(folios_lista[0]) if folios_lista else None) or {}
@@ -598,6 +625,8 @@ def agrupar_ordenes_control_recepcion(
             "pendientes_sin_captura_count": pendientes_sin_captura,
             "pendientes_firma_count": pendientes_firma,
             "en_blanco_desglose": en_blanco_desglose,
+            "detalle_no_utilizadas": detalle_no_utilizadas,
+            "observacion_en_blanco": observacion_en_blanco,
             "tiene_pdf": tiene_pdf_any,
             "notas_recepcion": str(ov.get("notas_recepcion") or "").strip(),
             "updated_at": str(ov.get("updated_at") or "").strip(),
@@ -694,6 +723,7 @@ EXCEL_COLUMN_HEADERS = [
     "Check OS escaneada",
     "No. OS realizadas",
     "No. OS en blanco",
+    "Observación OS en blanco",
 ]
 
 
@@ -791,6 +821,15 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                 esc_ok = bool(f.get("check_os_escaneada"))
                 esc_lbl = str(f.get("check_os_escaneada_label") or "")
 
+                det_no_u = f.get("detalle_no_utilizadas") or []
+                obs_blanco = str(f.get("observacion_en_blanco") or "").strip()
+                if not obs_blanco and det_no_u:
+                    obs_blanco = " | ".join(
+                        f"{d.get('folio', '')}: {d.get('motivo', '')}"
+                        for d in det_no_u
+                        if isinstance(d, dict) and d.get("folio")
+                    )
+
                 vals = [
                     str(f.get("empresa") or ""),
                     str(f.get("tipo_servicio") or ""),
@@ -803,12 +842,13 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                     (f"Sí ({esc_lbl})" if esc_lbl else "Sí") if esc_ok else (esc_lbl or ""),
                     int(f.get("no_os_realizadas") or 0),
                     int(f.get("no_os_en_blanco") or 0),
+                    obs_blanco,
                 ]
                 for col_i, val in enumerate(vals, start=1):
                     cell = ws.cell(row=row_idx, column=col_i, value=val)
                     cell.border = border_cell
                     cell.font = font_data
-                    cell.alignment = align_left if col_i in (1, 2, 4) else align_center
+                    cell.alignment = align_left if col_i in (1, 2, 4, 12) else align_center
 
                     if col_i == 6:  # Factura
                         if factura_pend:
@@ -842,8 +882,8 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
             row_idx += 1
 
     # Autoajustar anchos de columna con límites ergonómicos
-    min_widths = [24, 20, 14, 28, 18, 16, 18, 16, 18, 14, 14]
-    max_widths = [42, 28, 22, 38, 26, 24, 24, 20, 22, 18, 18]
+    min_widths = [24, 20, 14, 28, 18, 16, 18, 16, 18, 14, 14, 28]
+    max_widths = [42, 28, 22, 38, 26, 24, 24, 20, 22, 18, 18, 52]
     for col_i in range(1, len(EXCEL_COLUMN_HEADERS) + 1):
         col_letter = get_column_letter(col_i)
         best = min_widths[col_i - 1]
@@ -879,7 +919,10 @@ SELECT sub.id,
        sub.tiene_pdf,
        sub.tiene_adjunto,
        sub.pdf_path,
-       sub.pdf_url
+       sub.pdf_url,
+       sub.motivo_no_utilizada,
+       sub.motivo_no_utilizada_por,
+       sub.motivo_no_utilizada_fecha
 FROM (
     SELECT DISTINCT ON (os.folio_os)
         os.id,
@@ -901,7 +944,10 @@ FROM (
          OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
         EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
         os.pdf_path,
-        os.pdf_url
+        os.pdf_url,
+        COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+        COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+        COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha
     FROM ordenes_servicio os
     LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
     LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
@@ -929,6 +975,10 @@ class ControlRecepcionDesktopRepo:
             return
         with conn.cursor() as cur:
             cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
+            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
+            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
+            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
             cur.execute(DDL_CONTROL_RECEPCION_PG)
             cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)

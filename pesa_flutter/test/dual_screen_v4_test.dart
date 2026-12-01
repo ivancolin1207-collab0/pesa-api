@@ -899,4 +899,64 @@ void main() {
       expect(PdfService.esOrdenEntrenamientoPdf({'folio_os': 'OS-26-891'}), isFalse);
     });
   });
+
+  group('v4.1.3 Motivo obligatorio en formatos no realizados (Control de Recepción)', () {
+    testWidgets('ControlRecepcionScreen muestra detalle de formatos en blanco al tocar En blanco', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(840, 920));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final filaMock = <String, dynamic>{
+        'grupo_key': 'LOTE-950',
+        'fecha': '2026-11-30',
+        'fecha_corta': '30-nov',
+        'empresa': 'Cliente Industrial S.A.',
+        'tipo_servicio': 'Ajuste',
+        'cantidad_asignadas': 4,
+        'folios_asignados': 'OS-26-950 a OS-26-953 Digital',
+        'responsable': 'Néstor Arias',
+        'factura': 'PENDIENTE',
+        'factura_pendiente': true,
+        'certificado_bs': 'N/A',
+        'certificado_bs_pendiente': false,
+        'confirmacion_os': false,
+        'check_os_escaneada': true,
+        'check_os_escaneada_label': '3/3',
+        'no_os_realizadas': 3,
+        'no_os_en_blanco': 1,
+        'pendientes_sin_captura_count': 0,
+        'detalle_no_utilizadas': [
+          {
+            'folio': 'OS-26-953',
+            'motivo': 'Báscula en mantenimiento',
+            'por': 'Néstor Arias',
+            'fecha': '2026-11-30 14:20',
+          }
+        ],
+      };
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(create: (_) => AuthService()),
+            ChangeNotifierProvider(create: (_) => SyncService()),
+          ],
+          child: MaterialApp(
+            theme: PesaTheme.lightTheme,
+            home: ControlRecepcionScreen(initialFilas: [filaMock]),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Desplazar horizontalmente hasta la columna En blanco y tocar el conteo '1'
+      final enBlancoFinder = find.text('1').last;
+      await tester.ensureVisible(enBlancoFinder);
+      await tester.pumpAndSettle();
+      await tester.tap(enBlancoFinder);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('OS-26-953'), findsWidgets);
+      expect(find.textContaining('Báscula en mantenimiento'), findsOneWidget);
+    });
+  });
 }

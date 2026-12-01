@@ -956,9 +956,13 @@ async def get_ordenes(
             (COALESCE(os.es_entrenamiento, FALSE)
               OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%') AS es_entrenamiento,
             COALESCE(os.fecha_envio_correo, os.fecha_envio_email) AS fecha_envio_email,
-            COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-            COALESCE(os.cancelada_por, '') AS cancelada_por,
-            os.fecha_cancelacion::text AS fecha_cancelacion,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_no_utilizada,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+            COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS motivo_no_utilizada_por,
+            COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion,
+            COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS motivo_no_utilizada_fecha,
+            COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS aviso_no_utilizada_enviado,
             COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
             COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
             COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
@@ -2805,6 +2809,8 @@ class EnviarEmailBody(BaseModel):
     ordenes_meta: Optional[List[Dict[str, Any]]] = None
     sin_correo_cliente: Optional[bool] = False
     motivo_sin_correo: Optional[str] = None
+    motivos_no_utilizadas: Optional[Dict[str, str]] = None
+    folios_no_utilizadas: Optional[List[str]] = None
 
 EnviarEmailBody.model_rebuild()
 
@@ -2884,6 +2890,12 @@ async def api_enviar_email_orden(
     sin_correo = bool(body.sin_correo_cliente) if body else False
     motivo_sc = body.motivo_sin_correo if body else None
     usuario_em = await _resolver_correo_usuario_actual(db, current_user)
+    usuario_nom = (
+        (current_user or {}).get("nombre_completo")
+        or (current_user or {}).get("nombre")
+        or (current_user or {}).get("username")
+        or "Técnico"
+    )
     resultado = await enviar_email_orden(
         db,
         folio,
@@ -2892,10 +2904,13 @@ async def api_enviar_email_orden(
         sin_correo_cliente=sin_correo,
         motivo_sin_correo=motivo_sc,
         usuario_email=usuario_em,
+        motivos_no_utilizadas=body.motivos_no_utilizadas if body else None,
+        folios_no_utilizadas=body.folios_no_utilizadas if body else None,
+        usuario_nombre=str(usuario_nom),
     )
     if not resultado.get("ok"):
         raise HTTPException(
-            status_code=400,
+            status_code=int(resultado.get("status_code") or 400),
             detail=resultado.get("motivo") or resultado.get("error") or "Error enviando correo",
         )
     return resultado
@@ -2921,6 +2936,12 @@ async def api_enviar_email_lote(
     sin_correo = bool(body.sin_correo_cliente) if body else False
     motivo_sc = body.motivo_sin_correo if body else None
     usuario_em = await _resolver_correo_usuario_actual(db, current_user)
+    usuario_nom = (
+        (current_user or {}).get("nombre_completo")
+        or (current_user or {}).get("nombre")
+        or (current_user or {}).get("username")
+        or "Técnico"
+    )
     folios_in = body.folios if (body and body.folios) else None
     if folios_in:
         folios_in = list(dict.fromkeys([str(f).strip() for f in folios_in if str(f).strip()]))
@@ -2936,10 +2957,13 @@ async def api_enviar_email_lote(
             sin_correo_cliente=sin_correo,
             motivo_sin_correo=motivo_sc,
             usuario_email=usuario_em,
+            motivos_no_utilizadas=body.motivos_no_utilizadas if body else None,
+            folios_no_utilizadas=body.folios_no_utilizadas if body else None,
+            usuario_nombre=str(usuario_nom),
         )
         if not resultado.get("ok"):
             raise HTTPException(
-                status_code=400,
+                status_code=int(resultado.get("status_code") or 400),
                 detail=resultado.get("motivo") or resultado.get("error") or "Error enviando correo del lote",
             )
         return resultado
@@ -2948,12 +2972,18 @@ async def api_enviar_email_lote(
         """
         SELECT folio_os FROM ordenes_servicio
         WHERE id_lote = $1
-          AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO')
-          AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO')
+          AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
+          AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
         LIMIT 1
         """,
         lote_id,
     )
+    if not row:
+        # Si todas las órdenes del lote fueron descartadas (0 realizadas), aún permitir aviso interno
+        row = await db.fetchrow(
+            "SELECT folio_os FROM ordenes_servicio WHERE id_lote = $1 ORDER BY id ASC LIMIT 1",
+            lote_id,
+        )
     if not row:
         clean = lote_id.replace("ENT-LOTE-", "").replace("LOTE-", "").strip()
         row = await db.fetchrow(
@@ -2971,10 +3001,13 @@ async def api_enviar_email_lote(
         sin_correo_cliente=sin_correo,
         motivo_sin_correo=motivo_sc,
         usuario_email=usuario_em,
+        motivos_no_utilizadas=body.motivos_no_utilizadas if body else None,
+        folios_no_utilizadas=body.folios_no_utilizadas if body else None,
+        usuario_nombre=str(usuario_nom),
     )
     if not resultado.get("ok"):
         raise HTTPException(
-            status_code=400,
+            status_code=int(resultado.get("status_code") or 400),
             detail=resultado.get("motivo") or resultado.get("error") or "Error enviando correo del lote",
         )
     return resultado
@@ -2989,6 +3022,8 @@ class EnviarCorreoUniversalBody(BaseModel):
     ordenes_meta: Optional[List[Dict[str, Any]]] = None
     sin_correo_cliente: Optional[bool] = False
     motivo_sin_correo: Optional[str] = None
+    motivos_no_utilizadas: Optional[Dict[str, str]] = None
+    folios_no_utilizadas: Optional[List[str]] = None
 
 EnviarCorreoUniversalBody.model_rebuild()
 
@@ -3021,14 +3056,19 @@ async def api_enviar_correo_universal(
             """
             SELECT folio_os FROM ordenes_servicio
             WHERE id_lote = $1
-              AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO')
-              AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO')
+              AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
+              AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
             LIMIT 1
             """,
             lid,
         )
         if not row:
-            clean = lid.replace("LOTE-", "").strip()
+            row = await db.fetchrow(
+                "SELECT folio_os FROM ordenes_servicio WHERE id_lote = $1 ORDER BY id ASC LIMIT 1",
+                lid,
+            )
+        if not row:
+            clean = lid.replace("ENT-LOTE-", "").replace("LOTE-", "").strip()
             row = await db.fetchrow(
                 "SELECT folio_os FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1 LIMIT 1",
                 clean,
@@ -3040,6 +3080,12 @@ async def api_enviar_correo_universal(
         raise HTTPException(status_code=422, detail="Debe indicar 'folio', 'lote_id' o 'folios'")
 
     usuario_em = await _resolver_correo_usuario_actual(db, current_user)
+    usuario_nom = (
+        (current_user or {}).get("nombre_completo")
+        or (current_user or {}).get("nombre")
+        or (current_user or {}).get("username")
+        or "Técnico"
+    )
     resultado = await enviar_email_orden(
         db,
         folio_ref,
@@ -3049,10 +3095,13 @@ async def api_enviar_correo_universal(
         sin_correo_cliente=bool(body.sin_correo_cliente),
         motivo_sin_correo=body.motivo_sin_correo,
         usuario_email=usuario_em,
+        motivos_no_utilizadas=body.motivos_no_utilizadas,
+        folios_no_utilizadas=body.folios_no_utilizadas,
+        usuario_nombre=str(usuario_nom),
     )
     if not resultado.get("ok"):
         raise HTTPException(
-            status_code=400,
+            status_code=int(resultado.get("status_code") or 400),
             detail=resultado.get("motivo") or resultado.get("error") or "Error enviando correo",
         )
     return resultado
@@ -3061,8 +3110,16 @@ async def api_enviar_correo_universal(
 # ── Cancelar / Descartar orden sobrante y Reactivar orden (Poka-Yoke Lotes) ────
 
 class CancelarOrdenBody(BaseModel):
-    motivo: str = "Se asignaron folios de más"
+    motivo_no_utilizada: Optional[str] = None
+    motivo: Optional[str] = None
     usuario: Optional[str] = None
+    enviar_aviso_interno: Optional[bool] = True
+
+
+class DescartarSobrantesLoteBody(BaseModel):
+    motivos: Dict[str, str] = {}
+    usuario: Optional[str] = None
+    enviar_aviso_interno: Optional[bool] = True
 
 
 class ReactivarOrdenBody(BaseModel):
@@ -3076,13 +3133,22 @@ async def ejecutar_cancelar_orden(
     current_user: dict,
 ) -> dict[str, Any]:
     from datetime import datetime
-    from pesa_api.core.email_service import _ensure_email_columns, _obtener_tz_mexico
+    from pesa_api.core.email_service import (
+        _ensure_email_columns,
+        _obtener_tz_mexico,
+        enviar_aviso_interno_no_utilizadas,
+        validar_motivo_no_utilizada,
+    )
     await _ensure_email_columns(db)
 
     clean_folio = (folio or "").strip()
     row = await db.fetchrow(
         """
-        SELECT id, folio_os, id_tecnico, COALESCE(estatus, '') AS estatus, COALESCE(estado, '') AS estado
+        SELECT id, folio_os, id_lote, id_tecnico,
+               COALESCE(estatus, '') AS estatus,
+               COALESCE(estado, '') AS estado,
+               COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento,
+               COALESCE(NULLIF(TRIM(motivo_no_utilizada), ''), NULLIF(TRIM(motivo_cancelacion), ''), '') AS motivo_previo
         FROM ordenes_servicio
         WHERE folio_os = $1 OR id::text = $1
         LIMIT 1
@@ -3094,9 +3160,15 @@ async def ejecutar_cancelar_orden(
 
     verificar_acceso_os(current_user, row["id_tecnico"])
 
-    motivo_txt = ((body.motivo if body else "") or "Se asignaron folios de más").strip()
-    if not motivo_txt:
-        motivo_txt = "Se asignaron folios de más"
+    motivo_raw = (
+        (body.motivo_no_utilizada if body and body.motivo_no_utilizada is not None else None)
+        or (body.motivo if body and body.motivo is not None else "")
+    )
+    try:
+        motivo_txt = validar_motivo_no_utilizada(row["folio_os"], motivo_raw)
+    except ValueError as exc_m:
+        raise HTTPException(status_code=400, detail=str(exc_m))
+
     usuario_txt = (
         (body.usuario if body and body.usuario else None)
         or current_user.get("nombre_completo")
@@ -3113,13 +3185,17 @@ async def ejecutar_cancelar_orden(
     await db.execute(
         """
         UPDATE ordenes_servicio
-        SET estatus            = 'CANCELADA',
-            estado             = 'CANCELADA',
-            motivo_cancelacion = $1,
-            cancelada_por      = $2,
-            fecha_cancelacion  = $3,
-            sync_version       = COALESCE(sync_version, 0) + 1,
-            updated_at         = NOW()
+        SET estatus                     = 'CANCELADA',
+            estado                      = 'CANCELADA',
+            motivo_no_utilizada         = $1,
+            motivo_no_utilizada_por     = $2,
+            motivo_no_utilizada_fecha   = $3,
+            motivo_cancelacion          = $1,
+            cancelada_por               = $2,
+            fecha_cancelacion           = $3,
+            aviso_no_utilizada_enviado  = FALSE,
+            sync_version                = COALESCE(sync_version, 0) + 1,
+            updated_at                  = NOW()
         WHERE id = $4
         """,
         motivo_txt,
@@ -3127,6 +3203,36 @@ async def ejecutar_cancelar_orden(
         now_mx_naive,
         row["id"],
     )
+
+    # Si el técnico descartó TODAS las órdenes del lote (0 realizadas/activas restantes),
+    # disparar Correo 2 interno a Recepción (nunca al cliente; nunca a recepción si entrenamiento).
+    aviso_interno_res = None
+    enviar_aviso_flag = True if (body is None or body.enviar_aviso_interno is None) else bool(body.enviar_aviso_interno)
+    id_lote_row = str(row["id_lote"] or "").strip()
+    if enviar_aviso_flag and id_lote_row:
+        try:
+            activas_rest = await db.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM ordenes_servicio
+                WHERE id_lote = $1
+                  AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+                  AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+                """,
+                id_lote_row,
+            )
+            if int(activas_rest or 0) == 0:
+                usuario_em = await _resolver_correo_usuario_actual(db, current_user)
+                aviso_interno_res = await enviar_aviso_interno_no_utilizadas(
+                    db,
+                    id_lote=id_lote_row,
+                    folios_ref=[str(row["folio_os"])],
+                    realizadas_count=0,
+                    es_entrenamiento=bool(row["es_entrenamiento"]),
+                    usuario_email=usuario_em,
+                )
+        except Exception as exc_av:
+            logger.warning("[CANCELAR ORDEN] No se pudo enviar aviso interno lote vacío %s: %s", id_lote_row, exc_av)
 
     logger.info(
         "[CANCELAR ORDEN] Folio %s marcado como CANCELADA por %s (%s) — consecutivo preservado",
@@ -3138,9 +3244,129 @@ async def ejecutar_cancelar_orden(
         "id": row["id"],
         "estatus": "CANCELADA",
         "estado": "CANCELADA",
+        "motivo_no_utilizada": motivo_txt,
+        "motivo_no_utilizada_por": usuario_txt,
+        "motivo_no_utilizada_fecha": fecha_mx_fmt,
         "motivo_cancelacion": motivo_txt,
         "cancelada_por": usuario_txt,
         "fecha_cancelacion": fecha_mx_fmt,
+        "aviso_interno_enviado": bool((aviso_interno_res or {}).get("enviado")),
+    }
+
+
+async def ejecutar_descartar_sobrantes_lote(
+    lote_id: str,
+    body: Optional[DescartarSobrantesLoteBody],
+    db,
+    current_user: dict,
+) -> dict[str, Any]:
+    from datetime import datetime
+    from pesa_api.core.email_service import (
+        _ensure_email_columns,
+        _obtener_tz_mexico,
+        enviar_aviso_interno_no_utilizadas,
+        validar_motivo_no_utilizada,
+    )
+    await _ensure_email_columns(db)
+
+    clean_lote = (lote_id or "").strip()
+    if not body or not body.motivos:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar el motivo de cada formato no realizado (mínimo 5 caracteres).",
+        )
+
+    usuario_txt = (
+        (body.usuario if body.usuario else None)
+        or current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Técnico"
+    )
+    usuario_txt = str(usuario_txt).strip()
+
+    validados: Dict[str, str] = {}
+    for fol_raw, mot_raw in body.motivos.items():
+        fol_c = str(fol_raw or "").strip()
+        if not fol_c:
+            continue
+        try:
+            validados[fol_c] = validar_motivo_no_utilizada(fol_c, mot_raw)
+        except ValueError as exc_m:
+            raise HTTPException(status_code=400, detail=str(exc_m))
+
+    if not validados:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar al menos un folio no realizado con su motivo (mínimo 5 caracteres).",
+        )
+
+    now_mx = datetime.now(_obtener_tz_mexico())
+    now_mx_naive = now_mx.replace(tzinfo=None)
+    folios_act = []
+    es_ent_lote = clean_lote.upper().startswith("ENT-")
+    for fol_c, mot_ok in validados.items():
+        row = await db.fetchrow(
+            "SELECT id, folio_os, id_tecnico, COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento FROM ordenes_servicio WHERE folio_os = $1 LIMIT 1",
+            fol_c,
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Orden '{fol_c}' no encontrada")
+        verificar_acceso_os(current_user, row["id_tecnico"])
+        if bool(row["es_entrenamiento"]) or fol_c.upper().startswith("ENT-"):
+            es_ent_lote = True
+        await db.execute(
+            """
+            UPDATE ordenes_servicio
+            SET estatus                     = 'CANCELADA',
+                estado                      = 'CANCELADA',
+                motivo_no_utilizada         = $1,
+                motivo_no_utilizada_por     = $2,
+                motivo_no_utilizada_fecha   = $3,
+                motivo_cancelacion          = $1,
+                cancelada_por               = $2,
+                fecha_cancelacion           = $3,
+                aviso_no_utilizada_enviado  = FALSE,
+                sync_version                = COALESCE(sync_version, 0) + 1,
+                updated_at                  = NOW()
+            WHERE id = $4
+            """,
+            mot_ok,
+            usuario_txt,
+            now_mx_naive,
+            row["id"],
+        )
+        folios_act.append(fol_c)
+
+    aviso_res = {"enviado": False, "folios_no_utilizados": folios_act}
+    if body.enviar_aviso_interno is not False:
+        activas_rest = await db.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM ordenes_servicio
+            WHERE id_lote = $1
+              AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+              AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+            """,
+            clean_lote,
+        )
+        if int(activas_rest or 0) == 0:
+            usuario_em = await _resolver_correo_usuario_actual(db, current_user)
+            aviso_res = await enviar_aviso_interno_no_utilizadas(
+                db,
+                id_lote=clean_lote,
+                folios_ref=folios_act,
+                realizadas_count=0,
+                es_entrenamiento=es_ent_lote,
+                usuario_email=usuario_em,
+            )
+
+    return {
+        "ok": True,
+        "id_lote": clean_lote,
+        "folios_descartados": folios_act,
+        "aviso_interno_enviado": bool(aviso_res.get("enviado")),
+        "aviso_interno": aviso_res,
     }
 
 
@@ -3176,13 +3402,17 @@ async def ejecutar_reactivar_orden(
     await db.execute(
         """
         UPDATE ordenes_servicio
-        SET estatus            = 'Asignada',
-            estado             = 'EN_PROCESO',
-            motivo_cancelacion = NULL,
-            cancelada_por      = NULL,
-            fecha_cancelacion  = NULL,
-            sync_version       = COALESCE(sync_version, 0) + 1,
-            updated_at         = NOW()
+        SET estatus                     = 'Asignada',
+            estado                      = 'EN_PROCESO',
+            motivo_no_utilizada         = NULL,
+            motivo_no_utilizada_por     = NULL,
+            motivo_no_utilizada_fecha   = NULL,
+            aviso_no_utilizada_enviado  = FALSE,
+            motivo_cancelacion          = NULL,
+            cancelada_por               = NULL,
+            fecha_cancelacion           = NULL,
+            sync_version                = COALESCE(sync_version, 0) + 1,
+            updated_at                  = NOW()
         WHERE id = $1
         """,
         row["id"],
@@ -3203,11 +3433,20 @@ async def ejecutar_reactivar_orden(
 
 @router.patch(
     "/ordenes/{folio}/cancelar",
-    summary="Marcar orden sobrante no utilizada como CANCELADA sin borrar consecutivo",
+    summary="Marcar orden sobrante no utilizada como CANCELADA con motivo obligatorio",
     tags=["Órdenes de Servicio", "Lotes"],
 )
 @router.post(
     "/ordenes/{folio}/cancelar",
+    include_in_schema=False,
+)
+@router.patch(
+    "/ordenes/{folio}/no-utilizada",
+    summary="Marcar orden sobrante como no utilizada con motivo obligatorio",
+    tags=["Órdenes de Servicio", "Lotes"],
+)
+@router.post(
+    "/ordenes/{folio}/no-utilizada",
     include_in_schema=False,
 )
 async def cancelar_orden_endpoint(
@@ -3217,6 +3456,20 @@ async def cancelar_orden_endpoint(
     current_user: dict = Depends(get_current_user),
 ):
     return await ejecutar_cancelar_orden(folio, body, db, current_user)
+
+
+@router.post(
+    "/lotes/{lote_id}/descartar-sobrantes",
+    summary="Descartar formatos no realizados de un lote con motivo obligatorio por folio",
+    tags=["Lotes"],
+)
+async def descartar_sobrantes_lote_endpoint(
+    lote_id: str,
+    body: Optional[DescartarSobrantesLoteBody] = Body(default=None),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_descartar_sobrantes_lote(lote_id, body, db, current_user)
 
 
 @router.patch(

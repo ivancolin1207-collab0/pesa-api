@@ -735,6 +735,57 @@ recepcion@basculaspesa.com.mx
     return subject, cuerpo_html, cuerpo_texto, folios
 
 
+def construir_aviso_interno_no_utilizadas_html(
+    lote_lbl: str,
+    cliente: str,
+    sucursal: str,
+    fecha: str,
+    tecnico: str,
+    realizadas_count: int,
+    pendientes: list[dict],
+) -> tuple[str, str, str]:
+    """Construye (asunto, cuerpo_html, cuerpo_texto) para el aviso interno exclusivo de Recepción."""
+    import html as _html
+
+    asunto = f"Aviso Interno: Formatos no realizados en lote {lote_lbl} — {cliente}"
+    resumen_txt = f"{int(realizadas_count or 0)} realizadas · {len(pendientes)} no realizadas"
+    filas_tr = "".join(
+        f"<tr><td style='border:1px solid #E5E5EA;padding:8px 10px;text-align:center;'>{i}</td>"
+        f"<td style='border:1px solid #E5E5EA;padding:8px 10px;font-weight:700;'>{_html.escape(p['folio'])}</td>"
+        f"<td style='border:1px solid #E5E5EA;padding:8px 10px;'>{_html.escape(p['motivo'])}</td>"
+        f"<td style='border:1px solid #E5E5EA;padding:8px 10px;color:#6E6E73;'>{_html.escape(p['por'])}</td></tr>"
+        for i, p in enumerate(pendientes, start=1)
+    )
+    cuerpo_txt = (
+        f"AVISO INTERNO RECEPCIÓN — BÁSCULAS PESA\n"
+        f"Cliente: {cliente}\nSucursal: {sucursal}\nFecha: {fecha}\n"
+        f"Técnico: {tecnico}\nLote: {lote_lbl}\nResumen: {resumen_txt}\n\n"
+        + "\n".join(f"- {p['folio']}: {p['motivo']} ({p['por']})" for p in pendientes)
+    )
+    cuerpo_html = (
+        f"<html><body style='font-family:Segoe UI,Arial,sans-serif;color:#1D1D1F;background:#F5F5F7;padding:16px;'>"
+        f"<div style='max-width:780px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E5EA;border-radius:10px;overflow:hidden;'>"
+        f"<div style='background:#1D1D1F;color:#FFFFFF;padding:16px 20px;border-bottom:3px solid #C8102E;'>"
+        f"<div style='font-size:11px;color:#98989D;text-transform:uppercase;'>Básculas PESA · Aviso Interno de Recepción</div>"
+        f"<h2 style='margin:4px 0 0 0;font-size:17px;'>Formatos no realizados en lote {_html.escape(lote_lbl)}</h2></div>"
+        f"<div style='padding:20px;'>"
+        f"<p style='font-size:13px;'><strong>Cliente:</strong> {_html.escape(cliente)} · "
+        f"<strong>Sucursal:</strong> {_html.escape(sucursal)} · "
+        f"<strong>Fecha:</strong> {_html.escape(fecha)} · "
+        f"<strong>Técnico:</strong> {_html.escape(tecnico)}<br>"
+        f"<strong>Resumen:</strong> {_html.escape(resumen_txt)}</p>"
+        f"<table style='width:100%;border-collapse:collapse;font-size:13px;'>"
+        f"<tr style='background:#F5F5F7;'><th style='border:1px solid #E5E5EA;padding:8px;'>#</th>"
+        f"<th style='border:1px solid #E5E5EA;padding:8px;text-align:left;'>Folio</th>"
+        f"<th style='border:1px solid #E5E5EA;padding:8px;text-align:left;'>Motivo</th>"
+        f"<th style='border:1px solid #E5E5EA;padding:8px;text-align:left;'>Registro</th></tr>"
+        f"{filas_tr}</table>"
+        f"<p style='margin-top:16px;font-size:12px;color:#6E6E73;'>Aviso exclusivo interno para Recepción Básculas PESA. No se copia al cliente.</p>"
+        f"</div></div></body></html>"
+    )
+    return asunto, cuerpo_html, cuerpo_txt
+
+
 def obtener_tz_mexico():
     """Retorna la zona horaria oficial America/Mexico_City (UTC-6 permanente)."""
     try:

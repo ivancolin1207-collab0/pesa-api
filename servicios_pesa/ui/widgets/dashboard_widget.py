@@ -101,6 +101,10 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cancelada_por TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS sin_correo_cliente BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pendiente_firma BOOLEAN DEFAULT FALSE",
@@ -1470,9 +1474,9 @@ class _DashboardLoader(QThread):
                         THEN COALESCE(os.correo_cc, '')
                         ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
                     END AS correo_cc,
-                    COALESCE(os.motivo_cancelacion, '')                   AS motivo_cancelacion,
-                    COALESCE(os.cancelada_por, '')                        AS cancelada_por,
-                    os.fecha_cancelacion::text                            AS fecha_cancelacion,
+                    COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+                    COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+                    COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion,
                     COALESCE(os.pendiente_firma, FALSE)                   AS pendiente_firma,
                     os.tecnico_recaba_firma_id                            AS tecnico_recaba_firma_id,
                     COALESCE(os.tecnico_recaba_firma_nombre, '')          AS tecnico_recaba_firma_nombre,
@@ -1547,9 +1551,9 @@ class _DashboardLoader(QThread):
                         THEN COALESCE(os.correo_cc, '')
                         ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
                     END AS correo_cc,
-                    COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-                    COALESCE(os.cancelada_por, '') AS cancelada_por,
-                    os.fecha_cancelacion::text AS fecha_cancelacion,
+                    COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+                    COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+                    COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion,
                     FALSE AS pendiente_firma,
                     NULL AS tecnico_recaba_firma_id,
                     '' AS tecnico_recaba_firma_nombre,
@@ -1847,9 +1851,9 @@ class _SearchWorker(QThread):
                         THEN COALESCE(os.correo_cc, '')
                         ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
                     END AS correo_cc,
-                        COALESCE(os.motivo_cancelacion, '') AS motivo_cancelacion,
-                        COALESCE(os.cancelada_por, '') AS cancelada_por,
-                        os.fecha_cancelacion,
+                        COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+                        COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+                        COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion) AS fecha_cancelacion,
                         COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
                         os.tecnico_recaba_firma_id,
                         COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
@@ -4303,10 +4307,10 @@ class DashboardWidget(QWidget):
         etiqueta_comp, specs_ind, num_cca, num_dve, info_mail_ind = self._extraer_orden_meta_de_row(row)
         canc_tt = ""
         if is_canc:
-            estado_label = "Cancelada"
-            _m_ind = mot_c or "No utilizada"
-            specs_ind = f"No utilizada: {_m_ind}" + (f" · Por: {por_c}" if por_c else "")
-            canc_tt = f"Orden cancelada / no utilizada\nMotivo: {_m_ind}"
+            estado_label = "No utilizada"
+            _m_ind = mot_c or "Sin motivo registrado"
+            specs_ind = f"No utilizada · Motivo: {_m_ind}" + (f" · Por: {por_c}" if por_c else "")
+            canc_tt = f"Orden no utilizada\nMotivo: {_m_ind}"
             if por_c:
                 canc_tt += f"\nRegistrado por: {por_c}"
             if fcanc_c:
@@ -5255,36 +5259,118 @@ class DashboardWidget(QWidget):
 
         self._abrir_captura_digital(os_id, clean_folio, row_data)
 
+    def _pedir_motivo_no_utilizada_dialog(self, folio: str) -> Optional[str]:
+        """Diálogo monocromático Poka-Yoke que exige mínimo 5 caracteres útiles para descartar una orden."""
+        from ui.theme import PALETTE as _P
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Motivo de formato no realizado — {folio}")
+        dlg.setMinimumWidth(480)
+        dlg.setStyleSheet(
+            f"QDialog {{ background-color: {_P['surface']}; color: {_P['text_primary']}; }}"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        lbl_t = QLabel(f"Marcar {folio} como no utilizada")
+        lbl_t.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {_P['text_primary']};")
+        lay.addWidget(lbl_t)
+
+        lbl_s = QLabel("Indica por qué no se realizó este formato (mínimo 5 caracteres). El consecutivo se conservará para auditoría.")
+        lbl_s.setWordWrap(True)
+        lbl_s.setStyleSheet(f"font-size: 12px; color: {_P['text_secondary']};")
+        lay.addWidget(lbl_s)
+
+        lbl_ch = QLabel("Opciones rápidas (editables):")
+        lbl_ch.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {_P['text_secondary']};")
+        lay.addWidget(lbl_ch)
+
+        inp_mot = QLineEdit(dlg)
+        inp_mot.setPlaceholderText("Motivo por el que no se realizó * (Ej. Equipo fuera de servicio)")
+        inp_mot.setFixedHeight(38)
+
+        chips_row1 = QHBoxLayout()
+        chips_row1.setSpacing(6)
+        chips_row2 = QHBoxLayout()
+        chips_row2.setSpacing(6)
+        rapidos = [
+            "Equipo fuera de servicio",
+            "No se encontraba el equipo",
+            "Cliente solicitó menos equipos",
+            "Reprogramado",
+        ]
+        chip_qss = (
+            f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']}; "
+            f"border: 1px solid {_P['border']}; border-radius: 7px; padding: 5px 10px; font-size: 11.5px; font-weight: 600; }}"
+            f"QPushButton:hover {{ border-color: {_P['text_primary']}; background-color: {_P['surface_hover']}; }}"
+        )
+        for idx_r, txt_r in enumerate(rapidos):
+            b_r = QPushButton(txt_r, dlg)
+            b_r.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_r.setStyleSheet(chip_qss)
+            b_r.clicked.connect(lambda _c=False, t=txt_r: (inp_mot.setText(t), inp_mot.setFocus()))
+            if idx_r < 2:
+                chips_row1.addWidget(b_r)
+            else:
+                chips_row2.addWidget(b_r)
+        chips_row1.addStretch()
+        chips_row2.addStretch()
+        lay.addLayout(chips_row1)
+        lay.addLayout(chips_row2)
+
+        lbl_inp = QLabel("Motivo por el que no se realizó *")
+        lbl_inp.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {_P['text_primary']};")
+        lay.addWidget(lbl_inp)
+        lay.addWidget(inp_mot)
+
+        lbl_info = QLabel(
+            "Esta observación es solo uso interno (App y Recepción). "
+            "El cliente recibirá sus órdenes realizadas y NO verá esta explicación."
+        )
+        lbl_info.setWordWrap(True)
+        lbl_info.setStyleSheet(
+            f"background-color: {_P['surface_muted']}; color: {_P['text_secondary']}; "
+            f"border: 1px solid {_P['border']}; border-radius: 8px; padding: 8px 10px; font-size: 11.5px;"
+        )
+        lay.addWidget(lbl_info)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Volver", dlg)
+        btn_cancel.setProperty("variant", "secondary")
+        btn_cancel.setFixedHeight(36)
+        btn_cancel.clicked.connect(dlg.reject)
+        btns.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("Confirmar No Utilizada", dlg)
+        btn_ok.setProperty("variant", "primary")
+        btn_ok.setFixedHeight(36)
+        btn_ok.setEnabled(False)
+        btn_ok.clicked.connect(dlg.accept)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+
+        def _check_valid() -> None:
+            txt_c = " ".join(inp_mot.text().split()).strip()
+            btn_ok.setEnabled(len(txt_c) >= 5 and len(txt_c.replace(" ", "")) >= 5)
+
+        inp_mot.textChanged.connect(lambda _: _check_valid())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        mot_final = " ".join(inp_mot.text().split()).strip()
+        if len(mot_final) < 5 or len(mot_final.replace(" ", "")) < 5:
+            return None
+        return mot_final
+
     def _cancelar_orden_os(self, os_id, folio: str) -> None:
-        """Marca una orden sobrante no utilizada como CANCELADA sin eliminar el consecutivo de BD."""
-        from PyQt6.QtWidgets import QInputDialog
+        """Marca una orden sobrante no utilizada como CANCELADA con motivo obligatorio (>= 5 chars)."""
         clean_folio = str(folio or "").strip()
         if not clean_folio:
             return
-        motivos = [
-            "Se asignaron folios de más",
-            "Equipo fuera de servicio / no disponible",
-            "Cliente canceló servicio de este equipo",
-            "Otro motivo",
-        ]
-        motivo_sel, ok = QInputDialog.getItem(
-            self,
-            f"Descartar orden no utilizada — {clean_folio}",
-            f"Selecciona el motivo por el que la orden {clean_folio} no se utilizó\n"
-            f"(el consecutivo se conservará en BD para auditoría):",
-            motivos,
-            0,
-            False,
-        )
-        if not ok or not motivo_sel:
+        motivo_sel = self._pedir_motivo_no_utilizada_dialog(clean_folio)
+        if not motivo_sel:
             return
-        if motivo_sel == "Otro motivo":
-            txt_otro, ok2 = QInputDialog.getText(
-                self, f"Motivo — {clean_folio}", "Describe brevemente el motivo:"
-            )
-            if not ok2:
-                return
-            motivo_sel = txt_otro.strip() or "No utilizada en el lote"
 
         usuario_txt = "Administrador"
         try:
@@ -5294,8 +5380,13 @@ class DashboardWidget(QWidget):
         except Exception:
             pass
 
+        lote_id_ord = ""
+        es_ent_ord = clean_folio.upper().startswith("ENT-")
+        activas_restantes = -1
         if _DEPS_OK and _db_pool:
             try:
+                from datetime import datetime
+                now_mx_naive = datetime.now(obtener_tz_mexico()).replace(tzinfo=None)
                 conn = _db_pool.get_connection()
                 try:
                     _asegurar_columnas_correo_bd_sync(conn)
@@ -5303,24 +5394,194 @@ class DashboardWidget(QWidget):
                         cur.execute(
                             """
                             UPDATE ordenes_servicio
-                            SET estatus            = 'CANCELADA',
-                                estado             = 'CANCELADA',
-                                motivo_cancelacion = %s,
-                                cancelada_por      = %s,
-                                fecha_cancelacion  = NOW(),
-                                sync_version       = COALESCE(sync_version, 0) + 1,
-                                updated_at         = NOW()
+                            SET estatus                    = 'CANCELADA',
+                                estado                     = 'CANCELADA',
+                                motivo_no_utilizada        = %s,
+                                motivo_no_utilizada_por    = %s,
+                                motivo_no_utilizada_fecha  = %s,
+                                motivo_cancelacion         = %s,
+                                cancelada_por              = %s,
+                                fecha_cancelacion          = %s,
+                                aviso_no_utilizada_enviado = FALSE,
+                                sync_version               = COALESCE(sync_version, 0) + 1,
+                                updated_at                 = NOW()
                             WHERE folio_os = %s OR id = %s
+                            RETURNING COALESCE(id_lote, ''), COALESCE(es_entrenamiento, FALSE)
                             """,
-                            (motivo_sel, usuario_txt, clean_folio, os_id),
+                            (
+                                motivo_sel, usuario_txt, now_mx_naive,
+                                motivo_sel, usuario_txt, now_mx_naive,
+                                clean_folio, os_id,
+                            ),
                         )
+                        ret = cur.fetchone()
+                        if ret:
+                            lote_id_ord = str(ret[0] or "").strip()
+                            es_ent_ord = bool(ret[1]) or es_ent_ord or lote_id_ord.upper().startswith("ENT-")
+                        if lote_id_ord:
+                            cur.execute(
+                                """
+                                SELECT COUNT(*) FROM ordenes_servicio
+                                WHERE id_lote = %s
+                                  AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+                                  AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADA', 'ELIMINADO')
+                                """,
+                                (lote_id_ord,),
+                            )
+                            activas_restantes = int((cur.fetchone() or [0])[0] or 0)
                     conn.commit()
                 finally:
                     _db_pool.release_connection(conn)
             except Exception as exc_c:
                 QMessageBox.warning(self, "Error", f"No se pudo cancelar la orden {clean_folio}:\n{exc_c}")
                 return
+
+        # Si el lote quedó con 0 órdenes activas/realizadas, disparar Correo 2 interno a Recepción (nunca al cliente)
+        if lote_id_ord and activas_restantes == 0 and not es_ent_ord:
+            import threading
+            threading.Thread(
+                target=self._enviar_aviso_interno_no_utilizadas_desktop,
+                args=(lote_id_ord, [clean_folio], 0, es_ent_ord),
+                daemon=True,
+            ).start()
+
         self.refresh_data()
+
+    def _enviar_aviso_interno_no_utilizadas_desktop(
+        self,
+        lote_id: str,
+        folios_ref: list[str],
+        realizadas_count: int = 0,
+        es_entrenamiento: bool = False,
+    ) -> bool:
+        """
+        CORREO 2 desde Escritorio: envía aviso interno EXCLUSIVAMENTE a recepcion@basculaspesa.com.mx
+        (To único, Cc vacío, sin correo del cliente) cuando hay formatos no realizados sin avisar.
+        Respeta estrictamente el candado de Modo Entrenamiento (jamás toca recepción).
+        """
+        if es_entrenamiento or str(lote_id or "").strip().upper().startswith("ENT-"):
+            return False
+        if any(str(f or "").strip().upper().startswith("ENT-") for f in (folios_ref or [])):
+            return False
+        if not _DEPS_OK or not _db_pool:
+            return False
+        try:
+            import html as _html
+            from email.mime.multipart import MIMEMultipart
+            from email.mime.text import MIMEText
+
+            conn = _db_pool.get_connection()
+            try:
+                _asegurar_columnas_correo_bd_sync(conn)
+                with conn.cursor() as cur:
+                    if lote_id and not str(lote_id).startswith("RETRO-"):
+                        cur.execute(
+                            """
+                            SELECT DISTINCT ON (os.folio_os)
+                                   os.folio_os,
+                                   COALESCE(os.fecha::text, '') AS fecha,
+                                   COALESCE(os.estatus, '') AS estatus,
+                                   COALESCE(os.estado, '') AS estado,
+                                   COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo,
+                                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS por,
+                                   COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS avisado,
+                                   COALESCE(cl.razon_social, os.cliente, '') AS cliente,
+                                   COALESCE(s.nombre_sucursal, s.direccion, os.ubicacion, '') AS sucursal,
+                                   COALESCE(tc.nombre_completo, 'Sin asignar') AS tecnico
+                            FROM ordenes_servicio os
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) s ON os.sucursal_id = s.id
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+                            WHERE os.id_lote = %s
+                            ORDER BY os.folio_os, os.id DESC
+                            """,
+                            (lote_id,),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT DISTINCT ON (os.folio_os)
+                                   os.folio_os,
+                                   COALESCE(os.fecha::text, '') AS fecha,
+                                   COALESCE(os.estatus, '') AS estatus,
+                                   COALESCE(os.estado, '') AS estado,
+                                   COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo,
+                                   COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS por,
+                                   COALESCE(os.aviso_no_utilizada_enviado, FALSE) AS avisado,
+                                   COALESCE(cl.razon_social, os.cliente, '') AS cliente,
+                                   COALESCE(s.nombre_sucursal, s.direccion, os.ubicacion, '') AS sucursal,
+                                   COALESCE(tc.nombre_completo, 'Sin asignar') AS tecnico
+                            FROM ordenes_servicio os
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) s ON os.sucursal_id = s.id
+                            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+                            WHERE os.folio_os = ANY(%s)
+                            ORDER BY os.folio_os, os.id DESC
+                            """,
+                            (list(folios_ref or []),),
+                        )
+                    rows = cur.fetchall()
+            finally:
+                _db_pool.release_connection(conn)
+
+            pendientes = []
+            for r in rows:
+                est_u = str(r[2] or "").strip().upper()
+                edo_u = str(r[3] or "").strip().upper()
+                if bool(r[4]) or str(r[0] or "").strip().upper().startswith("ENT-"):
+                    return False
+                if (est_u in ("CANCELADA", "CANCELADO", "NO_UTILIZADA") or edo_u in ("CANCELADA", "CANCELADO", "NO_UTILIZADA")) and not bool(r[7]):
+                    pendientes.append({
+                        "folio": str(r[0] or "").strip(),
+                        "fecha": str(r[1] or "").strip(),
+                        "motivo": str(r[5] or "").strip() or "Sin motivo registrado",
+                        "por": str(r[6] or "").strip() or str(r[10] or ""),
+                        "cliente": str(r[8] or "Cliente").strip(),
+                        "sucursal": str(r[9] or "").strip() or "—",
+                        "tecnico": str(r[10] or "Sin asignar").strip(),
+                    })
+            if not pendientes:
+                return False
+
+            ref = pendientes[0]
+            lote_lbl = str(lote_id or ref["folio"]).strip()
+            from services.metrology import construir_aviso_interno_no_utilizadas_html
+            asunto, cuerpo_html, cuerpo_txt = construir_aviso_interno_no_utilizadas_html(
+                lote_lbl=lote_lbl,
+                cliente=ref["cliente"],
+                sucursal=ref["sucursal"],
+                fecha=ref["fecha"],
+                tecnico=ref["tecnico"],
+                realizadas_count=int(realizadas_count or 0),
+                pendientes=pendientes,
+            )
+            smtp_user = os.getenv("EMAIL_USER", "ivancolin1207@gmail.com")
+            smtp_pass = os.getenv("EMAIL_PASS", "kqavslorcqmepzww")
+            msg = MIMEMultipart("alternative")
+            msg["From"] = f"Básculas PESA <{smtp_user}>"
+            msg["To"] = "recepcion@basculaspesa.com.mx"
+            msg["Subject"] = asunto
+            msg.attach(MIMEText(cuerpo_txt, "plain", "utf-8"))
+            msg.attach(MIMEText(cuerpo_html, "html", "utf-8"))
+            self._despachar_mensaje_smtp(smtp_user, smtp_pass, ["recepcion@basculaspesa.com.mx"], msg.as_string())
+
+            folios_ok = [p["folio"] for p in pendientes if p["folio"]]
+            conn2 = _db_pool.get_connection()
+            try:
+                with conn2.cursor() as cur2:
+                    cur2.execute(
+                        "UPDATE ordenes_servicio SET aviso_no_utilizada_enviado = TRUE, updated_at = NOW() WHERE folio_os = ANY(%s)",
+                        (folios_ok,),
+                    )
+                conn2.commit()
+            finally:
+                _db_pool.release_connection(conn2)
+            return True
+        except Exception as exc_av:
+            logger.warning("Aviso interno desktop no pudo enviarse para lote %s: %s", lote_id, exc_av)
+            return False
 
     def _reactivar_orden_os(self, os_id, folio: str) -> None:
         """Reactiva una orden CANCELADA devolviéndola a EN_PROCESO (Solo Admin)."""
@@ -5347,13 +5608,17 @@ class DashboardWidget(QWidget):
                         cur.execute(
                             """
                             UPDATE ordenes_servicio
-                            SET estatus            = 'Asignada',
-                                estado             = 'EN_PROCESO',
-                                motivo_cancelacion = NULL,
-                                cancelada_por      = NULL,
-                                fecha_cancelacion  = NULL,
-                                sync_version       = COALESCE(sync_version, 0) + 1,
-                                updated_at         = NOW()
+                            SET estatus                    = 'Asignada',
+                                estado                     = 'EN_PROCESO',
+                                motivo_no_utilizada        = NULL,
+                                motivo_no_utilizada_por    = NULL,
+                                motivo_no_utilizada_fecha  = NULL,
+                                aviso_no_utilizada_enviado = FALSE,
+                                motivo_cancelacion         = NULL,
+                                cancelada_por              = NULL,
+                                fecha_cancelacion          = NULL,
+                                sync_version               = COALESCE(sync_version, 0) + 1,
+                                updated_at                 = NOW()
                             WHERE folio_os = %s OR id = %s
                             """,
                             (clean_folio, os_id),
@@ -6092,11 +6357,16 @@ class DashboardWidget(QWidget):
         if not destinatario_to or destinatario_to.lower() == smtp_user.lower():
             return False, f"El destinatario no puede ser la cuenta del remitente ({smtp_user}). Ingrese el correo del cliente."
 
+        es_ent_lote = (
+            str(lote_id or "").strip().upper().startswith("ENT-")
+            or any(str(f or "").strip().upper().startswith("ENT-") for f in folios_procesados)
+        )
         msg = MIMEMultipart("mixed")
         msg["From"] = f"Básculas PESA <{smtp_user}>"
         msg["To"] = destinatario_to
-        msg["Cc"] = smtp_cc
-        msg["Subject"] = asunto
+        if not es_ent_lote:
+            msg["Cc"] = smtp_cc
+        msg["Subject"] = f"[ENTRENAMIENTO] {asunto}" if (es_ent_lote and not asunto.startswith("[ENTRENAMIENTO] ")) else asunto
 
         msg_alt = MIMEMultipart("alternative")
         msg_alt.attach(MIMEText(cuerpo_texto, "plain", "utf-8"))
@@ -6109,12 +6379,17 @@ class DashboardWidget(QWidget):
             msg.attach(part)
 
         destinatarios_totales = [destinatario_to]
-        if smtp_cc and smtp_cc not in destinatarios_totales:
+        if not es_ent_lote and smtp_cc and smtp_cc not in destinatarios_totales:
             destinatarios_totales.append(smtp_cc)
 
         try:
             self._despachar_mensaje_smtp(smtp_user, smtp_pass, destinatarios_totales, msg.as_string())
             self._actualizar_email_db_local_lote(lote_id, folios_procesados, destinatario_to, True)
+            # CORREO 2: aviso interno separado EXCLUSIVAMENTE a Recepción si existen no utilizadas
+            if not es_ent_lote:
+                self._enviar_aviso_interno_no_utilizadas_desktop(
+                    lote_id, list(all_folios or folios_procesados), len(folios_procesados), es_ent_lote
+                )
             return True, "Lote enviado con éxito vía SMTP"
         except Exception as exc:
             return False, str(exc)
