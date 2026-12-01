@@ -258,6 +258,9 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
         repetibilidad_json TEXT,
         excentricidad_json TEXT,
         aplica_excentricidad BOOLEAN DEFAULT TRUE,
+        motivo_no_excentricidad TEXT,
+        forma_excentricidad TEXT,
+        aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE,
         nota_correccion TEXT,
         pdf_base64 TEXT,
         created_by TEXT,
@@ -270,6 +273,9 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS repetibilidad_json TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS excentricidad_json TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_excentricidad BOOLEAN DEFAULT TRUE;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS motivo_no_excentricidad TEXT;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS forma_excentricidad TEXT;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS nota_correccion TEXT;",
     "CREATE INDEX IF NOT EXISTS idx_informes_folio_os ON informes_servicio (folio_os);",
     "CREATE INDEX IF NOT EXISTS idx_informes_estado ON informes_servicio (estado);",
@@ -340,6 +346,9 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
     repetibilidad_json TEXT,
     excentricidad_json TEXT,
     aplica_excentricidad INTEGER DEFAULT 1,
+    motivo_no_excentricidad TEXT,
+    forma_excentricidad TEXT,
+    aplica_cargas_sustitucion INTEGER DEFAULT 0,
     nota_correccion TEXT,
     pdf_base64 TEXT,
     created_by TEXT,
@@ -537,6 +546,9 @@ def extraer_datos_os_desde_pdf_bytes(pdf_bytes: Optional[bytes]) -> Dict[str, An
         "clase_exactitud": None,
         "observaciones": "",
         "aplica_excentricidad": True,
+        "motivo_no_excentricidad": "",
+        "forma_excentricidad": "",
+        "aplica_cargas_sustitucion": False,
         "repetibilidad": [],
         "excentricidad": [],
         "exactitud": [],
@@ -743,11 +755,60 @@ def extraer_datos_os_desde_pdf_bytes(pdf_bytes: Optional[bytes]) -> Dict[str, An
     if not out["exactitud"] and exa_cell_buf:
         _flush_cell_buf(exa_cell_buf, out["exactitud"])
 
+    if "CARGAS DE SUSTITUCI" in full_text.upper() or "AGUA + PESAS" in full_text.upper():
+        out["aplica_cargas_sustitucion"] = True
+
     if exc_no_aplica or (out["excentricidad"] and not exc_any_valid):
         out["aplica_excentricidad"] = False
+    if not out["aplica_excentricidad"] or not out["excentricidad"]:
+        ft_low = full_text.lower()
+        for kw, code in (
+            ("grua", "grua"), ("grúa", "grua"), ("gancho", "grua"), ("colgante", "grua"),
+            ("patin", "patin"), ("patín", "patin"), ("transpaleta", "patin"),
+            ("silo", "silo"), ("tanque", "tanque"), ("tolva", "tolva"),
+        ):
+            if kw in ft_low and ("no aplica" in ft_low or kw in (out.get("tipo_instrumento") or "").lower()):
+                out["motivo_no_excentricidad"] = code
+                break
+    pos_all = " ".join(str(r.get("posicion") or "") for r in out["excentricidad"]).lower()
+    if "seccion" in pos_all or "sección" in pos_all:
+        out["forma_excentricidad"] = "camionera"
+    elif "circular" in (out.get("tipo_instrumento") or "").lower():
+        out["forma_excentricidad"] = "circular"
     if obs_lines:
         out["observaciones"] = " ".join(obs_lines).strip()
     return out
+
+
+def _normalizar_forma_exc(raw: Any, tipo_inst: str = "", exc_rows: Optional[List[Dict[str, Any]]] = None) -> str:
+    txt = f"{raw or ''} {tipo_inst or ''}".lower()
+    if any(k in txt for k in ("camion", "ferro", "puente", "secci")):
+        return "camionera"
+    if "circular" in txt or "redond" in txt:
+        return "circular"
+    if exc_rows:
+        pos_txt = " ".join(str(r.get("posicion") or r.get("punto") or "") for r in exc_rows).lower()
+        if "seccion" in pos_txt or "sección" in pos_txt:
+            return "camionera"
+    return "rectangular"
+
+
+def _normalizar_motivo_no_exc(raw: Any, tipo_inst: str = "") -> str:
+    for src in (str(raw or ""), str(tipo_inst or "")):
+        s = src.strip().lower()
+        if not s:
+            continue
+        if any(k in s for k in ("grua", "grúa", "gancho", "colgante")):
+            return "grua"
+        if any(k in s for k in ("patin", "patín", "transpaleta")):
+            return "patin"
+        if "silo" in s and "tanque" not in s:
+            return "silo"
+        if "tanque" in s:
+            return "tanque"
+        if "tolva" in s:
+            return "tolva"
+    return ""
 
 
 def _evaluar_subpruebas_nom010(
@@ -888,7 +949,13 @@ def construir_borrador_desde_os(
 
     puntos: List[Dict[str, Any]] = []
     raw_ex = list(det_exactitud or [])
-    usa_sust = bool(os_row.get("usa_sustitucion") or os_row.get("aplica_cargas_sustitucion"))
+    usa_sust = bool(
+        os_row.get("usa_sustitucion")
+        or os_row.get("aplica_cargas_sustitucion")
+        or os_row.get("aplica_enlaces_sustitucion")
+        or dt_json.get("aplica_cargas_sustitucion")
+        or pdf_meta.get("aplica_cargas_sustitucion")
+    )
     if isinstance(dt_json, dict) and (usa_sust or not raw_ex):
         for k_dt in ("exactitud_sustitucion", "cargas_sustitucion", "sustitucion", "exactitud", "linealidad", "puntos_exactitud"):
             cand = dt_json.get(k_dt)
@@ -977,13 +1044,29 @@ def construir_borrador_desde_os(
         raw_rep = list(dt_json.get("repetibilidad") or [])
     if not raw_rep and pdf_meta.get("repetibilidad"):
         raw_rep = list(pdf_meta["repetibilidad"])
-    rep_eval = _evaluar_subpruebas_nom010(raw_rep, nom["clase"], nom["division_e"], unidad)
+    carga_rep_def = _to_float_opt(
+        os_row.get("valor_repetibilidad") or dt_json.get("valor_repetibilidad") or dt_json.get("carga_repetibilidad")
+    )
+    rep_eval = _evaluar_subpruebas_nom010(raw_rep, nom["clase"], nom["division_e"], unidad, carga_default=carga_rep_def)
 
     raw_exc = list(det_excentricidad or [])
     if not raw_exc and isinstance(dt_json.get("excentricidad"), list):
         raw_exc = list(dt_json.get("excentricidad") or [])
     if not raw_exc and pdf_meta.get("excentricidad"):
         raw_exc = list(pdf_meta["excentricidad"])
+    tipo_inst_final = str(
+        os_row.get("tipo_instrumento")
+        or os_row.get("bascula_tipo")
+        or pdf_meta.get("tipo_instrumento")
+        or "Báscula electrónica"
+    )
+    motivo_no_exc = str(
+        os_row.get("motivo_no_excentricidad")
+        or dt_json.get("motivo_no_excentricidad")
+        or pdf_meta.get("motivo_no_excentricidad")
+        or ""
+    ).strip()
+
     aplica_exc = os_row.get("aplica_excentricidad")
     if pdf_meta and pdf_meta.get("aplica_excentricidad") is False:
         aplica_exc = False
@@ -991,6 +1074,11 @@ def construir_borrador_desde_os(
         aplica_exc = dt_json.get("aplica_excentricidad")
     if aplica_exc is None:
         aplica_exc = True
+    elif isinstance(aplica_exc, str):
+        aplica_exc = aplica_exc.strip().upper() not in ("NO", "N", "0", "FALSE")
+    else:
+        aplica_exc = bool(aplica_exc)
+
     any_exc_lectura = any(
         r.get("indicacion_inicial") is not None
         or r.get("lectura_inicial") is not None
@@ -1001,7 +1089,27 @@ def construir_borrador_desde_os(
     if raw_exc and not any_exc_lectura:
         aplica_exc = False
         raw_exc = []
-    carga_exc_def = next(
+    if not raw_exc and _normalizar_motivo_no_exc(motivo_no_exc, tipo_inst_final):
+        aplica_exc = False
+
+    if not aplica_exc:
+        motivo_no_exc = _normalizar_motivo_no_exc(motivo_no_exc, tipo_inst_final) or "tolva"
+    else:
+        motivo_no_exc = _normalizar_motivo_no_exc(motivo_no_exc, "")
+
+    forma_exc = _normalizar_forma_exc(
+        os_row.get("forma_excentricidad")
+        or os_row.get("geometria_puntos")
+        or dt_json.get("forma_excentricidad")
+        or dt_json.get("geometria_plataforma")
+        or pdf_meta.get("forma_excentricidad"),
+        tipo_inst=tipo_inst_final,
+        exc_rows=raw_exc,
+    )
+
+    carga_exc_def = _to_float_opt(
+        os_row.get("valor_excentricidad") or dt_json.get("valor_excentricidad") or dt_json.get("carga_excentricidad")
+    ) or next(
         (r.get("carga_conocida") for r in rep_eval if r.get("carga_conocida")),
         None,
     )
@@ -1033,7 +1141,7 @@ def construir_borrador_desde_os(
         "numero_serie": str(os_row.get("serie") or os_row.get("numero_serie") or pdf_meta.get("numero_serie") or eq_fb.get("numero_serie") or ""),
         "id_instrumento": str(os_row.get("id_equipo") or os_row.get("id_instrumento") or pdf_meta.get("id_instrumento") or eq_fb.get("id_equipo") or ""),
         "ubicacion": str(os_row.get("ubicacion") or pdf_meta.get("ubicacion") or eq_fb.get("ubicacion") or ""),
-        "tipo_instrumento": str(os_row.get("tipo_instrumento") or os_row.get("bascula_tipo") or pdf_meta.get("tipo_instrumento") or "Báscula electrónica"),
+        "tipo_instrumento": tipo_inst_final,
         "capacidad_maxima": nom["capacidad_maxima"],
         "division_e": nom["division_e"],
         "unidad_medida": nom["unidad_capacidad"],
@@ -1047,6 +1155,9 @@ def construir_borrador_desde_os(
         "repetibilidad": rep_eval,
         "excentricidad": exc_eval,
         "aplica_excentricidad": bool(aplica_exc),
+        "motivo_no_excentricidad": motivo_no_exc,
+        "forma_excentricidad": forma_exc,
+        "aplica_cargas_sustitucion": bool(usa_sust),
         "max_error_inicial": eval_res["max_error_inicial"],
         "max_error_final": eval_res["max_error_final"],
         "dictamen": (
@@ -1106,6 +1217,19 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     data["repetibilidad"] = _evaluar_subpruebas_nom010(rep or [], nom["clase"], nom["division_e"], unidad)
     data["excentricidad"] = _evaluar_subpruebas_nom010(exc or [], nom["clase"], nom["division_e"], unidad)
     data["aplica_excentricidad"] = bool(data.get("aplica_excentricidad", True))
+    data["motivo_no_excentricidad"] = (
+        _normalizar_motivo_no_exc(data.get("motivo_no_excentricidad"), str(data.get("tipo_instrumento") or ""))
+        or ("tolva" if not data["aplica_excentricidad"] else "")
+    )
+    data["forma_excentricidad"] = _normalizar_forma_exc(
+        data.get("forma_excentricidad"),
+        tipo_inst=str(data.get("tipo_instrumento") or ""),
+        exc_rows=data["excentricidad"],
+    )
+    data["aplica_cargas_sustitucion"] = bool(
+        data.get("aplica_cargas_sustitucion")
+        or any(bool(p.get("es_sustitucion")) for p in eval_res["puntos"])
+    )
     data["metodo_ajuste"] = str(data.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE)
     data["norma_aplicable"] = str(data.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE)
     data["fecha_proximo_servicio"] = str(data.get("fecha_proximo_servicio") or "")[:10] if data.get("fecha_proximo_servicio") else ""
@@ -1134,12 +1258,25 @@ def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
     out["repetibilidad"] = _json_loads_safe(out.get("repetibilidad_json"), [])
     out["excentricidad"] = _json_loads_safe(out.get("excentricidad_json"), [])
     out["aplica_excentricidad"] = True if out.get("aplica_excentricidad") is None else bool(out.get("aplica_excentricidad"))
+    out["motivo_no_excentricidad"] = _normalizar_motivo_no_exc(
+        out.get("motivo_no_excentricidad"),
+        str(out.get("tipo_instrumento") or "") if not out["aplica_excentricidad"] else "",
+    )
+    out["forma_excentricidad"] = _normalizar_forma_exc(
+        out.get("forma_excentricidad"),
+        tipo_inst=str(out.get("tipo_instrumento") or ""),
+        exc_rows=out["excentricidad"],
+    )
+    out["aplica_cargas_sustitucion"] = bool(
+        out.get("aplica_cargas_sustitucion")
+        or any(bool(p.get("es_sustitucion")) for p in out["mediciones"])
+    )
     out["metodo_ajuste"] = str(out.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE)
     out["norma_aplicable"] = str(out.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE)
     out["nota_correccion"] = str(out.get("nota_correccion") or "")
     out["estado_raw"] = out.get("estado")
     out["estado"] = normalizar_estado_informe(out.get("estado"))
-    if not out["tramos_emt"]:
+    if out.get("capacidad_maxima") or not out["tramos_emt"]:
         nom = clasificar_instrumento_nom010(
             out.get("capacidad_maxima") or 0,
             out.get("division_e") or 1,
@@ -1422,8 +1559,15 @@ class InformeAjusteDesktopRepo:
                            COALESCE(os.unidad_medida, 'kg'),
                            COALESCE(os.observaciones_tecnico, os.observaciones, ''),
                            os.correo_destino, os.correo_cliente,
-                           COALESCE(os.usa_sustitucion, FALSE), COALESCE(os.aplica_cargas_sustitucion, FALSE),
+                           COALESCE(os.usa_sustitucion, FALSE),
+                           COALESCE(os.aplica_cargas_sustitucion, FALSE),
+                           COALESCE(os.aplica_enlaces_sustitucion, FALSE),
                            COALESCE(os.es_entrenamiento, FALSE),
+                           os.aplica_excentricidad,
+                           COALESCE(os.motivo_no_excentricidad, ''),
+                           COALESCE(os.geometria_puntos, ''),
+                           os.valor_repetibilidad,
+                           os.valor_excentricidad,
                            os.datos_tecnicos_json
                     FROM ordenes_servicio os
                     LEFT JOIN cat_clientes c ON c.id = os.id_cliente
@@ -1444,38 +1588,50 @@ class InformeAjusteDesktopRepo:
                     "marca", "modelo", "serie", "id_equipo", "ubicacion", "tipo_instrumento",
                     "capacidad_maxima", "division_minima", "unidad_medida",
                     "observaciones", "correo_destino", "correo_cliente",
-                    "usa_sustitucion", "aplica_cargas_sustitucion", "es_entrenamiento",
+                    "usa_sustitucion", "aplica_cargas_sustitucion", "aplica_enlaces_sustitucion",
+                    "es_entrenamiento", "aplica_excentricidad", "motivo_no_excentricidad",
+                    "geometria_puntos", "valor_repetibilidad", "valor_excentricidad",
                     "datos_tecnicos_json",
                 ]
                 os_dict = dict(zip(cols, row))
-                cur.execute(
-                    """
-                    SELECT punto_id, valor_nominal, lectura_inicial, lectura_final, error_fila
-                    FROM det_exactitud
-                    WHERE id_os = %s
-                    ORDER BY punto_id ASC
-                    """,
-                    (os_dict["id"],),
-                )
-                det_rows = [
-                    {
-                        "punto_id": r[0], "valor_nominal": r[1], "lectura_inicial": r[2],
-                        "lectura_final": r[3], "error_fila": r[4],
-                    }
-                    for r in cur.fetchall()
-                ]
+                det_rows: List[Dict[str, Any]] = []
+                try:
+                    cur.execute(
+                        """
+                        SELECT punto_id, valor_nominal, lectura_inicial, lectura_final
+                        FROM det_exactitud
+                        WHERE id_os = %s
+                        ORDER BY punto_id ASC
+                        """,
+                        (os_dict["id"],),
+                    )
+                    det_rows = [
+                        {
+                            "punto_id": r[0], "valor_nominal": r[1], "lectura_inicial": r[2],
+                            "lectura_final": r[3],
+                        }
+                        for r in cur.fetchall()
+                    ]
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
 
                 det_rep: List[Dict[str, Any]] = []
                 try:
                     cur.execute(
-                        "SELECT num_lectura, carga_kg, lectura_inicial, lectura_final, error_fila "
-                        "FROM det_repetibilidad WHERE id_os = %s ORDER BY num_lectura ASC",
+                        "SELECT posicion_id, lectura_inicial, lectura_final "
+                        "FROM det_repetibilidad WHERE id_os = %s ORDER BY posicion_id ASC",
                         (os_dict["id"],),
                     )
+                    val_rep_def = _to_float_opt(os_dict.get("valor_repetibilidad"))
                     det_rep = [
                         {
-                            "punto": r[0], "carga_conocida": r[1], "lectura_inicial": r[2],
-                            "lectura_final": r[3], "error_fila": r[4],
+                            "punto": r[0],
+                            "carga_conocida": val_rep_def,
+                            "lectura_inicial": r[1],
+                            "lectura_final": r[2],
                         }
                         for r in cur.fetchall()
                     ]
@@ -1488,14 +1644,21 @@ class InformeAjusteDesktopRepo:
                 det_exc: List[Dict[str, Any]] = []
                 try:
                     cur.execute(
-                        "SELECT posicion, lectura_inicial, lectura_final, error_fila "
-                        "FROM det_excentricidad WHERE id_os = %s ORDER BY id ASC",
+                        "SELECT posicion_id, lectura_inicial, lectura_final "
+                        "FROM det_excentricidad WHERE id_os = %s ORDER BY posicion_id ASC",
                         (os_dict["id"],),
+                    )
+                    val_exc_def = _to_float_opt(os_dict.get("valor_excentricidad"))
+                    es_cam_os = any(
+                        k in f"{os_dict.get('geometria_puntos') or ''} {os_dict.get('tipo_instrumento') or ''}".lower()
+                        for k in ("camion", "ferro", "puente", "secci")
                     )
                     det_exc = [
                         {
-                            "posicion": r[0], "lectura_inicial": r[1],
-                            "lectura_final": r[2], "error_fila": r[3],
+                            "posicion": (f"Sección {r[0]}" if es_cam_os else ("Centro" if r[0] == 1 else f"Esquina {r[0]}")),
+                            "carga_conocida": val_exc_def,
+                            "lectura_inicial": r[1],
+                            "lectura_final": r[2],
                         }
                         for r in cur.fetchall()
                     ]
@@ -1506,7 +1669,7 @@ class InformeAjusteDesktopRepo:
                         pass
 
                 pdf_bytes: Optional[bytes] = None
-                if not det_rows or not os_dict.get("capacidad_maxima") or not os_dict.get("division_minima"):
+                if not det_rows or not det_rep or not det_exc or not os_dict.get("capacidad_maxima") or not os_dict.get("division_minima"):
                     try:
                         cur.execute(
                             "SELECT COALESCE(pdf_base64, pdf_b64, '') FROM ordenes_servicio WHERE id = %s",
@@ -1586,7 +1749,11 @@ class InformeAjusteDesktopRepo:
                            fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                            ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
                            clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
-                           mediciones_json, repetibilidad_json, excentricidad_json, COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+                           mediciones_json, repetibilidad_json, excentricidad_json,
+                           COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+                           COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+                           COALESCE(forma_excentricidad, '') AS forma_excentricidad,
+                           COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                            observaciones, dictamen, max_error_inicial, max_error_final,
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
@@ -1616,7 +1783,11 @@ class InformeAjusteDesktopRepo:
                            fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                            ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
                            clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
-                           mediciones_json, repetibilidad_json, excentricidad_json, COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+                           mediciones_json, repetibilidad_json, excentricidad_json,
+                           COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+                           COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+                           COALESCE(forma_excentricidad, '') AS forma_excentricidad,
+                           COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                            observaciones, dictamen, max_error_inicial, max_error_final,
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
@@ -1668,7 +1839,8 @@ class InformeAjusteDesktopRepo:
                             mediciones_json, repetibilidad_json, excentricidad_json, aplica_excentricidad,
                             observaciones, dictamen, max_error_inicial, max_error_final,
                             tecnico_id, tecnico_nombre, firma_tecnico_b64,
-                            estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by
+                            estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by,
+                            motivo_no_excentricidad, forma_excentricidad, aplica_cargas_sustitucion
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s,
@@ -1679,7 +1851,8 @@ class InformeAjusteDesktopRepo:
                             %s, %s, %s, %s,
                             %s, %s, %s, %s,
                             %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s
                         )
                         RETURNING id
                         """,
@@ -1706,6 +1879,9 @@ class InformeAjusteDesktopRepo:
                             estado_inicial, "", es_ent,
                             norm.get("correo_destino") or "", norm.get("correo_cc") or ("" if es_ent else RECEPCION_EMAIL),
                             pdf_b64, usuario_actual or "",
+                            norm.get("motivo_no_excentricidad") or "",
+                            norm.get("forma_excentricidad") or "rectangular",
+                            bool(norm.get("aplica_cargas_sustitucion", False)),
                         ),
                     )
                     new_id = cur.fetchone()[0]
@@ -1729,6 +1905,7 @@ class InformeAjusteDesktopRepo:
                         clase_exactitud = %s, tramos_emt_json = %s, patrones_json = %s,
                         metodo_ajuste = %s, norma_aplicable = %s, trazabilidad_nota = %s,
                         mediciones_json = %s, repetibilidad_json = %s, excentricidad_json = %s, aplica_excentricidad = %s,
+                        motivo_no_excentricidad = %s, forma_excentricidad = %s, aplica_cargas_sustitucion = %s,
                         observaciones = %s, dictamen = %s,
                         max_error_inicial = %s, max_error_final = %s,
                         tecnico_nombre = %s, firma_tecnico_b64 = %s, correo_destino = %s,
@@ -1751,6 +1928,9 @@ class InformeAjusteDesktopRepo:
                         _json_dumps_safe(merged.get("repetibilidad") or []),
                         _json_dumps_safe(merged.get("excentricidad") or []),
                         bool(merged.get("aplica_excentricidad", True)),
+                        merged.get("motivo_no_excentricidad") or "",
+                        merged.get("forma_excentricidad") or "rectangular",
+                        bool(merged.get("aplica_cargas_sustitucion", False)),
                         merged.get("observaciones") or "",
                         merged.get("dictamen") or "", merged["max_error_inicial"], merged["max_error_final"],
                         merged.get("tecnico_nombre") or "", merged.get("firma_tecnico_b64") or "",

@@ -2596,7 +2596,7 @@ class TestV430InformesAjusteNOM010YFirmas(unittest.TestCase):
                 pat = PatronesPesasTab(rol="admin")
                 inf = InformesAjusteTab()
                 self.assertGreaterEqual(pat.tabla.columnCount(), 7)
-                self.assertEqual(inf.tbl_emt.columnCount(), 4)
+                self.assertEqual(inf.tbl_emt.columnCount(), 3)
                 inf.ed_cap.setText("3000")
                 inf.ed_div_e.setText("1")
                 inf._recalcular_nom010_en_vivo()
@@ -3451,7 +3451,7 @@ class TestV433DashboardPerfInformesPreviewYFlujo(unittest.TestCase):
                 for p in PdfReader(io.BytesIO(generar_pdf_informe_ajuste(en_rev))).pages
             )
             self.assertIn("PENDIENTE DE APROBACIÓN", txt_rev)
-            self.assertIn("Pendiente de revisión y aprobación", txt_rev)
+            self.assertEqual(txt_rev.count("Pendiente de firma"), 1)
 
             # Técnico recibe HTTP 403 al intentar aprobar o devolver
             with self.assertRaises(HTTPException) as ctx403_a:
@@ -3589,7 +3589,7 @@ class TestV433DashboardPerfInformesPreviewYFlujo(unittest.TestCase):
                 inf = InformesAjusteTab()
                 self.assertEqual(inf._stack.count(), 2)
                 self.assertEqual(inf.editor_tabs.count(), 3)
-                self.assertEqual(inf.tbl_emt.columnCount(), 4)
+                self.assertEqual(inf.tbl_emt.columnCount(), 3)
                 self.assertEqual(inf._search_timer.interval(), 300)
 
                 # CERO UI de correo en InformesAjusteTab
@@ -3626,6 +3626,248 @@ class TestV433DashboardPerfInformesPreviewYFlujo(unittest.TestCase):
                 self.assertFalse(inf.lbl_tecnico_notice.isVisible())
         finally:
             session._roles = prev_roles
+            theme_manager.apply(prev_theme, persist=False)
+
+
+class TestV434InformePdfHoja1YHoja2Completa(unittest.TestCase):
+    """v4.3.4: Rangos continuos NOM-010, Hoja 1 minimalista, Hoja 2 completa (Rep+Exc/NoAplica+Lin) y Editor PC."""
+
+    def test_01_nom010_rangos_continuos_sin_traslapes(self) -> None:
+        from nom010_engine import resumen_tramos_emt
+
+        t_400 = resumen_tramos_emt("III", 0.1, 400, "kg")
+        self.assertEqual(len(t_400), 3)
+        self.assertEqual((t_400[0]["rango_carga"], t_400[0]["emt_label"], t_400[0]["emt_texto"]), ("0 a 50 kg", "±1 e", "±0.1 kg"))
+        self.assertEqual((t_400[1]["rango_carga"], t_400[1]["emt_label"], t_400[1]["emt_texto"]), ("50.1 a 200 kg", "±2 e", "±0.2 kg"))
+        self.assertEqual((t_400[2]["rango_carga"], t_400[2]["emt_label"], t_400[2]["emt_texto"]), ("200.1 a 400 kg", "±3 e", "±0.3 kg"))
+
+        t_5000 = resumen_tramos_emt("III", 1, 5000, "kg")
+        self.assertEqual(len(t_5000), 3)
+        self.assertEqual(t_5000[0]["rango_carga"], "0 a 500 kg")
+        self.assertEqual(t_5000[1]["rango_carga"], "501 a 2 000 kg")
+        self.assertEqual(t_5000[2]["rango_carga"], "2 001 a 5 000 kg")
+
+    def test_02_escenario_1_tolva_400kg_hoja1_y_hoja2_sin_truncamientos(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+        from pypdf import PdfReader
+        from PyQt6.QtGui import QGuiApplication
+        from PyQt6.QtWidgets import QApplication
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        _app = QApplication.instance() or QGuiApplication([])
+        buf = io.BytesIO()
+        Image.new("RGBA", (120, 40), (0, 0, 0, 255)).save(buf, format="PNG")
+        sig_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        datos_tolva = {
+            "numero_informe": "P2936",
+            "folio_os": "OS-26-846",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Carretera El Capulín - Carretera 57 km 18.5, San José Iturbide, Gto.",
+            "fecha_servicio": "2026-12-01",
+            "fecha_emision": "2026-12-01",
+            "marca": "Rice Lake",
+            "modelo": "880 2A",
+            "numero_serie": "1981900131",
+            "id_instrumento": "TOLVA-MEZ-01",
+            "ubicacion": "Mezclas",
+            "tipo_instrumento": "Báscula Tolva",
+            "capacidad_maxima": 400,
+            "division_e": 0.1,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": False,
+            "motivo_no_excentricidad": "tolva",
+            "estado": "PENDIENTE_REVISION",
+            "patrones_utilizados": SEED_PATRONES_OFICIALES[:2],
+            "repetibilidad": [
+                {"punto": 1, "carga_conocida": 200, "indicacion_inicial": 198.4, "indicacion_final": 200.0},
+                {"punto": 2, "carga_conocida": 200, "indicacion_inicial": 198.5, "indicacion_final": 200.1},
+                {"punto": 3, "carga_conocida": 200, "indicacion_inicial": 198.4, "indicacion_final": 200.0},
+            ],
+            "excentricidad": [],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 40, "indicacion_inicial": 39.2, "indicacion_final": 40.0},
+                {"punto": 2, "carga_conocida": 100, "indicacion_inicial": 98.5, "indicacion_final": 100.1},
+                {"punto": 3, "carga_conocida": 200, "indicacion_inicial": 197.8, "indicacion_final": 200.1},
+                {"punto": 4, "carga_conocida": 300, "indicacion_inicial": 297.2, "indicacion_final": 300.2},
+                {"punto": 5, "carga_conocida": 400, "indicacion_inicial": 396.4, "indicacion_final": 400.1},
+            ],
+            "observaciones": "Se ajusta tolva de aditivos menores dejando el equipo dentro de EMT NOM-010.",
+            "tecnico_nombre": "Néstor Arias",
+            "firma_tecnico_b64": sig_b64,
+        }
+        pdf_bytes = generar_pdf_informe_ajuste(datos_tolva)
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        self.assertEqual(len(reader.pages), 2)
+
+        txt_p1 = reader.pages[0].extract_text() or ""
+        txt_p2 = reader.pages[1].extract_text() or ""
+        txt_all = txt_p1 + "\n" + txt_p2
+
+        # Hoja 1 reglas estrictas
+        self.assertNotIn("Conformidad metrológica", txt_p1)
+        self.assertNotIn("Tramo 1", txt_p1)
+        self.assertNotIn("Rango en e", txt_p1)
+        for bad_ch in ("\u2014", "\u2022", "\u25a0"):
+            self.assertNotIn(bad_ch, txt_all)
+        self.assertIn("0 a 50 kg", txt_p1)
+        self.assertIn("50.1 a 200 kg", txt_p1)
+        self.assertIn("200.1 a 400 kg", txt_p1)
+        self.assertEqual(txt_p1.count("Pendiente de firma"), 1)
+        self.assertIn("Control de Calidad - Básculas PESA", txt_p1)
+
+        # Hoja 2 completa: Repetibilidad + No Aplica Tolva + Linealidad + Dictamen completo
+        self.assertIn("REPETIBILIDAD", txt_p2.upper())
+        self.assertIn("Diferencia máx. entre lecturas", txt_p2)
+        self.assertIn("NO APLICA PRUEBA DE EXCENTRICIDAD", txt_p2.upper())
+        self.assertIn("Tolva", txt_p2)
+        self.assertIn("LINEALIDAD", txt_p2.upper())
+        self.assertIn("NOM-010-SCFI-1994", txt_p2)
+        self.assertNotIn("NOM-0...", txt_p2)
+
+        qimgs = render_pdf_pages_to_qimages(pdf_bytes, scale=1.2)
+        self.assertEqual(len(qimgs), 2)
+        self.assertFalse(qimgs[0].isNull())
+        self.assertFalse(qimgs[1].isNull())
+
+    def test_03_escenario_2_plataforma_rectangular_y_sustitucion_y_todos_tipos(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+        from pypdf import PdfReader
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (120, 40), (0, 0, 0, 255)).save(buf, format="PNG")
+        sig_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        base_plat = {
+            "numero_informe": "P2937",
+            "folio_os": "OS-26-991",
+            "cliente_nombre": "Acero Prime SLP S.A. de C.V.",
+            "fecha_servicio": "2026-12-01",
+            "marca": "Mettler Toledo",
+            "modelo": "IND570",
+            "numero_serie": "MT-554433",
+            "tipo_instrumento": "Plataforma",
+            "capacidad_maxima": 500,
+            "division_e": 0.1,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": True,
+            "forma_excentricidad": "rectangular",
+            "estado": "APROBADO",
+            "patrones_utilizados": SEED_PATRONES_OFICIALES[:2],
+            "repetibilidad": [
+                {"punto": 1, "carga_conocida": 250, "indicacion_inicial": 249.5, "indicacion_final": 250.0},
+                {"punto": 2, "carga_conocida": 250, "indicacion_inicial": 249.6, "indicacion_final": 250.1},
+                {"punto": 3, "carga_conocida": 250, "indicacion_inicial": 249.5, "indicacion_final": 250.0},
+            ],
+            "excentricidad": [
+                {"posicion": "Centro", "carga_conocida": 150, "indicacion_inicial": 149.4, "indicacion_final": 150.0},
+                {"posicion": "Esquina 2", "carga_conocida": 150, "indicacion_inicial": 149.3, "indicacion_final": 150.1},
+                {"posicion": "Esquina 3", "carga_conocida": 150, "indicacion_inicial": 149.5, "indicacion_final": 150.0},
+                {"posicion": "Esquina 4", "carga_conocida": 150, "indicacion_inicial": 149.4, "indicacion_final": 149.9},
+                {"posicion": "Esquina 5", "carga_conocida": 150, "indicacion_inicial": 149.5, "indicacion_final": 150.0},
+            ],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 50, "indicacion_inicial": 49.7, "indicacion_final": 50.0},
+                {"punto": 2, "carga_conocida": 150, "indicacion_inicial": 149.2, "indicacion_final": 150.1},
+                {"punto": 3, "carga_conocida": 250, "indicacion_inicial": 248.8, "indicacion_final": 250.0},
+                {"punto": 4, "carga_conocida": 400, "indicacion_inicial": 398.3, "indicacion_final": 400.2},
+                {"punto": 5, "carga_conocida": 500, "indicacion_inicial": 497.9, "indicacion_final": 500.1},
+            ],
+            "tecnico_nombre": "Alan Guevara",
+            "firma_tecnico_b64": sig_b64,
+            "reviso_nombre": "Jessica Colin",
+            "reviso_puesto": "Control de Calidad",
+            "reviso_firma_b64": sig_b64,
+            "reviso_fecha": "2026-12-01T14:00:00",
+        }
+        r_plat = PdfReader(io.BytesIO(generar_pdf_informe_ajuste(base_plat)))
+        self.assertEqual(len(r_plat.pages), 2)
+        p1_txt = r_plat.pages[0].extract_text() or ""
+        p2_txt = r_plat.pages[1].extract_text() or ""
+        self.assertNotIn("Pendiente de firma", p1_txt)
+        self.assertIn("Jessica Colin", p1_txt)
+        self.assertIn("REPETIBILIDAD", p2_txt)
+        self.assertIn("EXCENTRICIDAD", p2_txt)
+        self.assertIn("Err. máx. final: 0.1 kg | Cumple", p2_txt)
+        self.assertIn("Posiciones evaluadas", p2_txt)
+        self.assertIn("LINEALIDAD", p2_txt)
+
+        # Sustitución + todos los tipos No Aplica + Circular/Camionera siempre en 2 páginas
+        sust_tanque = dict(
+            base_plat,
+            aplica_excentricidad=False,
+            motivo_no_excentricidad="tanque",
+            aplica_cargas_sustitucion=True,
+            mediciones=[
+                {"punto": 1, "pesas": 100, "agua": 0, "agua_pesas": 100, "indicacion_final": 100.0, "regreso": 0.0, "es_sustitucion": True},
+                {"punto": 2, "pesas": 100, "agua": 100, "agua_pesas": 200, "indicacion_final": 200.1, "regreso": 100.0, "es_sustitucion": True},
+                {"punto": 3, "pesas": 100, "agua": 200, "agua_pesas": 300, "indicacion_final": 300.2, "regreso": 200.1, "es_sustitucion": True},
+            ],
+        )
+        r_sust = PdfReader(io.BytesIO(generar_pdf_informe_ajuste(sust_tanque)))
+        self.assertEqual(len(r_sust.pages), 2)
+        self.assertIn("CARGAS DE SUSTITUCIÓN", r_sust.pages[1].extract_text() or "")
+
+        for tipo_na, eti in (("tolva", "Tolva"), ("tanque", "Tanque"), ("silo", "Silo"), ("grua", "Grúa"), ("patin", "Patín")):
+            d_na = dict(base_plat, aplica_excentricidad=False, motivo_no_excentricidad=tipo_na, excentricidad=[])
+            r_na = PdfReader(io.BytesIO(generar_pdf_informe_ajuste(d_na)))
+            self.assertEqual(len(r_na.pages), 2)
+            self.assertIn(eti, r_na.pages[1].extract_text() or "")
+
+        for forma in ("circular", "camionera"):
+            d_fm = dict(base_plat, aplica_excentricidad=True, forma_excentricidad=forma)
+            r_fm = PdfReader(io.BytesIO(generar_pdf_informe_ajuste(d_fm)))
+            self.assertEqual(len(r_fm.pages), 2)
+
+    def test_04_informes_tab_subtabs_y_combos_excentricidad_light_dark(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                inf = InformesAjusteTab()
+                self.assertEqual(inf.tbl_emt.columnCount(), 3)
+                headers = [inf.tbl_emt.horizontalHeaderItem(c).text() for c in range(3)]
+                self.assertEqual(headers, ["Rango de Carga", "EMT (± e)", "EMT Equivalente"])
+
+                inf.ed_cap.setText("400")
+                inf.ed_div_e.setText("0.1")
+                inf._recalcular_nom010_en_vivo(schedule_preview=False)
+                self.assertEqual(inf.tbl_emt.rowCount(), 3)
+                self.assertEqual(inf.tbl_emt.item(0, 0).text(), "0 a 50 kg")
+                self.assertEqual(inf.tbl_emt.item(1, 0).text(), "50.1 a 200 kg")
+                self.assertEqual(inf.tbl_emt.item(2, 0).text(), "200.1 a 400 kg")
+
+                # Subtab Excentricidad: toggle Aplica -> muestra receptor / No Aplica -> muestra Tolva..Patín
+                inf._switch_prueba_subtab(2)
+                inf.chk_aplica_exc.setChecked(True)
+                inf._sync_exc_visibility(True)
+                self.assertTrue(inf.frm_no_aplica_exc.isHidden())
+                self.assertFalse(inf.frm_forma_exc.isHidden())
+                self.assertFalse(inf.tbl_excentricidad.isHidden())
+                self.assertEqual([inf.cmb_forma_exc.itemData(i) for i in range(inf.cmb_forma_exc.count())], ["rectangular", "circular", "camionera"])
+                self.assertEqual([inf.cmb_motivo_no_exc.itemData(i) for i in range(inf.cmb_motivo_no_exc.count())], ["tolva", "tanque", "silo", "grua", "patin"])
+
+                inf.chk_aplica_exc.setChecked(False)
+                inf._sync_exc_visibility(False)
+                self.assertFalse(inf.frm_no_aplica_exc.isHidden())
+                self.assertTrue(inf.frm_forma_exc.isHidden())
+                self.assertTrue(inf.tbl_excentricidad.isHidden())
+                p_no = inf._recolectar_payload()
+                self.assertFalse(p_no["aplica_excentricidad"])
+                self.assertEqual(p_no["motivo_no_excentricidad"], "tolva")
+        finally:
             theme_manager.apply(prev_theme, persist=False)
 
 

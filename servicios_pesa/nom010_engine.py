@@ -11,7 +11,13 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from services.metrology import calcular_error_sustitucion
+except Exception:  # pragma: no cover - fallback si se importa aislado
+    calcular_error_sustitucion = None
 
 
 _UNIT_TO_GRAMS: Dict[str, float] = {
@@ -127,10 +133,52 @@ def normalizar_clase_exactitud(clase: Optional[str]) -> Optional[str]:
     return None
 
 
+def _to_decimal(val: Any, default: Optional[Decimal] = None) -> Optional[Decimal]:
+    if val is None or val == "":
+        return default
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else default
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return default
+        return Decimal(str(val))
+    s = str(val).strip().replace(",", "").replace(" ", "")
+    if not s:
+        return default
+    try:
+        d = Decimal(s)
+        return d if d.is_finite() else default
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def _fmt_dec(val: Decimal, sep_miles: bool = True) -> str:
+    """Formatea un Decimal sin notación científica ni ruido de flotante (ej. 50.1, 2 000)."""
+    q = val.normalize()
+    s = format(q, "f")
+    if "." in s:
+        ent, dec = s.split(".", 1)
+        dec = dec.rstrip("0")
+    else:
+        ent, dec = s, ""
+    neg = ent.startswith("-")
+    ent_abs = ent[1:] if neg else ent
+    if sep_miles and len(ent_abs) >= 4:
+        ent_fmt = f"{int(ent_abs):,}".replace(",", " ")
+    else:
+        ent_fmt = ent_abs or "0"
+    if neg and (ent_fmt != "0" or dec):
+        ent_fmt = f"-{ent_fmt}"
+    return f"{ent_fmt}.{dec}" if dec else ent_fmt
+
+
 def _fmt_num(val: float) -> str:
-    if abs(val - round(val)) < 1e-9:
-        return f"{int(round(val))}"
-    return f"{val:.4f}".rstrip("0").rstrip(".")
+    d = _to_decimal(val)
+    if d is None:
+        return "0"
+    return _fmt_dec(d.quantize(Decimal("0.000001")).normalize(), sep_miles=False)
 
 
 def clasificar_instrumento_nom010(
@@ -194,6 +242,7 @@ def clasificar_instrumento_nom010(
         "capacidad_g": cap_g,
         "e_g": e_g,
         "n_divisiones": round(n, 2),
+        "n_escalones": round(n, 2),
         "tramos": resumen_tramos_emt(clase, div_val, div_unit, cap_val, e_en_unidad_carga, cap_unit),
     }
 
@@ -264,52 +313,97 @@ def calcular_emt_servicio(
 
 def resumen_tramos_emt(
     clase: str,
-    division_e: float,
-    unidad_division: str = "kg",
-    capacidad_maxima: Optional[float] = None,
-    e_en_unidad_carga: Optional[float] = None,
+    division_e: Any,
+    unidad_division: Any = "kg",
+    capacidad_maxima: Optional[Any] = None,
+    e_en_unidad_carga: Optional[Any] = None,
     unidad_capacidad: Optional[str] = None,
+    *,
+    unidad: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Genera los 3 tramos de EMT en servicio (±1.0 e, ±2.0 e, ±3.0 e) para tabla resumen."""
+    """Genera los tramos continuos de EMT en servicio (±1 e, ±2 e, ±3 e) sin traslapes usando Decimal.
+
+    Soporta ambas firmas de llamada:
+      1) resumen_tramos_emt(clase, division_e, capacidad_maxima, unidad="kg")
+      2) resumen_tramos_emt(clase, division_e, unidad_division, capacidad_maxima, e_en_unidad_carga, unidad_capacidad)
+    """
     clase_norm = normalizar_clase_exactitud(clase) or "III"
-    u_div = (unidad_division or "kg").strip()
-    u_cap = (unidad_capacidad or u_div).strip()
-    e_carga = e_en_unidad_carga if (e_en_unidad_carga and e_en_unidad_carga > 0) else division_e
+
+    # Detectar firma abreviada (clase, e, capacidad_maxima, unidad)
+    cap_arg = capacidad_maxima
+    u_div_arg = unidad_division
+    if isinstance(unidad_division, (int, float, Decimal)) and not isinstance(unidad_division, bool):
+        cap_arg = unidad_division
+        if isinstance(capacidad_maxima, str) and capacidad_maxima.strip():
+            u_div_arg = capacidad_maxima.strip()
+        else:
+            u_div_arg = unidad or "kg"
+    elif isinstance(unidad_division, str) and _to_decimal(unidad_division) is not None and (
+        capacidad_maxima is None or isinstance(capacidad_maxima, str)
+    ):
+        cap_arg = _to_decimal(unidad_division)
+        if isinstance(capacidad_maxima, str) and capacidad_maxima.strip():
+            u_div_arg = capacidad_maxima.strip()
+        else:
+            u_div_arg = unidad or "kg"
+    elif unidad:
+        u_div_arg = unidad
+
+    u_div = str(u_div_arg or "kg").strip() or "kg"
+    u_cap = str(unidad_capacidad or u_div).strip() or u_div
+
+    div_dec = _to_decimal(division_e, Decimal("1")) or Decimal("1")
+    if div_dec <= 0:
+        div_dec = Decimal("1")
+    e_carga_dec = _to_decimal(e_en_unidad_carga, None)
+    if e_carga_dec is None or e_carga_dec <= 0:
+        e_carga_dec = div_dec
+    d_step = e_carga_dec
+    cap_dec = _to_decimal(cap_arg, None)
+    if cap_dec is not None and cap_dec <= 0:
+        cap_dec = None
 
     tramos = _TRAMOS_NOM010[clase_norm]
     rows: List[Dict[str, Any]] = []
-    prev_e = 0.0
-    for idx, (max_e, mult, desc) in enumerate(tramos):
-        carga_min = round(prev_e * e_carga, 6)
-        if max_e is not None:
-            carga_max_val: Optional[float] = round(max_e * e_carga, 6)
-            if capacidad_maxima and capacidad_maxima > 0:
-                carga_max_val = min(carga_max_val, round(capacidad_maxima, 6))
-        else:
-            carga_max_val = round(capacidad_maxima, 6) if (capacidad_maxima and capacidad_maxima > 0) else None
+    prev_lim: Optional[Decimal] = None
 
-        emt_div = round(mult * division_e, 6)
-        emt_carga = round(mult * e_carga, 6)
-        rango_carga = (
-            f"{_fmt_num(carga_min)} a {_fmt_num(carga_max_val)} {u_cap}"
-            if carga_max_val is not None
-            else f"> {_fmt_num(carga_min)} {u_cap}"
-        )
+    for idx, (max_e, mult, desc) in enumerate(tramos):
+        c_min = Decimal("0") if prev_lim is None else (prev_lim + d_step)
+        if cap_dec is not None and prev_lim is not None and c_min > cap_dec:
+            break
+
+        lim_tramo = (Decimal(str(max_e)) * e_carga_dec) if max_e is not None else None
+        if lim_tramo is not None:
+            c_max: Optional[Decimal] = min(lim_tramo, cap_dec) if cap_dec is not None else lim_tramo
+        else:
+            c_max = cap_dec
+
+        mult_dec = Decimal(str(mult))
+        emt_div_dec = mult_dec * div_dec
+        emt_carga_dec = mult_dec * e_carga_dec
+
+        if c_max is not None:
+            rango_carga = f"{_fmt_dec(c_min)} a {_fmt_dec(c_max)} {u_cap}"
+        elif prev_lim is not None:
+            rango_carga = f"Desde {_fmt_dec(c_min)} {u_cap}"
+        else:
+            rango_carga = f"> {_fmt_dec(c_min)} {u_cap}"
+
         rows.append({
             "tramo": idx + 1,
             "rango_e": desc,
             "rango_carga": rango_carga,
-            "multiplo_e": mult,
-            "emt_label": f"±{_fmt_num(mult)} e",
-            "emt_valor": emt_div,
+            "multiplo_e": float(mult),
+            "emt_label": f"±{_fmt_dec(mult_dec, sep_miles=False)} e",
+            "emt_valor": float(emt_div_dec),
             "emt_unidad": u_div,
-            "emt_en_carga": emt_carga,
-            "emt_texto": f"±{_fmt_num(emt_div)} {u_div}",
+            "emt_en_carga": float(emt_carga_dec),
+            "emt_texto": f"±{_fmt_dec(emt_div_dec)} {u_div}",
         })
-        if max_e is None:
+        if lim_tramo is None:
             break
-        prev_e = max_e
-        if capacidad_maxima and capacidad_maxima > 0 and max_e * e_carga >= capacidad_maxima - 1e-9:
+        prev_lim = lim_tramo
+        if cap_dec is not None and lim_tramo >= cap_dec:
             break
     return rows
 
@@ -378,12 +472,23 @@ def evaluar_mediciones_nom010(
 
         err_fin = _to_float(row.get("error_final"))
         if err_fin is None and ind_fin is not None:
-            err_carga = round(ind_fin - carga_ref, 6)
-            if es_sust and regreso is not None and agua is not None:
+            if es_sust and calcular_error_sustitucion is not None:
+                pesas_v = _to_float(row.get("pesas"))
+                if pesas_v is None:
+                    pesas_v = carga
+                err_fin = calcular_error_sustitucion(
+                    pesas_v,
+                    agua,
+                    ind_fin,
+                    regreso,
+                    agua_mas_pesas_override=agua_pesas,
+                )
+            elif es_sust and regreso is not None and agua is not None:
+                err_carga = round(ind_fin - carga_ref, 6)
                 err_reg = round(regreso - agua, 6)
-                err_fin = err_carga if abs(err_carga) >= abs(err_reg) else err_reg
+                err_fin = err_reg if abs(err_reg) > abs(err_carga) else err_carga
             else:
-                err_fin = err_carga
+                err_fin = round(ind_fin - carga_ref, 6)
 
         emt_info = calcular_emt_servicio(
             clase=clase,

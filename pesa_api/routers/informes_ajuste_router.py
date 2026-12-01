@@ -37,6 +37,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     _hidrata_row_informe,
     _json_dumps_safe,
     _recalcular_y_normalizar_payload,
+    _to_float_opt,
     asegurar_tablas_informes_async,
     construir_borrador_desde_os,
     construir_cuerpo_correo_informe_html,
@@ -90,6 +91,9 @@ class InformeAjusteBody(BaseModel):
     repetibilidad: Optional[List[Dict[str, Any]]] = None
     excentricidad: Optional[List[Dict[str, Any]]] = None
     aplica_excentricidad: Optional[bool] = True
+    motivo_no_excentricidad: Optional[str] = ""
+    forma_excentricidad: Optional[str] = "rectangular"
+    aplica_cargas_sustitucion: Optional[bool] = False
     observaciones: Optional[str] = ""
     dictamen: Optional[str] = None
     tecnico_id: Optional[int] = None
@@ -347,7 +351,13 @@ async def precargar_desde_os(
                os.correo_destino, os.correo_cliente,
                COALESCE(os.usa_sustitucion, FALSE) AS usa_sustitucion,
                COALESCE(os.aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+               COALESCE(os.aplica_enlaces_sustitucion, FALSE) AS aplica_enlaces_sustitucion,
                COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+               os.aplica_excentricidad,
+               COALESCE(os.motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+               COALESCE(os.geometria_puntos, '') AS geometria_puntos,
+               os.valor_repetibilidad,
+               os.valor_excentricidad,
                os.datos_tecnicos_json
         FROM ordenes_servicio os
         LEFT JOIN cat_clientes c ON c.id = os.id_cliente
@@ -361,37 +371,66 @@ async def precargar_desde_os(
     if not os_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"OS {folio_os} no encontrada.")
 
-    det = await db.fetch(
-        """
-        SELECT punto_id, valor_nominal, lectura_inicial, lectura_final, error_fila
-        FROM det_exactitud
-        WHERE id_os = $1
-        ORDER BY punto_id ASC
-        """,
-        os_row["id"],
-    )
-    det_rep = []
+    det = []
     try:
-        det_rep = await db.fetch(
-            "SELECT num_lectura AS punto, carga_kg AS carga_conocida, lectura_inicial, lectura_final, error_fila "
-            "FROM det_repetibilidad WHERE id_os = $1 ORDER BY num_lectura ASC",
+        det = await db.fetch(
+            """
+            SELECT punto_id, valor_nominal, lectura_inicial, lectura_final
+            FROM det_exactitud
+            WHERE id_os = $1
+            ORDER BY punto_id ASC
+            """,
             os_row["id"],
         )
+    except Exception:
+        det = []
+
+    det_rep = []
+    try:
+        raw_rep_rows = await db.fetch(
+            "SELECT posicion_id, lectura_inicial, lectura_final "
+            "FROM det_repetibilidad WHERE id_os = $1 ORDER BY posicion_id ASC",
+            os_row["id"],
+        )
+        val_rep_def = _to_float_opt(os_row.get("valor_repetibilidad"))
+        det_rep = [
+            {
+                "punto": r["posicion_id"],
+                "carga_conocida": val_rep_def,
+                "lectura_inicial": r["lectura_inicial"],
+                "lectura_final": r["lectura_final"],
+            }
+            for r in raw_rep_rows
+        ]
     except Exception:
         det_rep = []
 
     det_exc = []
     try:
-        det_exc = await db.fetch(
-            "SELECT posicion, lectura_inicial, lectura_final, error_fila "
-            "FROM det_excentricidad WHERE id_os = $1 ORDER BY id ASC",
+        raw_exc_rows = await db.fetch(
+            "SELECT posicion_id, lectura_inicial, lectura_final "
+            "FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id ASC",
             os_row["id"],
         )
+        val_exc_def = _to_float_opt(os_row.get("valor_excentricidad"))
+        es_cam_os = any(
+            k in f"{os_row.get('geometria_puntos') or ''} {os_row.get('tipo_instrumento') or ''}".lower()
+            for k in ("camion", "ferro", "puente", "secci")
+        )
+        det_exc = [
+            {
+                "posicion": (f"Sección {r['posicion_id']}" if es_cam_os else ("Centro" if r["posicion_id"] == 1 else f"Esquina {r['posicion_id']}")),
+                "carga_conocida": val_exc_def,
+                "lectura_inicial": r["lectura_inicial"],
+                "lectura_final": r["lectura_final"],
+            }
+            for r in raw_exc_rows
+        ]
     except Exception:
         det_exc = []
 
     pdf_bytes = None
-    if not det or not os_row.get("capacidad_maxima") or not os_row.get("division_minima"):
+    if not det or not det_rep or not det_exc or not os_row.get("capacidad_maxima") or not os_row.get("division_minima"):
         try:
             pr = await db.fetchrow(
                 "SELECT COALESCE(pdf_base64, pdf_b64, '') AS pdf_b64 FROM ordenes_servicio WHERE id = $1",
@@ -475,7 +514,11 @@ async def listar_informes_ajuste(
                fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
                clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
-               mediciones_json, repetibilidad_json, excentricidad_json, COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+               mediciones_json, repetibilidad_json, excentricidad_json,
+               COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+               COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+               COALESCE(forma_excentricidad, '') AS forma_excentricidad,
+               COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                observaciones, dictamen, max_error_inicial, max_error_final,
                tecnico_id, tecnico_nombre,
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
@@ -555,7 +598,8 @@ async def crear_informe_ajuste(
             mediciones_json, repetibilidad_json, excentricidad_json, aplica_excentricidad,
             observaciones, dictamen, max_error_inicial, max_error_final,
             tecnico_id, tecnico_nombre, firma_tecnico_b64,
-            estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by
+            estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by,
+            motivo_no_excentricidad, forma_excentricidad, aplica_cargas_sustitucion
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
@@ -566,7 +610,8 @@ async def crear_informe_ajuste(
             $26, $27, $28, $29,
             $30, $31, $32, $33,
             $34, $35, $36,
-            $37, '', $38, $39, $40, $41, $42
+            $37, '', $38, $39, $40, $41, $42,
+            $43, $44, $45
         )
         RETURNING id
         """,
@@ -586,6 +631,9 @@ async def crear_informe_ajuste(
         norm.get("tecnico_id"), norm.get("tecnico_nombre") or "", norm.get("firma_tecnico_b64") or "",
         estado_inicial, es_ent, norm.get("correo_destino") or "", "" if es_ent else RECEPCION_EMAIL,
         pdf_b64, str(current_user.get("username") or ""),
+        norm.get("motivo_no_excentricidad") or "",
+        norm.get("forma_excentricidad") or "rectangular",
+        bool(norm.get("aplica_cargas_sustitucion", False)),
     )
     out = await _fetch_informe_full(db, row["id"])
     out.pop("pdf_base64", None)
@@ -635,7 +683,9 @@ async def actualizar_informe_ajuste(
             observaciones = $24, dictamen = $25,
             max_error_inicial = $26, max_error_final = $27,
             tecnico_nombre = $28, firma_tecnico_b64 = $29, correo_destino = $30,
-            estado = $31, pdf_base64 = $32, updated_at = NOW()
+            estado = $31, pdf_base64 = $32,
+            motivo_no_excentricidad = $34, forma_excentricidad = $35, aplica_cargas_sustitucion = $36,
+            updated_at = NOW()
         WHERE id = $33
         """,
         norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "", f_serv, f_prox,
@@ -654,6 +704,9 @@ async def actualizar_informe_ajuste(
         float(norm["max_error_inicial"]), float(norm["max_error_final"]),
         norm.get("tecnico_nombre") or "", norm.get("firma_tecnico_b64") or "", norm.get("correo_destino") or "",
         estado_dest, pdf_b64, int(informe_id),
+        norm.get("motivo_no_excentricidad") or "",
+        norm.get("forma_excentricidad") or "rectangular",
+        bool(norm.get("aplica_cargas_sustitucion", False)),
     )
     out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)

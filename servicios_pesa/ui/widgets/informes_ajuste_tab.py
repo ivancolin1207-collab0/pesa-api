@@ -744,8 +744,8 @@ class InformesAjusteTab(QWidget):
 
         lay.addLayout(grid)
 
-        self.tbl_emt = QTableWidget(0, 4)
-        self.tbl_emt.setHorizontalHeaderLabels(["Tramo", "Rango en e", "Rango de Carga", "EMT Servicio (2×)"])
+        self.tbl_emt = QTableWidget(0, 3)
+        self.tbl_emt.setHorizontalHeaderLabels(["Rango de Carga", "EMT (± e)", "EMT Equivalente"])
         self.tbl_emt.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_emt.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.tbl_emt.verticalHeader().setVisible(False)
@@ -821,7 +821,7 @@ class InformesAjusteTab(QWidget):
         sl.setSpacing(3)
         self._grp_pruebas = QButtonGroup(self)
         self._grp_pruebas.setExclusive(True)
-        self._btn_tab_exa = QPushButton("Exactitud")
+        self._btn_tab_exa = QPushButton("Linealidad")
         self._btn_tab_rep = QPushButton("Repetibilidad")
         self._btn_tab_exc = QPushButton("Excentricidad")
         for idx, b in enumerate((self._btn_tab_exa, self._btn_tab_rep, self._btn_tab_exc)):
@@ -850,7 +850,19 @@ class InformesAjusteTab(QWidget):
 
         self.pruebas_stack = QStackedWidget()
 
-        # 0: Exactitud
+        # 0: Linealidad / Exactitud (con opción de Cargas de Sustitución)
+        lin_w = QWidget()
+        lin_l = QVBoxLayout(lin_w)
+        lin_l.setContentsMargins(0, 0, 0, 0)
+        lin_l.setSpacing(6)
+        lin_hdr = QHBoxLayout()
+        self.chk_sustitucion = QCheckBox("Prueba con cargas de sustitución (Agua / Pesas)")
+        self.chk_sustitucion.setChecked(False)
+        self.chk_sustitucion.stateChanged.connect(lambda _s: self._schedule_preview_refresh())
+        lin_hdr.addWidget(self.chk_sustitucion)
+        lin_hdr.addStretch()
+        lin_l.addLayout(lin_hdr)
+
         self.tbl_mediciones = QTableWidget(0, 8)
         self.tbl_mediciones.setHorizontalHeaderLabels([
             "Punto", "Carga", "Ind. Inicial", "Err. Inicial",
@@ -859,7 +871,8 @@ class InformesAjusteTab(QWidget):
         self.tbl_mediciones.verticalHeader().setVisible(False)
         self.tbl_mediciones.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl_mediciones.itemChanged.connect(self._on_exactitud_cell_changed)
-        self.pruebas_stack.addWidget(self.tbl_mediciones)
+        lin_l.addWidget(self.tbl_mediciones, 1)
+        self.pruebas_stack.addWidget(lin_w)
 
         # 1: Repetibilidad
         self.tbl_repetibilidad = QTableWidget(0, 7)
@@ -872,23 +885,61 @@ class InformesAjusteTab(QWidget):
         self.tbl_repetibilidad.itemChanged.connect(self._on_rep_cell_changed)
         self.pruebas_stack.addWidget(self.tbl_repetibilidad)
 
-        # 2: Excentricidad
+        # 2: Excentricidad (con selector de receptor o instrumento No Aplica)
         exc_w = QWidget()
         exc_l = QVBoxLayout(exc_w)
         exc_l.setContentsMargins(0, 0, 0, 0)
         exc_l.setSpacing(6)
         exc_hdr = QHBoxLayout()
-        self.chk_aplica_exc = QCheckBox("Aplica prueba de excentricidad en este instrumento")
+        self.chk_aplica_exc = QCheckBox("¿Aplica prueba de excentricidad?")
         self.chk_aplica_exc.setChecked(True)
         self.chk_aplica_exc.stateChanged.connect(self._on_aplica_exc_toggled)
         exc_hdr.addWidget(self.chk_aplica_exc)
         exc_hdr.addStretch()
         exc_l.addLayout(exc_hdr)
 
-        self.lbl_no_aplica_exc = QLabel("No aplica prueba de excentricidad para este instrumento.")
+        self.frm_forma_exc = QWidget()
+        forma_l = QHBoxLayout(self.frm_forma_exc)
+        forma_l.setContentsMargins(0, 0, 0, 0)
+        forma_l.setSpacing(8)
+        lbl_f = QLabel("Tipo de receptor:")
+        lbl_f.setProperty("role", "fieldLabel")
+        self.cmb_forma_exc = QComboBox()
+        self.cmb_forma_exc.addItem("Plataforma Rectangular", "rectangular")
+        self.cmb_forma_exc.addItem("Plataforma Circular", "circular")
+        self.cmb_forma_exc.addItem("Báscula Camionera", "camionera")
+        self.cmb_forma_exc.currentIndexChanged.connect(lambda _i: self._schedule_preview_refresh())
+        forma_l.addWidget(lbl_f)
+        forma_l.addWidget(self.cmb_forma_exc)
+        forma_l.addStretch()
+        exc_l.addWidget(self.frm_forma_exc)
+
+        self.frm_no_aplica_exc = QFrame()
+        self.frm_no_aplica_exc.setProperty("subCard", True)
+        na_l = QVBoxLayout(self.frm_no_aplica_exc)
+        na_l.setContentsMargins(10, 8, 10, 8)
+        na_l.setSpacing(6)
+        na_row = QHBoxLayout()
+        na_row.setSpacing(8)
+        lbl_m_na = QLabel("Tipo de instrumento (sin excentricidad):")
+        lbl_m_na.setProperty("role", "fieldLabel")
+        self.cmb_motivo_no_exc = QComboBox()
+        self.cmb_motivo_no_exc.addItem("Tolva", "tolva")
+        self.cmb_motivo_no_exc.addItem("Tanque", "tanque")
+        self.cmb_motivo_no_exc.addItem("Silo", "silo")
+        self.cmb_motivo_no_exc.addItem("Grúa / Colgante", "grua")
+        self.cmb_motivo_no_exc.addItem("Patín / Transpaleta", "patin")
+        self.cmb_motivo_no_exc.currentIndexChanged.connect(lambda _i: self._schedule_preview_refresh())
+        na_row.addWidget(lbl_m_na)
+        na_row.addWidget(self.cmb_motivo_no_exc)
+        na_row.addStretch()
+        na_l.addLayout(na_row)
+        self.lbl_no_aplica_exc = QLabel("En el PDF se mostrará el gráfico vectorial del instrumento seleccionado indicando que no aplica prueba de excentricidad.")
         self.lbl_no_aplica_exc.setProperty("role", "muted")
-        self.lbl_no_aplica_exc.setVisible(False)
-        exc_l.addWidget(self.lbl_no_aplica_exc)
+        self.lbl_no_aplica_exc.setWordWrap(True)
+        na_l.addWidget(self.lbl_no_aplica_exc)
+        self.frm_no_aplica_exc.setVisible(False)
+        exc_l.addWidget(self.frm_no_aplica_exc)
 
         self.tbl_excentricidad = QTableWidget(0, 7)
         self.tbl_excentricidad.setHorizontalHeaderLabels([
@@ -1313,10 +1364,17 @@ class InformesAjusteTab(QWidget):
                 it.setCheckState(Qt.CheckState.Checked if str(p.get("numero_certificado") or "") in certs_sel else Qt.CheckState.Unchecked)
             self._actualizar_contador_patrones()
 
+            self.chk_sustitucion.setChecked(bool(d.get("aplica_cargas_sustitucion", False)))
             self._poblar_tabla_exactitud(d.get("mediciones") or [])
             self._poblar_tabla_subprueba(self.tbl_repetibilidad, d.get("repetibilidad") or [], "rep")
             aplica_exc = bool(d.get("aplica_excentricidad", True))
             self.chk_aplica_exc.setChecked(aplica_exc)
+            forma_val = str(d.get("forma_excentricidad") or "rectangular").lower()
+            idx_f = self.cmb_forma_exc.findData(forma_val)
+            self.cmb_forma_exc.setCurrentIndex(idx_f if idx_f >= 0 else 0)
+            mot_val = str(d.get("motivo_no_excentricidad") or "tolva").lower()
+            idx_m = self.cmb_motivo_no_exc.findData(mot_val)
+            self.cmb_motivo_no_exc.setCurrentIndex(idx_m if idx_m >= 0 else 0)
             self._sync_exc_visibility(aplica_exc)
             self._poblar_tabla_subprueba(self.tbl_excentricidad, d.get("excentricidad") or [], "exc")
         finally:
@@ -1347,6 +1405,9 @@ class InformesAjusteTab(QWidget):
         self.cmb_clase.setEnabled(editable)
         self.lst_patrones.setEnabled(editable)
         self.chk_aplica_exc.setEnabled(editable)
+        self.cmb_forma_exc.setEnabled(editable)
+        self.cmb_motivo_no_exc.setEnabled(editable)
+        self.chk_sustitucion.setEnabled(editable)
         self.btn_add_fila.setEnabled(editable)
         self.btn_del_fila.setEnabled(editable)
         trig = QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed if editable else QAbstractItemView.EditTrigger.NoEditTriggers
@@ -1386,17 +1447,17 @@ class InformesAjusteTab(QWidget):
             unidad_division=unidad,
             clase_forzada=cls_forzada,
         )
-        n_txt = f"{nom['n_escalones']:,.0f}" if nom.get("n_escalones") else "—"
+        n_val = nom.get("n_escalones") or nom.get("n_divisiones") or 0
+        n_txt = f"{n_val:,.0f}" if n_val else "—"
         self.lbl_nom_resumen.setText(f"Clase {nom['clase_etiqueta']} · n = {n_txt} · EMT en servicio 2× NOM-010-SCFI-1994")
 
         tramos = nom["tramos"][:3]
         self.tbl_emt.setRowCount(len(tramos))
         for i, tr in enumerate(tramos):
             for c_i, val in enumerate((
-                f"Tramo {tr['tramo']}",
-                tr["rango_e"],
                 tr["rango_carga"],
-                f"{tr['emt_label']} ({tr['emt_texto']})",
+                tr["emt_label"],
+                tr["emt_texto"],
             )):
                 it = QTableWidgetItem(val)
                 it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1561,8 +1622,9 @@ class InformesAjusteTab(QWidget):
             self._schedule_preview_refresh()
 
     def _sync_exc_visibility(self, aplica: bool) -> None:
-        self.lbl_no_aplica_exc.setVisible(not aplica)
+        self.frm_forma_exc.setVisible(aplica)
         self.tbl_excentricidad.setVisible(aplica)
+        self.frm_no_aplica_exc.setVisible(not aplica)
 
     def _agregar_fila_prueba(self) -> None:
         idx = self.pruebas_stack.currentIndex()
@@ -1636,6 +1698,9 @@ class InformesAjusteTab(QWidget):
             "repetibilidad": self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep"),
             "excentricidad": self._leer_tabla_subprueba(self.tbl_excentricidad, "exc") if self.chk_aplica_exc.isChecked() else [],
             "aplica_excentricidad": self.chk_aplica_exc.isChecked(),
+            "forma_excentricidad": self.cmb_forma_exc.currentData() or "rectangular",
+            "motivo_no_excentricidad": self.cmb_motivo_no_exc.currentData() if not self.chk_aplica_exc.isChecked() else "",
+            "aplica_cargas_sustitucion": self.chk_sustitucion.isChecked(),
             "observaciones": self.ed_observaciones.toPlainText().strip(),
         })
         return payload
