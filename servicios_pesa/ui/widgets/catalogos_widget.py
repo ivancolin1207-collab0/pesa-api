@@ -1937,4 +1937,9 @@ class CatalogosWidget(QWidget):
             err_eq = QLabel(f"No se pudo cargar Básculas / Activos:\n{exc_eq}")
             err_eq.setStyleSheet("color:#FF3B30; padding:20px;")
             tabs.addTab(err_eq, "Básculas / Activos")
+        try:
+            from ui.widgets.patrones_pesas_tab import PatronesPesasTab
+            tabs.addTab(PatronesPesasTab(rol=_role, parent=self), "Patrones / Pesas")
+        except Exception as _pat_err:
+            logger.debug("PatronesPesasTab no pudo montarse: %s", _pat_err)
 

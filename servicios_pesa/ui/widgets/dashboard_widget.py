@@ -1915,9 +1915,10 @@ class DashboardWidget(QWidget):
     os_selected             = pyqtSignal(int)
     os_pdf_requested        = pyqtSignal(int)
     lp_selected             = pyqtSignal(int)
-    goto_escaneos           = pyqtSignal(str)
-    solicitar_nuevo_formato = pyqtSignal(str)
-    navegar_a               = pyqtSignal(str)
+    goto_escaneos             = pyqtSignal(str)
+    solicitar_nuevo_formato   = pyqtSignal(str)
+    solicitar_informe_ajuste  = pyqtSignal(str)
+    navegar_a                 = pyqtSignal(str)
 
     # ── Estilos de botones de acción — heredados del QSS global Apple Light / Dark ──
     _BTN_PDF_STYLE = ""
@@ -4977,6 +4978,11 @@ class DashboardWidget(QWidget):
                     lambda _, oid=int(os_id), nm=target_mod: self._cambiar_modalidad_os(oid, nm)
                 )
                 menu_more.addAction(act_mod)
+
+            if folio and (str(folio).upper().startswith("OS-") or str(folio).upper().startswith("ENT-OS-")):
+                act_inf = QAction("Generar Informe de Ajuste", menu_more)
+                act_inf.triggered.connect(lambda _, fl=folio: self.solicitar_informe_ajuste.emit(str(fl)))
+                menu_more.addAction(act_inf)
 
             if self._is_admin_or_logistica() and os_id:
                 act_edit = QAction("Editar registro", menu_more)

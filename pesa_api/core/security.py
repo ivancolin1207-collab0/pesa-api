@@ -261,9 +261,42 @@ def es_recepcion(rol_o_user: Any) -> bool:
     return _is_rec_str(rol_o_user)
 
 
+_LOGISTICA_ROLES = frozenset({
+    "logistica", "logístico", "jefe_logistica", "coordinacion_logistica",
+})
+
+
+def es_logistica(rol_o_user: Any) -> bool:
+    """Retorna True si el rol o dict corresponde a Logística."""
+    def _is_log_str(val: Any) -> bool:
+        rol = _normalizar_rol(str(val or ""))
+        if not rol:
+            return False
+        return rol in _LOGISTICA_ROLES or "logist" in rol
+
+    if isinstance(rol_o_user, dict):
+        return _is_log_str(rol_o_user.get("role") or rol_o_user.get("rol") or "")
+    return _is_log_str(rol_o_user)
+
+
 def puede_ver_control_recepcion(rol_o_user: Any) -> bool:
     """Únicamente ADMIN y RECEPCION pueden consultar y operar Control de Recepción."""
     return es_admin(rol_o_user) or es_recepcion(rol_o_user)
+
+
+def puede_revisar_informe(rol_o_user: Any) -> bool:
+    """Únicamente ADMIN, LOGISTICA y RECEPCION pueden revisar y firmar Informes de Ajuste."""
+    return es_admin(rol_o_user) or es_logistica(rol_o_user) or es_recepcion(rol_o_user)
+
+
+async def require_revisor_informe(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite únicamente ADMIN, LOGISTICA y RECEPCION."""
+    if not puede_revisar_informe(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Logística o Recepción pueden revisar y firmar informes.",
+        )
+    return current_user
 
 
 async def require_control_recepcion(current_user: dict = Depends(get_current_user)) -> dict:

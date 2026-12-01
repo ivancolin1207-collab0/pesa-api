@@ -2431,13 +2431,253 @@ class TestV420BaseDatosAutonomaEquipos(unittest.TestCase):
             self.assertEqual(batch._equipo_cards[0]._inp_marca.text(), "Rice Lake")
             self.assertEqual(batch._equipo_cards[0]._inp_id.text(), "B-01")
 
-            # CatalogosWidget: pestaña Básculas / Activos presente y operativa
+            # CatalogosWidget: pestaña Básculas / Activos y Patrones / Pesas presentes
             cat = CatalogosWidget()
             tab_titles = [cat.tabs.tabText(i) for i in range(cat.tabs.count())]
             self.assertIn("Básculas / Activos", tab_titles)
+            self.assertIn("Patrones / Pesas", tab_titles)
             self.assertIsNotNone(cat.equipos_activos_tab)
         finally:
             theme_manager.apply(prev_mode, persist=False)
+
+
+class TestV430InformesAjusteNOM010YFirmas(unittest.TestCase):
+    """Pruebas integrales v4.3.0: Motor NOM-010-SCFI-1994, 11 Patrones, PDF 2 págs, PyQt6 y RBAC."""
+
+    def test_01_nom010_clases_y_emt_doble_en_servicio(self) -> None:
+        from nom010_engine import (
+            clasificar_instrumento_nom010,
+            calcular_emt_servicio,
+            evaluar_mediciones_nom010,
+        )
+
+        # Clase I (Especial): 220 g, e = 0.0001 g -> n = 2,200,000
+        c1 = clasificar_instrumento_nom010("220 g", "0.0001 g")
+        self.assertEqual(c1["clase"], "I")
+        self.assertEqual(calcular_emt_servicio("I", "4 g", "0.0001 g", "g", "g")["multiplo_e"], 1.0)
+        self.assertEqual(calcular_emt_servicio("I", "10 g", "0.0001 g", "g", "g")["multiplo_e"], 2.0)
+        self.assertEqual(calcular_emt_servicio("I", "25 g", "0.0001 g", "g", "g")["multiplo_e"], 3.0)
+
+        # Clase II (Fina): 1500 g, e = 0.1 g -> n = 15,000
+        c2 = clasificar_instrumento_nom010(1500, 0.1, "g", "g")
+        self.assertEqual(c2["clase"], "II")
+        self.assertAlmostEqual(calcular_emt_servicio("II", 400, 0.1, "g", "g")["emt_valor"], 0.1)   # 4000e <= 5000e -> 1.0e
+        self.assertAlmostEqual(calcular_emt_servicio("II", 1000, 0.1, "g", "g")["emt_valor"], 0.2)  # 10000e <= 20000e -> 2.0e
+        self.assertAlmostEqual(calcular_emt_servicio("II", 2500, 0.1, "g", "g")["emt_valor"], 0.3)  # >20000e -> 3.0e
+
+        # Clase III (Media): 3000 kg, e = 1 kg -> n = 3000
+        c3 = clasificar_instrumento_nom010("3000 kg", "1 kg")
+        self.assertEqual(c3["clase"], "III")
+        self.assertAlmostEqual(calcular_emt_servicio("III", 400, 1, "kg", "kg")["emt_valor"], 1.0)   # ±1.0e
+        self.assertAlmostEqual(calcular_emt_servicio("III", 1500, 1, "kg", "kg")["emt_valor"], 2.0)  # ±2.0e
+        self.assertAlmostEqual(calcular_emt_servicio("III", 3000, 1, "kg", "kg")["emt_valor"], 3.0)  # ±3.0e
+
+        # Clase IIII (Ordinaria): 200 kg, e = 1 kg -> n = 200
+        c4 = clasificar_instrumento_nom010(200, 1, "kg", "kg")
+        self.assertEqual(c4["clase"], "IIII")
+        self.assertEqual(calcular_emt_servicio("IIII", 40, 1, "kg", "kg")["multiplo_e"], 1.0)
+        self.assertEqual(calcular_emt_servicio("IIII", 150, 1, "kg", "kg")["multiplo_e"], 2.0)
+        self.assertEqual(calcular_emt_servicio("IIII", 250, 1, "kg", "kg")["multiplo_e"], 3.0)
+
+        # Evaluación en vivo (Antes vs Después)
+        ev = evaluar_mediciones_nom010(
+            "III",
+            1,
+            [
+                {"punto": 1, "carga_conocida": 400, "indicacion_inicial": 404, "indicacion_final": 401},
+                {"punto": 2, "carga_conocida": 1500, "indicacion_inicial": 1505, "indicacion_final": 1503},
+            ],
+            "kg",
+            "kg",
+        )
+        self.assertEqual(ev["puntos"][0]["cumple"], True)   # |1| <= 1.0
+        self.assertEqual(ev["puntos"][1]["cumple"], False)  # |3| > 2.0
+        self.assertFalse(ev["todos_cumplen"])
+
+    def test_02_seed_11_patrones_y_consecutivos(self) -> None:
+        from services.informe_ajuste_service import (
+            SEED_PATRONES_OFICIALES,
+            _siguiente_numero_desde_lista,
+            puede_revisar_informe,
+        )
+
+        self.assertEqual(len(SEED_PATRONES_OFICIALES), 11)
+        certs = [p["numero_certificado"] for p in SEED_PATRONES_OFICIALES]
+        self.assertEqual(len(set(certs)), 11)
+        self.assertIn("CCA.26.01762", certs)
+        self.assertIn("LMAA260552", certs)
+        self.assertIn("CCA.26.00106", certs)
+
+        # Consecutivo independiente desde P2935
+        self.assertEqual(_siguiente_numero_desde_lista([], es_entrenamiento=False), "P2935")
+        self.assertEqual(_siguiente_numero_desde_lista(["P2935", "P2936"], es_entrenamiento=False), "P2937")
+        self.assertEqual(_siguiente_numero_desde_lista([], es_entrenamiento=True), "ENT-P0001")
+
+        # Roles revisores
+        self.assertTrue(puede_revisar_informe("Administrador"))
+        self.assertTrue(puede_revisar_informe("Logística"))
+        self.assertTrue(puede_revisar_informe("Recepción"))
+        self.assertFalse(puede_revisar_informe("Técnico"))
+
+    def test_03_generacion_pdf_2_paginas_y_watermark_entrenamiento(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+        from pypdf import PdfReader
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        # Generar PNG válido mínimo para firmas técnico y revisor
+        buf = io.BytesIO()
+        Image.new("RGBA", (120, 40), (0, 0, 0, 255)).save(buf, format="PNG")
+        sig_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        datos = {
+            "numero_informe": "P2935",
+            "folio_os": "OS-26-950",
+            "cliente_nombre": "Industrias PESA S.A. de C.V.",
+            "cliente_direccion": "Parque Industrial Querétaro",
+            "fecha_servicio": "2026-12-01",
+            "fecha_emision": "2026-12-01",
+            "marca": "Rice Lake",
+            "modelo": "920i",
+            "numero_serie": "RL-998877",
+            "id_instrumento": "BASC-01",
+            "ubicacion": "Recibo",
+            "tipo_instrumento": "Plataforma",
+            "capacidad_maxima": 3000,
+            "division_e": 1,
+            "unidad_medida": "kg",
+            "patrones_utilizados": SEED_PATRONES_OFICIALES[:2],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 500, "indicacion_inicial": 503, "indicacion_final": 500},
+                {"punto": 2, "carga_conocida": 1500, "indicacion_inicial": 1506, "indicacion_final": 1501},
+                {"punto": 3, "carga_conocida": 3000, "indicacion_inicial": 3010, "indicacion_final": 3001},
+            ],
+            "tecnico_nombre": "Alan Guevara",
+            "firma_tecnico_b64": sig_b64,
+            "reviso_nombre": "Jessica Colin",
+            "reviso_puesto": "Logística",
+            "reviso_firma_b64": sig_b64,
+            "reviso_fecha": "2026-12-01T10:30:00",
+        }
+        pdf_bytes = generar_pdf_informe_ajuste(datos)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        self.assertEqual(len(reader.pages), 2)
+        txt_p1 = reader.pages[0].extract_text() or ""
+        txt_p2 = reader.pages[1].extract_text() or ""
+        self.assertIn("P2935", txt_p1)
+        self.assertIn("NOM-010-SCFI-1994", txt_p1)
+        self.assertIn("CCA.26.01762", txt_p1)
+        self.assertIn("Jessica Colin", txt_p1)
+        self.assertIn("1 de 2", txt_p1)
+        self.assertIn("CUMPLE", txt_p2)
+        self.assertIn("2 de 2", txt_p2)
+
+        # Modo Entrenamiento: marca de agua obligatoria
+        datos_ent = dict(datos, numero_informe="ENT-P0001", folio_os="ENT-OS-0001", es_entrenamiento=True)
+        ent_bytes = generar_pdf_informe_ajuste(datos_ent)
+        ent_reader = PdfReader(io.BytesIO(ent_bytes))
+        self.assertEqual(len(ent_reader.pages), 2)
+        self.assertIn("MODO ENTRENAMIENTO", ent_reader.pages[0].extract_text() or "")
+
+    def test_04_pyqt6_offscreen_informes_y_patrones_light_dark(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+        from ui.widgets.patrones_pesas_tab import PatronesPesasTab
+
+        app = QApplication.instance() or QApplication([])
+        prev_mode = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                pat = PatronesPesasTab(rol="admin")
+                inf = InformesAjusteTab()
+                self.assertGreaterEqual(pat.tabla.columnCount(), 7)
+                self.assertEqual(inf.tbl_emt.columnCount(), 4)
+                inf.ed_cap.setText("3000")
+                inf.ed_div_e.setText("1")
+                inf._recalcular_nom010_en_vivo()
+                self.assertIn("Media (III)", inf.lbl_nom_resumen.text())
+        finally:
+            theme_manager.apply(prev_mode, persist=False)
+
+    def test_05_borrador_desde_os_det_exactitud_real_y_correo_cc(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from services.informe_ajuste_service import (
+            RECEPCION_EMAIL,
+            construir_borrador_desde_os,
+            enviar_correo_informe_sync,
+        )
+
+        # 1. Columns reales de det_exactitud en PostgreSQL
+        os_mock = {
+            "id": 99,
+            "folio_os": "OS-26-990",
+            "cliente_nombre": "Cliente Real S.A.",
+            "capacidad_maxima": "3000 kg",
+            "division_minima": "1 kg",
+            "correo_destino": "compras@cliente.com",
+        }
+        det_real = [
+            {"punto_id": 1, "valor_nominal": 500, "lectura_inicial": 502, "lectura_final": 500, "error_fila": 0},
+            {"punto_id": 2, "valor_nominal": 2500, "lectura_inicial": 2505, "lectura_final": 2502, "error_fila": 2},
+        ]
+        borrador = construir_borrador_desde_os(os_mock, det_exactitud=det_real)
+        self.assertEqual(borrador["clase_exactitud"], "III")
+        self.assertEqual(len(borrador["mediciones"]), 2)
+        self.assertEqual(borrador["mediciones"][0]["error_inicial"], 2)
+        self.assertEqual(borrador["mediciones"][0]["error_final"], 0)
+        self.assertTrue(borrador["mediciones"][0]["cumple"])
+
+        # 2. Cargas de sustitución en datos_tecnicos_json
+        os_sust = {
+            "id": 100,
+            "folio_os": "OS-26-991",
+            "cliente_nombre": "Pemex Tank",
+            "capacidad_maxima": 15000,
+            "division_minima": 5,
+            "usa_sustitucion": True,
+            "datos_tecnicos_json": '{"exactitud_sustitucion": [{"pesas": 2000, "agua": 6005, "agua_pesas": 8005, "indicacion": 8005, "regreso": 6000}]}',
+        }
+        b_sust = construir_borrador_desde_os(os_sust, det_exactitud=[])
+        self.assertTrue(b_sust["mediciones"][0]["es_sustitucion"])
+        self.assertEqual(b_sust["mediciones"][0]["error_final"], -5.0)
+
+        # 3. Correo obligatorio y regla de CC producción vs entrenamiento
+        with self.assertRaises(ValueError):
+            enviar_correo_informe_sync({"numero_informe": "P2935"}, b"%PDF-fake", "")
+
+        fake_smtp = MagicMock()
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_smtp
+        with patch.dict(
+            "os.environ",
+            {"PESA_EMAIL_USER": "test@basculaspesa.com.mx", "PESA_EMAIL_PASS": "pass123"},
+        ), patch("services.informe_ajuste_service.smtplib.SMTP", return_value=fake_ctx):
+            ok, cc_prod, _ = enviar_correo_informe_sync(
+                {"numero_informe": "P2935", "folio_os": "OS-26-990", "cliente_nombre": "X"},
+                b"%PDF-fake",
+                "cliente@x.com",
+            )
+            self.assertTrue(ok)
+            self.assertIn(RECEPCION_EMAIL, cc_prod)
+            sent_to_prod = fake_smtp.sendmail.call_args[0][1]
+            self.assertIn(RECEPCION_EMAIL, sent_to_prod)
+
+            fake_smtp.reset_mock()
+            ok_ent, cc_ent, _ = enviar_correo_informe_sync(
+                {"numero_informe": "ENT-P0001", "folio_os": "ENT-OS-0001", "cliente_nombre": "X", "es_entrenamiento": True},
+                b"%PDF-fake",
+                "cliente@x.com",
+                cc_adicional=RECEPCION_EMAIL,
+            )
+            self.assertTrue(ok_ent)
+            self.assertEqual(cc_ent, "")
+            sent_to_ent = fake_smtp.sendmail.call_args[0][1]
+            self.assertNotIn(RECEPCION_EMAIL, sent_to_ent)
 
 
 if __name__ == "__main__":

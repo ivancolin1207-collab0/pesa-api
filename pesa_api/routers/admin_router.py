@@ -6,10 +6,12 @@ Endpoints de administración y mantenimiento de datos.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Optional
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from pesa_api.core.database import get_db
@@ -553,3 +555,173 @@ async def reconstruir_equipos_desde_historial(
         res,
     )
     return {"ok": True, **res}
+
+
+# ---------------------------------------------------------------------------
+# Gestión de Firmas de Usuarios por Administrador (v4.3.0)
+# ---------------------------------------------------------------------------
+def _limpiar_firma_b64(raw: Any) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if "," in s and s.lower().startswith("data:"):
+        s = s.split(",", 1)[1].strip()
+    return s
+
+
+async def _asegurar_cols_firma_admin(db) -> None:
+    for ddl in (
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_digital TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_base64 TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_actualizada_at TIMESTAMP",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT",
+    ):
+        try:
+            await db.execute(ddl)
+        except Exception:
+            pass
+
+
+async def ejecutar_listar_firmas_usuarios_admin(db, current_user: dict) -> dict:
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo el Administrador puede recabar firmas de otros usuarios.",
+        )
+    await _asegurar_cols_firma_admin(db)
+    rows = await db.fetch(
+        """
+        SELECT id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Técnico'),
+               COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+               COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') AS firma_b64,
+               firma_actualizada_at, COALESCE(firma_recabada_por, ''),
+               COALESCE(activo, TRUE) AS activo
+        FROM cat_tecnicos
+        WHERE COALESCE(activo, TRUE) = TRUE
+        ORDER BY nombre_completo ASC
+        """
+    )
+    usuarios = []
+    for r in rows:
+        firma_b64 = r["firma_b64"] or ""
+        upd = r["firma_actualizada_at"]
+        usuarios.append({
+            "id": r["id"],
+            "nombre_completo": r["nombre_completo"],
+            "usuario": r[2],
+            "rol": r[3],
+            "puesto_firma": r[4],
+            "tiene_firma": bool(firma_b64.strip()),
+            "firma_base64": firma_b64,
+            "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
+            "firma_recabada_por": r[7],
+        })
+    return {"ok": True, "usuarios": usuarios, "total": len(usuarios)}
+
+
+async def ejecutar_guardar_firma_usuario_admin(
+    usuario_id: int,
+    payload: Optional[dict],
+    db,
+    current_user: dict,
+) -> dict:
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo el Administrador puede recabar firmas de usuarios.",
+        )
+    await _asegurar_cols_firma_admin(db)
+    body = payload or {}
+    raw_firma = body.get("firma_base64") or body.get("firma_digital") or body.get("firma") or ""
+    firma_b64 = _limpiar_firma_b64(raw_firma)
+    if not firma_b64:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Se requiere una firma válida en formato Base64 PNG.",
+        )
+    try:
+        raw_bytes = base64.b64decode(firma_b64, validate=True)
+        if len(raw_bytes) > 2 * 1024 * 1024:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="La firma excede 2 MB.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Firma Base64 inválida.")
+
+    puesto = (body.get("puesto_firma") or "").strip() or None
+    recabada_por = str(current_user.get("username") or current_user.get("nombre") or "Admin")
+
+    row = await db.fetchrow(
+        """
+        UPDATE cat_tecnicos
+        SET firma_digital = $1,
+            firma_base64 = $1,
+            firma_actualizada_at = NOW(),
+            firma_recabada_por = $2,
+            puesto_firma = COALESCE($3, puesto_firma)
+        WHERE id = $4
+        RETURNING id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Técnico'),
+                  COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                  firma_actualizada_at, COALESCE(firma_recabada_por, '')
+        """,
+        firma_b64,
+        recabada_por,
+        puesto,
+        int(usuario_id),
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Usuario id={usuario_id} no encontrado.")
+
+    upd = row["firma_actualizada_at"]
+    return {
+        "ok": True,
+        "usuario_id": row["id"],
+        "nombre_completo": row["nombre_completo"],
+        "usuario": row[2],
+        "rol": row[3],
+        "puesto_firma": row[4],
+        "tiene_firma": True,
+        "firma_base64": firma_b64,
+        "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
+        "firma_recabada_por": row[6],
+    }
+
+
+@router.get(
+    "/usuarios/firmas",
+    summary="Listar usuarios con su estatus y firma guardada (Solo Admin)",
+)
+async def listar_firmas_usuarios_admin(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_listar_firmas_usuarios_admin(db=db, current_user=current_user)
+
+
+@router.put(
+    "/usuarios/{usuario_id}/firma",
+    summary="Guardar/actualizar firma recabada de cualquier usuario (Solo Admin)",
+)
+@router.post(
+    "/usuarios/{usuario_id}/firma",
+    include_in_schema=False,
+)
+async def guardar_firma_usuario_admin(
+    usuario_id: int,
+    request: Request,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    return await ejecutar_guardar_firma_usuario_admin(
+        usuario_id=usuario_id,
+        payload=body,
+        db=db,
+        current_user=current_user,
+    )

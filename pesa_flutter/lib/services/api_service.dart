@@ -2300,6 +2300,178 @@ class ApiService {
     }
     return null;
   }
+
+  // ── v4.3.0: Recabar Firmas (Admin) + Informes de Ajuste ─────────────────────
+  Future<List<Map<String, dynamic>>> getAdminUsuariosFirmas() async {
+    for (final path in ['/api/admin/usuarios/firmas', '/api/v1/admin/usuarios/firmas']) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+      }
+      if (resp.statusCode == 403) {
+        throw Exception('Acceso denegado: Solo el Administrador puede recabar firmas.');
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic> && decoded['usuarios'] is List) {
+          return List<Map<String, dynamic>>.from(
+            (decoded['usuarios'] as List).whereType<Map<String, dynamic>>(),
+          );
+        }
+      }
+    }
+    return [];
+  }
+
+  Future<Map<String, dynamic>?> guardarFirmaUsuarioAdmin(
+    int usuarioId, {
+    required String firmaBase64,
+    String? puestoFirma,
+  }) async {
+    final body = jsonEncode({
+      'firma_base64': firmaBase64,
+      if (puestoFirma != null && puestoFirma.trim().isNotEmpty)
+        'puesto_firma': puestoFirma.trim(),
+    });
+    for (final path in ['/api/admin/usuarios/$usuarioId/firma', '/api/v1/admin/usuarios/$usuarioId/firma']) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _putWithRetry(uri, body, timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _putWithRetry(uri, body, timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      } else if (resp.statusCode == 403 || resp.statusCode == 400 || resp.statusCode == 404) {
+        String msg = 'Error ${resp.statusCode}';
+        try {
+          final err = jsonDecode(resp.body);
+          if (err is Map && err['detail'] != null) msg = err['detail'].toString();
+        } catch (_) {}
+        throw Exception(msg);
+      }
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> getMiFirmaPerfil() async {
+    for (final path in ['/api/usuarios/mi-firma', '/api/v1/usuarios/mi-firma']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is Map<String, dynamic>) return decoded;
+        }
+      } catch (e) {
+        debugPrint('[API] getMiFirmaPerfil error: $e');
+      }
+    }
+    return null;
+  }
+
+  Future<List<Map<String, dynamic>>> getInformesAjuste({String filtro = ''}) async {
+    final qs = filtro.trim().isNotEmpty ? '?filtro=${Uri.encodeQueryComponent(filtro.trim())}' : '';
+    for (final path in ['/api/informes-ajuste$qs', '/api/v1/informes-ajuste$qs']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is List) {
+            return decoded.whereType<Map<String, dynamic>>().toList();
+          }
+        }
+      } catch (e) {
+        debugPrint('[API] getInformesAjuste ($path) error: $e');
+      }
+    }
+    return [];
+  }
+
+  Future<Map<String, dynamic>> revisarFirmarInformeAjuste(int informeId) async {
+    for (final path in [
+      '/api/informes-ajuste/$informeId/revisar-firmar',
+      '/api/v1/informes-ajuste/$informeId/revisar-firmar',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) {
+        String msg = 'Error ${resp.statusCode}';
+        try {
+          final err = jsonDecode(resp.body);
+          if (err is Map && err['detail'] != null) msg = err['detail'].toString();
+        } catch (_) {}
+        throw Exception(msg);
+      }
+    }
+    throw Exception('Endpoint de revisión no disponible.');
+  }
+
+  Future<Map<String, dynamic>> enviarInformeAjuste(int informeId, String correoDestino) async {
+    final body = jsonEncode({'correo_destino': correoDestino.trim()});
+    for (final path in [
+      '/api/informes-ajuste/$informeId/enviar',
+      '/api/v1/informes-ajuste/$informeId/enviar',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _postWithRetry(uri, body, timeout: const Duration(seconds: 30));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _postWithRetry(uri, body, timeout: const Duration(seconds: 30));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) {
+        String msg = 'Error ${resp.statusCode}';
+        try {
+          final err = jsonDecode(resp.body);
+          if (err is Map && err['detail'] != null) msg = err['detail'].toString();
+        } catch (_) {}
+        throw Exception(msg);
+      }
+    }
+    throw Exception('Endpoint de envío no disponible.');
+  }
+
+  Future<Uint8List?> descargarPdfInformeAjuste(int informeId) async {
+    for (final path in [
+      '/api/informes-ajuste/$informeId/pdf',
+      '/api/v1/informes-ajuste/$informeId/pdf',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+      }
+      if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+        return resp.bodyBytes;
+      }
+    }
+    return null;
+  }
 }
 
 

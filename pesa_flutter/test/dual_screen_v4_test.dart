@@ -20,6 +20,8 @@ import 'package:pesa_tablet/screens/nuevo_doc_screen.dart';
 import 'package:pesa_tablet/screens/control_recepcion_screen.dart';
 import 'package:pesa_tablet/screens/pdf_preview_aprobacion_screen.dart';
 import 'package:pesa_tablet/screens/settings_screen.dart';
+import 'package:pesa_tablet/screens/recabar_firmas_screen.dart';
+import 'package:pesa_tablet/screens/informes_ajuste_screen.dart';
 import 'package:pesa_tablet/services/api_service.dart';
 import 'package:pesa_tablet/services/auth_service.dart';
 import 'package:pesa_tablet/services/local_db_service.dart';
@@ -1030,6 +1032,97 @@ void main() {
           await tester.pump();
           expect(tapped, isTrue);
         }
+      }
+    });
+  });
+
+  group('v4.3.0 RBAC, Recabar Firmas (Admin) e Informes de Ajuste', () {
+    test('UsuarioActual.puedeRevisarInforme valida Admin, Logística y Recepción', () {
+      expect(UsuarioActual.puedeRevisarInforme('Administrador'), isTrue);
+      expect(UsuarioActual.puedeRevisarInforme('Logística'), isTrue);
+      expect(UsuarioActual.puedeRevisarInforme('Recepción'), isTrue);
+      expect(UsuarioActual.puedeRevisarInforme('Técnico'), isFalse);
+    });
+
+    testWidgets('RecabarFirmasScreen restringe acceso si no es Admin', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      // Asegurar sesión no-admin en ApiService (tests previos inyectaron token admin)
+      ApiService.instance.injectToken('eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoidGVjbmljbyJ9.sig');
+      tester.view.physicalSize = const Size(840, 920);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final auth = AuthService();
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<AuthService>.value(value: auth),
+            ChangeNotifierProvider<SyncService>(create: (_) => SyncService()),
+          ],
+          child: MaterialApp(
+            theme: PesaTheme.darkTheme,
+            home: const RecabarFirmasScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Acceso exclusivo de Administrador'), findsOneWidget);
+    });
+
+    testWidgets('RecabarFirmasScreen muestra pad táctil si es Admin', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      ApiService.instance.injectToken('eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.sig');
+      tester.view.physicalSize = const Size(840, 920);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final auth = AuthService();
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<AuthService>.value(value: auth),
+            ChangeNotifierProvider<SyncService>(create: (_) => SyncService()),
+          ],
+          child: MaterialApp(
+            theme: PesaTheme.darkTheme,
+            home: const RecabarFirmasScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Recabar Firmas de Usuarios'), findsOneWidget);
+    });
+
+    testWidgets('InformesAjusteScreen renderiza sin overflow en claro y oscuro', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final auth = AuthService();
+      for (final theme in [PesaTheme.lightTheme, PesaTheme.darkTheme]) {
+        tester.view.physicalSize = const Size(380, 840);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<AuthService>.value(value: auth),
+              ChangeNotifierProvider<SyncService>(create: (_) => SyncService()),
+            ],
+            child: MaterialApp(
+              theme: theme,
+              home: const InformesAjusteScreen(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.textContaining('Informes de Servicio'), findsWidgets);
       }
     });
   });

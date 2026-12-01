@@ -91,6 +91,26 @@ def puede_ver_control_recepcion(rol_o_user) -> bool:
     return es_admin(rol_o_user) or es_recepcion(rol_o_user)
 
 
+def puede_revisar_informe(rol_o_user) -> bool:
+    """Únicamente ADMIN, LOGÍSTICA y RECEPCIÓN pueden revisar y firmar Informes de Ajuste."""
+    if isinstance(rol_o_user, dict):
+        rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
+    else:
+        rol = str(rol_o_user or "")
+    canon = normalizar_rol(rol)
+    return canon in ("admin", "logistica", "recepcion")
+
+
+def puede_gestionar_patrones(rol_o_user) -> bool:
+    """Únicamente ADMIN y LOGÍSTICA pueden editar el catálogo de pesas patrón."""
+    if isinstance(rol_o_user, dict):
+        rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
+    else:
+        rol = str(rol_o_user or "")
+    canon = normalizar_rol(rol)
+    return canon in ("admin", "logistica")
+
+
 # ─── Permisos por rol ─────────────────────────────────────────────────────────
 # Define qué operaciones puede hacer cada rol.
 # Las claves son strings de permiso usados en session.can(...)
@@ -174,26 +194,26 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "control_recepcion", "mi_firma", "lote", "buscar_os",
+        "dashboard", "control_recepcion", "informes_ajuste", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
-        "dashboard", "lote", "buscar_os",
-        "escaneos",
+        "dashboard", "informes_ajuste", "mi_firma", "lote", "buscar_os",
+        "escaneos", "catalogos",
     ],
     "servicio": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
     ],
     # Calibrador: mismo menú que técnico + acceso a buscar OS (para ver calibraciones)
     "calibrador": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
     ],
     # Inspector: mismo menú que técnico + acceso a buscar OS (para ver inspecciones)
     "inspector": [
-        "dashboard", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "control_recepcion", "buscar_os", "escaneos",
+        "dashboard", "control_recepcion", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
     ],
 }
 

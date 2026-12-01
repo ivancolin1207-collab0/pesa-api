@@ -209,6 +209,11 @@ try:
     _SQLITE_SCHEMA = _SQLITE_SCHEMA + "\n" + _DDL_EQUIPOS_SQLITE
 except Exception:
     pass
+try:
+    from services.informe_ajuste_service import DDL_INFORMES_SQLITE as _DDL_INFORMES_SQLITE
+    _SQLITE_SCHEMA = _SQLITE_SCHEMA + "\n" + _DDL_INFORMES_SQLITE
+except Exception:
+    pass
 
 
 # ══════════════════════════════════════════════════════════════════════════════

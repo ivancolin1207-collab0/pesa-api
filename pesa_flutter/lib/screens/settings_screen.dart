@@ -1,5 +1,6 @@
 // lib/screens/settings_screen.dart — Pantalla de Ajustes (Apariencia, Red y Firma)
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../services/config_service.dart';
 import '../services/api_service.dart';
@@ -133,6 +134,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (context.watch<AuthService>().isAdmin) ...[
+                    PesaCard(
+                      child: Row(
+                        children: [
+                          Icon(Icons.badge_outlined, color: c.brandAccent, size: 22),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Recabar Firmas de Usuarios',
+                                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: c.textPrimary),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Captura en pantalla la firma de Logística, Recepción o Técnicos y guárdala en su perfil.',
+                                  style: TextStyle(fontSize: 12, color: c.textSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          FilledButton(
+                            onPressed: () => context.go('/recabar-firmas'),
+                            child: const Text('Abrir'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
                   // ── 1. Apariencia (Automático | Claro | Oscuro) ──────────
                   PesaCard(
                     child: Column(

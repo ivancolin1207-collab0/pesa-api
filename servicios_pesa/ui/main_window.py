@@ -66,11 +66,12 @@ ConfiguracionWidget = None
 _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
-    ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "servicio", "calibrador", "inspector"]),
+    ("informes_ajuste",   "informes_ajuste",   "Informes de Ajuste",   "Informes NOM-010-SCFI-1994, revisión y envío PDF", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
+    ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("lote",              "lote",              "Generar Formatos",     "Asistente de generación de OS, RMA y RE",        ["admin", "logistica"]),
     ("buscar_os",         "buscar_os",         "Buscar / Historial",   "Buscar, editar y consultar órdenes",             ["admin", "logistica", "recepcion", "calibrador", "inspector"]),
     ("escaneos",          "escaneos",          "Adjuntar Escaneo",     "Adjuntar formato físico escaneado",              ["admin", "logistica", "servicio", "recepcion"]),
-    ("catalogos",         "catalogos",         "Catálogos",            "Clientes, técnicos y básculas / activos",        ["admin", "recepcion"]),
+    ("catalogos",         "catalogos",         "Catálogos",            "Clientes, técnicos, básculas y patrones",        ["admin", "logistica", "recepcion"]),
     ("configuracion",     "configuracion",     "Configuración",        "Conexión a BD y ajustes del sistema",            ["admin"]),
 ]
 
@@ -1076,6 +1077,8 @@ class MainWindow(QMainWindow):
                     w.goto_escaneos.connect(self._on_goto_escaneos)
                 if hasattr(w, "solicitar_nuevo_formato"):
                     w.solicitar_nuevo_formato.connect(self.ir_a_generar_formato)
+                if hasattr(w, "solicitar_informe_ajuste"):
+                    w.solicitar_informe_ajuste.connect(self.ir_a_informe_ajuste)
                 # Navegacion desacoplada: senal limpia sin traversal de arbol
                 if hasattr(w, "navegar_a"):
                     w.navegar_a.connect(self._navigate)
@@ -1084,6 +1087,10 @@ class MainWindow(QMainWindow):
             elif key == "mi_firma":
                 from ui.widgets.firma_widget import FirmaWidget
                 return FirmaWidget()
+
+            elif key == "informes_ajuste":
+                from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+                return InformesAjusteTab()
 
             elif key == "nueva_os":
                 _cls = OSFormWidget
@@ -1303,6 +1310,12 @@ class MainWindow(QMainWindow):
         w = self._pages.get("escaneos")
         if w and hasattr(w, "set_folio"):
             w.set_folio(folio)
+
+    def ir_a_informe_ajuste(self, folio_os: str) -> None:
+        self._navigate("informes_ajuste")
+        page = self._pages.get("informes_ajuste")
+        if page and hasattr(page, "cargar_desde_os"):
+            page.cargar_desde_os(folio_os)
 
     def _on_os_saved(self, folio: str) -> None:
         self.statusBar().showMessage(f"OS guardada: {folio}", 6000)

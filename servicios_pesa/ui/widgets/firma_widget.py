@@ -49,7 +49,10 @@ class _LoadFirmaWorker(QThread):
         try:
             with db_pool.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT firma_digital FROM cat_tecnicos WHERE id = %s", (self._uid,))
+                    cur.execute(
+                        "SELECT COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') FROM cat_tecnicos WHERE id = %s",
+                        (self._uid,),
+                    )
                     row = cur.fetchone()
                     if row and row[0] and str(row[0]).strip():
                         self.loaded.emit(str(row[0]).strip())
@@ -75,8 +78,8 @@ class _SaveFirmaWorker(QThread):
             with db_pool.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE cat_tecnicos SET firma_digital = %s WHERE id = %s RETURNING id",
-                        (self._b64, self._uid),
+                        "UPDATE cat_tecnicos SET firma_digital = %s, firma_base64 = %s, firma_actualizada_at = CURRENT_TIMESTAMP WHERE id = %s RETURNING id",
+                        (self._b64, self._b64, self._uid),
                     )
                     upd_tec = cur.fetchone()
                     if not upd_tec:

@@ -165,7 +165,7 @@ async def _guardar_firma_impl(target_id: int, request: Request, db, current_user
 
     try:
         row = await db.fetchrow(
-            "UPDATE cat_tecnicos SET firma_digital = $1 WHERE id = $2 RETURNING id",
+            "UPDATE cat_tecnicos SET firma_digital = $1, firma_base64 = $1, firma_actualizada_at = NOW() WHERE id = $2 RETURNING id",
             firma_b64,
             real_id,
         )
@@ -173,7 +173,7 @@ async def _guardar_firma_impl(target_id: int, request: Request, db, current_user
             username = str(current_user.get("username") or "").strip()
             if username and real_id == (id_tecnico_de(current_user) or real_id):
                 row = await db.fetchrow(
-                    "UPDATE cat_tecnicos SET firma_digital = $1 WHERE LOWER(TRIM(usuario)) = LOWER(TRIM($2)) RETURNING id",
+                    "UPDATE cat_tecnicos SET firma_digital = $1, firma_base64 = $1, firma_actualizada_at = NOW() WHERE LOWER(TRIM(usuario)) = LOWER(TRIM($2)) RETURNING id",
                     firma_b64,
                     username,
                 )

@@ -281,6 +281,11 @@ class DatabasePool:
             _MIGRATIONS.extend(DDL_EQUIPOS_PG_STATEMENTS)
         except Exception as _eq_ddl_err:
             logger.debug("_ensure_schema DDL_EQUIPOS omitido: %s", _eq_ddl_err)
+        try:
+            from services.informe_ajuste_service import DDL_INFORMES_PG_STATEMENTS
+            _MIGRATIONS.extend(DDL_INFORMES_PG_STATEMENTS)
+        except Exception as _inf_ddl_err:
+            logger.debug("_ensure_schema DDL_INFORMES omitido: %s", _inf_ddl_err)
 
         conn = None
         try:

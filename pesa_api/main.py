@@ -24,6 +24,7 @@ from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, control_recepcion,
+    informes_ajuste_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -156,6 +157,8 @@ async def lifespan(app: FastAPI):
                     _sys.path.insert(0, _srv_dir)
                 from services.equipo_service import asegurar_tablas_equipos_async
                 await asegurar_tablas_equipos_async(conn)
+                from services.informe_ajuste_service import asegurar_tablas_informes_async
+                await asegurar_tablas_informes_async(conn)
             except Exception as _eq_err:
                 logger.warning("⚠️  DDL equipos_cliente en lifespan omitido: %s", _eq_err)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")
@@ -249,6 +252,9 @@ app.include_router(admin_router.router,      prefix="/api/admin",             ta
 # ── Control de Recepción (exclusivo ADMIN y RECEPCION — v4.1.0) ────────
 app.include_router(control_recepcion.router, prefix="/api/recepcion",         tags=["Control de Recepción"])
 app.include_router(control_recepcion.router, prefix="/api/v1/recepcion",      tags=["Control de Recepción V1"])
+# ── Informes de Ajuste NOM-010, Patrones y Mi Firma (v4.3.0) ───────────
+app.include_router(informes_ajuste_router.router, prefix="/api/v1",           tags=["Informes de Ajuste V1"])
+app.include_router(informes_ajuste_router.router, prefix="/api",              tags=["Informes de Ajuste Legacy"])
 
 # ── Archivos Estáticos (PDFs y adjuntos) ──────────────────────────────────────
 import os

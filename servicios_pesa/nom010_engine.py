@@ -1,0 +1,436 @@
+# -*- coding: utf-8 -*-
+"""Motor metrológico NOM-010-SCFI-1994 para Informes de Servicio (Ajuste).
+
+Calcula la Clase de Exactitud (I, II, III, IIII) a partir de la capacidad
+máxima y la división de verificación `e`, así como los Errores Máximos
+Tolerados (EMT) EN SERVICIO (doble de la verificación inicial de la Tabla 4
+de la NOM-010-SCFI-1994: ±1.0 e, ±2.0 e y ±3.0 e) y la evaluación en vivo
+de cumplimiento por punto de medición.
+"""
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+
+_UNIT_TO_GRAMS: Dict[str, float] = {
+    "mg": 0.001,
+    "g": 1.0,
+    "gr": 1.0,
+    "grs": 1.0,
+    "kg": 1000.0,
+    "kgs": 1000.0,
+    "t": 1_000_000.0,
+    "ton": 1_000_000.0,
+    "tons": 1_000_000.0,
+    "tonelada": 1_000_000.0,
+    "toneladas": 1_000_000.0,
+    "lb": 453.59237,
+    "lbs": 453.59237,
+    "oz": 28.349523125,
+}
+
+# Tabla 4 de NOM-010-SCFI-1994 (tramos superiores en múltiplos de e).
+# En servicio, los EMT son exactamente el DOBLE de la verificación inicial:
+# Tramo 1: ±0.5 e * 2 = ±1.0 e
+# Tramo 2: ±1.0 e * 2 = ±2.0 e
+# Tramo 3: ±1.5 e * 2 = ±3.0 e
+_TRAMOS_NOM010: Dict[str, List[Tuple[Optional[float], float, str]]] = {
+    "I": [
+        (50_000.0, 1.0, "0 a 50 000 e"),
+        (200_000.0, 2.0, "50 000 e a 200 000 e"),
+        (None, 3.0, "Más de 200 000 e"),
+    ],
+    "II": [
+        (5_000.0, 1.0, "0 a 5 000 e"),
+        (20_000.0, 2.0, "5 000 e a 20 000 e"),
+        (100_000.0, 3.0, "20 000 e a 100 000 e"),
+    ],
+    "III": [
+        (500.0, 1.0, "0 a 500 e"),
+        (2_000.0, 2.0, "500 e a 2 000 e"),
+        (10_000.0, 3.0, "2 000 e a 10 000 e"),
+    ],
+    "IIII": [
+        (50.0, 1.0, "0 a 50 e"),
+        (200.0, 2.0, "50 e a 200 e"),
+        (1_000.0, 3.0, "200 e a 1 000 e"),
+    ],
+}
+
+_CLASE_ETIQUETAS: Dict[str, str] = {
+    "I": "Especial (I)",
+    "II": "Fina (II)",
+    "III": "Media (III)",
+    "IIII": "Ordinaria (IIII)",
+}
+
+
+def parse_valor_y_unidad(raw: Any, default_unit: str = "kg") -> Tuple[float, str]:
+    """Extrae `(valor_numerico, unidad)` de una cadena como '500 kg', '0.5 g' o 1000."""
+    if raw is None:
+        return 0.0, default_unit
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return (0.0 if math.isnan(val) else val), default_unit
+
+    txt = str(raw).strip()
+    if not txt:
+        return 0.0, default_unit
+
+    txt_clean = txt.replace(",", "")
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", txt_clean)
+    if not m:
+        return 0.0, default_unit
+    try:
+        val = float(m.group(0))
+    except ValueError:
+        val = 0.0
+
+    rest = (txt_clean[m.end():] or "").strip().lower()
+    unidad = default_unit.lower()
+    if rest:
+        tok = re.split(r"[\s/;()]+", rest)[0]
+        if tok in _UNIT_TO_GRAMS:
+            unidad = tok
+    return val, unidad
+
+
+def convertir_a_gramos(valor: Any, unidad: Optional[str] = None, default_unit: str = "kg") -> float:
+    """Convierte un valor en mg/g/kg/t/lb/oz a gramos."""
+    val_num, parsed_unit = parse_valor_y_unidad(valor, default_unit=unidad or default_unit)
+    u = (unidad or parsed_unit or default_unit).strip().lower()
+    factor = _UNIT_TO_GRAMS.get(u, _UNIT_TO_GRAMS.get(parsed_unit, 1000.0))
+    return val_num * factor
+
+
+def normalizar_clase_exactitud(clase: Optional[str]) -> Optional[str]:
+    """Normaliza cadenas como 'III', 'Clase III', 'Media (III)', '4', 'IIII'."""
+    if not clase:
+        return None
+    s = str(clase).strip().upper()
+    s = re.sub(r"CLASE\s*", "", s)
+    for token in ("IIII", "IV", "III", "II", "I"):
+        if token in s:
+            return "IIII" if token == "IV" else token
+    if "ESPECIAL" in s:
+        return "I"
+    if "FINA" in s:
+        return "II"
+    if "MEDIA" in s:
+        return "III"
+    if "ORDINARIA" in s:
+        return "IIII"
+    if s in ("1", "2", "3", "4"):
+        return {"1": "I", "2": "II", "3": "III", "4": "IIII"}[s]
+    return None
+
+
+def _fmt_num(val: float) -> str:
+    if abs(val - round(val)) < 1e-9:
+        return f"{int(round(val))}"
+    return f"{val:.4f}".rstrip("0").rstrip(".")
+
+
+def clasificar_instrumento_nom010(
+    capacidad_maxima: Any,
+    division_e: Any,
+    unidad_capacidad: Optional[str] = None,
+    unidad_division: Optional[str] = None,
+    clase_forzada: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Clasifica el instrumento conforme a la Tabla 3 de NOM-010-SCFI-1994."""
+    cap_val, cap_unit = parse_valor_y_unidad(capacidad_maxima, default_unit=unidad_capacidad or "kg")
+    div_val, div_unit = parse_valor_y_unidad(division_e, default_unit=unidad_division or cap_unit or "kg")
+
+    if unidad_capacidad:
+        cap_unit = unidad_capacidad.strip().lower()
+    if unidad_division:
+        div_unit = unidad_division.strip().lower()
+
+    cap_g = convertir_a_gramos(cap_val, cap_unit)
+    e_g = convertir_a_gramos(div_val, div_unit)
+
+    factor_e_en_cap = _UNIT_TO_GRAMS.get(div_unit, 1000.0) / max(_UNIT_TO_GRAMS.get(cap_unit, 1000.0), 1e-12)
+    e_en_unidad_carga = div_val * factor_e_en_cap
+
+    n = (cap_g / e_g) if e_g > 0 else 0.0
+    forzada = normalizar_clase_exactitud(clase_forzada)
+
+    if forzada:
+        clase = forzada
+        origen = "manual"
+    else:
+        origen = "automatico"
+        if n <= 0:
+            clase = "III"
+        elif n > 100_000 or (n >= 50_000 and e_g <= 0.001 + 1e-12):
+            clase = "I"
+        elif (0.001 <= e_g <= 0.05 and 100 <= n <= 100_000) or (e_g >= 0.1 and 5_000 <= n <= 100_000):
+            clase = "II"
+        elif e_g >= 5.0 and n < 500:
+            clase = "IIII"
+        elif (0.1 <= e_g <= 2.0 and 100 <= n <= 10_000) or (e_g >= 5.0 and 500 <= n <= 10_000):
+            clase = "III"
+        elif n >= 50_000:
+            clase = "I"
+        elif n >= 10_000:
+            clase = "II"
+        elif n >= 500:
+            clase = "III"
+        else:
+            clase = "IIII"
+
+    return {
+        "clase": clase,
+        "clase_etiqueta": _CLASE_ETIQUETAS[clase],
+        "origen": origen,
+        "capacidad_maxima": cap_val,
+        "unidad_capacidad": cap_unit,
+        "division_e": div_val,
+        "unidad_division": div_unit,
+        "e_en_unidad_carga": e_en_unidad_carga,
+        "capacidad_g": cap_g,
+        "e_g": e_g,
+        "n_divisiones": round(n, 2),
+        "tramos": resumen_tramos_emt(clase, div_val, div_unit, cap_val, e_en_unidad_carga, cap_unit),
+    }
+
+
+def calcular_emt_servicio(
+    clase: str,
+    carga: Any,
+    division_e: Any,
+    unidad_carga: Optional[str] = None,
+    unidad_division: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Calcula el EMT en servicio (2 × Tabla 4 NOM-010-SCFI-1994) para una carga dada.
+
+    Devuelve diccionario con `multiplo_e` (1.0, 2.0 o 3.0), `emt_valor` (en la misma
+    unidad que `unidad_carga` o la unidad de la carga), `emt_en_unidad_division` y `tramo`.
+    """
+    clase_norm = normalizar_clase_exactitud(clase) or "III"
+    carga_val, c_unit = parse_valor_y_unidad(carga, default_unit=unidad_carga or "kg")
+    div_val, d_unit = parse_valor_y_unidad(division_e, default_unit=unidad_division or c_unit or "kg")
+
+    if unidad_carga:
+        c_unit = unidad_carga.strip().lower()
+    if unidad_division:
+        d_unit = unidad_division.strip().lower()
+
+    if div_val <= 0:
+        return {
+            "clase": clase_norm,
+            "carga": carga_val,
+            "multiplo_e": 0.0,
+            "emt_valor": 0.0,
+            "emt_unidad_division": 0.0,
+            "tramo": "Sin división e",
+            "n_carga": 0.0,
+        }
+
+    carga_g = abs(convertir_a_gramos(carga_val, c_unit))
+    e_g = convertir_a_gramos(div_val, d_unit)
+    n_carga = (carga_g / e_g) if e_g > 0 else 0.0
+
+    tramos = _TRAMOS_NOM010[clase_norm]
+    multiplo = tramos[-1][1]
+    tramo_desc = tramos[-1][2]
+    for max_e, mult, desc in tramos:
+        if max_e is None or n_carga <= max_e + 1e-9:
+            multiplo = mult
+            tramo_desc = desc
+            break
+
+    # Convert e to the load unit so EMT is directly comparable with error = lectura - carga
+    c_factor = _UNIT_TO_GRAMS.get(c_unit, 1000.0)
+    e_in_load_unit = e_g / max(c_factor, 1e-12)
+    emt_en_unidad_carga = round(multiplo * e_in_load_unit, 6)
+    emt_en_unidad_div = round(multiplo * div_val, 6)
+
+    return {
+        "clase": clase_norm,
+        "carga": carga_val,
+        "unidad_carga": c_unit,
+        "multiplo_e": multiplo,
+        "emt_valor": emt_en_unidad_carga,
+        "emt_unidad_division": emt_en_unidad_div,
+        "unidad_division": d_unit,
+        "tramo": tramo_desc,
+        "n_carga": round(n_carga, 2),
+    }
+
+
+def resumen_tramos_emt(
+    clase: str,
+    division_e: float,
+    unidad_division: str = "kg",
+    capacidad_maxima: Optional[float] = None,
+    e_en_unidad_carga: Optional[float] = None,
+    unidad_capacidad: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Genera los 3 tramos de EMT en servicio (±1.0 e, ±2.0 e, ±3.0 e) para tabla resumen."""
+    clase_norm = normalizar_clase_exactitud(clase) or "III"
+    u_div = (unidad_division or "kg").strip()
+    u_cap = (unidad_capacidad or u_div).strip()
+    e_carga = e_en_unidad_carga if (e_en_unidad_carga and e_en_unidad_carga > 0) else division_e
+
+    tramos = _TRAMOS_NOM010[clase_norm]
+    rows: List[Dict[str, Any]] = []
+    prev_e = 0.0
+    for idx, (max_e, mult, desc) in enumerate(tramos):
+        carga_min = round(prev_e * e_carga, 6)
+        if max_e is not None:
+            carga_max_val: Optional[float] = round(max_e * e_carga, 6)
+            if capacidad_maxima and capacidad_maxima > 0:
+                carga_max_val = min(carga_max_val, round(capacidad_maxima, 6))
+        else:
+            carga_max_val = round(capacidad_maxima, 6) if (capacidad_maxima and capacidad_maxima > 0) else None
+
+        emt_div = round(mult * division_e, 6)
+        emt_carga = round(mult * e_carga, 6)
+        rango_carga = (
+            f"{_fmt_num(carga_min)} a {_fmt_num(carga_max_val)} {u_cap}"
+            if carga_max_val is not None
+            else f"> {_fmt_num(carga_min)} {u_cap}"
+        )
+        rows.append({
+            "tramo": idx + 1,
+            "rango_e": desc,
+            "rango_carga": rango_carga,
+            "multiplo_e": mult,
+            "emt_label": f"±{_fmt_num(mult)} e",
+            "emt_valor": emt_div,
+            "emt_unidad": u_div,
+            "emt_en_carga": emt_carga,
+            "emt_texto": f"±{_fmt_num(emt_div)} {u_div}",
+        })
+        if max_e is None:
+            break
+        prev_e = max_e
+        if capacidad_maxima and capacidad_maxima > 0 and max_e * e_carga >= capacidad_maxima - 1e-9:
+            break
+    return rows
+
+
+def _to_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return None if math.isnan(v) else v
+    s = str(val).strip().replace(",", "")
+    if not s or s == "-":
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        num, _ = parse_valor_y_unidad(s)
+        return num
+
+
+def evaluar_mediciones_nom010(
+    clase: str,
+    division_e: Any,
+    puntos: List[Dict[str, Any]],
+    unidad_carga: Optional[str] = None,
+    unidad_division: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evalúa errores antes/después, EMT en servicio y cumplimiento por punto.
+
+    Soporta tanto puntos normales (`carga_conocida`, `indicacion_inicial`, `indicacion_final`)
+    como puntos por cargas de sustitución (`es_sustitucion=True` o presencia de `regreso`,
+    `agua` / `agua_pesas` para que evalúe máximo error de indicación y regreso).
+    """
+    u_carga = (unidad_carga or "kg").strip().lower()
+    div_val, div_unit = parse_valor_y_unidad(division_e, default_unit=unidad_division or u_carga)
+    if unidad_division:
+        div_unit = unidad_division.strip().lower()
+
+    evaluados: List[Dict[str, Any]] = []
+    max_err_inicial = 0.0
+    max_err_final = 0.0
+    todos_cumplen = True
+    hay_eval = False
+
+    for idx, p in enumerate(puntos or [], start=1):
+        row = dict(p)
+        carga = _to_float(row.get("carga_conocida"))
+        if carga is None:
+            carga = _to_float(row.get("pesas")) or 0.0
+        agua = _to_float(row.get("agua"))
+        agua_pesas = _to_float(row.get("agua_pesas"))
+        regreso = _to_float(row.get("regreso"))
+        es_sust = bool(row.get("es_sustitucion")) or (agua is not None and regreso is not None)
+
+        carga_ref = (agua_pesas if (es_sust and agua_pesas is not None) else carga) or 0.0
+        ind_ini = _to_float(row.get("indicacion_inicial"))
+        ind_fin = _to_float(row.get("indicacion_final"))
+        if ind_ini is None:
+            ind_ini = _to_float(row.get("l_inicial"))
+        if ind_fin is None:
+            ind_fin = _to_float(row.get("l_final"))
+
+        err_ini = _to_float(row.get("error_inicial"))
+        if err_ini is None and ind_ini is not None:
+            err_ini = round(ind_ini - carga_ref, 6)
+
+        err_fin = _to_float(row.get("error_final"))
+        if err_fin is None and ind_fin is not None:
+            err_carga = round(ind_fin - carga_ref, 6)
+            if es_sust and regreso is not None and agua is not None:
+                err_reg = round(regreso - agua, 6)
+                err_fin = err_carga if abs(err_carga) >= abs(err_reg) else err_reg
+            else:
+                err_fin = err_carga
+
+        emt_info = calcular_emt_servicio(
+            clase=clase,
+            carga=carga_ref,
+            division_e=div_val,
+            unidad_carga=u_carga,
+            unidad_division=div_unit,
+        )
+        emt_val = emt_info["emt_valor"]
+        emt_en_div = emt_info["emt_unidad_division"]
+
+        # Error may be captured in load unit; compare against emt_valor in load unit
+        if err_fin is not None and div_val > 0:
+            cumple = abs(err_fin) <= emt_val + 1e-9
+            hay_eval = True
+            if not cumple:
+                todos_cumplen = False
+        elif err_fin is not None:
+            cumple = True
+            hay_eval = True
+        else:
+            cumple = None
+
+        if err_ini is not None:
+            max_err_inicial = max(max_err_inicial, abs(err_ini))
+        if err_fin is not None:
+            max_err_final = max(max_err_final, abs(err_fin))
+
+        row["punto"] = row.get("punto") or idx
+        row["carga_conocida"] = carga_ref
+        row["indicacion_inicial"] = ind_ini
+        row["error_inicial"] = err_ini
+        row["indicacion_final"] = ind_fin
+        row["error_final"] = err_fin
+        row["emt_multiplo_e"] = emt_info["multiplo_e"]
+        row["emt_valor"] = emt_val
+        row["emt_unidad_division"] = emt_en_div
+        row["emt_texto"] = f"±{_fmt_num(emt_val)} {u_carga} (±{_fmt_num(emt_info['multiplo_e'])} e)"
+        row["cumple"] = cumple
+        row["es_sustitucion"] = es_sust
+        evaluados.append(row)
+
+    return {
+        "puntos": evaluados,
+        "max_error_inicial": round(max_err_inicial, 6),
+        "max_error_final": round(max_err_final, 6),
+        "todos_cumplen": todos_cumplen if hay_eval else None,
+        "total_puntos": len(evaluados),
+        "puntos_no_cumplen": sum(1 for r in evaluados if r.get("cumple") is False),
+    }

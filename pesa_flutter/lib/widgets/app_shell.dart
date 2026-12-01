@@ -22,18 +22,20 @@ const _railW      = 72.0;
 const _navItemsAll = [
   _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
   _NavItem(icon: Icons.fact_check_outlined,       label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
+  _NavItem(icon: Icons.assignment_turned_in_outlined, label: 'Informes de Ajuste', shortLabel: 'Ajustes',   route: '/informes-ajuste'),
   _NavItem(icon: Icons.add_box_outlined,          label: 'Generar Formatos',     shortLabel: 'Generar',   route: '/nuevo-doc'),
   _NavItem(icon: Icons.history_outlined,          label: 'Buscar / Historial',   shortLabel: 'Historial', route: '/historial'),
   _NavItem(icon: Icons.document_scanner_outlined, label: 'Adjuntar Escaneo',     shortLabel: 'Escaneo',   route: '/escaneo'),
   _NavItem(icon: Icons.draw_outlined,             label: 'Mi Firma',             shortLabel: 'Mi Firma',  route: '/mi-firma'),
+  _NavItem(icon: Icons.badge_outlined,            label: 'Recabar Firmas',       shortLabel: 'Firmas',    route: '/recabar-firmas'),
   _NavItem(icon: Icons.category_outlined,         label: 'Catálogos',            shortLabel: 'Catálogos', route: '/catalogos'),
   _NavItem(icon: Icons.settings_outlined,         label: 'Configuración',        shortLabel: 'Ajustes',   route: '/settings'),
 ];
 
 const _adminOnlyLabels = {'Generar Formatos', 'Generar / Asignar'};
-const _adminOnlyRoutes = {'/catalogos', '/settings', '/nuevo-doc'};
-const _tecnicoOnlyRoutes = {'/mi-firma'};
-const _recepcionAllowedRoutes = {'/os', '/control-recepcion', '/historial', '/escaneo'};
+const _adminOnlyRoutes = {'/catalogos', '/settings', '/nuevo-doc', '/recabar-firmas'};
+const _tecnicoOnlyRoutes = <String>{};
+const _recepcionAllowedRoutes = {'/os', '/control-recepcion', '/informes-ajuste', '/historial', '/escaneo', '/mi-firma'};
 
 bool _isTecnicoRole(String? role) {
   if (role == null || role.isEmpty) return false;
@@ -68,9 +70,9 @@ List<_NavItem> _navItemsForRole(String? role, [String? username]) {
             !_adminOnlyLabels.contains(i.label))
         .toList();
   }
-  // Otros roles (ej. logística) tampoco ven Control de Recepción ni Mi Firma
+  // Otros roles (ej. logística) ven Informes de Ajuste y Mi Firma, no Control de Recepción
   return _navItemsAll
-      .where((i) => i.route != '/control-recepcion' && !_tecnicoOnlyRoutes.contains(i.route))
+      .where((i) => i.route != '/control-recepcion' && i.route != '/recabar-firmas')
       .toList();
 }
 
