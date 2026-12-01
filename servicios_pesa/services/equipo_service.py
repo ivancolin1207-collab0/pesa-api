@@ -756,11 +756,23 @@ async def asegurar_tablas_equipos_async(conn) -> None:
 
 _ORDEN_ENRIQUECIDA_SQL_ASYNC = """
     SELECT
-        os.*,
+        os.id, os.folio_os, os.folio, os.fecha, os.created_at,
+        os.tipo_documento, os.estado, os.estatus, os.es_entrenamiento,
+        os.id_cliente, os.sucursal_id, os.id_tecnico,
+        os.marca, os.modelo, os.ns, os.id_equipo, os.ubicacion,
+        os.alcance_max, os.div_minima, os.cap_maxima,
+        os.instrumento_capacidad, os.instrumento_division,
+        os.capacidad_maxima, os.division_minima, os.unidad_medida,
+        os.aplica_excentricidad, os.motivo_no_excentricidad, os.puntos_excentricidad,
+        os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion,
+        os.indicador_marca, os.indicador_modelo, os.indicador_sn, os.indicador_id, os.indicador_serie,
+        os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad, os.celda_a_cantidad,
+        os.numero_celdas, os.observaciones, os.observaciones_tecnico,
+        os.motivo_no_utilizada, os.datos_tecnicos_json, os.pdf_url, os.pdf_path,
         COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente) AS cliente_nombre,
-        COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), os.sucursal) AS sucursal_nombre,
+        COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), '') AS sucursal_nombre,
         COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico) AS tecnico_nombre,
-        ti.nombre AS tipo_instrumento,
+        COALESCE(NULLIF(TRIM(os.tipo_instrumento), ''), ti.nombre) AS tipo_instrumento,
         COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), ts.nombre) AS tipo_servicio_nombre
     FROM ordenes_servicio os
     LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
@@ -1225,26 +1237,7 @@ def _sqlite_dict_factory(cursor, row) -> dict[str, Any]:
 # ══════════════════════════════════════════════════════════════════════════════
 # Capa Psycopg2 Sync (para Escritorio Windows PyQt6)
 # ══════════════════════════════════════════════════════════════════════════════
-_ORDEN_ENRIQUECIDA_SQL_PG = """
-    SELECT
-        os.*,
-        COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente) AS cliente_nombre,
-        COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), os.sucursal) AS sucursal_nombre,
-        COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico) AS tecnico_nombre,
-        ti.nombre AS tipo_instrumento,
-        COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), ts.nombre) AS tipo_servicio_nombre
-    FROM ordenes_servicio os
-    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
-           ON cl.id = os.id_cliente
-    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
-           ON cs.id = os.sucursal_id
-    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc
-           ON tc.id = os.id_tecnico
-    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_instrumento ORDER BY id) ti
-           ON ti.id = os.id_tipo_instrumento
-    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts
-           ON ts.id = os.id_tipo_servicio
-"""
+_ORDEN_ENRIQUECIDA_SQL_PG = _ORDEN_ENRIQUECIDA_SQL_ASYNC
 
 
 def _cur_fetchall_dicts(cur) -> list[dict[str, Any]]:
