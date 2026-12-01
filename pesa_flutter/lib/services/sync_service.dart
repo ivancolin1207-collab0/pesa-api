@@ -632,6 +632,15 @@ class SyncService extends ChangeNotifier {
         moduleWarnings.add('Sync clientes: $e');
       }
 
+      // ── Módulo 2.2b: Expediente Maestro de Básculas y Celdas (Offline-First) ──
+      if (catalogStale || forceFull) {
+        try {
+          await _pullEquiposCliente().timeout(const Duration(seconds: 22));
+        } catch (e) {
+          debugPrint('[Sync Equipos] Aviso: $e');
+        }
+      }
+
       // ── Módulo 2.3: Marcas y Modelos (aislado) ────────────────────────────
       if (catalogStale || forceFull) {
         try {
@@ -2471,10 +2480,29 @@ class SyncService extends ChangeNotifier {
       if (data != null && data.isNotEmpty) {
         await LocalDbService.instance.guardarCatalogosAdmin(data);
         await LocalDbService.instance.setLastCatalogSyncTime(DateTime.now().toUtc());
+        try {
+          await _pullEquiposCliente().timeout(const Duration(seconds: 18));
+        } catch (_) {}
         return true;
       }
     } catch (e) {
       debugPrint('[Sync] _pullAdminCatalogos error: $e');
+    }
+    return false;
+  }
+
+  Future<bool> _pullEquiposCliente() async {
+    try {
+      final data = await ApiService.instance.getSyncEquipos();
+      if (data != null && data['equipos'] is List) {
+        await LocalDbService.instance.upsertEquiposDesdeSync(
+          data['equipos'] as List,
+          (data['historial'] is List) ? data['historial'] as List : const [],
+        );
+        return true;
+      }
+    } catch (e) {
+      debugPrint('[Sync] _pullEquiposCliente error: $e');
     }
     return false;
   }

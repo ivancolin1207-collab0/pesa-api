@@ -872,9 +872,11 @@ class LocalDbService {
     } catch (e) {
       debugPrint('[LocalDB] Saneamiento de correos locales: $e');
     }
+    await _asegurarTablasEquiposCliente(db);
   }
 
   bool _initializing = false;
+  bool _equiposTablesVerificada = false;
 
   /// Lazy init: abre la BD si aun no está lista.
   /// Seguro ante llamadas concurrentes (espera a que termine la primera).
@@ -882,6 +884,7 @@ class LocalDbService {
     if (_db != null) {
       if (!_borradoresVerificada) await _asegurarTablaBorradores(_db!);
       if (!_adminTablesVerificada) await _asegurarTablasCatalogosAdmin(_db!);
+      if (!_equiposTablesVerificada) await _asegurarTablasEquiposCliente(_db!);
       return _db!;
     }
     while (_initializing) {
@@ -890,6 +893,7 @@ class LocalDbService {
     if (_db != null) {
       if (!_borradoresVerificada) await _asegurarTablaBorradores(_db!);
       if (!_adminTablesVerificada) await _asegurarTablasCatalogosAdmin(_db!);
+      if (!_equiposTablesVerificada) await _asegurarTablasEquiposCliente(_db!);
       return _db!;
     }
     _initializing = true;
@@ -5580,6 +5584,419 @@ class LocalDbService {
       'ultimo_consecutivo': maxNum,
       'origen': 'offline_sqlite',
     };
+  }
+
+  // ── Base de Datos Autónoma de Básculas y Celdas por Cliente (v4.2.0) ────
+
+  static const Set<String> _eqPlaceholders = {
+    '', 'na', 'n/a', 'n.a', 'n.a.', 'nd', 'n/d', 'sn', 's/n', 's.n', 's/d',
+    'sin sn', 'sin s/n', 'sin serie', 'sin numero de serie', 'sin id',
+    'sin modelo', 'sin marca', 'sin dato', 'sin datos', 'no aplica',
+    'ninguno', 'ninguna', 'none', 'null', '-', '--', '---', '0', '0.0', 'x', 'xx',
+  };
+
+  static String? limpiarValorRealEquipo(dynamic val) {
+    if (val == null || val is bool) return null;
+    final s = val.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (s.isEmpty) return null;
+    final norm = normalizarTexto(s).replaceAll(RegExp(r'^[.,:;]+|[.,:;]+$'), '');
+    if (_eqPlaceholders.contains(norm)) return null;
+    return s;
+  }
+
+  static String normalizarIdEquipo(dynamic val) {
+    final real = limpiarValorRealEquipo(val);
+    if (real == null) return '';
+    return normalizarTexto(real).toUpperCase().replaceAll(RegExp(r'[\s\-_./\\]+'), '');
+  }
+
+  static bool esOrdenEntrenamientoEquipo(Map<String, dynamic> orden) {
+    final flag = orden['es_entrenamiento'];
+    if (flag == true || flag == 1 || flag.toString().toLowerCase() == 'true') return true;
+    final folio = (orden['folio_os'] ?? orden['folio'] ?? '').toString().trim().toUpperCase();
+    return folio.startsWith('ENT-');
+  }
+
+  static String formatearResumenCeldas(Map<String, dynamic> eq) {
+    final marca = limpiarValorRealEquipo(eq['celda_marca']);
+    final modelo = limpiarValorRealEquipo(eq['celda_modelo']);
+    final cap = limpiarValorRealEquipo(eq['celda_capacidad']);
+    final cant = int.tryParse('${eq['celda_cantidad'] ?? ''}') ?? 0;
+    final tipo = limpiarValorRealEquipo(eq['celda_tipo']);
+
+    final baseParts = <String>[
+      if (marca != null) marca,
+      if (modelo != null) modelo,
+    ];
+    var base = baseParts.join(' ');
+    if (base.isEmpty && tipo != null) base = tipo;
+    final det = <String>[
+      if (cap != null) cap,
+      if (cant > 0) '×$cant',
+    ];
+    if (base.isNotEmpty && det.isNotEmpty) return '$base (${det.join(' ')})';
+    if (base.isNotEmpty) return base;
+    if (det.isNotEmpty) return det.join(' ');
+    return '—';
+  }
+
+  Future<void> _asegurarTablasEquiposCliente(Database db) async {
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS equipos_cliente (
+          id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+          cliente_id                INTEGER,
+          cliente_nombre            TEXT,
+          sucursal_id               INTEGER,
+          sucursal_nombre           TEXT,
+          id_equipo                 TEXT,
+          id_equipo_norm            TEXT,
+          numero_serie              TEXT,
+          numero_serie_norm         TEXT,
+          marca                     TEXT,
+          modelo                    TEXT,
+          ubicacion                 TEXT,
+          tipo_instrumento          TEXT,
+          capacidad_max             TEXT,
+          division_min              TEXT,
+          unidad                    TEXT DEFAULT 'kg',
+          funcionamiento            TEXT,
+          puntos_apoyo              INTEGER,
+          aplica_excentricidad      INTEGER,
+          motivo_no_excentricidad   TEXT,
+          aplica_cargas_sustitucion INTEGER,
+          indicador_marca           TEXT,
+          indicador_modelo          TEXT,
+          indicador_sn              TEXT,
+          celda_marca               TEXT,
+          celda_modelo              TEXT,
+          celda_capacidad           TEXT,
+          celda_cantidad            INTEGER,
+          celda_tipo                TEXT,
+          caja_sumas_marca          TEXT,
+          caja_sumas_modelo         TEXT,
+          caja_sumas_canales        INTEGER,
+          observaciones_tecnicas    TEXT,
+          ultimo_folio              TEXT,
+          ultimo_tipo_doc           TEXT,
+          ultima_fecha_servicio     TEXT,
+          ultimo_tecnico_nombre     TEXT,
+          ultima_revision_folio     TEXT,
+          ultima_revision_fecha     TEXT,
+          ultima_revision_tecnico   TEXT,
+          resumen_celdas            TEXT,
+          total_servicios           INTEGER DEFAULT 0,
+          updated_at                TEXT
+        )
+      ''');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_cli ON equipos_cliente(cliente_id, sucursal_id)');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_sn ON equipos_cliente(numero_serie_norm)');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_id ON equipos_cliente(id_equipo_norm)');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS equipos_historial (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipo_id       INTEGER NOT NULL,
+          folio           TEXT NOT NULL,
+          tipo_doc        TEXT NOT NULL,
+          fecha           TEXT,
+          tecnico_nombre  TEXT,
+          tipo_servicio   TEXT,
+          estado          TEXT,
+          resumen_tecnico TEXT,
+          celdas_snapshot TEXT,
+          pdf_url         TEXT,
+          UNIQUE(equipo_id, folio) ON CONFLICT REPLACE
+        )
+      ''');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_hist_loc ON equipos_historial(equipo_id, fecha DESC)');
+      _equiposTablesVerificada = true;
+    } catch (e) {
+      debugPrint('[LocalDB] _asegurarTablasEquiposCliente: $e');
+    }
+  }
+
+  Future<void> upsertEquiposDesdeSync(
+    List<dynamic> equipos,
+    List<dynamic> historial,
+  ) async {
+    final db = await _ensureInit();
+    await _asegurarTablasEquiposCliente(db);
+    await db.transaction((txn) async {
+      await txn.delete('equipos_historial');
+      await txn.delete('equipos_cliente');
+      for (final raw in equipos) {
+        if (raw is! Map) continue;
+        final eq = Map<String, dynamic>.from(raw);
+        await txn.insert(
+          'equipos_cliente',
+          {
+            'id': eq['id'],
+            'cliente_id': eq['cliente_id'],
+            'cliente_nombre': eq['cliente_nombre']?.toString(),
+            'sucursal_id': eq['sucursal_id'],
+            'sucursal_nombre': eq['sucursal_nombre']?.toString(),
+            'id_equipo': eq['id_equipo']?.toString(),
+            'id_equipo_norm': (eq['id_equipo_norm'] ?? normalizarIdEquipo(eq['id_equipo'])).toString(),
+            'numero_serie': eq['numero_serie']?.toString(),
+            'numero_serie_norm': (eq['numero_serie_norm'] ?? normalizarIdEquipo(eq['numero_serie'])).toString(),
+            'marca': eq['marca']?.toString(),
+            'modelo': eq['modelo']?.toString(),
+            'ubicacion': eq['ubicacion']?.toString(),
+            'tipo_instrumento': eq['tipo_instrumento']?.toString(),
+            'capacidad_max': eq['capacidad_max']?.toString(),
+            'division_min': eq['division_min']?.toString(),
+            'unidad': eq['unidad']?.toString() ?? 'kg',
+            'funcionamiento': eq['funcionamiento']?.toString(),
+            'puntos_apoyo': eq['puntos_apoyo'],
+            'aplica_excentricidad': eq['aplica_excentricidad'] == null ? null : (eq['aplica_excentricidad'] == true || eq['aplica_excentricidad'] == 1 ? 1 : 0),
+            'motivo_no_excentricidad': eq['motivo_no_excentricidad']?.toString(),
+            'aplica_cargas_sustitucion': eq['aplica_cargas_sustitucion'] == null ? null : (eq['aplica_cargas_sustitucion'] == true || eq['aplica_cargas_sustitucion'] == 1 ? 1 : 0),
+            'indicador_marca': eq['indicador_marca']?.toString(),
+            'indicador_modelo': eq['indicador_modelo']?.toString(),
+            'indicador_sn': eq['indicador_sn']?.toString(),
+            'celda_marca': eq['celda_marca']?.toString(),
+            'celda_modelo': eq['celda_modelo']?.toString(),
+            'celda_capacidad': eq['celda_capacidad']?.toString(),
+            'celda_cantidad': eq['celda_cantidad'],
+            'celda_tipo': eq['celda_tipo']?.toString(),
+            'caja_sumas_marca': eq['caja_sumas_marca']?.toString(),
+            'caja_sumas_modelo': eq['caja_sumas_modelo']?.toString(),
+            'caja_sumas_canales': eq['caja_sumas_canales'],
+            'observaciones_tecnicas': eq['observaciones_tecnicas']?.toString(),
+            'ultimo_folio': eq['ultimo_folio']?.toString(),
+            'ultimo_tipo_doc': eq['ultimo_tipo_doc']?.toString(),
+            'ultima_fecha_servicio': eq['ultima_fecha_servicio']?.toString(),
+            'ultimo_tecnico_nombre': eq['ultimo_tecnico_nombre']?.toString(),
+            'ultima_revision_folio': eq['ultima_revision_folio']?.toString(),
+            'ultima_revision_fecha': eq['ultima_revision_fecha']?.toString(),
+            'ultima_revision_tecnico': eq['ultima_revision_tecnico']?.toString(),
+            'resumen_celdas': eq['resumen_celdas']?.toString() ?? formatearResumenCeldas(eq),
+            'total_servicios': eq['total_servicios'] ?? 0,
+            'updated_at': eq['updated_at']?.toString(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final raw in historial) {
+        if (raw is! Map) continue;
+        final h = Map<String, dynamic>.from(raw);
+        await txn.insert(
+          'equipos_historial',
+          {
+            'equipo_id': h['equipo_id'],
+            'folio': h['folio']?.toString() ?? '',
+            'tipo_doc': h['tipo_doc']?.toString() ?? 'OS',
+            'fecha': h['fecha']?.toString(),
+            'tecnico_nombre': h['tecnico_nombre']?.toString(),
+            'tipo_servicio': h['tipo_servicio']?.toString(),
+            'estado': h['estado']?.toString(),
+            'resumen_tecnico': h['resumen_tecnico']?.toString(),
+            'celdas_snapshot': h['celdas_snapshot']?.toString(),
+            'pdf_url': h['pdf_url']?.toString(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getEquiposCliente({
+    int? clienteId,
+    String? clienteNombre,
+    int? sucursalId,
+    String? query,
+    bool soloConRevision = false,
+  }) async {
+    final db = await _ensureInit();
+    await _asegurarTablasEquiposCliente(db);
+    final where = <String>[];
+    final args = <dynamic>[];
+
+    if (clienteId != null && clienteId > 0) {
+      where.add('(cliente_id = ? OR LOWER(TRIM(COALESCE(cliente_nombre, \'\'))) = ?)');
+      args.add(clienteId);
+      args.add((clienteNombre ?? '').trim().toLowerCase());
+    } else if (clienteNombre != null && clienteNombre.trim().isNotEmpty) {
+      where.add('LOWER(TRIM(COALESCE(cliente_nombre, \'\'))) = ?');
+      args.add(clienteNombre.trim().toLowerCase());
+    }
+    if (sucursalId != null && sucursalId > 0) {
+      where.add('(sucursal_id = ? OR sucursal_id IS NULL)');
+      args.add(sucursalId);
+    }
+    if (soloConRevision) {
+      where.add('(ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(celda_modelo), \'\') != \'\')');
+    }
+    final qClean = (query ?? '').trim();
+    if (qClean.isNotEmpty) {
+      final lk = '%$qClean%';
+      where.add('(COALESCE(id_equipo,\'\') LIKE ? OR COALESCE(numero_serie,\'\') LIKE ? OR COALESCE(marca,\'\') LIKE ? OR COALESCE(modelo,\'\') LIKE ? OR COALESCE(ubicacion,\'\') LIKE ? OR COALESCE(celda_modelo,\'\') LIKE ?)');
+      args.addAll([lk, lk, lk, lk, lk, lk]);
+    }
+
+    final rows = await db.query(
+      'equipos_cliente',
+      where: where.isEmpty ? null : where.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'ultima_fecha_servicio DESC, id DESC',
+      limit: 300,
+    );
+    return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> getEquipoHistorial(int equipoId) async {
+    final db = await _ensureInit();
+    await _asegurarTablasEquiposCliente(db);
+    final rows = await db.query(
+      'equipos_historial',
+      where: 'equipo_id = ?',
+      whereArgs: [equipoId],
+      orderBy: 'fecha DESC, id DESC',
+      limit: 80,
+    );
+    return rows.map((r) => Map<String, dynamic>.from(r)).toList();
+  }
+
+  Future<Map<String, dynamic>?> buscarEquipoCoincidente({
+    int? clienteId,
+    String? clienteNombre,
+    int? sucursalId,
+    String? numeroSerie,
+    String? idEquipo,
+    String? ubicacion,
+  }) async {
+    final snNorm = normalizarIdEquipo(numeroSerie);
+    final idNorm = normalizarIdEquipo(idEquipo);
+    if (snNorm.isEmpty && idNorm.isEmpty) return null;
+
+    final cands = await getEquiposCliente(
+      clienteId: clienteId,
+      clienteNombre: clienteNombre,
+    );
+    if (snNorm.isNotEmpty) {
+      for (final c in cands) {
+        if ((c['numero_serie_norm'] ?? '').toString() == snNorm) return c;
+      }
+    }
+    if (idNorm.isNotEmpty) {
+      for (final c in cands) {
+        if ((c['id_equipo_norm'] ?? '').toString() == idNorm) {
+          final cSuc = int.tryParse('${c['sucursal_id'] ?? ''}');
+          if (sucursalId != null && cSuc != null && cSuc != sucursalId) continue;
+          final cSn = (c['numero_serie_norm'] ?? '').toString();
+          if (cSn.isEmpty || snNorm.isEmpty || cSn == snNorm) return c;
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> sincronizarEquipoLocalDesdeOrden(Map<String, dynamic> orden) async {
+    if (esOrdenEntrenamientoEquipo(orden)) return;
+    final estado = (orden['estado'] ?? '').toString().trim().toUpperCase();
+    if (estado == 'CANCELADA' || estado == 'CANCELADO' || estado == 'NO_UTILIZADA') return;
+
+    final folio = (orden['folio_os'] ?? orden['folio'] ?? '').toString().trim();
+    if (folio.isEmpty) return;
+
+    final marca = limpiarValorRealEquipo(orden['marca']);
+    final modelo = limpiarValorRealEquipo(orden['modelo']);
+    final ns = limpiarValorRealEquipo(orden['ns'] ?? orden['serie'] ?? orden['numero_serie']);
+    final idEq = limpiarValorRealEquipo(orden['id_equipo'] ?? orden['id_indicador']);
+    final celdaMod = limpiarValorRealEquipo(orden['celda_a_modelo'] ?? orden['celda_modelo']);
+    final celdaMar = limpiarValorRealEquipo(orden['celda_a_marca'] ?? orden['celda_marca']);
+
+    if ([marca, modelo, ns, idEq, celdaMod].every((v) => v == null)) return;
+
+    final db = await _ensureInit();
+    await _asegurarTablasEquiposCliente(db);
+
+    final cid = int.tryParse('${orden['id_cliente'] ?? orden['cliente_id'] ?? ''}');
+    final cname = limpiarValorRealEquipo(orden['cliente_nombre'] ?? orden['cliente']);
+    final sid = int.tryParse('${orden['sucursal_id'] ?? ''}');
+    final sname = limpiarValorRealEquipo(orden['sucursal_nombre'] ?? orden['sucursal']);
+
+    final match = await buscarEquipoCoincidente(
+      clienteId: cid,
+      clienteNombre: cname,
+      sucursalId: sid,
+      numeroSerie: ns,
+      idEquipo: idEq,
+    );
+
+    final tipoDoc = (orden['tipo_documento'] ?? '').toString().trim().toUpperCase().isNotEmpty
+        ? orden['tipo_documento'].toString().trim().toUpperCase()
+        : (folio.toUpperCase().startsWith('OSOCC-')
+            ? 'OSOCC'
+            : folio.toUpperCase().startsWith('OSOB-')
+                ? 'OSOB'
+                : folio.toUpperCase().startsWith('RE-')
+                    ? 'RE'
+                    : folio.toUpperCase().startsWith('RMA-')
+                        ? 'RMA'
+                        : 'OS');
+    final isRev = tipoDoc == 'RE' || tipoDoc == 'OSOB' || tipoDoc == 'OSOCC';
+    final fechaStr = (orden['fecha'] ?? DateTime.now().toIso8601String()).toString().substring(0, 10);
+    final tecNom = limpiarValorRealEquipo(orden['tecnico'] ?? orden['tecnico_nombre']);
+    final capVal = limpiarValorRealEquipo(orden['instrumento_capacidad'] ?? orden['capacidad_max'] ?? orden['alcance_max']);
+    final divVal = limpiarValorRealEquipo(orden['instrumento_division'] ?? orden['division_min'] ?? orden['div_minima']);
+    final celdaCap = limpiarValorRealEquipo(orden['celda_a_capacidad'] ?? orden['celda_capacidad']);
+    final celdaCant = int.tryParse('${orden['celda_a_cantidad'] ?? orden['num_celdas'] ?? orden['celda_cantidad'] ?? ''}');
+
+    final merged = <String, dynamic>{
+      'cliente_id': cid ?? match?['cliente_id'],
+      'cliente_nombre': cname ?? match?['cliente_nombre'],
+      'sucursal_id': sid ?? match?['sucursal_id'],
+      'sucursal_nombre': sname ?? match?['sucursal_nombre'],
+      'id_equipo': idEq ?? match?['id_equipo'],
+      'id_equipo_norm': normalizarIdEquipo(idEq ?? match?['id_equipo']),
+      'numero_serie': ns ?? match?['numero_serie'],
+      'numero_serie_norm': normalizarIdEquipo(ns ?? match?['numero_serie']),
+      'marca': marca ?? match?['marca'],
+      'modelo': modelo ?? match?['modelo'],
+      'ubicacion': limpiarValorRealEquipo(orden['ubicacion']) ?? match?['ubicacion'],
+      'tipo_instrumento': limpiarValorRealEquipo(orden['tipo_instrumento']) ?? match?['tipo_instrumento'],
+      'capacidad_max': capVal ?? match?['capacidad_max'],
+      'division_min': divVal ?? match?['division_min'],
+      'indicador_marca': limpiarValorRealEquipo(orden['indicador_marca']) ?? match?['indicador_marca'],
+      'indicador_modelo': limpiarValorRealEquipo(orden['indicador_modelo']) ?? match?['indicador_modelo'],
+      'celda_marca': celdaMar ?? match?['celda_marca'],
+      'celda_modelo': celdaMod ?? match?['celda_modelo'],
+      'celda_capacidad': celdaCap ?? match?['celda_capacidad'],
+      'celda_cantidad': (celdaCant != null && celdaCant > 0) ? celdaCant : match?['celda_cantidad'],
+      'observaciones_tecnicas': limpiarValorRealEquipo(orden['observaciones']) ?? match?['observaciones_tecnicas'],
+      'ultimo_folio': folio,
+      'ultimo_tipo_doc': tipoDoc,
+      'ultima_fecha_servicio': fechaStr,
+      'ultimo_tecnico_nombre': tecNom ?? match?['ultimo_tecnico_nombre'],
+      'ultima_revision_folio': isRev ? folio : match?['ultima_revision_folio'],
+      'ultima_revision_fecha': isRev ? fechaStr : match?['ultima_revision_fecha'],
+      'ultima_revision_tecnico': isRev ? (tecNom ?? match?['ultima_revision_tecnico']) : match?['ultima_revision_tecnico'],
+      'updated_at': DateTime.now().toIso8601String(),
+    };
+    merged['resumen_celdas'] = formatearResumenCeldas(merged);
+
+    int eqId;
+    if (match == null) {
+      eqId = await db.insert('equipos_cliente', merged);
+    } else {
+      eqId = int.parse('${match['id']}');
+      await db.update('equipos_cliente', merged, where: 'id = ?', whereArgs: [eqId]);
+    }
+    await db.insert(
+      'equipos_historial',
+      {
+        'equipo_id': eqId,
+        'folio': folio,
+        'tipo_doc': tipoDoc,
+        'fecha': fechaStr,
+        'tecnico_nombre': tecNom,
+        'tipo_servicio': limpiarValorRealEquipo(orden['tipo_servicio']),
+        'estado': estado.isEmpty ? 'PROCESO' : estado,
+        'resumen_tecnico': limpiarValorRealEquipo(orden['observaciones']),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   // ── UUID v4 simple ────────────────────────────────────────────────────────

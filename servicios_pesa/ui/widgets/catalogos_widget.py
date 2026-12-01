@@ -1874,7 +1874,15 @@ class CatalogosWidget(QWidget):
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
 
-        title = QLabel("Administración de Catálogos")
+        _role = "admin"
+        try:
+            from auth.session_context import session
+            if session and session.is_authenticated:
+                _role = (getattr(session, "role", "") or "admin").strip().lower()
+        except Exception:
+            _role = "admin"
+
+        title = QLabel("Expediente Maestro de Activos" if _role == "recepcion" else "Administración de Catálogos")
         title.setProperty("role", "pageTitle")
         root.addWidget(title)
 
@@ -1882,36 +1890,51 @@ class CatalogosWidget(QWidget):
         note_frame.setProperty("subCard", True)
         note_lay = QHBoxLayout(note_frame)
         note_lay.setContentsMargins(14, 10, 14, 10)
-        note = QLabel(
-            "Acceso restringido — Los cambios aquí afectan todas las Órdenes de Servicio"
+        note_txt = (
+            "Consulta operativa de básculas registradas, celdas de carga e historial técnico por cliente."
+            if _role == "recepcion"
+            else "Acceso restringido — Los cambios aquí afectan todas las Órdenes de Servicio"
         )
+        note = QLabel(note_txt)
         note.setProperty("role", "muted")
         note_lay.addWidget(note)
         root.addWidget(note_frame)
 
         tabs = QTabWidget()
+        self.tabs = tabs
         root.addWidget(tabs)
 
+        self.equipos_activos_tab = None
+        if _role != "recepcion":
+            try:
+                from models.catalogo import (
+                    cliente_repo, tecnico_repo,
+                    tipo_servicio_repo, tipo_instrumento_repo,
+                    sucursal_repo, equipo_sucursal_repo,
+                )
+                # Clientes/Sucursales/Equipos — panel triple dentro de un scroll
+                cl_tab = QScrollArea()
+                cl_tab.setWidgetResizable(True)
+                cl_tab.setFrameShape(cl_tab.Shape.NoFrame)
+                cl_inner = ClientesSucursalesTab(
+                    cliente_repo, sucursal_repo, equipo_sucursal_repo
+                )
+                cl_tab.setWidget(cl_inner)
+                tabs.addTab(cl_tab,                                    "Clientes")
+                tabs.addTab(TecnicosTab(tecnico_repo),                 "Técnicos")
+                tabs.addTab(TipoServicioTab(tipo_servicio_repo),       "Tipos de Servicio")
+                tabs.addTab(TipoInstrumentoTab(tipo_instrumento_repo), "Tipos de Instrumento")
+            except Exception as exc:
+                error_lbl = QLabel(f"No se pudieron cargar los catálogos:\n{exc}")
+                error_lbl.setStyleSheet("color:#FF3B30; padding:20px;")
+                root.addWidget(error_lbl)
+
         try:
-            from models.catalogo import (
-                cliente_repo, tecnico_repo,
-                tipo_servicio_repo, tipo_instrumento_repo,
-                sucursal_repo, equipo_sucursal_repo,
-            )
-            # Clientes/Sucursales/Equipos — panel triple dentro de un scroll
-            cl_tab = QScrollArea()
-            cl_tab.setWidgetResizable(True)
-            cl_tab.setFrameShape(cl_tab.Shape.NoFrame)
-            cl_inner = ClientesSucursalesTab(
-                cliente_repo, sucursal_repo, equipo_sucursal_repo
-            )
-            cl_tab.setWidget(cl_inner)
-            tabs.addTab(cl_tab,                                    "Clientes")
-            tabs.addTab(TecnicosTab(tecnico_repo),                 "Técnicos")
-            tabs.addTab(TipoServicioTab(tipo_servicio_repo),       "Tipos de Servicio")
-            tabs.addTab(TipoInstrumentoTab(tipo_instrumento_repo), "Tipos de Instrumento")
-        except Exception as exc:
-            error_lbl = QLabel(f"No se pudieron cargar los catálogos:\n{exc}")
-            error_lbl.setStyleSheet("color:#FF3B30; padding:20px;")
-            root.addWidget(error_lbl)
+            from ui.widgets.equipos_activos_tab import EquiposActivosTab
+            self.equipos_activos_tab = EquiposActivosTab()
+            tabs.addTab(self.equipos_activos_tab, "Básculas / Activos")
+        except Exception as exc_eq:
+            err_eq = QLabel(f"No se pudo cargar Básculas / Activos:\n{exc_eq}")
+            err_eq.setStyleSheet("color:#FF3B30; padding:20px;")
+            tabs.addTab(err_eq, "Básculas / Activos")
 

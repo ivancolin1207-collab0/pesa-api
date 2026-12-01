@@ -31,6 +31,7 @@ import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
+import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/pesa_components.dart';
 import 'pdf_preview_aprobacion_screen.dart';
@@ -81,6 +82,8 @@ class _ObservacionesBasculaScreenState extends State<ObservacionesBasculaScreen>
   final _tipoInstOtroCtrl = TextEditingController();
   String _tipoInstrumento = 'Mesa'; // 'Mesa' | 'Camionera' | 'Colgante' | 'Tolva' | 'Tanque' | 'Otro'
   List<Map<String, dynamic>> _historialInstrumentos = [];
+  List<Map<String, dynamic>> _equiposCliente = [];
+  Map<String, dynamic>? _equipoCoincidente;
   bool _guardandoParcial = false;
 
   // SECCIÓN 2: Checklist 1..14
@@ -360,6 +363,20 @@ class _ObservacionesBasculaScreenState extends State<ObservacionesBasculaScreen>
       _historialInstrumentos = await LocalDbService.instance.getHistorialInstrumentos(
         cliente: _clienteCtrl.text.trim(),
         sucursal: _plantaCtrl.text.trim(),
+      );
+      final cid = int.tryParse('${merged['id_cliente'] ?? ''}');
+      final sid = int.tryParse('${merged['sucursal_id'] ?? ''}');
+      _equiposCliente = await LocalDbService.instance.getEquiposCliente(
+        clienteId: cid,
+        clienteNombre: _clienteCtrl.text.trim(),
+        sucursalId: sid,
+      );
+      _equipoCoincidente = await LocalDbService.instance.buscarEquipoCoincidente(
+        clienteId: cid,
+        clienteNombre: _clienteCtrl.text.trim(),
+        sucursalId: sid,
+        numeroSerie: _serieCtrl.text.trim(),
+        idEquipo: _idTagCtrl.text.trim(),
       );
     } catch (_) {}
 
@@ -755,10 +772,10 @@ class _ObservacionesBasculaScreenState extends State<ObservacionesBasculaScreen>
     setState(() {
       final m = (inst['marca'] ?? '').toString().trim();
       final mod = (inst['modelo'] ?? '').toString().trim();
-      final ser = (inst['serie'] ?? inst['ns'] ?? '').toString().trim();
+      final ser = (inst['numero_serie'] ?? inst['serie'] ?? inst['ns'] ?? '').toString().trim();
       final idEq = (inst['id_indicador'] ?? inst['id_equipo'] ?? '').toString().trim();
-      final cap = (inst['capacidad_maxima'] ?? '').toString().trim();
-      final div = formatearDivisionMinima(inst['division_minima']);
+      final cap = (inst['capacidad_max'] ?? inst['capacidad_maxima'] ?? '').toString().trim();
+      final div = formatearDivisionMinima(inst['division_min'] ?? inst['division_minima']);
       final ubic = (inst['ubicacion'] ?? '').toString().trim();
       final tInst = (inst['tipo_instrumento'] ?? '').toString().toLowerCase();
 
@@ -1125,6 +1142,23 @@ class _ObservacionesBasculaScreenState extends State<ObservacionesBasculaScreen>
           }
         } catch (_) {}
       }
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ...widget.orden,
+          'folio_os': folio,
+          'tipo_documento': 'OSOB',
+          'fecha': fechaEjecucionHoy,
+          'cliente': _clienteCtrl.text.trim(),
+          'marca': _marcaCtrl.text.trim(),
+          'modelo': _modeloCtrl.text.trim(),
+          'ns': _serieCtrl.text.trim(),
+          'id_equipo': _idTagCtrl.text.trim(),
+          'ubicacion': _plantaCtrl.text.trim(),
+          'capacidad_max': _capMaxCtrl.text.trim(),
+          'division_min': _divMinCtrl.text.trim(),
+          'observaciones': _obsTecnicasCtrl.text.trim(),
+        });
+      } catch (_) {}
 
       if (mounted) {
         setState(() => _guardando = false);
@@ -1586,6 +1620,40 @@ class _ObservacionesBasculaScreenState extends State<ObservacionesBasculaScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (_equiposCliente.isNotEmpty) ...[
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final sel = await showSelectorBasculasSheet(
+                            context,
+                            _equiposCliente,
+                            multiSelect: false,
+                            title: 'Elegir báscula registrada (${_equiposCliente.length})',
+                          );
+                          if (sel != null && sel.isNotEmpty && mounted) {
+                            final eq = sel.first;
+                            _aplicarInstrumentoHistorial(eq);
+                            setState(() => _equipoCoincidente = eq);
+                          }
+                        },
+                        icon: const Icon(Icons.scale_outlined, size: 16),
+                        label: Text(
+                          'Elegir báscula registrada (${_equiposCliente.length})',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (_equipoCoincidente != null) ...[
+                  EquipoExpedienteBanner(
+                    equipo: _equipoCoincidente!,
+                    onVerHistorial: () => showEquipoHistorialSheet(context, _equipoCoincidente!),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 FoldableFormGrid(
                   unfoldedColumns: 2,
                   spacing: 12,

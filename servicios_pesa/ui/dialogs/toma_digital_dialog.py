@@ -1666,6 +1666,11 @@ class TomDigitalDialog(QDialog):
                 self._folio_os,
             ))
         pg_conn.commit()
+        try:
+            from services.equipo_service import EquipoDesktopRepo
+            EquipoDesktopRepo.sincronizar_folio_bg(self._folio_os)
+        except Exception:
+            pass
 
     def _on_vista_previa_sin_firma(self) -> None:
         """Genera una vista previa temporal SIN firma del cliente y la abre sin cerrar la orden."""

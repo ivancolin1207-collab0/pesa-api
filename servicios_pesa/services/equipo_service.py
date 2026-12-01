@@ -1,0 +1,1803 @@
+# -*- coding: utf-8 -*-
+"""
+services/equipo_service.py — Motor Autónomo de Base de Datos de Básculas y Celdas por Cliente.
+
+Analiza y sincroniza automáticamente TODOS los formatos digitales reales
+(`OS`, `RE`, `OSOB`, `OSOCC`, `LP`, `LV`, `RMA`), reconstruye el catálogo
+histórico retroactivamente (`backfill_equipos_desde_historial`) y aplica fusión
+estrictamente no destructiva.
+
+REGLAS CRÍTICAS:
+- ZERO imports de PyQt6 (100% headless para FastAPI asyncpg + PyQt6 psycopg2 + tests SQLite).
+- Aislamiento estricto de Modo Entrenamiento: `es_entrenamiento = TRUE` o folios `ENT-*`
+  NUNCA crean, modifican ni tocan `equipos_cliente` ni `equipos_historial`.
+- Valores vacíos o genéricos (`""`, `"N/A"`, `"sin SN"`, `"S/N"`, `"-"`, etc.)
+  NUNCA sobrescriben valores reales ni colisionan entre básculas distintas.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import logging
+import re
+import threading
+import unicodedata
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DDLs Idempotentes (PostgreSQL + SQLite)
+# ══════════════════════════════════════════════════════════════════════════════
+DDL_EQUIPOS_PG_STATEMENTS: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS equipos_cliente (
+        id                        SERIAL PRIMARY KEY,
+        cliente_id                INTEGER,
+        cliente_nombre            TEXT,
+        sucursal_id               INTEGER,
+        sucursal_nombre           TEXT,
+        id_equipo                 TEXT,
+        id_equipo_norm            TEXT,
+        numero_serie              TEXT,
+        numero_serie_norm         TEXT,
+        marca                     TEXT,
+        modelo                    TEXT,
+        ubicacion                 TEXT,
+        tipo_instrumento          TEXT,
+        capacidad_max             TEXT,
+        division_min              TEXT,
+        unidad                    TEXT DEFAULT 'kg',
+        funcionamiento            TEXT,
+        puntos_apoyo              INTEGER,
+        aplica_excentricidad      BOOLEAN,
+        motivo_no_excentricidad   TEXT,
+        aplica_cargas_sustitucion BOOLEAN,
+        indicador_marca           TEXT,
+        indicador_modelo          TEXT,
+        indicador_sn              TEXT,
+        celda_marca               TEXT,
+        celda_modelo              TEXT,
+        celda_capacidad           TEXT,
+        celda_cantidad            INTEGER,
+        celda_tipo                TEXT,
+        caja_sumas_marca          TEXT,
+        caja_sumas_modelo         TEXT,
+        caja_sumas_canales        INTEGER,
+        observaciones_tecnicas    TEXT,
+        ultimo_folio              TEXT,
+        ultimo_tipo_doc           TEXT,
+        ultima_fecha_servicio     DATE,
+        ultimo_tecnico_id         INTEGER,
+        ultimo_tecnico_nombre     TEXT,
+        ultima_revision_folio     TEXT,
+        ultima_revision_fecha     DATE,
+        ultima_revision_tecnico   TEXT,
+        total_servicios           INTEGER DEFAULT 0,
+        activo                    BOOLEAN DEFAULT TRUE,
+        curado_manual             BOOLEAN DEFAULT FALSE,
+        created_at                TIMESTAMP DEFAULT NOW(),
+        updated_at                TIMESTAMP DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_eq_cli_suc ON equipos_cliente (cliente_id, sucursal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_eq_cli_sn ON equipos_cliente (cliente_id, numero_serie_norm)",
+    "CREATE INDEX IF NOT EXISTS idx_eq_cli_id ON equipos_cliente (cliente_id, id_equipo_norm)",
+    "CREATE INDEX IF NOT EXISTS idx_eq_cli_ult_fecha ON equipos_cliente (ultima_fecha_servicio DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_eq_cli_updated ON equipos_cliente (updated_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS equipos_historial (
+        id              SERIAL PRIMARY KEY,
+        equipo_id       INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
+        folio           TEXT NOT NULL,
+        tipo_doc        TEXT NOT NULL,
+        fecha           DATE,
+        tecnico_id      INTEGER,
+        tecnico_nombre  TEXT,
+        tipo_servicio   TEXT,
+        estado          TEXT,
+        resumen_tecnico TEXT,
+        celdas_snapshot TEXT,
+        pdf_url         TEXT,
+        pdf_path        TEXT,
+        created_at      TIMESTAMP DEFAULT NOW(),
+        CONSTRAINT uq_equipos_historial_equipo_folio UNIQUE (equipo_id, folio)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_eq_hist_equipo_fecha ON equipos_historial (equipo_id, fecha DESC, id DESC)",
+]
+
+DDL_EQUIPOS_SQLITE: str = """
+CREATE TABLE IF NOT EXISTS equipos_cliente (
+    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+    cliente_id                INTEGER,
+    cliente_nombre            TEXT,
+    sucursal_id               INTEGER,
+    sucursal_nombre           TEXT,
+    id_equipo                 TEXT,
+    id_equipo_norm            TEXT,
+    numero_serie              TEXT,
+    numero_serie_norm         TEXT,
+    marca                     TEXT,
+    modelo                    TEXT,
+    ubicacion                 TEXT,
+    tipo_instrumento          TEXT,
+    capacidad_max             TEXT,
+    division_min              TEXT,
+    unidad                    TEXT DEFAULT 'kg',
+    funcionamiento            TEXT,
+    puntos_apoyo              INTEGER,
+    aplica_excentricidad      INTEGER,
+    motivo_no_excentricidad   TEXT,
+    aplica_cargas_sustitucion INTEGER,
+    indicador_marca           TEXT,
+    indicador_modelo          TEXT,
+    indicador_sn              TEXT,
+    celda_marca               TEXT,
+    celda_modelo              TEXT,
+    celda_capacidad           TEXT,
+    celda_cantidad            INTEGER,
+    celda_tipo                TEXT,
+    caja_sumas_marca          TEXT,
+    caja_sumas_modelo         TEXT,
+    caja_sumas_canales        INTEGER,
+    observaciones_tecnicas    TEXT,
+    ultimo_folio              TEXT,
+    ultimo_tipo_doc           TEXT,
+    ultima_fecha_servicio     TEXT,
+    ultimo_tecnico_id         INTEGER,
+    ultimo_tecnico_nombre     TEXT,
+    ultima_revision_folio     TEXT,
+    ultima_revision_fecha     TEXT,
+    ultima_revision_tecnico   TEXT,
+    total_servicios           INTEGER DEFAULT 0,
+    activo                    INTEGER DEFAULT 1,
+    curado_manual             INTEGER DEFAULT 0,
+    created_at                TEXT DEFAULT (datetime('now')),
+    updated_at                TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_eq_cli_suc ON equipos_cliente (cliente_id, sucursal_id);
+CREATE INDEX IF NOT EXISTS idx_eq_cli_sn ON equipos_cliente (cliente_id, numero_serie_norm);
+CREATE INDEX IF NOT EXISTS idx_eq_cli_id ON equipos_cliente (cliente_id, id_equipo_norm);
+
+CREATE TABLE IF NOT EXISTS equipos_historial (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipo_id       INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
+    folio           TEXT NOT NULL,
+    tipo_doc        TEXT NOT NULL,
+    fecha           TEXT,
+    tecnico_id      INTEGER,
+    tecnico_nombre  TEXT,
+    tipo_servicio   TEXT,
+    estado          TEXT,
+    resumen_tecnico TEXT,
+    celdas_snapshot TEXT,
+    pdf_url         TEXT,
+    pdf_path        TEXT,
+    created_at      TEXT DEFAULT (datetime('now')),
+    UNIQUE (equipo_id, folio)
+);
+CREATE INDEX IF NOT EXISTS idx_eq_hist_equipo_fecha ON equipos_historial (equipo_id, fecha DESC, id DESC);
+"""
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Constantes y Helpers Puros de Normalización & Fusión No Destructiva
+# ══════════════════════════════════════════════════════════════════════════════
+_GENERIC_PLACEHOLDERS: frozenset[str] = frozenset({
+    "", "na", "n/a", "n.a", "n.a.", "nd", "n/d", "sn", "s/n", "s.n", "s/d",
+    "sin sn", "sin s/n", "sin serie", "sin numero de serie", "sin no de serie",
+    "sin no. de serie", "sin id", "sin modelo", "sin marca", "sin dato",
+    "sin datos", "sin especificar", "sin registrar", "no aplica", "no tiene",
+    "ninguno", "ninguna", "none", "null", "undefined", "-", "--", "---", "0",
+    "0.0", "x", "xx", "xxx", "????", "?", "pendiente", "por definir",
+})
+
+_REVISION_TIPOS: frozenset[str] = frozenset({"RE", "OSOB", "OSOCC"})
+
+_TECH_TEXT_FIELDS: tuple[str, ...] = (
+    "cliente_nombre", "sucursal_nombre",
+    "id_equipo", "numero_serie", "marca", "modelo", "ubicacion", "tipo_instrumento",
+    "capacidad_max", "division_min", "unidad", "funcionamiento", "motivo_no_excentricidad",
+    "indicador_marca", "indicador_modelo", "indicador_sn",
+    "celda_marca", "celda_modelo", "celda_capacidad", "celda_tipo",
+    "caja_sumas_marca", "caja_sumas_modelo", "observaciones_tecnicas",
+)
+_TECH_INT_FIELDS: tuple[str, ...] = (
+    "cliente_id", "sucursal_id", "puntos_apoyo", "celda_cantidad", "caja_sumas_canales",
+)
+_TECH_BOOL_FIELDS: tuple[str, ...] = (
+    "aplica_excentricidad", "aplica_cargas_sustitucion",
+)
+
+
+def _strip_accents(texto: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", texto or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def limpiar_valor_real(val: Any) -> Optional[str]:
+    """Limpia un valor y retorna None si está vacío o es un placeholder genérico."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return None
+    s = re.sub(r"\s+", " ", str(val)).strip()
+    if not s:
+        return None
+    s_norm = _strip_accents(s).lower().strip(" .,:;")
+    if s_norm in _GENERIC_PLACEHOLDERS:
+        return None
+    return s
+
+
+def normalizar_identificador(val: Any) -> str:
+    """Normaliza IDs o N° de Serie para dedup (sin acentos/guiones/espacios)."""
+    real = limpiar_valor_real(val)
+    if not real:
+        return ""
+    s = _strip_accents(real).upper()
+    s = re.sub(r"[\s\-_./\\]+", "", s)
+    return s
+
+
+def _normalizar_texto_clave(val: Any) -> str:
+    real = limpiar_valor_real(val)
+    if not real:
+        return ""
+    s = _strip_accents(real).lower()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def es_orden_entrenamiento(orden: dict[str, Any]) -> bool:
+    """True si la orden pertenece al sandbox de entrenamiento (jamás entra a activos)."""
+    if not isinstance(orden, dict):
+        return False
+    flag = orden.get("es_entrenamiento")
+    if isinstance(flag, bool) and flag:
+        return True
+    if str(flag or "").strip().lower() in ("true", "1", "t", "yes", "si", "sí"):
+        return True
+    folio = str(orden.get("folio_os") or orden.get("folio") or "").strip().upper()
+    return folio.startswith("ENT-")
+
+
+def _inferir_tipo_doc(orden: dict[str, Any], folio: str) -> str:
+    raw_tipo = str(orden.get("tipo_documento") or "").strip().upper()
+    if raw_tipo in ("OS", "RE", "OSOB", "OSOCC", "RMA", "LP", "LV"):
+        return raw_tipo
+    fu = (folio or "").strip().upper()
+    for pref in ("OSOCC", "OSOB", "RMA", "RE", "LP", "LV", "OS"):
+        if fu.startswith(pref + "-") or fu == pref:
+            return pref
+    return raw_tipo or "OS"
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _to_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        s = str(val).strip()
+        if not s:
+            return None
+        n = int(float(s))
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+
+def _to_bool(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(int(val))
+    s = str(val).strip().lower()
+    if s in ("true", "1", "t", "si", "sí", "yes"):
+        return True
+    if s in ("false", "0", "f", "no"):
+        return False
+    return None
+
+
+def _to_date_obj(val: Any) -> Optional[_dt.date]:
+    if val is None:
+        return None
+    if isinstance(val, _dt.datetime):
+        return val.date()
+    if isinstance(val, _dt.date):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d", "%d-%m-%Y"):
+        try:
+            return _dt.datetime.strptime(s[:10], fmt).date()
+        except Exception:
+            pass
+    try:
+        return _dt.date.fromisoformat(s[:10])
+    except Exception:
+        return None
+
+
+def _to_date_iso(val: Any) -> Optional[str]:
+    d = _to_date_obj(val)
+    return d.isoformat() if d else None
+
+
+def _format_num_str(val: Any, unit: Optional[str] = None) -> Optional[str]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if float(val) <= 0:
+            return None
+        txt = str(int(val)) if float(val).is_integer() else f"{float(val):g}"
+        return f"{txt} {unit}".strip() if unit else txt
+    cleaned = limpiar_valor_real(val)
+    if not cleaned:
+        return None
+    if unit and not re.search(r"[a-zA-Z]", cleaned):
+        return f"{cleaned} {unit}".strip()
+    return cleaned
+
+
+def _pick_first(*vals: Any) -> Optional[str]:
+    for v in vals:
+        c = limpiar_valor_real(v)
+        if c:
+            return c
+    return None
+
+
+def _hamming_close(a: str, b: str) -> bool:
+    """True si dos SN de misma longitud (>=6) difieren en a lo sumo 1 carácter."""
+    if not a or not b or len(a) != len(b) or len(a) < 6:
+        return False
+    diffs = sum(1 for ca, cb in zip(a, b) if ca != cb)
+    return diffs <= 1
+
+
+def formatear_resumen_celdas(eq: dict[str, Any]) -> str:
+    """Resumen compacto legible de celdas de carga para UI/banners."""
+    marca = limpiar_valor_real(eq.get("celda_marca"))
+    modelo = limpiar_valor_real(eq.get("celda_modelo"))
+    cap = limpiar_valor_real(eq.get("celda_capacidad"))
+    cant = _to_int(eq.get("celda_cantidad"))
+    tipo = limpiar_valor_real(eq.get("celda_tipo"))
+
+    partes_base = [p for p in (marca, modelo) if p]
+    base = " ".join(partes_base)
+    if not base and tipo:
+        base = tipo
+    detalles: list[str] = []
+    if cap:
+        detalles.append(cap)
+    if cant:
+        detalles.append(f"×{cant}")
+    if base and detalles:
+        return f"{base} ({' '.join(detalles)})"
+    if base:
+        return base
+    if detalles:
+        return " ".join(detalles)
+    return "—"
+
+
+def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Extrae información estructurada de báscula/celdas/indicador desde cualquier
+    formato digital real (`OS`, `RE`, `OSOB`, `OSOCC`, `LP`, `LV`, `RMA`).
+
+    Retorna None si la orden es entrenamiento, cancelada/no utilizada o no contiene
+    identidad mínima de báscula/celda.
+    """
+    if not isinstance(orden, dict):
+        return None
+    if es_orden_entrenamiento(orden):
+        return None
+
+    estado_u = str(orden.get("estado") or "").strip().upper()
+    if estado_u in ("CANCELADA", "CANCELADO", "NO_UTILIZADA", "NO UTILIZADA"):
+        return None
+    if limpiar_valor_real(orden.get("motivo_no_utilizada")):
+        return None
+
+    folio = str(orden.get("folio_os") or orden.get("folio") or "").strip()
+    if not folio:
+        return None
+    tipo_doc = _inferir_tipo_doc(orden, folio)
+
+    dt = _parse_json_dict(orden.get("datos_tecnicos_json"))
+    eq0: dict[str, Any] = {}
+    if isinstance(dt.get("equipos"), list) and dt["equipos"] and isinstance(dt["equipos"][0], dict):
+        eq0 = dt["equipos"][0]
+
+    unidad = _pick_first(orden.get("unidad_medida"), dt.get("unidad_medida"), eq0.get("unidad_medida")) or "kg"
+
+    marca = _pick_first(orden.get("marca"), dt.get("marca"), eq0.get("marca"))
+    modelo = _pick_first(orden.get("modelo"), dt.get("modelo"), eq0.get("modelo"))
+    numero_serie = _pick_first(orden.get("ns"), orden.get("serie"), orden.get("numero_serie"), dt.get("ns"), dt.get("serie"), eq0.get("ns"), eq0.get("numero_serie"))
+    id_equipo = _pick_first(orden.get("id_equipo"), orden.get("id_indicador"), dt.get("id_equipo"), dt.get("id_indicador"), eq0.get("id_indicador"), eq0.get("id_equipo"))
+    ubicacion = _pick_first(orden.get("ubicacion"), orden.get("ubicacion_interna"), dt.get("ubicacion"), eq0.get("ubicacion"))
+    tipo_instrumento = _pick_first(orden.get("tipo_instrumento"), orden.get("tipo_bascula"), dt.get("tipo_instrumento"), eq0.get("tipo_instrumento"))
+
+    capacidad_max = _pick_first(
+        orden.get("instrumento_capacidad"),
+        orden.get("cap_maxima"),
+        dt.get("instrumento_capacidad"),
+        dt.get("capacidad_maxima"),
+        eq0.get("capacidad_max"),
+        _format_num_str(orden.get("alcance_max"), unidad),
+    )
+    division_min = _pick_first(
+        orden.get("instrumento_division"),
+        orden.get("div_minima_txt"),
+        dt.get("instrumento_division"),
+        dt.get("division_minima"),
+        eq0.get("division_min"),
+        _format_num_str(orden.get("div_minima"), unidad),
+    )
+    funcionamiento = _pick_first(orden.get("funcionamiento"), dt.get("funcionamiento"), eq0.get("funcionamiento"))
+    puntos_apoyo = _to_int(orden.get("puntos_apoyo")) or _to_int(dt.get("puntos_apoyo")) or _to_int(eq0.get("puntos_apoyo")) or _to_int(orden.get("puntos_excentricidad"))
+
+    aplica_exc = _to_bool(orden.get("aplica_excentricidad"))
+    if aplica_exc is None:
+        aplica_exc = _to_bool(dt.get("aplica_excentricidad"))
+    motivo_no_exc = _pick_first(orden.get("motivo_no_excentricidad"), dt.get("motivo_no_excentricidad"), eq0.get("motivo_no_excentricidad"))
+
+    aplica_sust = _to_bool(orden.get("aplica_cargas_sustitucion"))
+    if aplica_sust is None:
+        aplica_sust = _to_bool(orden.get("aplica_enlaces_sustitucion"))
+    if aplica_sust is None:
+        aplica_sust = _to_bool(orden.get("usa_sustitucion"))
+    if aplica_sust is None:
+        aplica_sust = _to_bool(dt.get("aplica_cargas_sustitucion") or dt.get("aplica_enlaces_sustitucion"))
+
+    # Indicador
+    ind_marca = _pick_first(orden.get("indicador_marca"), dt.get("indicador_marca"))
+    ind_modelo = _pick_first(orden.get("indicador_modelo"), dt.get("indicador_modelo"))
+    ind_sn = _pick_first(orden.get("indicador_serie"), orden.get("indicador_sn"), dt.get("indicador_serie"), dt.get("indicador_sn"))
+    if tipo_doc == "OSOB" and not ind_modelo:
+        ind_mm = _pick_first(dt.get("indicador_marca_modelo"))
+        if ind_mm and not ind_marca:
+            ind_modelo = ind_mm
+
+    # Celdas de carga y caja de sumas (RE, OSOCC o columnas en OS)
+    celda_marca = _pick_first(orden.get("celda_a_marca"), dt.get("celda_a_marca"), dt.get("celda_marca"))
+    celda_modelo = _pick_first(orden.get("celda_a_modelo"), dt.get("celda_a_modelo"), dt.get("celda_modelo"))
+    celda_capacidad = _pick_first(orden.get("celda_a_capacidad"), dt.get("celda_a_capacidad"), dt.get("celda_capacidad"))
+    celda_cantidad = _to_int(orden.get("celda_a_cantidad")) or _to_int(dt.get("celda_a_cantidad")) or _to_int(dt.get("num_celdas")) or _to_int(orden.get("num_celdas_camionera")) or _to_int(dt.get("celda_cantidad"))
+    celda_tipo = _pick_first(dt.get("celda_tipo"), dt.get("tipo_celda"))
+
+    if tipo_doc == "OSOCC":
+        # En OSOCC los campos marca/modelo/capacidad_nominal describen una celda unitaria,
+        # nunca deben sobrescribir la marca/modelo de la báscula completa ni bajar el número de celdas.
+        u_cap = _pick_first(dt.get("unidad_capacidad")) or "kg"
+        celda_marca = celda_marca or _pick_first(dt.get("marca"), marca)
+        celda_modelo = celda_modelo or _pick_first(dt.get("modelo"), modelo)
+        celda_capacidad = celda_capacidad or _format_num_str(dt.get("capacidad_nominal"), u_cap)
+        marca = _pick_first(dt.get("equipo_marca"), orden.get("equipo_marca"))
+        modelo = _pick_first(dt.get("equipo_modelo"), orden.get("equipo_modelo"))
+        numero_serie = _pick_first(dt.get("equipo_ns"), orden.get("equipo_ns"), orden.get("id_equipo_ns"))
+
+    caja_marca = _pick_first(dt.get("caja_sumas_marca"), dt.get("caja_union_marca"))
+    caja_modelo = _pick_first(dt.get("caja_sumas_modelo"), dt.get("caja_union_modelo"))
+    caja_canales = _to_int(dt.get("caja_sumas_canales") or dt.get("num_canales_caja"))
+
+    # En RE también puede venir datos de capacidad / tipo en dt
+    if tipo_doc == "RE" and not marca and ind_marca:
+        marca = ind_marca
+    if tipo_doc == "RE" and not modelo and ind_modelo:
+        modelo = ind_modelo
+    if tipo_doc == "RE" and not numero_serie and ind_sn:
+        numero_serie = ind_sn
+
+    obs_tec = _pick_first(orden.get("observaciones_tecnico"), orden.get("observaciones"), dt.get("observaciones"), dt.get("notas"))
+
+    # Resumen técnico para historial
+    resumen_parts: list[str] = []
+    if tipo_doc == "RE":
+        for lbl, k in (("Celdas", "estado_celdas"), ("Cables", "estado_cables"), ("Conectores", "estado_conectores"), ("Indicador", "func_indicador")):
+            v = limpiar_valor_real(dt.get(k))
+            if v:
+                resumen_parts.append(f"{lbl}: {v}")
+        c_res = formatear_resumen_celdas({
+            "celda_marca": celda_marca, "celda_modelo": celda_modelo,
+            "celda_capacidad": celda_capacidad, "celda_cantidad": celda_cantidad,
+        })
+        if c_res != "—":
+            resumen_parts.insert(0, f"Celdas {c_res}")
+    elif tipo_doc == "OSOB":
+        v_dict = limpiar_valor_real(dt.get("dictamen_estado"))
+        if v_dict:
+            resumen_parts.append(f"Dictamen: {v_dict}")
+    elif tipo_doc == "OSOCC":
+        for lbl, k in (("Dictamen celda", "dictamen_celda"), ("Destino", "destino_celda")):
+            v = limpiar_valor_real(dt.get(k))
+            if v:
+                resumen_parts.append(f"{lbl}: {v}")
+    if obs_tec:
+        resumen_parts.append(obs_tec[:220])
+    resumen_tecnico = " · ".join(resumen_parts) if resumen_parts else None
+
+    celdas_snapshot_dict = {
+        k: v for k, v in {
+            "celda_marca": celda_marca,
+            "celda_modelo": celda_modelo,
+            "celda_capacidad": celda_capacidad,
+            "celda_cantidad": celda_cantidad,
+            "indicador_marca": ind_marca,
+            "indicador_modelo": ind_modelo,
+            "indicador_sn": ind_sn,
+            "caja_sumas_marca": caja_marca,
+            "caja_sumas_modelo": caja_modelo,
+        }.items() if v is not None
+    }
+
+    # Identidad mínima: no crear fichas fantasma sin ningún dato del instrumento/celda
+    if not any([numero_serie, id_equipo, marca, modelo, celda_modelo]):
+        return None
+    # En RMA pura de refacciones sin báscula/SN/ID específico y sin marca+modelo real -> ignorar
+    if tipo_doc == "RMA" and not any([numero_serie, id_equipo]) and not (marca and modelo):
+        return None
+
+    return {
+        "cliente_id": _to_int(orden.get("id_cliente") or orden.get("cliente_id")),
+        "cliente_nombre": _pick_first(orden.get("cliente_nombre"), orden.get("cliente")),
+        "sucursal_id": _to_int(orden.get("sucursal_id")),
+        "sucursal_nombre": _pick_first(orden.get("sucursal_nombre"), orden.get("sucursal")),
+        "id_equipo": id_equipo,
+        "id_equipo_norm": normalizar_identificador(id_equipo),
+        "numero_serie": numero_serie,
+        "numero_serie_norm": normalizar_identificador(numero_serie),
+        "marca": marca,
+        "modelo": modelo,
+        "ubicacion": ubicacion,
+        "tipo_instrumento": tipo_instrumento,
+        "capacidad_max": capacidad_max,
+        "division_min": division_min,
+        "unidad": unidad,
+        "funcionamiento": funcionamiento,
+        "puntos_apoyo": puntos_apoyo,
+        "aplica_excentricidad": aplica_exc,
+        "motivo_no_excentricidad": motivo_no_exc,
+        "aplica_cargas_sustitucion": aplica_sust,
+        "indicador_marca": ind_marca,
+        "indicador_modelo": ind_modelo,
+        "indicador_sn": ind_sn,
+        "celda_marca": celda_marca,
+        "celda_modelo": celda_modelo,
+        "celda_capacidad": celda_capacidad,
+        "celda_cantidad": celda_cantidad,
+        "celda_tipo": celda_tipo,
+        "caja_sumas_marca": caja_marca,
+        "caja_sumas_modelo": caja_modelo,
+        "caja_sumas_canales": caja_canales,
+        "observaciones_tecnicas": obs_tec,
+        "folio": folio,
+        "tipo_doc": tipo_doc,
+        "fecha": _to_date_obj(orden.get("fecha") or orden.get("created_at")),
+        "fecha_iso": _to_date_iso(orden.get("fecha") or orden.get("created_at")),
+        "tecnico_id": _to_int(orden.get("id_tecnico") or orden.get("tecnico_id")),
+        "tecnico_nombre": _pick_first(orden.get("tecnico_nombre"), orden.get("tecnico")),
+        "tipo_servicio": _pick_first(orden.get("tipo_servicio_nombre"), orden.get("tipo_servicio")),
+        "estado": _pick_first(orden.get("estado")) or "PROCESO",
+        "resumen_tecnico": resumen_tecnico,
+        "celdas_snapshot": json.dumps(celdas_snapshot_dict, ensure_ascii=False) if celdas_snapshot_dict else None,
+        "pdf_url": _pick_first(orden.get("pdf_url")),
+        "pdf_path": _pick_first(orden.get("pdf_path")),
+    }
+
+
+def _misma_sucursal_o_ubicacion(cand: dict[str, Any], inc: dict[str, Any]) -> bool:
+    cs = _to_int(cand.get("sucursal_id"))
+    is_ = _to_int(inc.get("sucursal_id"))
+    if cs and is_:
+        return cs == is_
+    cu = _normalizar_texto_clave(cand.get("ubicacion"))
+    iu = _normalizar_texto_clave(inc.get("ubicacion"))
+    if cu and iu:
+        return cu == iu
+    return True
+
+
+def _buscar_equipo_en_lista(candidatos: list[dict[str, Any]], inc: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Deduplicación estricta sin falsos positivos en 'sin SN'."""
+    sn_inc = inc.get("numero_serie_norm") or ""
+    id_inc = inc.get("id_equipo_norm") or ""
+    ub_inc = _normalizar_texto_clave(inc.get("ubicacion"))
+    mk_inc = _normalizar_texto_clave(inc.get("marca"))
+    md_inc = _normalizar_texto_clave(inc.get("modelo"))
+    cp_inc = _normalizar_texto_clave(inc.get("capacidad_max"))
+
+    # Prioridad 1: Coincidencia exacta por N° de Serie real
+    if sn_inc:
+        for c in candidatos:
+            if (c.get("numero_serie_norm") or "") == sn_inc:
+                return c
+
+    # Prioridad 2: Coincidencia por ID real + sucursal/ubicación compatible
+    if id_inc:
+        for c in candidatos:
+            c_id = c.get("id_equipo_norm") or ""
+            if not c_id or c_id != id_inc:
+                continue
+            if not _misma_sucursal_o_ubicacion(c, inc):
+                continue
+            c_sn = c.get("numero_serie_norm") or ""
+            if not c_sn or not sn_inc:
+                return c
+            if _hamming_close(c_sn, sn_inc):
+                c_mk = _normalizar_texto_clave(c.get("marca"))
+                c_md = _normalizar_texto_clave(c.get("modelo"))
+                if (c_md and md_inc and c_md == md_inc) or (c_mk and mk_inc and c_mk == mk_inc):
+                    return c
+
+    # Prioridad 3: Sin SN y sin ID real -> solo si sucursal/ubicación + marca + modelo + capacidad coinciden exacto
+    if not sn_inc and not id_inc and ub_inc and mk_inc and md_inc:
+        for c in candidatos:
+            if (c.get("numero_serie_norm") or "") or (c.get("id_equipo_norm") or ""):
+                continue
+            if not _misma_sucursal_o_ubicacion(c, inc):
+                continue
+            if (
+                _normalizar_texto_clave(c.get("ubicacion")) == ub_inc
+                and _normalizar_texto_clave(c.get("marca")) == mk_inc
+                and _normalizar_texto_clave(c.get("modelo")) == md_inc
+                and (_normalizar_texto_clave(c.get("capacidad_max")) == cp_inc or not cp_inc or not c.get("capacidad_max"))
+            ):
+                return c
+
+    return None
+
+
+def merge_campos_no_destructivo(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Fusión no destructiva entre ficha existente y nueva extracción.
+
+    - Jamás sobrescribe un dato real con None/vacío/placeholder.
+    - Si `curado_manual` es True, conserva campos curados no vacíos y solo rellena huecos.
+    - Actualiza cronológicamente `ultimo_*` y `ultima_revision_*`.
+    """
+    curado = bool(existing.get("curado_manual"))
+    merged: dict[str, Any] = dict(existing)
+
+    for k in _TECH_TEXT_FIELDS:
+        old_v = limpiar_valor_real(existing.get(k)) if k not in ("cliente_nombre", "sucursal_nombre") else (str(existing.get(k) or "").strip() or None)
+        new_v = limpiar_valor_real(incoming.get(k)) if k not in ("cliente_nombre", "sucursal_nombre") else (str(incoming.get(k) or "").strip() or None)
+        if not new_v:
+            merged[k] = old_v
+        elif not old_v:
+            merged[k] = new_v
+        elif curado:
+            merged[k] = old_v
+        elif incoming.get("tipo_doc") == "OSOCC" and k.startswith("celda_") and (_to_int(existing.get("celda_cantidad")) or 0) > 1:
+            # Una celda individual en banco (OSOCC) no debe reemplazar la especificación multicelda de la báscula
+            merged[k] = old_v
+        else:
+            merged[k] = new_v
+
+    merged["id_equipo_norm"] = normalizar_identificador(merged.get("id_equipo"))
+    merged["numero_serie_norm"] = normalizar_identificador(merged.get("numero_serie"))
+
+    for k in _TECH_INT_FIELDS:
+        old_i = _to_int(existing.get(k))
+        new_i = _to_int(incoming.get(k))
+        if new_i is None:
+            merged[k] = old_i
+        elif old_i is None or not curado:
+            merged[k] = new_i
+        else:
+            merged[k] = old_i
+
+    for k in _TECH_BOOL_FIELDS:
+        old_b = _to_bool(existing.get(k))
+        new_b = _to_bool(incoming.get(k))
+        if new_b is None:
+            merged[k] = old_b
+        elif old_b is None or not curado:
+            merged[k] = new_b
+        else:
+            merged[k] = old_b
+
+    # Último servicio cronológico
+    old_f = _to_date_obj(existing.get("ultima_fecha_servicio"))
+    new_f = _to_date_obj(incoming.get("fecha"))
+    should_update_last = (
+        old_f is None
+        or (new_f is not None and new_f >= old_f)
+        or (new_f is None and not existing.get("ultimo_folio"))
+    )
+    if should_update_last and incoming.get("folio"):
+        merged["ultimo_folio"] = incoming["folio"]
+        merged["ultimo_tipo_doc"] = incoming.get("tipo_doc")
+        merged["ultima_fecha_servicio"] = new_f or old_f
+        if incoming.get("tecnico_id"):
+            merged["ultimo_tecnico_id"] = incoming["tecnico_id"]
+        if incoming.get("tecnico_nombre"):
+            merged["ultimo_tecnico_nombre"] = incoming["tecnico_nombre"]
+
+    # Última revisión (RE / OSOB / OSOCC)
+    if incoming.get("tipo_doc") in _REVISION_TIPOS and incoming.get("folio"):
+        old_rf = _to_date_obj(existing.get("ultima_revision_fecha"))
+        if old_rf is None or (new_f is not None and new_f >= old_rf) or not existing.get("ultima_revision_folio"):
+            merged["ultima_revision_folio"] = incoming["folio"]
+            merged["ultima_revision_fecha"] = new_f or old_rf
+            if incoming.get("tecnico_nombre"):
+                merged["ultima_revision_tecnico"] = incoming["tecnico_nombre"]
+
+    return merged
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Capa PostgreSQL AsyncPG (para FastAPI backend)
+# ══════════════════════════════════════════════════════════════════════════════
+async def asegurar_tablas_equipos_async(conn) -> None:
+    """Crea tablas e índices idempotentes de equipos_cliente y equipos_historial."""
+    for stmt in DDL_EQUIPOS_PG_STATEMENTS:
+        try:
+            await conn.execute(stmt)
+        except Exception as exc:
+            logger.debug("DDL equipos_cliente omitido (%s): %s", stmt[:40].strip(), exc)
+
+
+_ORDEN_ENRIQUECIDA_SQL_ASYNC = """
+    SELECT
+        os.*,
+        COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente) AS cliente_nombre,
+        COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), os.sucursal) AS sucursal_nombre,
+        COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico) AS tecnico_nombre,
+        ti.nombre AS tipo_instrumento,
+        COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), ts.nombre) AS tipo_servicio_nombre
+    FROM ordenes_servicio os
+    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
+           ON cl.id = os.id_cliente
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
+           ON cs.id = os.sucursal_id
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc
+           ON tc.id = os.id_tecnico
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_instrumento ORDER BY id) ti
+           ON ti.id = os.id_tipo_instrumento
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts
+           ON ts.id = os.id_tipo_servicio
+"""
+
+
+async def sincronizar_equipo_desde_orden_async(conn, orden: dict[str, Any]) -> Optional[int]:
+    """Analiza una orden real y crea/fusiona su ficha en equipos_cliente + equipos_historial."""
+    inc = extraer_datos_equipo_de_orden(orden)
+    if not inc:
+        return None
+
+    await asegurar_tablas_equipos_async(conn)
+
+    cid = inc.get("cliente_id")
+    cname_norm = _normalizar_texto_clave(inc.get("cliente_nombre"))
+
+    if cid:
+        cand_rows = await conn.fetch(
+            "SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND cliente_id = $1 ORDER BY updated_at DESC, id DESC",
+            cid,
+        )
+    elif cname_norm:
+        cand_rows = await conn.fetch(
+            "SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND LOWER(TRIM(COALESCE(cliente_nombre,''))) = $1 ORDER BY updated_at DESC, id DESC",
+            cname_norm,
+        )
+    else:
+        cand_rows = []
+
+    candidatos = [dict(r) for r in cand_rows]
+    match = _buscar_equipo_en_lista(candidatos, inc)
+
+    if match is None:
+        row_id = await conn.fetchval(
+            """
+            INSERT INTO equipos_cliente (
+                cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                marca, modelo, ubicacion, tipo_instrumento,
+                capacidad_max, division_min, unidad, funcionamiento,
+                puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                indicador_marca, indicador_modelo, indicador_sn,
+                celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
+                caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
+                observaciones_tecnicas,
+                ultimo_folio, ultimo_tipo_doc, ultima_fecha_servicio, ultimo_tecnico_id, ultimo_tecnico_nombre,
+                ultima_revision_folio, ultima_revision_fecha, ultima_revision_tecnico,
+                total_servicios, activo, curado_manual, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8,
+                $9, $10, $11, $12,
+                $13, $14, $15, $16,
+                $17, $18, $19, $20,
+                $21, $22, $23,
+                $24, $25, $26, $27, $28,
+                $29, $30, $31,
+                $32,
+                $33, $34, $35, $36, $37,
+                $38, $39, $40,
+                1, TRUE, FALSE, NOW(), NOW()
+            )
+            RETURNING id
+            """,
+            inc.get("cliente_id"), inc.get("cliente_nombre"), inc.get("sucursal_id"), inc.get("sucursal_nombre"),
+            inc.get("id_equipo"), inc.get("id_equipo_norm"), inc.get("numero_serie"), inc.get("numero_serie_norm"),
+            inc.get("marca"), inc.get("modelo"), inc.get("ubicacion"), inc.get("tipo_instrumento"),
+            inc.get("capacidad_max"), inc.get("division_min"), inc.get("unidad"), inc.get("funcionamiento"),
+            inc.get("puntos_apoyo"), inc.get("aplica_excentricidad"), inc.get("motivo_no_excentricidad"), inc.get("aplica_cargas_sustitucion"),
+            inc.get("indicador_marca"), inc.get("indicador_modelo"), inc.get("indicador_sn"),
+            inc.get("celda_marca"), inc.get("celda_modelo"), inc.get("celda_capacidad"), inc.get("celda_cantidad"), inc.get("celda_tipo"),
+            inc.get("caja_sumas_marca"), inc.get("caja_sumas_modelo"), inc.get("caja_sumas_canales"),
+            inc.get("observaciones_tecnicas"),
+            inc.get("folio"), inc.get("tipo_doc"), inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+            inc.get("folio") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+            inc.get("fecha") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+            inc.get("tecnico_nombre") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+        )
+        equipo_id = int(row_id)
+    else:
+        equipo_id = int(match["id"])
+        merged = merge_campos_no_destructivo(match, inc)
+        await conn.execute(
+            """
+            UPDATE equipos_cliente SET
+                cliente_id = $1, cliente_nombre = $2, sucursal_id = $3, sucursal_nombre = $4,
+                id_equipo = $5, id_equipo_norm = $6, numero_serie = $7, numero_serie_norm = $8,
+                marca = $9, modelo = $10, ubicacion = $11, tipo_instrumento = $12,
+                capacidad_max = $13, division_min = $14, unidad = $15, funcionamiento = $16,
+                puntos_apoyo = $17, aplica_excentricidad = $18, motivo_no_excentricidad = $19, aplica_cargas_sustitucion = $20,
+                indicador_marca = $21, indicador_modelo = $22, indicador_sn = $23,
+                celda_marca = $24, celda_modelo = $25, celda_capacidad = $26, celda_cantidad = $27, celda_tipo = $28,
+                caja_sumas_marca = $29, caja_sumas_modelo = $30, caja_sumas_canales = $31,
+                observaciones_tecnicas = $32,
+                ultimo_folio = $33, ultimo_tipo_doc = $34, ultima_fecha_servicio = $35,
+                ultimo_tecnico_id = $36, ultimo_tecnico_nombre = $37,
+                ultima_revision_folio = $38, ultima_revision_fecha = $39, ultima_revision_tecnico = $40,
+                updated_at = NOW()
+            WHERE id = $41
+            """,
+            merged.get("cliente_id"), merged.get("cliente_nombre"), merged.get("sucursal_id"), merged.get("sucursal_nombre"),
+            merged.get("id_equipo"), merged.get("id_equipo_norm"), merged.get("numero_serie"), merged.get("numero_serie_norm"),
+            merged.get("marca"), merged.get("modelo"), merged.get("ubicacion"), merged.get("tipo_instrumento"),
+            merged.get("capacidad_max"), merged.get("division_min"), merged.get("unidad"), merged.get("funcionamiento"),
+            merged.get("puntos_apoyo"), merged.get("aplica_excentricidad"), merged.get("motivo_no_excentricidad"), merged.get("aplica_cargas_sustitucion"),
+            merged.get("indicador_marca"), merged.get("indicador_modelo"), merged.get("indicador_sn"),
+            merged.get("celda_marca"), merged.get("celda_modelo"), merged.get("celda_capacidad"), merged.get("celda_cantidad"), merged.get("celda_tipo"),
+            merged.get("caja_sumas_marca"), merged.get("caja_sumas_modelo"), merged.get("caja_sumas_canales"),
+            merged.get("observaciones_tecnicas"),
+            merged.get("ultimo_folio"), merged.get("ultimo_tipo_doc"), _to_date_obj(merged.get("ultima_fecha_servicio")),
+            merged.get("ultimo_tecnico_id"), merged.get("ultimo_tecnico_nombre"),
+            merged.get("ultima_revision_folio"), _to_date_obj(merged.get("ultima_revision_fecha")), merged.get("ultima_revision_tecnico"),
+            equipo_id,
+        )
+
+    await conn.execute(
+        """
+        INSERT INTO equipos_historial (
+            equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
+            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (equipo_id, folio) DO UPDATE SET
+            tipo_doc        = EXCLUDED.tipo_doc,
+            fecha           = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
+            tecnico_id      = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
+            tecnico_nombre  = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
+            tipo_servicio   = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
+            estado          = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
+            resumen_tecnico = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
+            celdas_snapshot = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+            pdf_url         = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
+            pdf_path        = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
+        """,
+        equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+        inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
+        inc.get("pdf_url"), inc.get("pdf_path"),
+    )
+
+    await conn.execute(
+        "UPDATE equipos_cliente SET total_servicios = (SELECT COUNT(*) FROM equipos_historial WHERE equipo_id = $1) WHERE id = $1",
+        equipo_id,
+    )
+    return equipo_id
+
+
+async def sincronizar_equipo_por_folio_async(conn, folio: str) -> Optional[int]:
+    """Busca una orden por folio en PostgreSQL y la sincroniza en equipos_cliente."""
+    folio_clean = str(folio or "").strip()
+    if not folio_clean or folio_clean.upper().startswith("ENT-"):
+        return None
+    row = await conn.fetchrow(
+        _ORDEN_ENRIQUECIDA_SQL_ASYNC + " WHERE os.folio_os = $1 LIMIT 1",
+        folio_clean,
+    )
+    if not row:
+        return None
+    return await sincronizar_equipo_desde_orden_async(conn, dict(row))
+
+
+async def backfill_equipos_desde_historial(conn) -> dict[str, int]:
+    """Reconstruye retroactivamente equipos_cliente + equipos_historial desde TODAS
+    las órdenes reales históricas (excluyendo entrenamiento y canceladas) y absorbe
+    equipos heredados sin historial duplicado.
+    """
+    await asegurar_tablas_equipos_async(conn)
+
+    rows = await conn.fetch(
+        _ORDEN_ENRIQUECIDA_SQL_ASYNC
+        + """
+        WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
+          AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
+          AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
+        ORDER BY os.fecha ASC NULLS FIRST, os.id ASC
+        """
+    )
+
+    analizadas = 0
+    procesadas = 0
+    for r in rows:
+        analizadas += 1
+        eq_id = await sincronizar_equipo_desde_orden_async(conn, dict(r))
+        if eq_id:
+            procesadas += 1
+
+    # Absorber registros huérfanos heredados de cliente_equipos / cliente_instrumentos (sin inventar historial)
+    legacy_absorbidos = 0
+    for legacy_sql in (
+        """
+        SELECT cs.cliente_id, cl.razon_social AS cliente_nombre, ce.sucursal_id, cs.nombre_sucursal AS sucursal_nombre,
+               ce.id_indicador_equipo AS id_equipo, ce.numero_serie, ce.marca, ce.modelo,
+               ce.ubicacion_interna AS ubicacion, ce.tipo_instrumento, ce.capacidad_maxima AS capacidad_max,
+               ce.division_minima AS division_min
+        FROM cliente_equipos ce
+        LEFT JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
+        LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = cs.cliente_id
+        WHERE ce.activo IS NOT FALSE
+        """,
+        """
+        SELECT ci.cliente_id, cl.razon_social AS cliente_nombre, NULL::integer AS sucursal_id, NULL::text AS sucursal_nombre,
+               ci.id_indicador AS id_equipo, ci.numero_serie, ci.marca, ci.modelo,
+               ci.ubicacion, NULL::text AS tipo_instrumento, ci.capacidad_max, ci.division_min
+        FROM cliente_instrumentos ci
+        LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = ci.cliente_id
+        """,
+    ):
+        try:
+            leg_rows = await conn.fetch(legacy_sql)
+        except Exception:
+            leg_rows = []
+        for lr in leg_rows:
+            d = dict(lr)
+            id_eq = limpiar_valor_real(d.get("id_equipo"))
+            ns = limpiar_valor_real(d.get("numero_serie"))
+            mk = limpiar_valor_real(d.get("marca"))
+            md = limpiar_valor_real(d.get("modelo"))
+            if not any([id_eq, ns, mk, md]):
+                continue
+            inc = {
+                "cliente_id": _to_int(d.get("cliente_id")),
+                "cliente_nombre": _pick_first(d.get("cliente_nombre")),
+                "sucursal_id": _to_int(d.get("sucursal_id")),
+                "sucursal_nombre": _pick_first(d.get("sucursal_nombre")),
+                "id_equipo": id_eq,
+                "id_equipo_norm": normalizar_identificador(id_eq),
+                "numero_serie": ns,
+                "numero_serie_norm": normalizar_identificador(ns),
+                "marca": mk,
+                "modelo": md,
+                "ubicacion": limpiar_valor_real(d.get("ubicacion")),
+                "tipo_instrumento": limpiar_valor_real(d.get("tipo_instrumento")),
+                "capacidad_max": limpiar_valor_real(d.get("capacidad_max")),
+                "division_min": limpiar_valor_real(d.get("division_min")),
+                "unidad": "kg",
+            }
+            cid = inc.get("cliente_id")
+            if cid:
+                cands = [dict(x) for x in await conn.fetch("SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND cliente_id = $1", cid)]
+            else:
+                cname_n = _normalizar_texto_clave(inc.get("cliente_nombre"))
+                cands = [dict(x) for x in await conn.fetch("SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND LOWER(TRIM(COALESCE(cliente_nombre,''))) = $1", cname_n)] if cname_n else []
+            if _buscar_equipo_en_lista(cands, inc) is None:
+                await conn.execute(
+                    """
+                    INSERT INTO equipos_cliente (
+                        cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                        id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                        marca, modelo, ubicacion, tipo_instrumento, capacidad_max, division_min,
+                        total_servicios, activo, curado_manual, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, TRUE, FALSE, NOW(), NOW())
+                    """,
+                    inc["cliente_id"], inc["cliente_nombre"], inc["sucursal_id"], inc["sucursal_nombre"],
+                    inc["id_equipo"], inc["id_equipo_norm"], inc["numero_serie"], inc["numero_serie_norm"],
+                    inc["marca"], inc["modelo"], inc["ubicacion"], inc["tipo_instrumento"], inc["capacidad_max"], inc["division_min"],
+                )
+                legacy_absorbidos += 1
+
+    total_eq = int(await conn.fetchval("SELECT COUNT(*) FROM equipos_cliente WHERE activo IS NOT FALSE") or 0)
+    total_con_celdas = int(await conn.fetchval(
+        "SELECT COUNT(*) FROM equipos_cliente WHERE activo IS NOT FALSE AND (COALESCE(TRIM(celda_modelo),'') <> '' OR COALESCE(TRIM(celda_marca),'') <> '')"
+    ) or 0)
+    total_hist = int(await conn.fetchval("SELECT COUNT(*) FROM equipos_historial") or 0)
+
+    return {
+        "ordenes_analizadas": analizadas,
+        "ordenes_sincronizadas": procesadas,
+        "equipos_registrados": total_eq,
+        "equipos_con_celdas": total_con_celdas,
+        "historial_eventos": total_hist,
+        "legacy_absorbidos": legacy_absorbidos,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Capa SQLite Sync (Tests unitarios deterministas & fallback local)
+# ══════════════════════════════════════════════════════════════════════════════
+def asegurar_tablas_equipos_sqlite(conn) -> None:
+    conn.executescript(DDL_EQUIPOS_SQLITE)
+
+
+def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Optional[int]:
+    """Versión SQLite de sincronización autónoma para tests y soporte offline."""
+    inc = extraer_datos_equipo_de_orden(orden)
+    if not inc:
+        return None
+    asegurar_tablas_equipos_sqlite(conn)
+    conn.row_factory = _sqlite_dict_factory
+
+    cid = inc.get("cliente_id")
+    cname_norm = _normalizar_texto_clave(inc.get("cliente_nombre"))
+    if cid:
+        cands = conn.execute(
+            "SELECT * FROM equipos_cliente WHERE COALESCE(activo, 1) = 1 AND cliente_id = ? ORDER BY updated_at DESC, id DESC",
+            (cid,),
+        ).fetchall()
+    elif cname_norm:
+        cands = conn.execute(
+            "SELECT * FROM equipos_cliente WHERE COALESCE(activo, 1) = 1 AND LOWER(TRIM(COALESCE(cliente_nombre,''))) = ? ORDER BY updated_at DESC, id DESC",
+            (cname_norm,),
+        ).fetchall()
+    else:
+        cands = []
+
+    match = _buscar_equipo_en_lista(cands, inc)
+    if match is None:
+        cur = conn.execute(
+            """
+            INSERT INTO equipos_cliente (
+                cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                marca, modelo, ubicacion, tipo_instrumento,
+                capacidad_max, division_min, unidad, funcionamiento,
+                puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                indicador_marca, indicador_modelo, indicador_sn,
+                celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
+                caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
+                observaciones_tecnicas,
+                ultimo_folio, ultimo_tipo_doc, ultima_fecha_servicio, ultimo_tecnico_id, ultimo_tecnico_nombre,
+                ultima_revision_folio, ultima_revision_fecha, ultima_revision_tecnico,
+                total_servicios, activo, curado_manual
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0
+            )
+            """,
+            (
+                inc.get("cliente_id"), inc.get("cliente_nombre"), inc.get("sucursal_id"), inc.get("sucursal_nombre"),
+                inc.get("id_equipo"), inc.get("id_equipo_norm"), inc.get("numero_serie"), inc.get("numero_serie_norm"),
+                inc.get("marca"), inc.get("modelo"), inc.get("ubicacion"), inc.get("tipo_instrumento"),
+                inc.get("capacidad_max"), inc.get("division_min"), inc.get("unidad"), inc.get("funcionamiento"),
+                inc.get("puntos_apoyo"),
+                None if inc.get("aplica_excentricidad") is None else int(bool(inc.get("aplica_excentricidad"))),
+                inc.get("motivo_no_excentricidad"),
+                None if inc.get("aplica_cargas_sustitucion") is None else int(bool(inc.get("aplica_cargas_sustitucion"))),
+                inc.get("indicador_marca"), inc.get("indicador_modelo"), inc.get("indicador_sn"),
+                inc.get("celda_marca"), inc.get("celda_modelo"), inc.get("celda_capacidad"), inc.get("celda_cantidad"), inc.get("celda_tipo"),
+                inc.get("caja_sumas_marca"), inc.get("caja_sumas_modelo"), inc.get("caja_sumas_canales"),
+                inc.get("observaciones_tecnicas"),
+                inc.get("folio"), inc.get("tipo_doc"), inc.get("fecha_iso"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+                inc.get("folio") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+                inc.get("fecha_iso") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+                inc.get("tecnico_nombre") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+            ),
+        )
+        equipo_id = int(cur.lastrowid)
+    else:
+        equipo_id = int(match["id"])
+        merged = merge_campos_no_destructivo(match, inc)
+        conn.execute(
+            """
+            UPDATE equipos_cliente SET
+                cliente_id = ?, cliente_nombre = ?, sucursal_id = ?, sucursal_nombre = ?,
+                id_equipo = ?, id_equipo_norm = ?, numero_serie = ?, numero_serie_norm = ?,
+                marca = ?, modelo = ?, ubicacion = ?, tipo_instrumento = ?,
+                capacidad_max = ?, division_min = ?, unidad = ?, funcionamiento = ?,
+                puntos_apoyo = ?, aplica_excentricidad = ?, motivo_no_excentricidad = ?, aplica_cargas_sustitucion = ?,
+                indicador_marca = ?, indicador_modelo = ?, indicador_sn = ?,
+                celda_marca = ?, celda_modelo = ?, celda_capacidad = ?, celda_cantidad = ?, celda_tipo = ?,
+                caja_sumas_marca = ?, caja_sumas_modelo = ?, caja_sumas_canales = ?,
+                observaciones_tecnicas = ?,
+                ultimo_folio = ?, ultimo_tipo_doc = ?, ultima_fecha_servicio = ?,
+                ultimo_tecnico_id = ?, ultimo_tecnico_nombre = ?,
+                ultima_revision_folio = ?, ultima_revision_fecha = ?, ultima_revision_tecnico = ?,
+                updated_at = datetime('now')
+            WHERE id = ?
+            """,
+            (
+                merged.get("cliente_id"), merged.get("cliente_nombre"), merged.get("sucursal_id"), merged.get("sucursal_nombre"),
+                merged.get("id_equipo"), merged.get("id_equipo_norm"), merged.get("numero_serie"), merged.get("numero_serie_norm"),
+                merged.get("marca"), merged.get("modelo"), merged.get("ubicacion"), merged.get("tipo_instrumento"),
+                merged.get("capacidad_max"), merged.get("division_min"), merged.get("unidad"), merged.get("funcionamiento"),
+                merged.get("puntos_apoyo"),
+                None if merged.get("aplica_excentricidad") is None else int(bool(merged.get("aplica_excentricidad"))),
+                merged.get("motivo_no_excentricidad"),
+                None if merged.get("aplica_cargas_sustitucion") is None else int(bool(merged.get("aplica_cargas_sustitucion"))),
+                merged.get("indicador_marca"), merged.get("indicador_modelo"), merged.get("indicador_sn"),
+                merged.get("celda_marca"), merged.get("celda_modelo"), merged.get("celda_capacidad"), merged.get("celda_cantidad"), merged.get("celda_tipo"),
+                merged.get("caja_sumas_marca"), merged.get("caja_sumas_modelo"), merged.get("caja_sumas_canales"),
+                merged.get("observaciones_tecnicas"),
+                merged.get("ultimo_folio"), merged.get("ultimo_tipo_doc"), _to_date_iso(merged.get("ultima_fecha_servicio")),
+                merged.get("ultimo_tecnico_id"), merged.get("ultimo_tecnico_nombre"),
+                merged.get("ultima_revision_folio"), _to_date_iso(merged.get("ultima_revision_fecha")), merged.get("ultima_revision_tecnico"),
+                equipo_id,
+            ),
+        )
+
+    conn.execute(
+        """
+        INSERT INTO equipos_historial (
+            equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
+            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(equipo_id, folio) DO UPDATE SET
+            tipo_doc = excluded.tipo_doc,
+            fecha = COALESCE(excluded.fecha, equipos_historial.fecha),
+            tecnico_id = COALESCE(excluded.tecnico_id, equipos_historial.tecnico_id),
+            tecnico_nombre = COALESCE(NULLIF(excluded.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
+            tipo_servicio = COALESCE(NULLIF(excluded.tipo_servicio, ''), equipos_historial.tipo_servicio),
+            estado = COALESCE(NULLIF(excluded.estado, ''), equipos_historial.estado),
+            resumen_tecnico = COALESCE(NULLIF(excluded.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
+            celdas_snapshot = COALESCE(NULLIF(excluded.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+            pdf_url = COALESCE(NULLIF(excluded.pdf_url, ''), equipos_historial.pdf_url),
+            pdf_path = COALESCE(NULLIF(excluded.pdf_path, ''), equipos_historial.pdf_path)
+        """,
+        (
+            equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha_iso"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+            inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
+            inc.get("pdf_url"), inc.get("pdf_path"),
+        ),
+    )
+    conn.execute(
+        "UPDATE equipos_cliente SET total_servicios = (SELECT COUNT(*) FROM equipos_historial WHERE equipo_id = ?) WHERE id = ?",
+        (equipo_id, equipo_id),
+    )
+    return equipo_id
+
+
+def backfill_equipos_sqlite(conn) -> dict[str, int]:
+    """Reconstruye retroactivamente equipos_cliente en SQLite (para pruebas unitarias)."""
+    asegurar_tablas_equipos_sqlite(conn)
+    conn.row_factory = _sqlite_dict_factory
+    rows = conn.execute(
+        """
+        SELECT * FROM ordenes_servicio
+        WHERE COALESCE(es_entrenamiento, 0) = 0
+          AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
+          AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
+        ORDER BY fecha ASC, id ASC
+        """
+    ).fetchall()
+    analizadas = 0
+    procesadas = 0
+    for r in rows:
+        analizadas += 1
+        if sincronizar_equipo_desde_orden_sqlite(conn, r):
+            procesadas += 1
+    total_eq = conn.execute("SELECT COUNT(*) AS c FROM equipos_cliente WHERE COALESCE(activo,1)=1").fetchone()["c"]
+    total_hist = conn.execute("SELECT COUNT(*) AS c FROM equipos_historial").fetchone()["c"]
+    conn.commit()
+    return {
+        "ordenes_analizadas": analizadas,
+        "ordenes_sincronizadas": procesadas,
+        "equipos_registrados": int(total_eq),
+        "historial_eventos": int(total_hist),
+    }
+
+
+def _sqlite_dict_factory(cursor, row) -> dict[str, Any]:
+    return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Capa Psycopg2 Sync (para Escritorio Windows PyQt6)
+# ══════════════════════════════════════════════════════════════════════════════
+_ORDEN_ENRIQUECIDA_SQL_PG = """
+    SELECT
+        os.*,
+        COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente) AS cliente_nombre,
+        COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), os.sucursal) AS sucursal_nombre,
+        COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico) AS tecnico_nombre,
+        ti.nombre AS tipo_instrumento,
+        COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), ts.nombre) AS tipo_servicio_nombre
+    FROM ordenes_servicio os
+    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
+           ON cl.id = os.id_cliente
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
+           ON cs.id = os.sucursal_id
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc
+           ON tc.id = os.id_tecnico
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_instrumento ORDER BY id) ti
+           ON ti.id = os.id_tipo_instrumento
+    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts
+           ON ts.id = os.id_tipo_servicio
+"""
+
+
+def _cur_fetchall_dicts(cur) -> list[dict[str, Any]]:
+    cols = [d[0] for d in (cur.description or [])]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def _cur_fetchone_dict(cur) -> Optional[dict[str, Any]]:
+    row = cur.fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in (cur.description or [])]
+    return dict(zip(cols, row))
+
+
+class EquipoDesktopRepo:
+    """Repositorio síncrono psycopg2 thread-safe para Escritorio PyQt6."""
+
+    @staticmethod
+    def _get_pool():
+        from database.connection import db_pool
+        return db_pool
+
+    @classmethod
+    def asegurar_tablas_conn(cls, conn) -> None:
+        with conn.cursor() as cur:
+            for stmt in DDL_EQUIPOS_PG_STATEMENTS:
+                cur.execute(stmt)
+
+    @classmethod
+    def asegurar_tablas(cls) -> None:
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            cls.asegurar_tablas_conn(conn)
+            conn.commit()
+        finally:
+            pool.release_connection(conn)
+
+    @classmethod
+    def sincronizar_orden_conn(cls, conn, orden: dict[str, Any]) -> Optional[int]:
+        inc = extraer_datos_equipo_de_orden(orden)
+        if not inc:
+            return None
+        cls.asegurar_tablas_conn(conn)
+        cid = inc.get("cliente_id")
+        cname_norm = _normalizar_texto_clave(inc.get("cliente_nombre"))
+
+        with conn.cursor() as cur:
+            if cid:
+                cur.execute(
+                    "SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND cliente_id = %s ORDER BY updated_at DESC, id DESC",
+                    (cid,),
+                )
+                cands = _cur_fetchall_dicts(cur)
+            elif cname_norm:
+                cur.execute(
+                    "SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND LOWER(TRIM(COALESCE(cliente_nombre,''))) = %s ORDER BY updated_at DESC, id DESC",
+                    (cname_norm,),
+                )
+                cands = _cur_fetchall_dicts(cur)
+            else:
+                cands = []
+
+            match = _buscar_equipo_en_lista(cands, inc)
+            if match is None:
+                cur.execute(
+                    """
+                    INSERT INTO equipos_cliente (
+                        cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                        id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                        marca, modelo, ubicacion, tipo_instrumento,
+                        capacidad_max, division_min, unidad, funcionamiento,
+                        puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                        indicador_marca, indicador_modelo, indicador_sn,
+                        celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
+                        caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
+                        observaciones_tecnicas,
+                        ultimo_folio, ultimo_tipo_doc, ultima_fecha_servicio, ultimo_tecnico_id, ultimo_tecnico_nombre,
+                        ultima_revision_folio, ultima_revision_fecha, ultima_revision_tecnico,
+                        total_servicios, activo, curado_manual, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s,
+                        1, TRUE, FALSE, NOW(), NOW()
+                    )
+                    RETURNING id
+                    """,
+                    (
+                        inc.get("cliente_id"), inc.get("cliente_nombre"), inc.get("sucursal_id"), inc.get("sucursal_nombre"),
+                        inc.get("id_equipo"), inc.get("id_equipo_norm"), inc.get("numero_serie"), inc.get("numero_serie_norm"),
+                        inc.get("marca"), inc.get("modelo"), inc.get("ubicacion"), inc.get("tipo_instrumento"),
+                        inc.get("capacidad_max"), inc.get("division_min"), inc.get("unidad"), inc.get("funcionamiento"),
+                        inc.get("puntos_apoyo"), inc.get("aplica_excentricidad"), inc.get("motivo_no_excentricidad"), inc.get("aplica_cargas_sustitucion"),
+                        inc.get("indicador_marca"), inc.get("indicador_modelo"), inc.get("indicador_sn"),
+                        inc.get("celda_marca"), inc.get("celda_modelo"), inc.get("celda_capacidad"), inc.get("celda_cantidad"), inc.get("celda_tipo"),
+                        inc.get("caja_sumas_marca"), inc.get("caja_sumas_modelo"), inc.get("caja_sumas_canales"),
+                        inc.get("observaciones_tecnicas"),
+                        inc.get("folio"), inc.get("tipo_doc"), inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+                        inc.get("folio") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+                        inc.get("fecha") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+                        inc.get("tecnico_nombre") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+                    ),
+                )
+                equipo_id = int(cur.fetchone()[0])
+            else:
+                equipo_id = int(match["id"])
+                merged = merge_campos_no_destructivo(match, inc)
+                cur.execute(
+                    """
+                    UPDATE equipos_cliente SET
+                        cliente_id = %s, cliente_nombre = %s, sucursal_id = %s, sucursal_nombre = %s,
+                        id_equipo = %s, id_equipo_norm = %s, numero_serie = %s, numero_serie_norm = %s,
+                        marca = %s, modelo = %s, ubicacion = %s, tipo_instrumento = %s,
+                        capacidad_max = %s, division_min = %s, unidad = %s, funcionamiento = %s,
+                        puntos_apoyo = %s, aplica_excentricidad = %s, motivo_no_excentricidad = %s, aplica_cargas_sustitucion = %s,
+                        indicador_marca = %s, indicador_modelo = %s, indicador_sn = %s,
+                        celda_marca = %s, celda_modelo = %s, celda_capacidad = %s, celda_cantidad = %s, celda_tipo = %s,
+                        caja_sumas_marca = %s, caja_sumas_modelo = %s, caja_sumas_canales = %s,
+                        observaciones_tecnicas = %s,
+                        ultimo_folio = %s, ultimo_tipo_doc = %s, ultima_fecha_servicio = %s,
+                        ultimo_tecnico_id = %s, ultimo_tecnico_nombre = %s,
+                        ultima_revision_folio = %s, ultima_revision_fecha = %s, ultima_revision_tecnico = %s,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (
+                        merged.get("cliente_id"), merged.get("cliente_nombre"), merged.get("sucursal_id"), merged.get("sucursal_nombre"),
+                        merged.get("id_equipo"), merged.get("id_equipo_norm"), merged.get("numero_serie"), merged.get("numero_serie_norm"),
+                        merged.get("marca"), merged.get("modelo"), merged.get("ubicacion"), merged.get("tipo_instrumento"),
+                        merged.get("capacidad_max"), merged.get("division_min"), merged.get("unidad"), merged.get("funcionamiento"),
+                        merged.get("puntos_apoyo"), merged.get("aplica_excentricidad"), merged.get("motivo_no_excentricidad"), merged.get("aplica_cargas_sustitucion"),
+                        merged.get("indicador_marca"), merged.get("indicador_modelo"), merged.get("indicador_sn"),
+                        merged.get("celda_marca"), merged.get("celda_modelo"), merged.get("celda_capacidad"), merged.get("celda_cantidad"), merged.get("celda_tipo"),
+                        merged.get("caja_sumas_marca"), merged.get("caja_sumas_modelo"), merged.get("caja_sumas_canales"),
+                        merged.get("observaciones_tecnicas"),
+                        merged.get("ultimo_folio"), merged.get("ultimo_tipo_doc"), _to_date_obj(merged.get("ultima_fecha_servicio")),
+                        merged.get("ultimo_tecnico_id"), merged.get("ultimo_tecnico_nombre"),
+                        merged.get("ultima_revision_folio"), _to_date_obj(merged.get("ultima_revision_fecha")), merged.get("ultima_revision_tecnico"),
+                        equipo_id,
+                    ),
+                )
+
+            cur.execute(
+                """
+                INSERT INTO equipos_historial (
+                    equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
+                    tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (equipo_id, folio) DO UPDATE SET
+                    tipo_doc        = EXCLUDED.tipo_doc,
+                    fecha           = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
+                    tecnico_id      = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
+                    tecnico_nombre  = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
+                    tipo_servicio   = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
+                    estado          = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
+                    resumen_tecnico = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
+                    celdas_snapshot = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+                    pdf_url         = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
+                    pdf_path        = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
+                """,
+                (
+                    equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
+                    inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
+                    inc.get("pdf_url"), inc.get("pdf_path"),
+                ),
+            )
+            cur.execute(
+                "UPDATE equipos_cliente SET total_servicios = (SELECT COUNT(*) FROM equipos_historial WHERE equipo_id = %s) WHERE id = %s",
+                (equipo_id, equipo_id),
+            )
+        return equipo_id
+
+    @classmethod
+    def sincronizar_folio_sync(cls, folio: str) -> Optional[int]:
+        folio_clean = str(folio or "").strip()
+        if not folio_clean or folio_clean.upper().startswith("ENT-"):
+            return None
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_ORDEN_ENRIQUECIDA_SQL_PG + " WHERE os.folio_os = %s LIMIT 1", (folio_clean,))
+                row = _cur_fetchone_dict(cur)
+            if not row:
+                return None
+            eq_id = cls.sincronizar_orden_conn(conn, row)
+            conn.commit()
+            return eq_id
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.warning("sincronizar_folio_sync(%s) error: %s", folio_clean, exc)
+            return None
+        finally:
+            pool.release_connection(conn)
+
+    @classmethod
+    def sincronizar_folio_bg(cls, folio: str) -> None:
+        folio_clean = str(folio or "").strip()
+        if not folio_clean or folio_clean.upper().startswith("ENT-"):
+            return
+        threading.Thread(
+            target=cls.sincronizar_folio_sync,
+            args=(folio_clean,),
+            daemon=True,
+            name=f"equipo-sync-{folio_clean}",
+        ).start()
+
+    @classmethod
+    def backfill_sync(cls) -> dict[str, int]:
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            cls.asegurar_tablas_conn(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    _ORDEN_ENRIQUECIDA_SQL_PG
+                    + """
+                    WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
+                      AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
+                      AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
+                    ORDER BY os.fecha ASC NULLS FIRST, os.id ASC
+                    """
+                )
+                rows = _cur_fetchall_dicts(cur)
+
+            analizadas = 0
+            sincronizadas = 0
+            for row in rows:
+                analizadas += 1
+                if cls.sincronizar_orden_conn(conn, row):
+                    sincronizadas += 1
+
+            # Absorber equipos heredados de cliente_equipos / cliente_instrumentos sin crear historial falso
+            legacy_absorbidos = 0
+            for leg_sql in (
+                """
+                SELECT cs.cliente_id, cl.razon_social AS cliente_nombre, ce.sucursal_id, cs.nombre_sucursal AS sucursal_nombre,
+                       ce.id_indicador_equipo AS id_equipo, ce.numero_serie, ce.marca, ce.modelo,
+                       ce.ubicacion_interna AS ubicacion, ce.tipo_instrumento, ce.capacidad_maxima AS capacidad_max,
+                       ce.division_minima AS division_min
+                FROM cliente_equipos ce
+                LEFT JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
+                LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = cs.cliente_id
+                WHERE ce.activo IS NOT FALSE
+                """,
+                """
+                SELECT ci.cliente_id, cl.razon_social AS cliente_nombre, NULL::integer AS sucursal_id, NULL::text AS sucursal_nombre,
+                       ci.id_indicador AS id_equipo, ci.numero_serie, ci.marca, ci.modelo,
+                       ci.ubicacion, NULL::text AS tipo_instrumento, ci.capacidad_max, ci.division_min
+                FROM cliente_instrumentos ci
+                LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = ci.cliente_id
+                """,
+            ):
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(leg_sql)
+                        leg_rows = _cur_fetchall_dicts(cur)
+                except Exception:
+                    leg_rows = []
+                for d in leg_rows:
+                    id_eq = limpiar_valor_real(d.get("id_equipo"))
+                    ns = limpiar_valor_real(d.get("numero_serie"))
+                    mk = limpiar_valor_real(d.get("marca"))
+                    md = limpiar_valor_real(d.get("modelo"))
+                    if not any([id_eq, ns, mk, md]):
+                        continue
+                    inc = {
+                        "cliente_id": _to_int(d.get("cliente_id")),
+                        "cliente_nombre": _pick_first(d.get("cliente_nombre")),
+                        "sucursal_id": _to_int(d.get("sucursal_id")),
+                        "sucursal_nombre": _pick_first(d.get("sucursal_nombre")),
+                        "id_equipo": id_eq,
+                        "id_equipo_norm": normalizar_identificador(id_eq),
+                        "numero_serie": ns,
+                        "numero_serie_norm": normalizar_identificador(ns),
+                        "marca": mk,
+                        "modelo": md,
+                        "ubicacion": limpiar_valor_real(d.get("ubicacion")),
+                        "tipo_instrumento": limpiar_valor_real(d.get("tipo_instrumento")),
+                        "capacidad_max": limpiar_valor_real(d.get("capacidad_max")),
+                        "division_min": limpiar_valor_real(d.get("division_min")),
+                        "unidad": "kg",
+                    }
+                    with conn.cursor() as cur:
+                        if inc.get("cliente_id"):
+                            cur.execute("SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND cliente_id = %s", (inc["cliente_id"],))
+                            cands = _cur_fetchall_dicts(cur)
+                        else:
+                            cn = _normalizar_texto_clave(inc.get("cliente_nombre"))
+                            if cn:
+                                cur.execute("SELECT * FROM equipos_cliente WHERE activo IS NOT FALSE AND LOWER(TRIM(COALESCE(cliente_nombre,''))) = %s", (cn,))
+                                cands = _cur_fetchall_dicts(cur)
+                            else:
+                                cands = []
+                        if _buscar_equipo_en_lista(cands, inc) is None:
+                            cur.execute(
+                                """
+                                INSERT INTO equipos_cliente (
+                                    cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                                    id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                                    marca, modelo, ubicacion, tipo_instrumento, capacidad_max, division_min,
+                                    total_servicios, activo, curado_manual, created_at, updated_at
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, TRUE, FALSE, NOW(), NOW())
+                                """,
+                                (
+                                    inc["cliente_id"], inc["cliente_nombre"], inc["sucursal_id"], inc["sucursal_nombre"],
+                                    inc["id_equipo"], inc["id_equipo_norm"], inc["numero_serie"], inc["numero_serie_norm"],
+                                    inc["marca"], inc["modelo"], inc["ubicacion"], inc["tipo_instrumento"], inc["capacidad_max"], inc["division_min"],
+                                ),
+                            )
+                            legacy_absorbidos += 1
+
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM equipos_cliente WHERE activo IS NOT FALSE")
+                total_eq = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    "SELECT COUNT(*) FROM equipos_cliente WHERE activo IS NOT FALSE AND (COALESCE(TRIM(celda_modelo),'') <> '' OR COALESCE(TRIM(celda_marca),'') <> '')"
+                )
+                total_celdas = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COUNT(*) FROM equipos_historial")
+                total_hist = int(cur.fetchone()[0] or 0)
+            conn.commit()
+            return {
+                "ordenes_analizadas": analizadas,
+                "ordenes_sincronizadas": sincronizadas,
+                "equipos_registrados": total_eq,
+                "equipos_con_celdas": total_celdas,
+                "historial_eventos": total_hist,
+                "legacy_absorbidos": legacy_absorbidos,
+            }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            pool.release_connection(conn)
+
+    @classmethod
+    def listar_equipos(
+        cls,
+        cliente_id: Optional[int] = None,
+        sucursal_id: Optional[int] = None,
+        q: str = "",
+        solo_con_revision: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            cls.asegurar_tablas_conn(conn)
+            where = ["ec.activo IS NOT FALSE"]
+            params: list[Any] = []
+            if cliente_id:
+                where.append("ec.cliente_id = %s")
+                params.append(int(cliente_id))
+            if sucursal_id:
+                where.append("ec.sucursal_id = %s")
+                params.append(int(sucursal_id))
+            if solo_con_revision:
+                where.append("(ec.ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(ec.celda_modelo),'') <> '' OR COALESCE(TRIM(ec.celda_marca),'') <> '')")
+            q_clean = (q or "").strip()
+            if q_clean:
+                like = f"%{q_clean}%"
+                where.append(
+                    "(COALESCE(ec.id_equipo,'') ILIKE %s OR COALESCE(ec.numero_serie,'') ILIKE %s "
+                    "OR COALESCE(ec.marca,'') ILIKE %s OR COALESCE(ec.modelo,'') ILIKE %s "
+                    "OR COALESCE(ec.ubicacion,'') ILIKE %s OR COALESCE(ec.celda_modelo,'') ILIKE %s "
+                    "OR COALESCE(ec.celda_marca,'') ILIKE %s OR COALESCE(ec.cliente_nombre,'') ILIKE %s)"
+                )
+                params.extend([like] * 8)
+
+            where_sql = " AND ".join(where)
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM equipos_cliente ec WHERE {where_sql}", tuple(params))
+                total = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    f"""
+                    SELECT
+                        ec.*,
+                        COALESCE(NULLIF(TRIM(ec.cliente_nombre), ''), cl.razon_social, '') AS cliente_nombre_resuelto,
+                        COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto
+                    FROM equipos_cliente ec
+                    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
+                           ON cl.id = ec.cliente_id
+                    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
+                           ON cs.id = ec.sucursal_id
+                    WHERE {where_sql}
+                    ORDER BY ec.ultima_fecha_servicio DESC NULLS LAST, ec.updated_at DESC, ec.id DESC
+                    LIMIT %s OFFSET %s
+                    """,
+                    tuple(params) + (int(limit), int(offset)),
+                )
+                rows = _cur_fetchall_dicts(cur)
+
+            for r in rows:
+                r["cliente_nombre"] = r.pop("cliente_nombre_resuelto", None) or r.get("cliente_nombre") or ""
+                r["sucursal_nombre"] = r.pop("sucursal_nombre_resuelto", None) or r.get("sucursal_nombre") or ""
+                r["id_indicador"] = r.get("id_equipo") or ""
+                r["resumen_celdas"] = formatear_resumen_celdas(r)
+                for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "created_at", "updated_at"):
+                    if isinstance(r.get(df), (_dt.date, _dt.datetime)):
+                        r[df] = r[df].isoformat()[:10] if isinstance(r[df], _dt.date) and not isinstance(r[df], _dt.datetime) else r[df].isoformat()
+            return {"total": total, "equipos": rows}
+        finally:
+            pool.release_connection(conn)
+
+    @classmethod
+    def obtener_equipo_detalle(cls, equipo_id: int) -> Optional[dict[str, Any]]:
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            cls.asegurar_tablas_conn(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        ec.*,
+                        COALESCE(NULLIF(TRIM(ec.cliente_nombre), ''), cl.razon_social, '') AS cliente_nombre_resuelto,
+                        COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto
+                    FROM equipos_cliente ec
+                    LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = ec.cliente_id
+                    LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs ON cs.id = ec.sucursal_id
+                    WHERE ec.id = %s
+                    """,
+                    (int(equipo_id),),
+                )
+                eq = _cur_fetchone_dict(cur)
+                if not eq:
+                    return None
+                eq["cliente_nombre"] = eq.pop("cliente_nombre_resuelto", None) or eq.get("cliente_nombre") or ""
+                eq["sucursal_nombre"] = eq.pop("sucursal_nombre_resuelto", None) or eq.get("sucursal_nombre") or ""
+                eq["resumen_celdas"] = formatear_resumen_celdas(eq)
+
+                cur.execute(
+                    """
+                    SELECT eh.*, os.pdf_url AS os_pdf_url, os.pdf_path AS os_pdf_path
+                    FROM equipos_historial eh
+                    LEFT JOIN ordenes_servicio os ON os.folio_os = eh.folio
+                    WHERE eh.equipo_id = %s
+                    ORDER BY eh.fecha DESC NULLS LAST, eh.id DESC
+                    """,
+                    (int(equipo_id),),
+                )
+                hist = _cur_fetchall_dicts(cur)
+                for h in hist:
+                    h["pdf_url"] = h.get("pdf_url") or h.pop("os_pdf_url", None)
+                    h["pdf_path"] = h.get("pdf_path") or h.pop("os_pdf_path", None)
+                    for df in ("fecha", "created_at"):
+                        if isinstance(h.get(df), (_dt.date, _dt.datetime)):
+                            h[df] = h[df].isoformat()[:10] if isinstance(h[df], _dt.date) and not isinstance(h[df], _dt.datetime) else h[df].isoformat()
+                for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "created_at", "updated_at"):
+                    if isinstance(eq.get(df), (_dt.date, _dt.datetime)):
+                        eq[df] = eq[df].isoformat()[:10] if isinstance(eq[df], _dt.date) and not isinstance(eq[df], _dt.datetime) else eq[df].isoformat()
+                eq["historial"] = hist
+                return eq
+        finally:
+            pool.release_connection(conn)
+
+    @classmethod
+    def guardar_equipo_manual(cls, equipo_id: Optional[int], data: dict[str, Any]) -> dict[str, Any]:
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            cls.asegurar_tablas_conn(conn)
+            id_eq = limpiar_valor_real(data.get("id_equipo"))
+            ns = limpiar_valor_real(data.get("numero_serie"))
+            with conn.cursor() as cur:
+                if equipo_id:
+                    cur.execute(
+                        """
+                        UPDATE equipos_cliente SET
+                            id_equipo = %s, id_equipo_norm = %s,
+                            numero_serie = %s, numero_serie_norm = %s,
+                            marca = %s, modelo = %s, ubicacion = %s, tipo_instrumento = %s,
+                            capacidad_max = %s, division_min = %s, unidad = %s, funcionamiento = %s,
+                            puntos_apoyo = %s,
+                            indicador_marca = %s, indicador_modelo = %s, indicador_sn = %s,
+                            celda_marca = %s, celda_modelo = %s, celda_capacidad = %s, celda_cantidad = %s, celda_tipo = %s,
+                            caja_sumas_marca = %s, caja_sumas_modelo = %s, caja_sumas_canales = %s,
+                            observaciones_tecnicas = %s,
+                            curado_manual = TRUE, updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING id
+                        """,
+                        (
+                            id_eq, normalizar_identificador(id_eq),
+                            ns, normalizar_identificador(ns),
+                            limpiar_valor_real(data.get("marca")), limpiar_valor_real(data.get("modelo")),
+                            limpiar_valor_real(data.get("ubicacion")), limpiar_valor_real(data.get("tipo_instrumento")),
+                            limpiar_valor_real(data.get("capacidad_max")), limpiar_valor_real(data.get("division_min")),
+                            limpiar_valor_real(data.get("unidad")) or "kg", limpiar_valor_real(data.get("funcionamiento")),
+                            _to_int(data.get("puntos_apoyo")),
+                            limpiar_valor_real(data.get("indicador_marca")), limpiar_valor_real(data.get("indicador_modelo")), limpiar_valor_real(data.get("indicador_sn")),
+                            limpiar_valor_real(data.get("celda_marca")), limpiar_valor_real(data.get("celda_modelo")),
+                            limpiar_valor_real(data.get("celda_capacidad")), _to_int(data.get("celda_cantidad")), limpiar_valor_real(data.get("celda_tipo")),
+                            limpiar_valor_real(data.get("caja_sumas_marca")), limpiar_valor_real(data.get("caja_sumas_modelo")), _to_int(data.get("caja_sumas_canales")),
+                            limpiar_valor_real(data.get("observaciones_tecnicas")),
+                            int(equipo_id),
+                        ),
+                    )
+                    saved_id = int(cur.fetchone()[0])
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO equipos_cliente (
+                            cliente_id, cliente_nombre, sucursal_id, sucursal_nombre,
+                            id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
+                            marca, modelo, ubicacion, tipo_instrumento,
+                            capacidad_max, division_min, unidad, funcionamiento, puntos_apoyo,
+                            indicador_marca, indicador_modelo, indicador_sn,
+                            celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
+                            caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
+                            observaciones_tecnicas, curado_manual, activo, created_at, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, TRUE, TRUE, NOW(), NOW()
+                        ) RETURNING id
+                        """,
+                        (
+                            _to_int(data.get("cliente_id")), _pick_first(data.get("cliente_nombre")),
+                            _to_int(data.get("sucursal_id")), _pick_first(data.get("sucursal_nombre")),
+                            id_eq, normalizar_identificador(id_eq),
+                            ns, normalizar_identificador(ns),
+                            limpiar_valor_real(data.get("marca")), limpiar_valor_real(data.get("modelo")),
+                            limpiar_valor_real(data.get("ubicacion")), limpiar_valor_real(data.get("tipo_instrumento")),
+                            limpiar_valor_real(data.get("capacidad_max")), limpiar_valor_real(data.get("division_min")),
+                            limpiar_valor_real(data.get("unidad")) or "kg", limpiar_valor_real(data.get("funcionamiento")),
+                            _to_int(data.get("puntos_apoyo")),
+                            limpiar_valor_real(data.get("indicador_marca")), limpiar_valor_real(data.get("indicador_modelo")), limpiar_valor_real(data.get("indicador_sn")),
+                            limpiar_valor_real(data.get("celda_marca")), limpiar_valor_real(data.get("celda_modelo")),
+                            limpiar_valor_real(data.get("celda_capacidad")), _to_int(data.get("celda_cantidad")), limpiar_valor_real(data.get("celda_tipo")),
+                            limpiar_valor_real(data.get("caja_sumas_marca")), limpiar_valor_real(data.get("caja_sumas_modelo")), _to_int(data.get("caja_sumas_canales")),
+                            limpiar_valor_real(data.get("observaciones_tecnicas")),
+                        ),
+                    )
+                    saved_id = int(cur.fetchone()[0])
+            conn.commit()
+            return cls.obtener_equipo_detalle(saved_id) or {"id": saved_id}
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            pool.release_connection(conn)

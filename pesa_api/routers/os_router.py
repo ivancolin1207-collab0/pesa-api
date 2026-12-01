@@ -999,6 +999,17 @@ async def sync_data_os(
             float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
         )
 
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+        if _srv_dir not in _sys.path:
+            _sys.path.insert(0, _srv_dir)
+        from services.equipo_service import sincronizar_equipo_por_folio_async
+        await sincronizar_equipo_por_folio_async(db, actual_folio)
+    except Exception as _exc_eq_sd:
+        logger.warning("[SYNC DATA] Auto-sync equipo omitido (%s): %s", actual_folio, _exc_eq_sd)
+
     return {
         "ok": True,
         "folio_os": actual_folio,

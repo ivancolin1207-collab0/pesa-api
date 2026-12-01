@@ -24,6 +24,7 @@ import '../widgets/exactitud_table.dart';
 import '../widgets/enlaces_sustitucion_table.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/sync_check_badge.dart';
+import '../widgets/equipo_expediente_widgets.dart';
 import 'remision_captura_screen.dart';
 import 'revision_bascula_screen.dart';
 import 'levantamiento_proyecto_screen.dart';
@@ -154,6 +155,8 @@ class _CapturaScreenState extends State<CapturaScreen>
   List<String> _marcasSugeridas  = [];
   List<String> _modelosSugeridos = [];
   List<Map<String, dynamic>> _historialInstrumentos = [];
+  List<Map<String, dynamic>> _equiposCliente = [];
+  Map<String, dynamic>? _equipoCoincidente;
   bool _savingParcial = false;
   final _nsCtrl         = TextEditingController();
   final _idEquipoCtrl   = TextEditingController();
@@ -246,11 +249,25 @@ class _CapturaScreenState extends State<CapturaScreen>
         sucursalId: _intOrNull(_os['sucursal_id']),
         sucursal: (_os['sucursal'] ?? _os['direccion'])?.toString(),
       );
+      final eqReg = await LocalDbService.instance.getEquiposCliente(
+        clienteId: _intOrNull(_os['id_cliente']),
+        clienteNombre: (_os['cliente'] ?? _os['cliente_nombre'])?.toString(),
+        sucursalId: _intOrNull(_os['sucursal_id']),
+      );
+      final match = await LocalDbService.instance.buscarEquipoCoincidente(
+        clienteId: _intOrNull(_os['id_cliente']),
+        clienteNombre: (_os['cliente'] ?? _os['cliente_nombre'])?.toString(),
+        sucursalId: _intOrNull(_os['sucursal_id']),
+        numeroSerie: _nsCtrl.text.trim(),
+        idEquipo: _idEquipoCtrl.text.trim(),
+      );
       if (mounted) {
         setState(() {
           _marcasSugeridas = marcas;
           _modelosSugeridos = modelos;
           _historialInstrumentos = hist;
+          _equiposCliente = eqReg;
+          _equipoCoincidente = match;
         });
       }
     } catch (e) {
@@ -262,12 +279,15 @@ class _CapturaScreenState extends State<CapturaScreen>
     setState(() {
       final m = (inst['marca'] ?? '').toString().trim();
       final mod = (inst['modelo'] ?? '').toString().trim();
-      final ser = (inst['serie'] ?? inst['ns'] ?? '').toString().trim();
+      final ser = (inst['numero_serie'] ?? inst['serie'] ?? inst['ns'] ?? '').toString().trim();
       final idEq = (inst['id_indicador'] ?? inst['id_equipo'] ?? '').toString().trim();
-      final cap = (inst['capacidad_maxima'] ?? '').toString().replaceAll(RegExp(r'[^0-9.]'), '').trim();
-      final div = formatearDivisionMinima(inst['division_minima']).replaceAll(RegExp(r'[^0-9.]'), '').trim();
+      final cap = (inst['capacidad_max'] ?? inst['capacidad_maxima'] ?? '').toString().replaceAll(RegExp(r'[^0-9.]'), '').trim();
+      final div = formatearDivisionMinima(inst['division_min'] ?? inst['division_minima']).replaceAll(RegExp(r'[^0-9.]'), '').trim();
       final ubic = (inst['ubicacion'] ?? '').toString().trim();
       final tInst = _normalizarNombreTipoInstrumento(inst['tipo_instrumento']?.toString());
+      if (inst['id'] != null) {
+        _equipoCoincidente = inst;
+      }
 
       if (m.isNotEmpty) {
         _marcaCtrl.text = m;
@@ -350,6 +370,15 @@ class _CapturaScreenState extends State<CapturaScreen>
         );
       }
       await _cargarMarcasModelos();
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ..._os,
+          'folio_os': folio,
+          ...payloadParcial,
+          'capacidad_max': _capMaxCtrl.text.trim(),
+          'division_min': divNorm,
+        });
+      } catch (_) {}
 
       if (mounted) {
         final etiq = construirEtiquetaInstrumento({
@@ -1324,10 +1353,39 @@ class _CapturaScreenState extends State<CapturaScreen>
         _ServicioBanner(rules: rules, tipoServicioNombre: _os['tipo_servicio'] as String?),
         const SizedBox(height: 16),
 
-        // ── Identificación del instrumento (con autocompletado de historial) ─
+        // ── Identificación del instrumento (con autocompletado + expediente) ─
         Row(
           children: [
             const Expanded(child: _SectionTitle('Identificación del Instrumento')),
+            if (_equiposCliente.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: OutlinedButton.icon(
+                  onPressed: () async {
+                    final sel = await showSelectorBasculasSheet(
+                      context,
+                      _equiposCliente,
+                      multiSelect: false,
+                      title: 'Básculas registradas (${_equiposCliente.length})',
+                    );
+                    if (sel != null && sel.isNotEmpty && mounted) {
+                      _aplicarInstrumentoDelHistorial(sel.first);
+                    }
+                  },
+                  icon: const Icon(Icons.scale_outlined, size: 15),
+                  label: Text(
+                    'Elegir (${_equiposCliente.length})',
+                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: c.textPrimary,
+                    side: BorderSide(color: c.borderStrong),
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
             if (_historialInstrumentos.isNotEmpty)
               PesaStatusBadge(
                 label: 'Autocompletado (${_historialInstrumentos.length} eq.)',
@@ -1335,6 +1393,11 @@ class _CapturaScreenState extends State<CapturaScreen>
               ),
           ],
         ),
+        if (_equipoCoincidente != null)
+          EquipoExpedienteBanner(
+            equipo: _equipoCoincidente!,
+            onVerHistorial: () => showEquipoHistorialSheet(context, _equipoCoincidente!),
+          ),
         const SizedBox(height: 10),
         FoldableFormGrid(
           unfoldedColumns: 2,
@@ -2953,6 +3016,9 @@ class _CapturaScreenState extends State<CapturaScreen>
     }
 
     // ── Paso Obligatorio: Vista Previa del PDF (Sin Firma del Cliente) ────────
+    try {
+      await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden(extraPayload);
+    } catch (_) {}
     final bool modoRecabarFirma = SyncService.esModoRecabarFirmaParaUsuario(_os);
     if (modoRecabarFirma) {
       extraPayload['modo_recabar_firma'] = true;
@@ -3150,6 +3216,15 @@ class _CapturaScreenState extends State<CapturaScreen>
             folio: folio,
             payload: payload,
           );
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ..._os,
+          'folio_os': folio,
+          ...payload,
+          'capacidad_max': _capMaxCtrl.text.trim(),
+          'division_min': formatearDivisionMinima(_divMinCtrl.text.trim()),
+        });
+      } catch (_) {}
 
       if (!mounted) return;
       _permitirSalida = true;

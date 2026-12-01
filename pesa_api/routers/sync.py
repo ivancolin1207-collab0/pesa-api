@@ -1637,6 +1637,17 @@ async def sync_push(
             )
 
         new_version = server_version + 1
+        try:
+            import sys as _sys
+            from pathlib import Path as _Path
+            _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+            if _srv_dir not in _sys.path:
+                _sys.path.insert(0, _srv_dir)
+            from services.equipo_service import sincronizar_equipo_por_folio_async
+            await sincronizar_equipo_por_folio_async(db, payload.folio_os)
+        except Exception as _exc_eq_auto:
+            logger.warning("[SYNC PUSH] Auto-sync equipo omitido (%s): %s", payload.folio_os, _exc_eq_auto)
+
         logger.info(
             "Sync PUSH: folio=%s device=%s estado=%s sync_v=%d conflicto=%s",
             payload.folio_os, payload.device_id, nuevo_estado, new_version, conflicto
@@ -1904,6 +1915,96 @@ async def sync_asignar_firma_alias(
     from pesa_api.routers.catalogos import AsignarFirmaBody, ejecutar_asignar_firma_orden
     parsed = AsignarFirmaBody(**body)
     return await ejecutar_asignar_firma_orden(folio_os, parsed, db, current_user)
+
+
+@router.get("/equipos", summary="Sincronización ligera del catálogo autónomo de básculas y su historial (Offline-First)")
+async def sync_equipos_catalogo(
+    limit: int = Query(2500, ge=1, le=5000),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Retorna fichas activas de `equipos_cliente` y eventos recientes de
+    `equipos_historial` sin blobs Base64 para cacheo SQLite en Android.
+    """
+    import datetime as _dt
+    import sys as _sys
+    from pathlib import Path as _Path
+    _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+    if _srv_dir not in _sys.path:
+        _sys.path.insert(0, _srv_dir)
+    from services.equipo_service import asegurar_tablas_equipos_async, formatear_resumen_celdas
+
+    await asegurar_tablas_equipos_async(db)
+    eq_rows = await db.fetch(
+        """
+        SELECT
+            ec.id, ec.cliente_id,
+            COALESCE(NULLIF(TRIM(ec.cliente_nombre), ''), cl.razon_social, '') AS cliente_nombre,
+            ec.sucursal_id,
+            COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre,
+            ec.id_equipo, ec.id_equipo_norm, ec.numero_serie, ec.numero_serie_norm,
+            ec.marca, ec.modelo, ec.ubicacion, ec.tipo_instrumento,
+            ec.capacidad_max, ec.division_min, ec.unidad, ec.funcionamiento,
+            ec.puntos_apoyo, ec.aplica_excentricidad, ec.motivo_no_excentricidad,
+            ec.aplica_cargas_sustitucion,
+            ec.indicador_marca, ec.indicador_modelo, ec.indicador_sn,
+            ec.celda_marca, ec.celda_modelo, ec.celda_capacidad, ec.celda_cantidad, ec.celda_tipo,
+            ec.caja_sumas_marca, ec.caja_sumas_modelo, ec.caja_sumas_canales,
+            ec.observaciones_tecnicas,
+            ec.ultimo_folio, ec.ultimo_tipo_doc, ec.ultima_fecha_servicio,
+            ec.ultimo_tecnico_id, ec.ultimo_tecnico_nombre,
+            ec.ultima_revision_folio, ec.ultima_revision_fecha, ec.ultima_revision_tecnico,
+            ec.total_servicios, ec.updated_at
+        FROM equipos_cliente ec
+        LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl ON cl.id = ec.cliente_id
+        LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs ON cs.id = ec.sucursal_id
+        WHERE ec.activo IS NOT FALSE
+        ORDER BY ec.ultima_fecha_servicio DESC NULLS LAST, ec.id DESC
+        LIMIT $1
+        """,
+        limit,
+    )
+    equipos_out: list[dict[str, Any]] = []
+    eq_ids: list[int] = []
+    for r in eq_rows:
+        d = dict(r)
+        d["resumen_celdas"] = formatear_resumen_celdas(d)
+        for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "updated_at"):
+            v = d.get(df)
+            if isinstance(v, _dt.datetime):
+                d[df] = v.isoformat()
+            elif isinstance(v, _dt.date):
+                d[df] = v.isoformat()[:10]
+        equipos_out.append(d)
+        eq_ids.append(int(d["id"]))
+
+    hist_out: list[dict[str, Any]] = []
+    if eq_ids:
+        hist_rows = await db.fetch(
+            """
+            SELECT id, equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
+                   tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url
+            FROM equipos_historial
+            WHERE equipo_id = ANY($1::int[])
+            ORDER BY fecha DESC NULLS LAST, id DESC
+            LIMIT 6000
+            """,
+            eq_ids,
+        )
+        for h in hist_rows:
+            hd = dict(h)
+            if isinstance(hd.get("fecha"), _dt.datetime):
+                hd["fecha"] = hd["fecha"].isoformat()[:10]
+            elif isinstance(hd.get("fecha"), _dt.date):
+                hd["fecha"] = hd["fecha"].isoformat()[:10]
+            hist_out.append(hd)
+
+    return {
+        "total": len(equipos_out),
+        "equipos": equipos_out,
+        "historial": hist_out,
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 OSCompleta.model_rebuild()

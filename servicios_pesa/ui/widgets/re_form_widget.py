@@ -980,6 +980,11 @@ class REFormWidget(QWidget):
             result = revision_bascula_repo.create_full(data)
             folio = result.get("folio_re", "")
             self._lbl_folio.setText(folio)
+            try:
+                from services.equipo_service import EquipoDesktopRepo
+                EquipoDesktopRepo.sincronizar_folio_bg(folio)
+            except Exception:
+                pass
             self._last_revision_id = result.get("id")
             self._btn_pdf.setEnabled(True)
             QMessageBox.information(self, "Éxito", f"Reporte guardado: {folio}")

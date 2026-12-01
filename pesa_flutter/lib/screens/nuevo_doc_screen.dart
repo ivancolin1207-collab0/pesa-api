@@ -12,6 +12,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
+import '../widgets/equipo_expediente_widgets.dart';
 
 class _InstrumentoDraft {
   bool expanded = true;
@@ -277,6 +278,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   int? _clienteId;
   String _clienteNombre = '';
   int? _sucursalId;
+  List<Map<String, dynamic>> _equiposCliente = [];
   int? _tecnicoId;
   int? _tipoServId;
   int _cantidad = 1;
@@ -372,6 +374,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       _tipoServId = null;
       _sucursalesCliente = [];
       _historialInstrumentos = [];
+      _equiposCliente = [];
       _correosFrecuentes = [];
       _sucursalCtrl.clear();
       _direccionCtrl.clear();
@@ -578,6 +581,10 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       clienteId: clienteId,
       cliente: clienteNombre,
     );
+    final eqReg = await LocalDbService.instance.getEquiposCliente(
+      clienteId: clienteId,
+      clienteNombre: clienteNombre,
+    );
     final correos = await LocalDbService.instance.getCorreosFrecuentesCliente(
       clienteId: clienteId,
       clienteNombre: clienteNombre,
@@ -588,6 +595,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     setState(() {
       _sucursalesCliente = merged;
       _historialInstrumentos = hist;
+      _equiposCliente = eqReg;
       _correosFrecuentes = correos;
       if (autoSelectFirst) {
         if (merged.isNotEmpty) {
@@ -1604,7 +1612,17 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                                 sucursalId: _sucursalId,
                                 sucursal: _sucursalCtrl.text.trim(),
                               );
-                              if (mounted) setState(() => _historialInstrumentos = hist);
+                              final eqReg = await LocalDbService.instance.getEquiposCliente(
+                                clienteId: _clienteId,
+                                clienteNombre: _clienteNombre,
+                                sucursalId: _sucursalId,
+                              );
+                              if (mounted) {
+                                setState(() {
+                                  _historialInstrumentos = hist;
+                                  _equiposCliente = eqReg;
+                                });
+                              }
                             }
                           },
                         )
@@ -1796,27 +1814,64 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
           Divider(height: 1, color: c.divider),
           const SizedBox(height: 12),
 
-          // ── Subtítulo de Equipos ─────────────────────────────────────────
-          RichText(
-            text: TextSpan(
-              children: [
-                TextSpan(
-                  text: 'Datos del Instrumento por Equipo  ',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
+          // ── Subtítulo de Equipos + Selector Inteligente de Básculas ──────
+          Row(
+            children: [
+              Expanded(
+                child: RichText(
+                  text: TextSpan(
+                    children: [
+                      TextSpan(
+                        text: 'Datos del Instrumento por Equipo  ',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      TextSpan(
+                        text: '(todos los campos son opcionales — el técnico puede completarlos en campo)',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                TextSpan(
-                  text: '(todos los campos son opcionales — el técnico puede completarlos en campo)',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: c.textSecondary,
+              ),
+              if (_equiposCliente.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final sel = await showSelectorBasculasSheet(
+                      context,
+                      _equiposCliente,
+                      multiSelect: true,
+                      title: 'Seleccionar básculas del cliente (${_equiposCliente.length})',
+                    );
+                    if (sel == null || sel.isEmpty || !mounted) return;
+                    _ajustarCantidadEquipos(sel.length);
+                    setState(() {
+                      for (int i = 0; i < sel.length && i < _equipos.length; i++) {
+                        _aplicarEquipoADraft(_equipos[i], sel[i]);
+                      }
+                    });
+                  },
+                  icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
+                  label: Text(
+                    'Seleccionar básculas (${_equiposCliente.length})',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: c.textPrimary,
+                    side: BorderSide(color: c.borderStrong),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    visualDensity: VisualDensity.compact,
                   ),
                 ),
               ],
-            ),
+            ],
           ),
           const SizedBox(height: 10),
 
@@ -1834,6 +1889,39 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
         ],
       ),
     );
+  }
+
+  void _aplicarEquipoADraft(_InstrumentoDraft eq, Map<String, dynamic> data) {
+    final m = (data['marca'] ?? '').toString().trim();
+    final mod = (data['modelo'] ?? '').toString().trim();
+    final ser = (data['numero_serie'] ?? data['serie'] ?? data['ns'] ?? '').toString().trim();
+    final idEq = (data['id_equipo'] ?? data['id_indicador'] ?? '').toString().trim();
+    final cap = (data['capacidad_max'] ?? data['capacidad_maxima'] ?? '').toString().trim();
+    final div = formatearDivisionMinima(data['division_min'] ?? data['division_minima']);
+    final ub = (data['ubicacion'] ?? '').toString().trim();
+    final tInst = (data['tipo_instrumento'] ?? '').toString().trim();
+    if (m.isNotEmpty) eq.marcaCtrl.text = m;
+    if (mod.isNotEmpty) eq.modeloCtrl.text = mod;
+    if (ser.isNotEmpty) eq.serieCtrl.text = ser;
+    if (idEq.isNotEmpty) eq.idEquipoCtrl.text = idEq;
+    if (cap.isNotEmpty) eq.capacidadCtrl.text = cap;
+    if (div.isNotEmpty) eq.divisionCtrl.text = div;
+    if (ub.isNotEmpty) eq.ubicacionCtrl.text = ub;
+    if (tInst.isNotEmpty) {
+      final opciones = _opcionesTipoInstrumento();
+      final hit = opciones.where((o) => o.toLowerCase().contains(tInst.toLowerCase()) || tInst.toLowerCase().contains(o.toLowerCase()));
+      if (hit.isNotEmpty) eq.tipoInstNombre = hit.first;
+    }
+    if (data['aplica_excentricidad'] != null) {
+      eq.aplicaExcentricidad = data['aplica_excentricidad'] == true || data['aplica_excentricidad'] == 1;
+    }
+    final mot = (data['motivo_no_excentricidad'] ?? '').toString().trim();
+    if (mot.isNotEmpty && _motivosNoAplica.contains(mot)) {
+      eq.motivoNoExcentricidad = mot;
+    }
+    if (data['aplica_cargas_sustitucion'] != null) {
+      eq.aplicaEnlacesSustitucion = data['aplica_cargas_sustitucion'] == true || data['aplica_cargas_sustitucion'] == 1;
+    }
   }
 
   Widget _buildInstrumentoCard({
@@ -1909,6 +1997,30 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                     ),
                   ),
                 ),
+                if (_equiposCliente.isNotEmpty)
+                  TextButton(
+                    onPressed: () async {
+                      final picked = await showSelectorBasculasSheet(
+                        context,
+                        _equiposCliente,
+                        multiSelect: false,
+                        title: 'Elegir báscula — Instrumento ${index + 1}',
+                      );
+                      if (picked != null && picked.isNotEmpty && mounted) {
+                        setState(() => _aplicarEquipoADraft(eq, picked.first));
+                      }
+                    },
+                    style: TextButton.styleFrom(
+                      foregroundColor: c.textPrimary,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text(
+                      'Elegir báscula',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                    ),
+                  ),
                 Icon(
                   eq.expanded ? Icons.remove_rounded : Icons.add_rounded,
                   size: 18,

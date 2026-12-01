@@ -668,6 +668,12 @@ class OsoccDigitalDialog(QDialog):
             except Exception as exc:
                 logger.warning("No se pudo actualizar ordenes_servicio para %s: %s", self._folio, exc)
 
+        try:
+            from services.equipo_service import EquipoDesktopRepo
+            EquipoDesktopRepo.sincronizar_folio_bg(self._folio)
+        except Exception:
+            pass
+
         self.captura_guardada.emit()
         self.servicio_completado.emit(self._folio)
         QMessageBox.information(

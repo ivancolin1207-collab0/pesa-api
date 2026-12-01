@@ -21,11 +21,11 @@ from PyQt6.QtCore    import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QStringLi
 from PyQt6.QtGui     import QFont, QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QPushButton, QFrame, QSpinBox, QDateEdit, QCheckBox,
+    QPushButton, QFrame, QSpinBox, QDateEdit, QCheckBox, QDialog,
     QComboBox, QScrollArea, QSizePolicy,
     QButtonGroup, QRadioButton, QMessageBox,
     QProgressBar, QAbstractItemView, QTextEdit, QLineEdit, QCompleter, QListView,
-    QTabWidget,
+    QListWidget, QListWidgetItem, QTabWidget,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,125 @@ _AMBER = "#D97706"
 # EquipoCard — Tarjeta de datos del instrumento por índice de equipo
 # ══════════════════════════════════════════════════════════════════════════════
 _EQUIPO_FIELD_STYLE = ""  # Heredado 100% del QSS global Apple Light / Dark
+
+class _SelectorBasculasDialog(QDialog):
+    """Selector múltiple minimalista de básculas registradas del cliente/sucursal."""
+
+    def __init__(self, catalog: list[dict], parent=None):
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._catalog = list(catalog or [])
+        self._selected: list[dict] = []
+        self.setWindowTitle("Seleccionar Básculas del Cliente")
+        self.resize(760, 520)
+        self._build()
+
+    @staticmethod
+    def _fmt_label(item: dict) -> str:
+        id_eq = str(item.get("id_indicador") or item.get("id_equipo") or "").strip() or "Sin ID"
+        mk_md = " ".join(x for x in (item.get("marca"), item.get("modelo")) if x).strip() or "Báscula"
+        sn = str(item.get("numero_serie") or "").strip() or "sin SN"
+        ub = str(item.get("ubicacion") or "").strip()
+        cap = str(item.get("capacidad_max") or "").strip()
+        cel = str(item.get("resumen_celdas") or "").strip()
+        parts = [id_eq, mk_md, f"SN: {sn}"]
+        if ub:
+            parts.append(ub)
+        if cap:
+            parts.append(cap)
+        if cel and cel != "—":
+            parts.append(f"Celdas: {cel}")
+        if item.get("ultima_revision_fecha"):
+            rev = f"Rev: {item['ultima_revision_fecha']}"
+            if item.get("ultima_revision_tecnico"):
+                rev += f" ({item['ultima_revision_tecnico']})"
+            parts.append(rev)
+        return "  ·  ".join(parts)
+
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        lbl_t = QLabel("Selecciona una o varias básculas registradas para autocompletar el lote")
+        lbl_t.setProperty("role", "subSectionTitle")
+        lay.addWidget(lbl_t)
+
+        top = QHBoxLayout()
+        self._inp_search = QLineEdit()
+        self._inp_search.setFixedHeight(34)
+        self._inp_search.setPlaceholderText("Filtrar por ID, marca, modelo, N° serie, ubicación o celda...")
+        self._inp_search.textChanged.connect(self._filtrar)
+        top.addWidget(self._inp_search, stretch=1)
+
+        btn_all = QPushButton("Todas")
+        btn_all.setProperty("variant", "secondary")
+        btn_all.setFixedHeight(34)
+        btn_all.clicked.connect(lambda: self._set_all_checked(True))
+        top.addWidget(btn_all)
+
+        btn_none = QPushButton("Limpiar")
+        btn_none.setProperty("variant", "secondary")
+        btn_none.setFixedHeight(34)
+        btn_none.clicked.connect(lambda: self._set_all_checked(False))
+        top.addWidget(btn_none)
+        lay.addLayout(top)
+
+        self._list = QListWidget()
+        self._list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        for item in self._catalog:
+            lw = QListWidgetItem(self._fmt_label(item))
+            lw.setFlags(lw.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            lw.setCheckState(Qt.CheckState.Unchecked)
+            lw.setData(Qt.ItemDataRole.UserRole, item)
+            self._list.addItem(lw)
+        self._list.itemChanged.connect(self._actualizar_btn_aplicar)
+        lay.addWidget(self._list, stretch=1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setProperty("variant", "secondary")
+        btn_cancel.clicked.connect(self.reject)
+        self._btn_ok = QPushButton("Aplicar selección (0)")
+        self._btn_ok.setProperty("variant", "primary")
+        self._btn_ok.setEnabled(False)
+        self._btn_ok.clicked.connect(self._confirmar)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(self._btn_ok)
+        lay.addLayout(btns)
+
+    def _filtrar(self, texto: str) -> None:
+        q = (texto or "").strip().lower()
+        for i in range(self._list.count()):
+            it = self._list.item(i)
+            it.setHidden(bool(q) and q not in it.text().lower())
+
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self._list.count()):
+            it = self._list.item(i)
+            if not it.isHidden():
+                it.setCheckState(state)
+
+    def _actualizar_btn_aplicar(self) -> None:
+        cnt = sum(
+            1 for i in range(self._list.count())
+            if self._list.item(i).checkState() == Qt.CheckState.Checked
+        )
+        self._btn_ok.setText(f"Aplicar selección ({cnt})")
+        self._btn_ok.setEnabled(cnt > 0)
+
+    def _confirmar(self) -> None:
+        self._selected = [
+            self._list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self._list.count())
+            if self._list.item(i).checkState() == Qt.CheckState.Checked
+        ]
+        self.accept()
+
+    def selected_equipos(self) -> list[dict]:
+        return list(self._selected)
+
 
 class EquipoCard(QFrame):
     """
@@ -134,6 +253,27 @@ class EquipoCard(QFrame):
         if merged_mm:
             self.set_marcas_modelos(merged_mm)
 
+        # Poblar combo buscable rápido "Elegir báscula registrada..."
+        if hasattr(self, "_cmb_equipo_reg"):
+            self._cmb_equipo_reg.blockSignals(True)
+            self._cmb_equipo_reg.clear()
+            self._cmb_equipo_reg.addItem("Elegir báscula registrada...", None)
+            reg_labels: list[str] = []
+            for item in self._catalog:
+                lbl = _SelectorBasculasDialog._fmt_label(item)
+                self._cmb_equipo_reg.addItem(lbl, item)
+                reg_labels.append(lbl)
+            self._cmb_equipo_reg.setCurrentIndex(0)
+            self._cmb_equipo_reg.blockSignals(False)
+            if reg_labels:
+                comp_reg = QCompleter(reg_labels, self)
+                comp_reg.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+                comp_reg.setFilterMode(Qt.MatchFlag.MatchContains)
+                comp_reg.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+                self._cmb_equipo_reg.setCompleter(comp_reg)
+            else:
+                self._cmb_equipo_reg.setCompleter(None)
+
     def set_marcas_modelos(self, mm_list: list) -> None:
         """Configura el catálogo de marcas y modelos y autocompletado en cascada."""
         self._mm_list = list(mm_list) if mm_list else []
@@ -175,9 +315,52 @@ class EquipoCard(QFrame):
             completer_modelo.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
             self._inp_modelo.setCompleter(completer_modelo)
 
+    def apply_equipo_data(self, matched: dict) -> None:
+        """Autorrellena los campos de la tarjeta desde un dict de báscula registrada."""
+        if not isinstance(matched, dict):
+            return
+        from services.metrology import formatear_division_minima
+        if matched.get("marca"):
+            self._inp_marca.setText(str(matched["marca"]))
+        if matched.get("modelo"):
+            self._inp_modelo.setText(str(matched["modelo"]))
+        if matched.get("numero_serie"):
+            self._inp_ns.setText(str(matched["numero_serie"]))
+        id_v = matched.get("id_indicador") or matched.get("id_equipo")
+        if id_v:
+            self._inp_id.setText(str(id_v))
+        cap_v = matched.get("capacidad_max")
+        if cap_v:
+            self._inp_alcance.setText(str(cap_v))
+        div_v = matched.get("division_min")
+        if div_v:
+            self._inp_division.setText(formatear_division_minima(div_v))
+        if matched.get("ubicacion"):
+            self._inp_ubicacion.setText(str(matched["ubicacion"]))
+        if matched.get("tipo_instrumento"):
+            cmb = getattr(self, '_cmb_tipo_inst', None) or getattr(self, '_cmb_tipo', None)
+            if cmb:
+                idx = cmb.findText(str(matched["tipo_instrumento"]), Qt.MatchFlag.MatchContains)
+                if idx >= 0:
+                    cmb.setCurrentIndex(idx)
+        if matched.get("aplica_excentricidad") is not None and hasattr(self, "_cmb_aplica_exc"):
+            self._cmb_aplica_exc.setCurrentText("SÍ" if matched["aplica_excentricidad"] else "NO")
+        if matched.get("motivo_no_excentricidad") and hasattr(self, "_cmb_no"):
+            idx_m = self._cmb_no.findText(str(matched["motivo_no_excentricidad"]), Qt.MatchFlag.MatchContains)
+            if idx_m >= 0:
+                self._cmb_no.setCurrentIndex(idx_m)
+        if matched.get("aplica_cargas_sustitucion") is not None and hasattr(self, "_cmb_usa_enlaces"):
+            self._cmb_usa_enlaces.setCurrentText("SÍ" if matched["aplica_cargas_sustitucion"] else "NO")
+
+    def _on_equipo_reg_selected(self, idx: int) -> None:
+        if not hasattr(self, "_cmb_equipo_reg") or idx <= 0:
+            return
+        data = self._cmb_equipo_reg.itemData(idx)
+        if isinstance(data, dict):
+            self.apply_equipo_data(data)
+
     def _on_completer_activated(self, text: str, field_name: str) -> None:
         """Al seleccionar un item del completer, rellena TODOS los campos conocidos del equipo."""
-        from services.metrology import formatear_division_minima
         lookup = getattr(self, "_lookup_map", {})
         matched = lookup.get(text)
         if not matched:
@@ -191,34 +374,11 @@ class EquipoCard(QFrame):
         if not matched:
             return
 
-        if field_name == "id_indicador" and matched.get("id_indicador"):
-            self._inp_id.setText(str(matched["id_indicador"]))
-        elif field_name == "numero_serie" and matched.get("numero_serie"):
-            self._inp_ns.setText(str(matched["numero_serie"]))
-        elif field_name == "ubicacion" and matched.get("ubicacion"):
+        if field_name == "ubicacion" and matched.get("ubicacion"):
             self._inp_ubicacion.setText(str(matched["ubicacion"]))
             return
 
-        if matched.get("marca"):
-            self._inp_marca.setText(str(matched["marca"]))
-        if matched.get("modelo"):
-            self._inp_modelo.setText(str(matched["modelo"]))
-        if matched.get("numero_serie"):
-            self._inp_ns.setText(str(matched["numero_serie"]))
-        if matched.get("id_indicador"):
-            self._inp_id.setText(str(matched["id_indicador"]))
-        if matched.get("capacidad_max"):
-            self._inp_alcance.setText(str(matched["capacidad_max"]))
-        if matched.get("division_min"):
-            self._inp_division.setText(formatear_division_minima(matched["division_min"]))
-        if matched.get("ubicacion"):
-            self._inp_ubicacion.setText(str(matched["ubicacion"]))
-        if matched.get("tipo_instrumento"):
-            cmb = getattr(self, '_cmb_tipo_inst', None) or getattr(self, '_cmb_tipo', None)
-            if cmb:
-                idx = cmb.findText(str(matched["tipo_instrumento"]), Qt.MatchFlag.MatchContains)
-                if idx >= 0:
-                    cmb.setCurrentIndex(idx)
+        self.apply_equipo_data(matched)
 
     def _build(self) -> None:
         card_id = f"equipo_card_{self._index}"
@@ -241,6 +401,15 @@ class EquipoCard(QFrame):
         lbl = QLabel(f"Instrumento {self._index}  ·  (datos opcionales)")
         lbl.setProperty("role", "subSectionTitle")
         header.addWidget(lbl, stretch=1)
+
+        self._cmb_equipo_reg = QComboBox()
+        self._cmb_equipo_reg.setMinimumWidth(250)
+        self._cmb_equipo_reg.setFixedHeight(30)
+        self._cmb_equipo_reg.setEditable(True)
+        self._cmb_equipo_reg.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._cmb_equipo_reg.addItem("Elegir báscula registrada...", None)
+        self._cmb_equipo_reg.currentIndexChanged.connect(self._on_equipo_reg_selected)
+        header.addWidget(self._cmb_equipo_reg)
 
         self._btn_toggle = QPushButton("−")
         self._btn_toggle.setFixedSize(24, 24)
@@ -2230,6 +2399,12 @@ class BatchGeneratorWidget(QWidget):
         lbl_equipo_hint.setProperty("role", "hint")
         equipo_header.addWidget(lbl_equipo_hint)
         equipo_header.addStretch()
+        self._btn_seleccionar_basculas = QPushButton("Seleccionar básculas del cliente (0 registradas)")
+        self._btn_seleccionar_basculas.setProperty("variant", "secondary")
+        self._btn_seleccionar_basculas.setFixedHeight(32)
+        self._btn_seleccionar_basculas.setEnabled(False)
+        self._btn_seleccionar_basculas.clicked.connect(self._on_seleccionar_basculas_lote)
+        equipo_header.addWidget(self._btn_seleccionar_basculas)
         _eq_vlay.addLayout(equipo_header)
 
         # Contenedor dinámico de tarjetas de equipo
@@ -2815,6 +2990,9 @@ class BatchGeneratorWidget(QWidget):
                 self.cmb_sucursal.setEnabled(False)
                 self.cmb_sucursal.blockSignals(False)
             self._current_catalog = []
+            if hasattr(self, "_btn_seleccionar_basculas"):
+                self._btn_seleccionar_basculas.setText("Seleccionar básculas del cliente (0 registradas)")
+                self._btn_seleccionar_basculas.setEnabled(False)
         self._on_params_changed()
 
     def _on_sucursal_changed(self, index=0):
@@ -2829,7 +3007,7 @@ class BatchGeneratorWidget(QWidget):
         catalog = []
         seen_keys: set[tuple] = set()
 
-        def _push_eq(ns, marca, modelo, idi, ubic, cap, div, t_inst):
+        def _push_eq(ns, marca, modelo, idi, ubic, cap, div, t_inst, extra=None):
             ns_s = str(ns or "").strip()
             m_s = str(marca or "").strip()
             mod_s = str(modelo or "").strip()
@@ -2841,16 +3019,26 @@ class BatchGeneratorWidget(QWidget):
             if k in seen_keys:
                 return
             seen_keys.add(k)
-            catalog.append({
+            row_dict = {
                 "numero_serie": ns_s,
                 "marca": m_s,
                 "modelo": mod_s,
                 "id_indicador": id_s,
+                "id_equipo": id_s,
                 "ubicacion": ub_s,
                 "capacidad_max": str(cap or "").strip(),
                 "division_min": str(div or "").strip(),
                 "tipo_instrumento": str(t_inst or "").strip(),
-            })
+            }
+            if isinstance(extra, dict):
+                for ek in (
+                    "resumen_celdas", "ultima_revision_fecha", "ultima_revision_tecnico",
+                    "aplica_excentricidad", "motivo_no_excentricidad", "aplica_cargas_sustitucion",
+                    "celda_marca", "celda_modelo", "celda_capacidad", "celda_cantidad",
+                ):
+                    if extra.get(ek) is not None:
+                        row_dict[ek] = extra[ek]
+            catalog.append(row_dict)
 
         try:
             from services.catalog_cache import catalog_cache
@@ -2861,6 +3049,11 @@ class BatchGeneratorWidget(QWidget):
 
         if cached_eq is not None:
             self._current_catalog = list(cached_eq)
+            if hasattr(self, "_btn_seleccionar_basculas"):
+                self._btn_seleccionar_basculas.setText(
+                    f"Seleccionar básculas del cliente ({len(self._current_catalog)} registradas)"
+                )
+                self._btn_seleccionar_basculas.setEnabled(bool(self._current_catalog))
             if hasattr(self, '_equipo_cards'):
                 for card in self._equipo_cards:
                     if hasattr(card, 'set_instrument_catalog'):
@@ -2869,6 +3062,9 @@ class BatchGeneratorWidget(QWidget):
 
         if not ((sucursal_id or cliente_id) and _HAS_DB and _db_pool):
             self._current_catalog = []
+            if hasattr(self, "_btn_seleccionar_basculas"):
+                self._btn_seleccionar_basculas.setText("Seleccionar básculas del cliente (0 registradas)")
+                self._btn_seleccionar_basculas.setEnabled(False)
             return
 
         class _EquiposBgWorker(QThread):
@@ -2881,6 +3077,44 @@ class BatchGeneratorWidget(QWidget):
 
             def run(self_w):
                 try:
+                    # 1. Expediente Maestro Autónomo de Básculas y Celdas (prioritario)
+                    try:
+                        from services.equipo_service import EquipoDesktopRepo
+                        eq_res = EquipoDesktopRepo.listar_equipos(
+                            cliente_id=self_w._cid,
+                            sucursal_id=self_w._sid,
+                            limit=300,
+                        )
+                        for eq in eq_res.get("equipos") or []:
+                            _push_eq(
+                                eq.get("numero_serie"),
+                                eq.get("marca"),
+                                eq.get("modelo"),
+                                eq.get("id_equipo") or eq.get("id_indicador"),
+                                eq.get("ubicacion"),
+                                eq.get("capacidad_max"),
+                                eq.get("division_min"),
+                                eq.get("tipo_instrumento"),
+                                extra=eq,
+                            )
+                        # Si filtró por sucursal pero hubo otras del cliente sin sucursal_id, incluirlas también
+                        if self_w._sid and self_w._cid and len(catalog) < 5:
+                            eq_cli = EquipoDesktopRepo.listar_equipos(cliente_id=self_w._cid, limit=200)
+                            for eq in eq_cli.get("equipos") or []:
+                                _push_eq(
+                                    eq.get("numero_serie"),
+                                    eq.get("marca"),
+                                    eq.get("modelo"),
+                                    eq.get("id_equipo") or eq.get("id_indicador"),
+                                    eq.get("ubicacion"),
+                                    eq.get("capacidad_max"),
+                                    eq.get("division_min"),
+                                    eq.get("tipo_instrumento"),
+                                    extra=eq,
+                                )
+                    except Exception as _exc_master:
+                        logger.debug("Expediente maestro no disponible en selector: %s", _exc_master)
+
                     conn = _db_pool.get_connection()
                     try:
                         with conn.cursor() as cur:
@@ -2944,6 +3178,11 @@ class BatchGeneratorWidget(QWidget):
             if catalog_cache is not None:
                 catalog_cache.set_cached_equipos(cliente_id, sucursal_id, items)
             self._current_catalog = items
+            if hasattr(self, "_btn_seleccionar_basculas"):
+                self._btn_seleccionar_basculas.setText(
+                    f"Seleccionar básculas del cliente ({len(items)} registradas)"
+                )
+                self._btn_seleccionar_basculas.setEnabled(bool(items))
             if hasattr(self, '_equipo_cards'):
                 for card in self._equipo_cards:
                     if hasattr(card, 'set_instrument_catalog'):
@@ -3767,6 +4006,32 @@ class BatchGeneratorWidget(QWidget):
         except Exception as exc:
             logger.exception("Error abriendo formulario digital: %s", exc)
             QMessageBox.critical(self, "Error", f"No se pudo abrir el formulario digital:\n\n{exc}")
+
+    def _on_seleccionar_basculas_lote(self) -> None:
+        """Abre el selector múltiple de básculas del cliente y autocompleta 1..K tarjetas."""
+        if not self._current_catalog:
+            QMessageBox.information(
+                self,
+                "Sin Básculas Registradas",
+                "Este cliente aún no tiene básculas registradas en el Expediente Maestro.\n"
+                "Puedes capturarlas manualmente y se guardarán automáticamente al generar la orden.",
+            )
+            return
+        dlg = _SelectorBasculasDialog(self._current_catalog, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        seleccionadas = dlg.selected_equipos()
+        if not seleccionadas:
+            return
+        max_cant = self.spn_cantidad.maximum()
+        n = min(len(seleccionadas), max_cant)
+        if hasattr(self, "_widget_equipos_section") and not self._widget_equipos_section.isVisible():
+            self._widget_equipos_section.setVisible(True)
+        self.spn_cantidad.setValue(n)
+        self._update_equipos_section(n)
+        for i in range(n):
+            if i < len(self._equipo_cards):
+                self._equipo_cards[i].apply_equipo_data(seleccionadas[i])
 
     # ══════════════════════════════════════════════════════════════════════════
     # ACTUALIZAR TARJETAS DE EQUIPO
@@ -4713,6 +4978,19 @@ class BatchGeneratorWidget(QWidget):
         except Exception as exc:
             logger.error("Error reservando folios: %s", exc)
             raise
+
+        if not es_ent_res and folios:
+            try:
+                from services.equipo_service import EquipoDesktopRepo
+                for _fl_sync in folios:
+                    EquipoDesktopRepo.sincronizar_folio_bg(_fl_sync)
+            except Exception as _exc_sync_bg:
+                logger.debug("Auto-sync equipo desktop omitido: %s", _exc_sync_bg)
+            try:
+                from services.catalog_cache import catalog_cache
+                catalog_cache.invalidate_equipos(datos.get("id_cliente"), datos.get("sucursal_id"))
+            except Exception:
+                pass
 
         return folios
 

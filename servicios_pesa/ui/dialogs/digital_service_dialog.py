@@ -1641,6 +1641,13 @@ class DigitalServiceDialog(QDialog):
                     self._os_id,
                 ))
             conn.commit()
+            try:
+                from services.equipo_service import EquipoDesktopRepo
+                folio_sync = str(data.get("folio_os") or getattr(self, "_folio_os", "") or "").strip()
+                if folio_sync:
+                    EquipoDesktopRepo.sincronizar_folio_bg(folio_sync)
+            except Exception:
+                pass
         finally:
             _db_pool.release_connection(conn)
 

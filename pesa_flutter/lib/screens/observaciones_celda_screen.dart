@@ -31,6 +31,7 @@ import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
+import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/pesa_components.dart';
 import 'pdf_preview_aprobacion_screen.dart';
@@ -143,6 +144,8 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   Timer? _autoSaveDebounce;
 
   Map<String, dynamic> _datosCombinados = {};
+  List<Map<String, dynamic>> _equiposCliente = [];
+  Map<String, dynamic>? _equipoCoincidente;
 
   @override
   void initState() {
@@ -392,6 +395,32 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
 
     _sensibilidadCtrl.text = pickField(['sensibilidad_nominal', 'sensibilidad_mv_v', 'sensibilidad']);
     _resistenciaNomCtrl.text = pickField(['resistencia_nominal', 'resistencia_entrada_salida', 'impedancia']);
+
+    try {
+      final cid = int.tryParse('${merged['id_cliente'] ?? ''}');
+      final sid = int.tryParse('${merged['sucursal_id'] ?? ''}');
+      final cname = _clienteDestinoCtrl.text.trim();
+      _equiposCliente = await LocalDbService.instance.getEquiposCliente(
+        clienteId: cid,
+        clienteNombre: cname,
+        sucursalId: sid,
+      );
+      _equipoCoincidente = await LocalDbService.instance.buscarEquipoCoincidente(
+        clienteId: cid,
+        clienteNombre: cname,
+        sucursalId: sid,
+        numeroSerie: _serieCtrl.text.trim(),
+        idEquipo: _pickFromMap(merged, ['id_equipo', 'id_indicador']),
+      );
+      if (_equipoCoincidente != null) {
+        final cm = (_equipoCoincidente!['celda_marca'] ?? '').toString().trim();
+        final cmod = (_equipoCoincidente!['celda_modelo'] ?? '').toString().trim();
+        final ccap = (_equipoCoincidente!['celda_capacidad'] ?? '').toString().replaceAll(RegExp(r'[^0-9.]'), '').trim();
+        if (_marcaCtrl.text.trim().isEmpty && cm.isNotEmpty) _marcaCtrl.text = cm;
+        if (_modeloCtrl.text.trim().isEmpty && cmod.isNotEmpty) _modeloCtrl.text = cmod;
+        if (_capMaxCtrl.text.trim().isEmpty && ccap.isNotEmpty) _capMaxCtrl.text = ccap;
+      }
+    } catch (_) {}
 
     final rawCables = merged['configuracion_cables'];
     if (rawCables is Map) {
@@ -1029,6 +1058,20 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           }
         } catch (_) {}
       }
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ...widget.orden,
+          'folio_os': folio,
+          'tipo_documento': 'OSOCC',
+          'fecha': fechaEjecucionHoy,
+          'cliente': _clienteDestinoCtrl.text.trim(),
+          'celda_marca': _marcaCtrl.text.trim(),
+          'celda_modelo': _modeloCtrl.text.trim(),
+          'celda_capacidad': '${_capMaxCtrl.text.trim()} $_unidadCap'.trim(),
+          'celda_cantidad': 1,
+          'observaciones': _obsTecnicasCtrl.text.trim(),
+        });
+      } catch (_) {}
 
       if (mounted) {
         setState(() => _guardando = false);
@@ -1547,6 +1590,44 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildSectionHeader('1. DATOS DE IDENTIFICACIÓN DE LA CELDA'),
+            if (_equiposCliente.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final sel = await showSelectorBasculasSheet(
+                    context,
+                    _equiposCliente,
+                    multiSelect: false,
+                    title: 'Precargar desde báscula registrada (${_equiposCliente.length})',
+                  );
+                  if (sel != null && sel.isNotEmpty && mounted) {
+                    final eq = sel.first;
+                    setState(() {
+                      _equipoCoincidente = eq;
+                      final cm = (eq['celda_marca'] ?? '').toString().trim();
+                      final cmod = (eq['celda_modelo'] ?? '').toString().trim();
+                      final ccap = (eq['celda_capacidad'] ?? '').toString().replaceAll(RegExp(r'[^0-9.]'), '').trim();
+                      if (cm.isNotEmpty) _marcaCtrl.text = cm;
+                      if (cmod.isNotEmpty) _modeloCtrl.text = cmod;
+                      if (ccap.isNotEmpty) _capMaxCtrl.text = ccap;
+                    });
+                    _programarAutoGuardado();
+                  }
+                },
+                icon: const Icon(Icons.scale_outlined, size: 16),
+                label: Text(
+                  'Precargar celdas de báscula (${_equiposCliente.length})',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+            if (_equipoCoincidente != null) ...[
+              const SizedBox(height: 6),
+              EquipoExpedienteBanner(
+                equipo: _equipoCoincidente!,
+                onVerHistorial: () => showEquipoHistorialSheet(context, _equipoCoincidente!),
+              ),
+            ],
             const SizedBox(height: 12),
             _buildTextField(
               _clienteDestinoCtrl,

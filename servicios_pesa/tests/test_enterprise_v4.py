@@ -2090,5 +2090,355 @@ class TestV413MotivoNoUtilizadaYDobleCorreo(unittest.TestCase):
             self.assertIn("OS-26-953: Báscula en mantenimiento", all_vals)
 
 
+class TestV420BaseDatosAutonomaEquipos(unittest.TestCase):
+    """v4.2.0+162: Base de Datos Autónoma de Básculas y Celdas + CTA Dashboard."""
+
+    def _new_mem_sqlite(self):
+        import sqlite3
+        from services.equipo_service import asegurar_tablas_equipos_sqlite
+        conn = sqlite3.connect(":memory:")
+        asegurar_tablas_equipos_sqlite(conn)
+        conn.execute(
+            """
+            CREATE TABLE ordenes_servicio (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folio_os TEXT NOT NULL,
+                tipo_documento TEXT,
+                fecha TEXT,
+                id_cliente INTEGER,
+                cliente TEXT,
+                sucursal_id INTEGER,
+                sucursal TEXT,
+                id_tecnico INTEGER,
+                tecnico TEXT,
+                tipo_servicio TEXT,
+                tipo_instrumento TEXT,
+                marca TEXT,
+                modelo TEXT,
+                ns TEXT,
+                id_equipo TEXT,
+                ubicacion TEXT,
+                alcance_max REAL,
+                div_minima REAL,
+                instrumento_capacidad TEXT,
+                instrumento_division TEXT,
+                unidad_medida TEXT,
+                aplica_excentricidad INTEGER,
+                motivo_no_excentricidad TEXT,
+                aplica_cargas_sustitucion INTEGER,
+                datos_tecnicos_json TEXT,
+                observaciones TEXT,
+                estado TEXT DEFAULT 'COMPLETADA',
+                es_entrenamiento INTEGER DEFAULT 0
+            )
+            """
+        )
+        return conn
+
+    def test_1_crear_equipo_desde_os_y_historial(self):
+        from services.equipo_service import sincronizar_equipo_desde_orden_sqlite
+
+        conn = self._new_mem_sqlite()
+        eq_id = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-901",
+                "tipo_documento": "OS",
+                "fecha": "2026-11-28",
+                "id_cliente": 42,
+                "cliente": "Thor Químicos",
+                "sucursal_id": 7,
+                "sucursal": "Planta Vallejo",
+                "id_tecnico": 9,
+                "tecnico": "Néstor Arias",
+                "tipo_servicio": "Ajuste y Calibración",
+                "tipo_instrumento": "Báscula de plataforma",
+                "marca": "Mettler Toledo",
+                "modelo": "IND560",
+                "ns": "B-215004",
+                "id_equipo": "BAS-01",
+                "ubicacion": "Almacén MP",
+                "instrumento_capacidad": "1500 kg",
+                "instrumento_division": "0.5 kg",
+                "estado": "COMPLETADA",
+            },
+        )
+        self.assertIsNotNone(eq_id)
+        eq = conn.execute("SELECT * FROM equipos_cliente WHERE id = ?", (eq_id,)).fetchone()
+        self.assertEqual(eq["marca"], "Mettler Toledo")
+        self.assertEqual(eq["modelo"], "IND560")
+        self.assertEqual(eq["ultimo_folio"], "OS-26-901")
+        self.assertEqual(eq["total_servicios"], 1)
+        hist = conn.execute("SELECT * FROM equipos_historial WHERE equipo_id = ?", (eq_id,)).fetchall()
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["folio"], "OS-26-901")
+
+    def test_2_enriquecimiento_re_y_osocc_sin_borrar_instrumento(self):
+        from services.equipo_service import sincronizar_equipo_desde_orden_sqlite
+
+        conn = self._new_mem_sqlite()
+        eq_id = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-842",
+                "tipo_documento": "OS",
+                "fecha": "2026-11-10",
+                "id_cliente": 10,
+                "cliente": "Industrial MX",
+                "sucursal_id": 3,
+                "marca": "Transcell",
+                "modelo": "TI-1680",
+                "ns": "70750961001047",
+                "id_equipo": "IMX-BAS-013",
+                "ubicacion": "Nave 2",
+                "instrumento_capacidad": "60000 kg",
+                "instrumento_division": "10 kg",
+                "estado": "COMPLETADA",
+            },
+        )
+        # Ahora llega RE (con typo de 1 caracter en SN + mismo id_equipo y celdas)
+        eq_id_re = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "RE-26-629",
+                "tipo_documento": "RE",
+                "fecha": "2026-11-25",
+                "id_cliente": 10,
+                "cliente": "Industrial MX",
+                "sucursal_id": 3,
+                "tecnico": "Alan Terrazas",
+                "marca": "Transcell",
+                "modelo": "TI-1680",
+                "ns": "7D750961001047",
+                "id_equipo": "IMX-BAS-013",
+                "datos_tecnicos_json": {
+                    "celda_a_marca": "Rice Lake",
+                    "celda_a_modelo": "RL75058",
+                    "celda_a_capacidad": "25000 kg",
+                    "num_celdas": 8,
+                    "caja_sumas_marca": "Rice Lake",
+                    "caja_sumas_modelo": "JB8SPT",
+                    "estado_celdas": "OK",
+                },
+                "estado": "COMPLETADA",
+            },
+        )
+        self.assertEqual(eq_id_re, eq_id)
+        # Y llega OSOCC con marca/modelo de CELDA unitaria -> no borra Transcell TI-1680 ni 60000 kg
+        eq_id_osocc = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OSOCC-26-001",
+                "tipo_documento": "OSOCC",
+                "fecha": "2026-11-29",
+                "id_cliente": 10,
+                "cliente": "Industrial MX",
+                "sucursal_id": 3,
+                "tecnico": "Alan Guevara",
+                "ns": "70750961001047",
+                "id_equipo": "IMX-BAS-013",
+                "datos_tecnicos_json": {
+                    "marca": "Sensortronics",
+                    "modelo": "65023A-50K",
+                    "capacidad_nominal": "50000",
+                    "unidad_capacidad": "lb",
+                    "dictamen_celda": "REEMPLAZO RECOMENDADO",
+                },
+                "estado": "COMPLETADA",
+            },
+        )
+        self.assertEqual(eq_id_osocc, eq_id)
+        eq = conn.execute("SELECT * FROM equipos_cliente WHERE id = ?", (eq_id,)).fetchone()
+        self.assertEqual(eq["modelo"], "TI-1680")
+        self.assertEqual(eq["capacidad_max"], "60000 kg")
+        self.assertEqual(eq["division_min"], "10 kg")
+        self.assertEqual(eq["ubicacion"], "Nave 2")
+        self.assertEqual(eq["celda_modelo"], "RL75058")
+        self.assertEqual(eq["celda_cantidad"], 8)
+        self.assertEqual(eq["ultima_revision_folio"], "OSOCC-26-001")
+        self.assertEqual(eq["ultima_revision_tecnico"], "Alan Guevara")
+        self.assertEqual(eq["total_servicios"], 3)
+
+    def test_3_placeholders_no_sobrescriben_ni_colisionan(self):
+        from services.equipo_service import sincronizar_equipo_desde_orden_sqlite
+
+        conn = self._new_mem_sqlite()
+        # Báscula A con "sin SN" y datos reales
+        id_a = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-700",
+                "fecha": "2026-11-01",
+                "id_cliente": 55,
+                "cliente": "Acero Prime",
+                "sucursal_id": 1,
+                "marca": "Ohaus",
+                "modelo": "Defender 3000",
+                "ns": "sin SN",
+                "id_equipo": "BASCULA-A",
+                "ubicacion": "Recibo",
+                "instrumento_capacidad": "300 kg",
+            },
+        )
+        # Báscula B también con "sin SN" pero distinto ID/ubicación -> NO colisiona con A
+        id_b = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-701",
+                "fecha": "2026-11-02",
+                "id_cliente": 55,
+                "cliente": "Acero Prime",
+                "sucursal_id": 1,
+                "marca": "Torrey",
+                "modelo": "EQB",
+                "ns": "sin SN",
+                "id_equipo": "BASCULA-B",
+                "ubicacion": "Embarques",
+                "instrumento_capacidad": "100 kg",
+            },
+        )
+        self.assertNotEqual(id_a, id_b)
+        # Actualización de A con placeholders ("N/A", "-") NO borra Ohaus / 300 kg / Recibo
+        sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-705",
+                "fecha": "2026-11-15",
+                "id_cliente": 55,
+                "cliente": "Acero Prime",
+                "sucursal_id": 1,
+                "marca": "N/A",
+                "modelo": "-",
+                "ns": "S/N",
+                "id_equipo": "BASCULA-A",
+                "ubicacion": "",
+                "instrumento_capacidad": "0",
+            },
+        )
+        eq_a = conn.execute("SELECT * FROM equipos_cliente WHERE id = ?", (id_a,)).fetchone()
+        self.assertEqual(eq_a["marca"], "Ohaus")
+        self.assertEqual(eq_a["modelo"], "Defender 3000")
+        self.assertEqual(eq_a["capacidad_max"], "300 kg")
+        self.assertEqual(eq_a["ubicacion"], "Recibo")
+
+    def test_4_exclusion_estricta_modo_entrenamiento(self):
+        from services.equipo_service import sincronizar_equipo_desde_orden_sqlite
+
+        conn = self._new_mem_sqlite()
+        res1 = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "ENT-OS-26-001",
+                "fecha": "2026-11-30",
+                "id_cliente": 99,
+                "cliente": "Cliente Demo",
+                "marca": "Rice Lake",
+                "modelo": "920i",
+                "ns": "ENT-SN-999",
+                "id_equipo": "ENT-01",
+                "es_entrenamiento": True,
+            },
+        )
+        res2 = sincronizar_equipo_desde_orden_sqlite(
+            conn,
+            {
+                "folio_os": "OS-26-9999",
+                "fecha": "2026-11-30",
+                "id_cliente": 99,
+                "cliente": "Cliente Demo",
+                "marca": "Rice Lake",
+                "modelo": "920i",
+                "ns": "ENT-SN-888",
+                "es_entrenamiento": 1,
+            },
+        )
+        self.assertIsNone(res1)
+        self.assertIsNone(res2)
+        cnt_eq = conn.execute("SELECT COUNT(*) FROM equipos_cliente").fetchone()[0]
+        cnt_hist = conn.execute("SELECT COUNT(*) FROM equipos_historial").fetchone()[0]
+        self.assertEqual(cnt_eq, 0)
+        self.assertEqual(cnt_hist, 0)
+
+    def test_5_backfill_cronologico_desde_historial(self):
+        from services.equipo_service import backfill_equipos_sqlite
+
+        conn = self._new_mem_sqlite()
+        rows = [
+            ("OS-26-100", "OS", "2026-10-01", 20, "Cliente Backfill", "Avery", "ZM301", "SN-100", "BAS-10", "COMPLETADA", 0, '{"celda_marca":"VPG"}'),
+            ("RE-26-101", "RE", "2026-10-15", 20, "Cliente Backfill", "Avery", "ZM301", "SN-100", "BAS-10", "COMPLETADA", 0, '{"celda_a_modelo":"SBS-500","celda_a_capacidad":"500 kg","num_celdas":4}'),
+            ("OSOB-26-102", "OSOB", "2026-11-01", 20, "Cliente Backfill", "Avery", "ZM301", "SN-100", "BAS-10", "COMPLETADA", 0, '{"dictamen_estado":"Apta"}'),
+            ("ENT-OS-26-009", "OS", "2026-11-05", 20, "Cliente Backfill", "Fake", "FakeMod", "SN-ENT", "ENT-X", "COMPLETADA", 1, "{}"),
+            ("OS-26-103", "OS", "2026-11-10", 20, "Cliente Backfill", "Ghost", "GhostMod", "SN-CANC", "CAN-X", "CANCELADA", 0, "{}"),
+        ]
+        for r in rows:
+            conn.execute(
+                """
+                INSERT INTO ordenes_servicio (
+                    folio_os, tipo_documento, fecha, id_cliente, cliente,
+                    marca, modelo, ns, id_equipo, estado, es_entrenamiento, datos_tecnicos_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                r,
+            )
+        conn.commit()
+        stats = backfill_equipos_sqlite(conn)
+        self.assertEqual(stats["equipos_registrados"], 1)
+        self.assertEqual(stats["historial_eventos"], 3)
+        eq = conn.execute("SELECT * FROM equipos_cliente").fetchone()
+        self.assertEqual(eq["celda_modelo"], "SBS-500")
+        self.assertEqual(eq["celda_cantidad"], 4)
+        self.assertEqual(eq["ultimo_folio"], "OSOB-26-102")
+        self.assertEqual(eq["ultima_revision_folio"], "OSOB-26-102")
+
+    def test_6_pyqt6_offscreen_selector_activos_y_contraste_cta(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.batch_generator_widget import BatchGeneratorWidget
+        from ui.widgets.catalogos_widget import CatalogosWidget
+        from ui.widgets.dashboard_widget import DashboardWidget
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        # Light Mode: verificar + Nuevo Documento (#C8102E fondo sólido, #FFFFFF texto)
+        prev_mode = getattr(theme_manager, "_preference", "light")
+        try:
+            theme_manager.apply("light", persist=False)
+            dash = DashboardWidget()
+            self.assertTrue(hasattr(dash, "btn_nueva_os"))
+            qss_cta = dash.btn_nueva_os.styleSheet()
+            self.assertIn("#C8102E", qss_cta)
+            self.assertIn("#FFFFFF", qss_cta)
+            bar = dash.findChild(type(dash.btn_nueva_os.parentWidget()), "dash_header_bar")
+            self.assertIsNotNone(bar)
+            self.assertIn("QWidget#dash_header_bar", bar.styleSheet())
+
+            # Dark Mode también estable
+            theme_manager.apply("dark", persist=False)
+            self.assertIn("#C8102E", dash.btn_nueva_os.styleSheet())
+            theme_manager.apply("light", persist=False)
+
+            # BatchGeneratorWidget: botón selector lote + combo rápido en tarjeta
+            batch = BatchGeneratorWidget()
+            self.assertTrue(hasattr(batch, "_btn_seleccionar_basculas"))
+            self.assertGreaterEqual(len(batch._equipo_cards), 1)
+            self.assertTrue(hasattr(batch._equipo_cards[0], "_cmb_equipo_reg"))
+            batch._equipo_cards[0].apply_equipo_data(
+                {"marca": "Rice Lake", "modelo": "920i", "numero_serie": "RL-01", "id_equipo": "B-01"}
+            )
+            self.assertEqual(batch._equipo_cards[0]._inp_marca.text(), "Rice Lake")
+            self.assertEqual(batch._equipo_cards[0]._inp_id.text(), "B-01")
+
+            # CatalogosWidget: pestaña Básculas / Activos presente y operativa
+            cat = CatalogosWidget()
+            tab_titles = [cat.tabs.tabText(i) for i in range(cat.tabs.count())]
+            self.assertIn("Básculas / Activos", tab_titles)
+            self.assertIsNotNone(cat.equipos_activos_tab)
+        finally:
+            theme_manager.apply(prev_mode, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -27,6 +27,7 @@ import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
+import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/signature_shield.dart';
 import 'pdf_preview_aprobacion_screen.dart';
@@ -80,6 +81,8 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
 
   String _tipoEstructura = 'PLATAFORMA';
   int _numCeldas = 4; // Soportando 1 a 12 celdas
+  List<Map<String, dynamic>> _equiposCliente = [];
+  Map<String, dynamic>? _equipoCoincidente;
 
   // Sección 3: Matriz 11 filas x 12 columnas máximas de TextEditingControllers
   late final List<List<TextEditingController>> _ohmsCtrls;
@@ -348,6 +351,38 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     }
 
     // Observaciones
+    try {
+      final cid = int.tryParse('${merged['id_cliente'] ?? ''}');
+      final cname = _pickFromMap(merged, ['cliente', 'razon_social', 'cliente_nombre']);
+      final sid = int.tryParse('${merged['sucursal_id'] ?? ''}');
+      _equiposCliente = await LocalDbService.instance.getEquiposCliente(
+        clienteId: cid,
+        clienteNombre: cname,
+        sucursalId: sid,
+      );
+      _equipoCoincidente = await LocalDbService.instance.buscarEquipoCoincidente(
+        clienteId: cid,
+        clienteNombre: cname,
+        sucursalId: sid,
+        numeroSerie: _serieIndCtrl.text.trim(),
+        idEquipo: _idIndCtrl.text.trim(),
+      );
+      // Si el expediente maestro ya conoce celdas y el borrador actual no, precargarlas
+      if (_equipoCoincidente != null) {
+        final cMar = (_equipoCoincidente!['celda_marca'] ?? '').toString().trim();
+        final cMod = (_equipoCoincidente!['celda_modelo'] ?? '').toString().trim();
+        final cCap = (_equipoCoincidente!['celda_capacidad'] ?? '').toString().trim();
+        final cCant = int.tryParse('${_equipoCoincidente!['celda_cantidad'] ?? ''}');
+        if (_celdaAMarcaCtrl.text.trim().isEmpty && cMar.isNotEmpty) _celdaAMarcaCtrl.text = cMar;
+        if (_celdaAModeloCtrl.text.trim().isEmpty && cMod.isNotEmpty) _celdaAModeloCtrl.text = cMod;
+        if (_celdaACapCtrl.text.trim().isEmpty && cCap.isNotEmpty) _celdaACapCtrl.text = cCap;
+        if (cCant != null && cCant >= 1 && cCant <= 12 && _pickFromMap(merged, ['num_celdas', 'puntos_apoyo']).isEmpty) {
+          _numCeldas = cCant;
+        }
+      }
+    } catch (_) {}
+
+    // Observaciones (marker exact)
     _observacionesCtrl.text = _pickFromMap(merged, ['observaciones', 'observaciones_tecnico']);
 
     // Nombre de quien recibe: NUNCA precargar con la razón social del cliente
@@ -777,6 +812,26 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
           });
         } catch (_) {}
       }
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ...widget.orden,
+          'folio_os': folio,
+          'tipo_documento': 'RE',
+          'fecha': fechaEjecucionHoy,
+          'marca': _marcaIndCtrl.text.trim(),
+          'modelo': _modeloIndCtrl.text.trim(),
+          'ns': _serieIndCtrl.text.trim(),
+          'id_equipo': _idIndCtrl.text.trim(),
+          'ubicacion': _ubicacionCtrl.text.trim(),
+          'capacidad_max': _capMaxCtrl.text.trim(),
+          'division_min': _divMinCtrl.text.trim(),
+          'celda_a_marca': _celdaAMarcaCtrl.text.trim(),
+          'celda_a_modelo': _celdaAModeloCtrl.text.trim(),
+          'celda_a_capacidad': _celdaACapCtrl.text.trim(),
+          'num_celdas': _numCeldas,
+          'observaciones': _observacionesCtrl.text.trim(),
+        });
+      } catch (_) {}
 
       if (mounted) {
         setState(() => _guardando = false);
@@ -1216,6 +1271,63 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
+
+                if (_equiposCliente.isNotEmpty) ...[
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final sel = await showSelectorBasculasSheet(
+                            context,
+                            _equiposCliente,
+                            multiSelect: false,
+                            title: 'Elegir báscula registrada (${_equiposCliente.length})',
+                          );
+                          if (sel != null && sel.isNotEmpty && mounted) {
+                            final eq = sel.first;
+                            setState(() {
+                              _equipoCoincidente = eq;
+                              final mk = (eq['indicador_marca'] ?? eq['marca'] ?? '').toString().trim();
+                              final md = (eq['indicador_modelo'] ?? eq['modelo'] ?? '').toString().trim();
+                              final sn = (eq['indicador_sn'] ?? eq['numero_serie'] ?? '').toString().trim();
+                              final id = (eq['id_equipo'] ?? '').toString().trim();
+                              final cap = (eq['capacidad_max'] ?? '').toString().trim();
+                              final div = formatearDivisionMinima(eq['division_min']);
+                              final ub = (eq['ubicacion'] ?? '').toString().trim();
+                              if (mk.isNotEmpty) _marcaIndCtrl.text = mk;
+                              if (md.isNotEmpty) _modeloIndCtrl.text = md;
+                              if (sn.isNotEmpty) _serieIndCtrl.text = sn;
+                              if (id.isNotEmpty) _idIndCtrl.text = id;
+                              if (cap.isNotEmpty) _capMaxCtrl.text = cap;
+                              if (div.isNotEmpty) _divMinCtrl.text = div;
+                              if (ub.isNotEmpty) _ubicacionCtrl.text = ub;
+                              final cm = (eq['celda_marca'] ?? '').toString().trim();
+                              final cmod = (eq['celda_modelo'] ?? '').toString().trim();
+                              final ccap = (eq['celda_capacidad'] ?? '').toString().trim();
+                              final ccant = int.tryParse('${eq['celda_cantidad'] ?? ''}');
+                              if (cm.isNotEmpty) _celdaAMarcaCtrl.text = cm;
+                              if (cmod.isNotEmpty) _celdaAModeloCtrl.text = cmod;
+                              if (ccap.isNotEmpty) _celdaACapCtrl.text = ccap;
+                              if (ccant != null && ccant >= 1 && ccant <= 12) _numCeldas = ccant;
+                            });
+                            _guardarBorradorSilencioso();
+                          }
+                        },
+                        icon: const Icon(Icons.scale_outlined, size: 16),
+                        label: Text(
+                          'Elegir báscula registrada (${_equiposCliente.length})',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (_equipoCoincidente != null)
+                  EquipoExpedienteBanner(
+                    equipo: _equipoCoincidente!,
+                    onVerHistorial: () => showEquipoHistorialSheet(context, _equipoCoincidente!),
+                  ),
+                const SizedBox(height: 8),
 
                 // Fila 1 de Indicador: Marca, Modelo, Serie, ID Indicador
                 Row(

@@ -1902,6 +1902,19 @@ async def crear_orden(
 
     # Actualizar control_folios atómicamente ÚNICAMENTE para producción (jamás en Modo Entrenamiento)
     if not es_entrenamiento_val:
+        try:
+            import sys as _sys
+            from pathlib import Path as _Path
+            _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+            if _srv_dir not in _sys.path:
+                _sys.path.insert(0, _srv_dir)
+            from services.equipo_service import sincronizar_equipo_por_folio_async
+            for _fl_sync in folios_creados:
+                await sincronizar_equipo_por_folio_async(db, _fl_sync)
+        except Exception as _exc_eq_crea:
+            logger.warning("[CREAR ORDEN] Auto-sync equipo omitido: %s", _exc_eq_crea)
+
+    if not es_entrenamiento_val:
         ultimo_usado = siguiente + len(folios_creados) - 1
         try:
             updated_cf = await db.execute(
@@ -2292,6 +2305,16 @@ async def actualizar_instrumento_parcial(
         "numero_dve": eff_dve or "",
     }
     resumen["etiqueta_instrumento"] = _construir_etiqueta_instrumento_dict(resumen)
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+        if _srv_dir not in _sys.path:
+            _sys.path.insert(0, _srv_dir)
+        from services.equipo_service import sincronizar_equipo_por_folio_async
+        await sincronizar_equipo_por_folio_async(db, actual_folio)
+    except Exception as _exc_eq_inst:
+        logger.warning("[PATCH INSTRUMENTO] Auto-sync equipo omitido (%s): %s", actual_folio, _exc_eq_inst)
     return resumen
 
 

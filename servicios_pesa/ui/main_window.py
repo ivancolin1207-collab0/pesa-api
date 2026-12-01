@@ -70,7 +70,7 @@ _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("lote",              "lote",              "Generar Formatos",     "Asistente de generación de OS, RMA y RE",        ["admin", "logistica"]),
     ("buscar_os",         "buscar_os",         "Buscar / Historial",   "Buscar, editar y consultar órdenes",             ["admin", "logistica", "recepcion", "calibrador", "inspector"]),
     ("escaneos",          "escaneos",          "Adjuntar Escaneo",     "Adjuntar formato físico escaneado",              ["admin", "logistica", "servicio", "recepcion"]),
-    ("catalogos",         "catalogos",         "Catálogos",            "Clientes, técnicos e instrumentos",              ["admin"]),
+    ("catalogos",         "catalogos",         "Catálogos",            "Clientes, técnicos y básculas / activos",        ["admin", "recepcion"]),
     ("configuracion",     "configuracion",     "Configuración",        "Conexión a BD y ajustes del sistema",            ["admin"]),
 ]
 

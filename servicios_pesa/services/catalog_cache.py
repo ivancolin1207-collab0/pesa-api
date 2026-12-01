@@ -231,5 +231,14 @@ class CatalogCache(QObject):
         with self._lock:
             self._equipos_cache[(cliente_id, sucursal_id)] = list(items)
 
+    def invalidate_equipos(self, cliente_id: int | None = None, sucursal_id: int | None = None) -> None:
+        with self._lock:
+            if cliente_id is None and sucursal_id is None:
+                self._equipos_cache.clear()
+                return
+            for k in list(self._equipos_cache.keys()):
+                if k[0] == cliente_id or (sucursal_id is not None and k[1] == sucursal_id):
+                    self._equipos_cache.pop(k, None)
+
 
 catalog_cache = CatalogCache()

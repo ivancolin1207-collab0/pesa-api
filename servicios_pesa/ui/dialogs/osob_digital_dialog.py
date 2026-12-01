@@ -728,6 +728,11 @@ class OsobDigitalDialog(QDialog):
                 logger.warning("No se pudo actualizar ordenes_servicio para %s: %s", self._folio, exc)
 
         self._guardado_final = True
+        try:
+            from services.equipo_service import EquipoDesktopRepo
+            EquipoDesktopRepo.sincronizar_folio_bg(self._folio)
+        except Exception:
+            pass
         self._delete_draft_local()
         self.captura_guardada.emit()
         QMessageBox.information(

@@ -526,3 +526,30 @@ async def limpiar_entrenamiento(
     current_user: dict = Depends(get_current_user),
 ):
     return await ejecutar_limpiar_entrenamiento(db=db, current_user=current_user)
+
+
+@router.post(
+    "/equipos/reconstruir",
+    summary="Reconstruir retroactivamente el Expediente Maestro de Básculas y Celdas desde historial real (Solo Admin)",
+)
+async def reconstruir_equipos_desde_historial(
+    db=Depends(get_db),
+    current_user: dict = Depends(require_roles("admin", "administrador")),
+):
+    """Analiza cronológicamente todas las órdenes reales históricas (OS, RE, OSOB,
+    OSOCC, RMA, LP, LV) excluyendo entrenamiento y canceladas para reconstruir
+    `equipos_cliente` y `equipos_historial`.
+    """
+    import sys as _sys
+    _srv_dir = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+    if _srv_dir not in _sys.path:
+        _sys.path.insert(0, _srv_dir)
+    from services.equipo_service import backfill_equipos_desde_historial
+
+    res = await backfill_equipos_desde_historial(db)
+    logger.info(
+        "[ADMIN equipos/reconstruir] por=%s -> %s",
+        current_user.get("username"),
+        res,
+    )
+    return {"ok": True, **res}

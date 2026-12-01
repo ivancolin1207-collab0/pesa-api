@@ -147,6 +147,17 @@ async def lifespan(app: FastAPI):
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio (es_entrenamiento, fecha DESC)",
             ]:
                 await conn.execute(ddl)
+            # v4.2.0: Tablas autónomas de Básculas y Celdas por Cliente
+            try:
+                import sys as _sys
+                from pathlib import Path as _Path
+                _srv_dir = str(_Path(__file__).resolve().parents[1] / "servicios_pesa")
+                if _srv_dir not in _sys.path:
+                    _sys.path.insert(0, _srv_dir)
+                from services.equipo_service import asegurar_tablas_equipos_async
+                await asegurar_tablas_equipos_async(conn)
+            except Exception as _eq_err:
+                logger.warning("⚠️  DDL equipos_cliente en lifespan omitido: %s", _eq_err)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")
     except Exception as e:
         logger.warning("⚠️  Migración automática no pudo completarse: %s", e)
@@ -219,9 +230,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 app.include_router(auth.router,             prefix="/auth",             tags=["Autenticación"])
 app.include_router(os_router.router,        prefix="/api/v1/os",        tags=["Órdenes de Servicio"])
 app.include_router(sync.router,             prefix="/api/v1/sync",      tags=["Sincronización Offline"])
+app.include_router(sync.router,             prefix="/api/sync",         tags=["Sincronización Offline Legacy"])
 app.include_router(sync.router,             prefix="/api/ordenes",      tags=["Sincronización Ordenes Legacy"])
 app.include_router(sync.router,             prefix="/api/v1/ordenes",   tags=["Sincronización Ordenes V1"])
 app.include_router(equipos.router,          prefix="/api/v1/equipos",   tags=["Catálogo de Equipos"])
+app.include_router(equipos.router,          prefix="/api/equipos",      tags=["Catálogo de Equipos Legacy"])
 app.include_router(entrega_semanal.router,  prefix="/api/v1/entregas",  tags=["Entregas Semanales"])
 # ── Catálogos y Ordenes desde Tablet ────────────────────────────────────────────
 app.include_router(catalogos.router,        prefix="/api/v1",              tags=["Catálogos"])

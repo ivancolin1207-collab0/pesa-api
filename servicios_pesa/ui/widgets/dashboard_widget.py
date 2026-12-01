@@ -2133,7 +2133,8 @@ class DashboardWidget(QWidget):
     def _build_header(self) -> QWidget:
         """Header con titulo del modulo y botones de accion principales."""
         w = QWidget()
-        w.setStyleSheet("background: transparent;")
+        w.setObjectName("dash_header_bar")
+        w.setStyleSheet("QWidget#dash_header_bar { background: transparent; }")
         lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
@@ -2187,9 +2188,19 @@ class DashboardWidget(QWidget):
         # Boton primario [+ Nuevo Documento] con menu desplegable
         if role in ("admin", "logistica", ""):
             self.btn_nueva_os = QPushButton("+ Nuevo Documento")
+            self.btn_nueva_os.setObjectName("btn_nueva_os")
             self.btn_nueva_os.setFixedHeight(36)
             self.btn_nueva_os.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_nueva_os.setProperty("variant", "primary")
+            self.btn_nueva_os.setStyleSheet(
+                "QPushButton#btn_nueva_os {"
+                " background-color: #C8102E; color: #FFFFFF; border: 1px solid #C8102E;"
+                " border-radius: 8px; padding: 0 16px; font-weight: 700; font-size: 13px;"
+                "}"
+                "QPushButton#btn_nueva_os:hover { background-color: #A60D26; border-color: #A60D26; }"
+                "QPushButton#btn_nueva_os:pressed { background-color: #880B20; border-color: #880B20; }"
+                "QPushButton#btn_nueva_os::menu-indicator { image: none; width: 0px; }"
+            )
             menu = QMenu(self.btn_nueva_os)
             act_os    = menu.addAction("Orden de Servicio (OS)")
             act_rma   = menu.addAction("Remisión (RMA)")

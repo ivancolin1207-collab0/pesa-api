@@ -276,6 +276,11 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_version INTEGER DEFAULT 1;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_base64 TEXT;",
         ]
+        try:
+            from services.equipo_service import DDL_EQUIPOS_PG_STATEMENTS
+            _MIGRATIONS.extend(DDL_EQUIPOS_PG_STATEMENTS)
+        except Exception as _eq_ddl_err:
+            logger.debug("_ensure_schema DDL_EQUIPOS omitido: %s", _eq_ddl_err)
 
         conn = None
         try:

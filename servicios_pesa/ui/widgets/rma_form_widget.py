@@ -451,6 +451,11 @@ class RMAFormWidget(QWidget):
             result = remision_repo.create(data)
             folio = result.get("folio_rma", "")
             self._lbl_folio.setText(folio)
+            try:
+                from services.equipo_service import EquipoDesktopRepo
+                EquipoDesktopRepo.sincronizar_folio_bg(folio)
+            except Exception:
+                pass
             QMessageBox.information(self, "Éxito", f"Remisión guardada: {folio}")
             self.rma_saved.emit(folio)
             self._load_historial()

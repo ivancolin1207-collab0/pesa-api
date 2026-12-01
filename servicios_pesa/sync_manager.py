@@ -204,6 +204,11 @@ CREATE TABLE IF NOT EXISTS control_recepcion (
     updated_by             TEXT
 );
 """
+try:
+    from services.equipo_service import DDL_EQUIPOS_SQLITE as _DDL_EQUIPOS_SQLITE
+    _SQLITE_SCHEMA = _SQLITE_SCHEMA + "\n" + _DDL_EQUIPOS_SQLITE
+except Exception:
+    pass
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -22,6 +22,7 @@ import 'package:pesa_tablet/screens/pdf_preview_aprobacion_screen.dart';
 import 'package:pesa_tablet/screens/settings_screen.dart';
 import 'package:pesa_tablet/services/api_service.dart';
 import 'package:pesa_tablet/services/auth_service.dart';
+import 'package:pesa_tablet/services/local_db_service.dart';
 import 'package:pesa_tablet/services/metrology_helper.dart';
 import 'package:pesa_tablet/services/pdf_service.dart';
 import 'package:pesa_tablet/services/sync_service.dart';
@@ -29,6 +30,7 @@ import 'package:pesa_tablet/services/tipo_servicio_rules.dart';
 import 'package:pesa_tablet/theme/pesa_theme.dart';
 import 'package:pesa_tablet/widgets/cliente_correo_poka_yoke.dart';
 import 'package:pesa_tablet/widgets/enlaces_sustitucion_table.dart';
+import 'package:pesa_tablet/widgets/equipo_expediente_widgets.dart';
 import 'package:pesa_tablet/widgets/pesa_components.dart';
 
 void main() {
@@ -957,6 +959,78 @@ void main() {
 
       expect(find.textContaining('OS-26-953'), findsWidgets);
       expect(find.textContaining('Báscula en mantenimiento'), findsOneWidget);
+    });
+  });
+
+  group('v4.2.0 Expediente Maestro de Básculas y Celdas', () {
+    test('limpiarValorRealEquipo, normalizarIdEquipo y entrenamiento', () {
+      expect(LocalDbService.limpiarValorRealEquipo('N/A'), isNull);
+      expect(LocalDbService.limpiarValorRealEquipo('sin SN'), isNull);
+      expect(LocalDbService.limpiarValorRealEquipo('-'), isNull);
+      expect(LocalDbService.limpiarValorRealEquipo('  Mettler Toledo  '), 'Mettler Toledo');
+      expect(LocalDbService.normalizarIdEquipo('imx-bas 013'), 'IMXBAS013');
+      expect(LocalDbService.normalizarIdEquipo('sin SN'), '');
+      expect(LocalDbService.esOrdenEntrenamientoEquipo({'folio_os': 'ENT-OS-26-001'}), isTrue);
+      expect(LocalDbService.esOrdenEntrenamientoEquipo({'es_entrenamiento': true, 'folio_os': 'OS-26-1'}), isTrue);
+      expect(LocalDbService.esOrdenEntrenamientoEquipo({'es_entrenamiento': false, 'folio_os': 'OS-26-900'}), isFalse);
+      expect(
+        LocalDbService.formatearResumenCeldas({
+          'celda_marca': 'Rice Lake',
+          'celda_modelo': 'RL75058',
+          'celda_capacidad': '25000 kg',
+          'celda_cantidad': 8,
+        }),
+        'Rice Lake RL75058 (25000 kg ×8)',
+      );
+    });
+
+    testWidgets('EquipoExpedienteBanner en Z Fold8 Cover y Unfolded (Claro/Oscuro)', (tester) async {
+      final equipoMock = {
+        'id': 12,
+        'id_equipo': 'IMX-BAS-013',
+        'marca': 'Transcell',
+        'modelo': 'TI-1680',
+        'celda_marca': 'Rice Lake',
+        'celda_modelo': 'RL75058',
+        'celda_capacidad': '25000 kg',
+        'celda_cantidad': 8,
+        'ultima_revision_fecha': '2026-11-25',
+        'ultima_revision_tecnico': 'Alan Terrazas',
+      };
+
+      for (final size in [const Size(360, 800), const Size(840, 900)]) {
+        for (final theme in [PesaTheme.lightTheme, PesaTheme.darkTheme]) {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+
+          bool tapped = false;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: Scaffold(
+                body: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: EquipoExpedienteBanner(
+                    equipo: equipoMock,
+                    onVerHistorial: () => tapped = true,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.textContaining('Expediente encontrado'), findsOneWidget);
+          expect(find.textContaining('RL75058'), findsOneWidget);
+          expect(find.text('Ver historial'), findsOneWidget);
+          await tester.tap(find.text('Ver historial'));
+          await tester.pump();
+          expect(tapped, isTrue);
+        }
+      }
     });
   });
 }

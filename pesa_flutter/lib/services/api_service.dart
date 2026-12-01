@@ -2259,6 +2259,47 @@ class ApiService {
       return false; // No lanzar — este método nunca debe romper el flujo
     }
   }
+
+  /// Descarga catálogo ligero de básculas por cliente y su historial (Offline-First).
+  Future<Map<String, dynamic>?> getSyncEquipos() async {
+    for (final path in ['/api/sync/equipos', '/api/v1/sync/equipos']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is Map<String, dynamic>) return decoded;
+        }
+      } catch (e) {
+        debugPrint('[API] getSyncEquipos ($path) error: $e');
+      }
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> getEquipoDetalle(int equipoId) async {
+    for (final path in ['/api/equipos/$equipoId', '/api/v1/equipos/$equipoId']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is Map<String, dynamic>) return decoded;
+        }
+      } catch (e) {
+        debugPrint('[API] getEquipoDetalle ($path) error: $e');
+      }
+    }
+    return null;
+  }
 }
 
 
