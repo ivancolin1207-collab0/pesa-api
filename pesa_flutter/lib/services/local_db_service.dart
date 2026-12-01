@@ -130,6 +130,8 @@ class LocalDbService {
       is_dirty               INTEGER DEFAULT 0,
       partidas               TEXT,
       tipo_documento         TEXT,
+      cantidad_celdas        INTEGER DEFAULT 1,
+      celdas_json            TEXT,
       datos_tecnicos_json    TEXT,
       fecha_servicio         TEXT,
       fecha_cierre           TEXT,
@@ -463,6 +465,8 @@ class LocalDbService {
             'sync_status': "TEXT DEFAULT 'SINCRONIZADO'",
             'partidas': 'TEXT',
             'tipo_documento': 'TEXT',
+            'cantidad_celdas': 'INTEGER DEFAULT 1',
+            'celdas_json': 'TEXT',
             'datos_tecnicos_json': 'TEXT',
             'fecha_servicio': 'TEXT',
             'fecha_cierre': 'TEXT',
@@ -1182,6 +1186,12 @@ class LocalDbService {
               ? 1
               : 0,
           'tipo_documento':    (raw['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.startsWith('RMA') ? 'RMA' : (folio.startsWith('RE') ? 'RE' : (folio.startsWith('LP') ? 'LP' : (folio.startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
+          if (raw['cantidad_celdas'] != null)
+            'cantidad_celdas': int.tryParse('${raw['cantidad_celdas']}') ?? 1,
+          if (raw['celdas_json'] != null || raw['celdas'] != null)
+            'celdas_json': (raw['celdas_json'] ?? raw['celdas']) is String
+                ? (raw['celdas_json'] ?? raw['celdas']).toString()
+                : jsonEncode(raw['celdas_json'] ?? raw['celdas']),
           'datos_tecnicos_json': raw['datos_tecnicos_json']?.toString(),
           'partidas':          raw['partidas'] is String
               ? raw['partidas']
@@ -1656,6 +1666,12 @@ class LocalDbService {
       'id_lote':           (data['id_lote'] ?? data['lote'])?.toString() ?? '',
       'rango_lote':        data['rango_lote']?.toString() ?? '',
       'tipo_documento':    (data['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.toUpperCase().startsWith('RMA') ? 'RMA' : (folio.toUpperCase().startsWith('RE') ? 'RE' : (folio.toUpperCase().startsWith('LP') ? 'LP' : (folio.toUpperCase().startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
+      if (data['cantidad_celdas'] != null)
+        'cantidad_celdas': int.tryParse('${data['cantidad_celdas']}') ?? 1,
+      if (data['celdas_json'] != null || data['celdas'] != null)
+        'celdas_json': (data['celdas_json'] ?? data['celdas']) is String
+            ? (data['celdas_json'] ?? data['celdas']).toString()
+            : jsonEncode(data['celdas_json'] ?? data['celdas']),
       if (data['datos_tecnicos_json'] != null)
         'datos_tecnicos_json': data['datos_tecnicos_json'] is String
             ? data['datos_tecnicos_json']

@@ -340,15 +340,20 @@ QPushButton[cardOption="true"] QLabel[role="cardBadge"] {{
     background-color: {opt_badge_bg};
     color: {opt_badge_fg};
     border: 1px solid {opt_border};
-    border-radius: 8px;
+    border-radius: 6px;
     padding: 2px 8px;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 700;
 }}
-QPushButton[cardOption="true"][selected="true"] QLabel[role="cardBadge"] {{
-    background-color: {brand};
+QPushButton[cardOption="true"][selected="true"] QLabel[role="cardBadge"],
+QLabel[role="cardBadge"][selected="true"] {{
+    background-color: #C8102E;
     color: #FFFFFF;
-    border: none;
+    border: 1px solid #C8102E;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
 }}
 
 /* Tarjetas de opción en QFrame (ej. ModoFormatoDialog) */

@@ -13,6 +13,7 @@ import 'package:printing/printing.dart';
 import 'package:path_provider/path_provider.dart';
 import 'metrology_helper.dart';
 import 'tipo_servicio_rules.dart' as tsr;
+import '../utils/osocc_helper.dart';
 
 
 String formatoMilesEspacio(dynamic valor) {
@@ -3521,10 +3522,388 @@ class PdfService {
         clienteDest.toLowerCase().contains('laboratorio de celdas');
     final bool isCliente = !isStock;
 
-    final marca = _s(osData, 'marca', _s(osData, 'equipo_marca', ''));
-    final modelo = _s(osData, 'modelo', _s(osData, 'equipo_modelo', ''));
-    final serie = _s(osData, 'serie', _s(osData, 'ns', _s(osData, 'numero_serie', '')));
-    final capNom = _s(osData, 'capacidad_nominal', _s(osData, 'instrumento_capacidad', _s(osData, 'capacidad_maxima', _s(osData, 'alcance_max', ''))));
+    final celdasNorm = normalizarCeldasOsocc(osData);
+    final tecNombre = _s(osData, 'tecnico', _s(osData, 'tecnico_nombre', ''));
+    final tecPuesto = _s(osData, 'puesto_tecnico', 'Técnico Especialista');
+    final cliNombre = _s(osData, 'nombre_receptor', _s(osData, 'firma_cliente_nombre', _s(osData, 'nombre_ing', '')));
+    final cliPuesto = _s(osData, 'puesto_receptor', _s(osData, 'area_puesto_cliente', _s(osData, 'puesto_ing', '')));
+    final String obsTecnicas = _s(osData, 'observaciones', _s(osData, 'observaciones_tecnicas', ''));
+
+    pw.Widget secHeader(String title) => pw.Container(
+          width: double.infinity,
+          color: _dark,
+          padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+          child: pw.Text(
+            title,
+            style: pw.TextStyle(color: _white, fontSize: 7.4, fontWeight: pw.FontWeight.bold),
+          ),
+        );
+
+    // ── MODO MULTI-CELDA CONSOLIDADO (N > 1 celdas en 1 folio/PDF) ─────────
+    if (celdasNorm.length > 1) {
+      final totalCeldas = celdasNorm.length;
+      final destLabel = isStock ? 'Stock: $clienteDest' : 'Cliente: $clienteDest';
+      final chunks = <List<Map<String, dynamic>>>[];
+      for (int i = 0; i < celdasNorm.length; i += 6) {
+        final end = (i + 6 < celdasNorm.length) ? i + 6 : celdasNorm.length;
+        chunks.add(celdasNorm.sublist(i, end));
+      }
+
+      pw.TableRow buildS1HeaderRow() => pw.TableRow(
+            decoration: const pw.BoxDecoration(color: PdfColor.fromInt(0xFF2B3548)),
+            children: [
+              for (final h in [
+                {'t': '#', 'c': true},
+                {'t': 'MARCA', 'c': false},
+                {'t': 'MODELO', 'c': false},
+                {'t': 'CAPACIDAD', 'c': true},
+                {'t': 'N° DE SERIE', 'c': false},
+                {'t': 'ESTADO', 'c': true},
+                {'t': 'OBSERVACIÓN', 'c': false},
+              ])
+                pw.Padding(
+                  padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                  child: pw.Text(
+                    h['t'] as String,
+                    textAlign: (h['c'] as bool) ? pw.TextAlign.center : pw.TextAlign.left,
+                    style: pw.TextStyle(color: _white, fontSize: 6.1, fontWeight: pw.FontWeight.bold),
+                  ),
+                ),
+            ],
+          );
+
+      final List<pw.TableRow> s1Rows = [buildS1HeaderRow()];
+      for (int i = 0; i < celdasNorm.length; i++) {
+        final cel = celdasNorm[i];
+        final marcaC = (cel['marca'] ?? '').toString().trim();
+        final modeloC = (cel['modelo'] ?? '').toString().trim();
+        final capC = (cel['capacidad'] ?? '').toString().trim();
+        final uniC = (cel['unidad_capacidad'] ?? 'kg').toString().trim();
+        final capDisp = capC.isNotEmpty ? '$capC $uniC'.trim() : '-';
+        final serieC = (cel['numero_serie'] ?? '').toString().trim();
+        final estRaw = (cel['estado'] ?? 'OK').toString().trim().toUpperCase();
+        final isFalla = estRaw.contains('FALLA') || estRaw.contains('MAL');
+        final obsC = (cel['observacion'] ?? '').toString().trim();
+        final bgRow = i.isEven ? const PdfColor.fromInt(0xFFF9FAFB) : _white;
+
+        s1Rows.add(
+          pw.TableRow(
+            decoration: pw.BoxDecoration(color: bgRow),
+            children: [
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                child: pw.Text('C-${i + 1}', textAlign: pw.TextAlign.center, style: pw.TextStyle(fontSize: 6.2, fontWeight: pw.FontWeight.bold, color: _black)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                child: pw.Text(marcaC.isEmpty ? '-' : marcaC, style: const pw.TextStyle(fontSize: 6.1, color: _black)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                child: pw.Text(modeloC.isEmpty ? '-' : modeloC, style: const pw.TextStyle(fontSize: 6.1, color: _black)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                child: pw.Text(capDisp, textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 6.1, color: _black)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                child: pw.Text(serieC.isEmpty ? '-' : serieC, style: const pw.TextStyle(fontSize: 6.1, color: _black)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                child: pw.Text(
+                  isFalla ? 'FALLA' : 'OK',
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(fontSize: 6.2, fontWeight: pw.FontWeight.bold, color: isFalla ? _redBright : _dark),
+                ),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                child: pw.Text(obsC.isEmpty ? '-' : obsC, style: const pw.TextStyle(fontSize: 6.0, color: _black)),
+              ),
+            ],
+          ),
+        );
+      }
+
+      pw.Widget buildLecturasChunkWidget(int blockIdx, List<Map<String, dynamic>> chunk) {
+        final rows = <pw.TableRow>[];
+        rows.add(
+          pw.TableRow(
+            decoration: const pw.BoxDecoration(color: PdfColor.fromInt(0xFF2B3548)),
+            children: [
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                child: pw.Text('PARÁMETRO ELÉCTRICO', style: pw.TextStyle(color: _white, fontSize: 6.0, fontWeight: pw.FontWeight.bold)),
+              ),
+              pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                child: pw.Text('UND', textAlign: pw.TextAlign.center, style: pw.TextStyle(color: _white, fontSize: 6.0, fontWeight: pw.FontWeight.bold)),
+              ),
+              for (int ci = 0; ci < 6; ci++)
+                pw.Padding(
+                  padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                  child: pw.Text(
+                    ci < chunk.length ? 'C-${chunk[ci]['numero'] ?? (blockIdx * 6 + ci + 1)}' : '',
+                    textAlign: pw.TextAlign.center,
+                    style: pw.TextStyle(color: _white, fontSize: 6.0, fontWeight: pw.FontWeight.bold),
+                  ),
+                ),
+            ],
+          ),
+        );
+
+        for (int pIdx = 0; pIdx < kOsoccParametrosElectricos.length; pIdx++) {
+          final param = kOsoccParametrosElectricos[pIdx];
+          final bgRow = pIdx.isEven ? const PdfColor.fromInt(0xFFF9FAFB) : _white;
+          rows.add(
+            pw.TableRow(
+              decoration: pw.BoxDecoration(color: bgRow),
+              children: [
+                pw.Padding(
+                  padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 2.4),
+                  child: pw.Text('${param['num']}. ${param['label']}', style: pw.TextStyle(fontSize: 5.9, fontWeight: pw.FontWeight.bold, color: _black)),
+                ),
+                pw.Padding(
+                  padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 2.4),
+                  child: pw.Text(param['unidad']!, textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 5.8, color: _grayD)),
+                ),
+                for (int ci = 0; ci < 6; ci++)
+                  pw.Padding(
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 2.4),
+                    child: pw.Text(
+                      ci < chunk.length
+                          ? (extraerLecturaOsocc(chunk[ci]['lecturas'], param).isNotEmpty
+                              ? extraerLecturaOsocc(chunk[ci]['lecturas'], param)
+                              : '-')
+                          : '',
+                      textAlign: pw.TextAlign.center,
+                      style: pw.TextStyle(
+                        fontSize: 6.0,
+                        fontWeight: ci < chunk.length && extraerLecturaOsocc(chunk[ci]['lecturas'], param).isNotEmpty
+                            ? pw.FontWeight.bold
+                            : pw.FontWeight.normal,
+                        color: _black,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        }
+
+        final colWidths = <int, pw.TableColumnWidth>{
+          0: const pw.FlexColumnWidth(3.4),
+          1: const pw.FixedColumnWidth(36),
+          for (int ci = 0; ci < 6; ci++) (2 + ci): const pw.FlexColumnWidth(1.0),
+        };
+        return pw.Container(
+          margin: const pw.EdgeInsets.only(bottom: 7),
+          child: pw.Table(
+            border: pw.TableBorder.all(color: const PdfColor.fromInt(0xFFD1D5DB), width: 0.4),
+            columnWidths: colWidths,
+            children: rows,
+          ),
+        );
+      }
+
+      doc.addPage(
+        pw.MultiPage(
+          pageTheme: buildPageThemeEntrenamiento(
+            osData: osData,
+            margin: const pw.EdgeInsets.fromLTRB(24, 18, 24, 24),
+          ),
+          header: (ctx) {
+            if (ctx.pageNumber > 1) {
+              return pw.Container(
+                margin: const pw.EdgeInsets.only(bottom: 6),
+                padding: const pw.EdgeInsets.only(bottom: 4),
+                decoration: const pw.BoxDecoration(
+                  border: pw.Border(bottom: pw.BorderSide(color: PdfColor.fromInt(0xFFD1D5DB), width: 0.6)),
+                ),
+                child: pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('DIAGNÓSTICO Y OBSERVACIONES DE CELDAS DE CARGA', style: pw.TextStyle(fontSize: 8.2, fontWeight: pw.FontWeight.bold, color: _dark)),
+                    pw.Text('Folio: $folio  |  Total celdas: $totalCeldas', style: const pw.TextStyle(fontSize: 7.0, color: _grayD)),
+                  ],
+                ),
+              );
+            }
+            return pw.Container(
+              margin: const pw.EdgeInsets.only(bottom: 8),
+              decoration: pw.BoxDecoration(
+                border: pw.Border.all(color: PdfColors.grey400, width: 0.6),
+              ),
+              child: pw.Column(
+                children: [
+                  pw.Container(height: 3, color: _red),
+                  pw.Padding(
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                    child: pw.Row(
+                      crossAxisAlignment: pw.CrossAxisAlignment.center,
+                      children: [
+                        _logoBox(logoPesa, 'BÁSCULAS PESA', 88, 24),
+                        pw.Expanded(
+                          child: pw.Column(
+                            mainAxisSize: pw.MainAxisSize.min,
+                            children: [
+                              if (logoRl != null) pw.Container(height: 14, child: pw.Image(logoRl, fit: pw.BoxFit.contain)),
+                              pw.SizedBox(height: 2),
+                              pw.Text(
+                                'DIAGNÓSTICO Y OBSERVACIONES DE CELDAS DE CARGA',
+                                textAlign: pw.TextAlign.center,
+                                style: pw.TextStyle(fontSize: 8.8, fontWeight: pw.FontWeight.bold, color: _dark),
+                              ),
+                              pw.Text(
+                                'EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA, MILIVOLTAJE Y AISLAMIENTO',
+                                textAlign: pw.TextAlign.center,
+                                style: const pw.TextStyle(fontSize: 5.8, color: _grayD),
+                              ),
+                            ],
+                          ),
+                        ),
+                        pw.Container(
+                          width: 170,
+                          padding: const pw.EdgeInsets.all(5),
+                          decoration: pw.BoxDecoration(
+                            color: const PdfColor.fromInt(0xFFF4F4F5),
+                            border: pw.Border.all(color: PdfColors.grey400, width: 0.4),
+                          ),
+                          child: pw.Column(
+                            crossAxisAlignment: pw.CrossAxisAlignment.start,
+                            children: [
+                              pw.Text('FOLIO: $folio', style: pw.TextStyle(fontSize: 8.2, fontWeight: pw.FontWeight.bold, color: _red)),
+                              pw.SizedBox(height: 2),
+                              pw.Text('Fecha: $fechaFmt', style: const pw.TextStyle(fontSize: 6.3, color: _dark)),
+                              pw.Text(destLabel, maxLines: 1, style: const pw.TextStyle(fontSize: 6.3, color: _dark)),
+                              pw.SizedBox(height: 1),
+                              pw.Text('Total de celdas evaluadas: $totalCeldas', style: pw.TextStyle(fontSize: 6.7, fontWeight: pw.FontWeight.bold, color: _black)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+          footer: (ctx) => pw.Container(
+            margin: const pw.EdgeInsets.only(top: 6),
+            child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Text('BÁSCULAS PESA - Formato Oficial OSOCC Multi-Celda  |  recepcion@basculaspesa.com.mx', style: const pw.TextStyle(fontSize: 6.0, color: _grayD)),
+                pw.Text('Pág. ${ctx.pageNumber} de ${ctx.pagesCount}', style: const pw.TextStyle(fontSize: 6.2, color: _grayD)),
+              ],
+            ),
+          ),
+          build: (ctx) => [
+            secHeader('1. IDENTIFICACIÓN Y DICTAMEN INDIVIDUAL ($totalCeldas CELDAS)'),
+            pw.SizedBox(height: 2),
+            pw.Table(
+              border: pw.TableBorder.all(color: const PdfColor.fromInt(0xFFD1D5DB), width: 0.4),
+              columnWidths: const {
+                0: pw.FixedColumnWidth(28),
+                1: pw.FlexColumnWidth(1.3),
+                2: pw.FlexColumnWidth(1.3),
+                3: pw.FlexColumnWidth(1.0),
+                4: pw.FlexColumnWidth(1.5),
+                5: pw.FixedColumnWidth(42),
+                6: pw.FlexColumnWidth(2.2),
+              },
+              children: s1Rows,
+            ),
+            pw.SizedBox(height: 8),
+            secHeader('2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV / MOhm)'),
+            pw.SizedBox(height: 2),
+            for (int bIdx = 0; bIdx < chunks.length; bIdx++) buildLecturasChunkWidget(bIdx, chunks[bIdx]),
+            pw.SizedBox(height: 4),
+            secHeader('3. OBSERVACIONES GENERALES Y FIRMAS DE CONFORMIDAD'),
+            pw.SizedBox(height: 3),
+            pw.Container(
+              width: double.infinity,
+              constraints: const pw.BoxConstraints(minHeight: 30),
+              padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              decoration: pw.BoxDecoration(border: pw.Border.all(color: const PdfColor.fromInt(0xFFD1D5DB), width: 0.5)),
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('Observaciones Generales:', style: pw.TextStyle(fontSize: 6.2, fontWeight: pw.FontWeight.bold, color: _dark)),
+                  pw.SizedBox(height: 2),
+                  pw.Text(obsTecnicas.isEmpty ? '-' : obsTecnicas, style: const pw.TextStyle(fontSize: 6.4, color: _black)),
+                ],
+              ),
+            ),
+            pw.SizedBox(height: 12),
+            pw.Row(
+              crossAxisAlignment: pw.CrossAxisAlignment.end,
+              children: [
+                pw.Expanded(
+                  child: pw.Column(
+                    children: [
+                      pw.SizedBox(
+                        height: 30,
+                        child: firmaTecImg != null
+                            ? pw.Center(child: pw.Image(firmaTecImg, fit: pw.BoxFit.contain))
+                            : pw.SizedBox(),
+                      ),
+                      pw.Container(height: 0.6, color: _grayD, margin: const pw.EdgeInsets.symmetric(horizontal: 14)),
+                      pw.SizedBox(height: 3),
+                      pw.Text('Técnico Responsable', style: pw.TextStyle(fontSize: 6.5, fontWeight: pw.FontWeight.bold, color: _dark)),
+                      if (tecNombre.isNotEmpty)
+                        pw.Text(tecNombre, style: const pw.TextStyle(fontSize: 6.0, color: _grayD)),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(width: 24),
+                pw.Expanded(
+                  child: pw.Column(
+                    children: [
+                      pw.SizedBox(
+                        height: 30,
+                        child: (!modoPreviewSinFirma && firmaCliImg != null)
+                            ? pw.Center(child: pw.Image(firmaCliImg, fit: pw.BoxFit.contain))
+                            : (modoPreviewSinFirma
+                                ? pw.Center(
+                                    child: pw.Text(
+                                      'Pendiente de firma y conformidad del cliente',
+                                      textAlign: pw.TextAlign.center,
+                                      style: pw.TextStyle(fontSize: 6.0, fontStyle: pw.FontStyle.italic, color: _gray),
+                                    ),
+                                  )
+                                : pw.SizedBox()),
+                      ),
+                      pw.Container(height: 0.6, color: _grayD, margin: const pw.EdgeInsets.symmetric(horizontal: 14)),
+                      pw.SizedBox(height: 3),
+                      pw.Text('Cliente / Recibe', style: pw.TextStyle(fontSize: 6.5, fontWeight: pw.FontWeight.bold, color: _dark)),
+                      if (!modoPreviewSinFirma && (cliNombre.isNotEmpty || cliPuesto.isNotEmpty))
+                        pw.Text(
+                          [cliNombre, cliPuesto].where((e) => e.isNotEmpty).join(' - '),
+                          style: const pw.TextStyle(fontSize: 6.0, color: _grayD),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      return doc.save();
+    }
+
+    // ── MODO UNITARIO RETROCOMPATIBLE (N == 1) ─────────────────────────────
+    final c0 = celdasNorm.isNotEmpty ? celdasNorm.first : <String, dynamic>{};
+    final marca = _s(osData, 'marca', _s(osData, 'equipo_marca', (c0['marca'] ?? '').toString()));
+    final modelo = _s(osData, 'modelo', _s(osData, 'equipo_modelo', (c0['modelo'] ?? '').toString()));
+    final serie = _s(osData, 'serie', _s(osData, 'ns', _s(osData, 'numero_serie', (c0['numero_serie'] ?? '').toString())));
+    final c0Cap = (c0['capacidad'] ?? '').toString().trim();
+    final c0Uni = (c0['unidad_capacidad'] ?? 'kg').toString().trim();
+    final capFallback = c0Cap.isNotEmpty ? '$c0Cap $c0Uni' : '';
+    final capNom = _s(osData, 'capacidad_nominal', _s(osData, 'instrumento_capacidad', _s(osData, 'capacidad_maxima', _s(osData, 'alcance_max', capFallback))));
     final sensNom = _s(osData, 'sensibilidad_nominal', _s(osData, 'sensibilidad_mv_v', ''));
     final resNom = _s(osData, 'resistencia_nominal', _s(osData, 'resistencia_entrada_salida', ''));
 
@@ -3555,32 +3934,28 @@ class PdfService {
     final Map<String, dynamic> prRaw = (osData['pruebas_electricas_celda'] is Map)
         ? Map<String, dynamic>.from(osData['pruebas_electricas_celda'] as Map)
         : {};
+    if (prRaw.isEmpty && c0['lecturas'] is Map) {
+      final c0Lect = c0['lecturas'] as Map;
+      for (int i = 0; i < kOsoccParametrosElectricos.length; i++) {
+        final param = kOsoccParametrosElectricos[i];
+        final v = extraerLecturaOsocc(c0Lect, param);
+        if (v.isNotEmpty) {
+          final entry = {'valor': v, 'estado': (c0['estado'] ?? 'OK').toString()};
+          prRaw[param['key_dart']!] = entry;
+          prRaw[param['num']!] = entry;
+        }
+      }
+    }
 
-    final String obsTecnicas = _s(osData, 'observaciones', _s(osData, 'observaciones_tecnicas', ''));
     final String dictamenUp = _s(osData, 'dictamen_celda', _s(osData, 'dictamen_estado', _s(osData, 'dictamen', 'OPERATIVA'))).toUpperCase();
     final bool isRep = dictamenUp.contains('REPARABLE');
     final bool isDan = dictamenUp.contains('DAÑAD') || dictamenUp.contains('DANAD') || dictamenUp.contains('DESCALIBRADA') || dictamenUp.contains('FUERA');
     final bool isOp = !isRep && !isDan;
 
-    final tecNombre = _s(osData, 'tecnico', _s(osData, 'tecnico_nombre', ''));
-    final tecPuesto = _s(osData, 'puesto_tecnico', 'Técnico Especialista');
-    final cliNombre = _s(osData, 'nombre_receptor', _s(osData, 'firma_cliente_nombre', _s(osData, 'nombre_ing', '')));
-    final cliPuesto = _s(osData, 'puesto_receptor', _s(osData, 'area_puesto_cliente', _s(osData, 'puesto_ing', '')));
-
     String markBox(bool active, [String inner = 'X']) {
       if (inner == 'X') return active ? '[ X ]' : '[   ]';
       return active ? '[X $inner]' : '[ $inner ]';
     }
-
-    pw.Widget secHeader(String title) => pw.Container(
-          width: double.infinity,
-          color: _dark,
-          padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
-          child: pw.Text(
-            title,
-            style: pw.TextStyle(color: _white, fontSize: 7.4, fontWeight: pw.FontWeight.bold),
-          ),
-        );
 
     pw.Widget buildChecklistCeldaRow(int num, String label) {
       final est = chkEst(num);

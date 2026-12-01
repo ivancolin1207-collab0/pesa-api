@@ -129,6 +129,15 @@ class CrearOrdenBody(BaseModel):
     correo_cliente:          Optional[str] = None
     entrenamiento:           Optional[bool] = False
     es_entrenamiento:        Optional[bool] = False
+    # OSOCC multi-celda (1..50 celdas en 1 solo folio/PDF)
+    cantidad_celdas:         Optional[int] = 1
+    celda_marca:             Optional[str] = None
+    celda_modelo:            Optional[str] = None
+    celda_capacidad:         Optional[Union[float, str]] = None
+    celda_unidad_capacidad:  Optional[str] = "kg"
+    destino_celda:           Optional[str] = None
+    cliente_destino:         Optional[str] = None
+    celdas:                  Optional[List[Dict[str, Any]]] = None
     # Lista por instrumento para lotes 1:1 con Windows (Instrumento 1 .. N)
     equipos:                 Optional[list[dict]] = None
 
@@ -879,6 +888,8 @@ async def get_ordenes(
             os.fecha AS _fecha_sort,
             os.folio_os,
             COALESCE(os.tipo_documento, 'OS') AS tipo_documento,
+            COALESCE(os.cantidad_celdas, 1) AS cantidad_celdas,
+            os.celdas_json,
             COALESCE(os.datos_tecnicos_json, '{}') AS datos_tecnicos_json,
             os.id_tecnico,
             os.id_cliente,
@@ -1161,6 +1172,16 @@ async def get_ordenes(
                                 d["num_enlaces"] = int(_ne)
                             except Exception:
                                 pass
+                        _cc = dt_obj.get("cantidad_celdas")
+                        if (d.get("cantidad_celdas") in (None, 1)) and _cc is not None:
+                            try:
+                                d["cantidad_celdas"] = int(_cc)
+                            except Exception:
+                                pass
+                        if not d.get("celdas_json"):
+                            _cj = dt_obj.get("celdas_json") or dt_obj.get("celdas")
+                            if _cj is not None:
+                                d["celdas_json"] = _cj if isinstance(_cj, str) else json.dumps(_cj, ensure_ascii=False)
                 except Exception:
                     pass
             d["pts_exactitud"] = d.get("pts_exactitud") or d.get("puntos_exactitud") or 5
@@ -1650,6 +1671,48 @@ async def crear_orden(
         ) if f_aplica_enl else 0
         f_unidad = str(eq_raw.get("unidad_medida") or body.unidad_medida or "kg").strip() or "kg"
 
+        f_osocc_n_celdas = 1
+        f_osocc_celdas = None
+        f_osocc_celdas_json = None
+        f_osocc_dest = None
+        f_osocc_cli_dest = None
+        if pref == "OSOCC":
+            import sys as _sys_osocc
+            from pathlib import Path as _Path_osocc
+            _srv_dir_osocc = str(_Path_osocc(__file__).resolve().parents[2] / "servicios_pesa")
+            if _srv_dir_osocc not in _sys_osocc.path:
+                _sys_osocc.path.insert(0, _srv_dir_osocc)
+            from services.osocc_utils import normalizar_osocc_payload
+            _c_marca = str(body.celda_marca or eq_raw.get("celda_marca") or f_marca or "").strip()
+            _c_modelo = str(body.celda_modelo or eq_raw.get("celda_modelo") or f_modelo or "").strip()
+            _c_cap = str(body.celda_capacidad or eq_raw.get("celda_capacidad") or f_cap_str or "").strip()
+            _c_uni = str(body.celda_unidad_capacidad or eq_raw.get("unidad_capacidad") or "kg").strip() or "kg"
+            _raw_cel_seed = body.celdas if isinstance(body.celdas, list) else eq_raw.get("celdas")
+            f_osocc_n_celdas, f_osocc_celdas = normalizar_osocc_payload(
+                {"celdas": _raw_cel_seed, "cantidad_celdas": body.cantidad_celdas},
+                cantidad_celdas_hint=body.cantidad_celdas,
+                base_marca=_c_marca,
+                base_modelo=_c_modelo,
+                base_capacidad=_c_cap,
+                base_unidad=_c_uni,
+            )
+            f_osocc_celdas_json = json.dumps(f_osocc_celdas, ensure_ascii=False)
+            f_osocc_dest = (body.destino_celda or ("STOCK" if not body.id_cliente else "CLIENTE")).strip()
+            f_osocc_cli_dest = (
+                body.cliente_destino
+                or cliente_nom
+                or ("Básculas PESA - Laboratorio de Celdas" if f_osocc_dest.upper() == "STOCK" else "")
+            )
+            if not f_marca and _c_marca:
+                f_marca = _c_marca
+            if not f_modelo and _c_modelo:
+                f_modelo = _c_modelo
+            if not f_cap_str and _c_cap:
+                f_cap_str = _c_cap
+                f_cap_num = _parse_float_opt(_c_cap)
+            if not f_ubic and f_osocc_cli_dest:
+                f_ubic = f_osocc_cli_dest
+
         f_dt_dict = {
             k: v
             for k, v in {
@@ -1700,6 +1763,11 @@ async def crear_orden(
                 "correo_destino": correo_in,
                 "correo_cliente": correo_in,
                 "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                "cantidad_celdas": f_osocc_n_celdas if pref == "OSOCC" else None,
+                "celdas": f_osocc_celdas if pref == "OSOCC" else None,
+                "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
+                "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
+                "cliente_destino": f_osocc_cli_dest if pref == "OSOCC" else None,
             }.items()
             if v is not None and v != ""
         }
@@ -1833,10 +1901,36 @@ async def crear_orden(
             except Exception:
                 pass
 
+        if pref == "OSOCC":
+            try:
+                await db.execute(
+                    "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
+                    f_osocc_n_celdas,
+                    f_osocc_celdas_json,
+                    folio,
+                )
+            except Exception:
+                try:
+                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1")
+                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT")
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
+                        f_osocc_n_celdas,
+                        f_osocc_celdas_json,
+                        folio,
+                    )
+                except Exception:
+                    pass
+
         orden_dict = {
             "folio_os": folio,
             "folio": folio,
             "tipo_documento": pref,
+            "cantidad_celdas": f_osocc_n_celdas if pref == "OSOCC" else 1,
+            "celdas": f_osocc_celdas if pref == "OSOCC" else None,
+            "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
+            "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
+            "cliente_destino": f_osocc_cli_dest if pref == "OSOCC" else None,
             "tipo_servicio": tipo_srv_txt or "",
             "id_tipo_servicio": body.id_tipo_servicio,
             "estado": "PROCESO",
@@ -2732,6 +2826,23 @@ async def upload_pdf_tablet(
                     await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
                 except Exception as e_dt:
                     logger.warning("[UPLOAD-PDF] No se pudo guardar datos_tecnicos_json: %s", e_dt)
+            try:
+                _up_cel_raw = p.get("celdas_json") or p.get("celdas") or dt_map.get("celdas") or dt_map.get("celdas_json")
+                _up_n_cel = p.get("cantidad_celdas") or dt_map.get("cantidad_celdas")
+                if _up_cel_raw is not None or _up_n_cel is not None:
+                    _up_cel_str = json.dumps(_up_cel_raw, ensure_ascii=False) if isinstance(_up_cel_raw, list) else (str(_up_cel_raw) if _up_cel_raw is not None else None)
+                    _up_n_int = int(_up_n_cel) if _up_n_cel is not None else (len(_up_cel_raw) if isinstance(_up_cel_raw, list) else None)
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio SET
+                            cantidad_celdas = COALESCE($1, cantidad_celdas),
+                            celdas_json     = COALESCE($2, celdas_json)
+                        WHERE id = $3
+                        """,
+                        _up_n_int, _up_cel_str, actual_id,
+                    )
+            except Exception as e_cel:
+                logger.debug("[UPLOAD-PDF] Celdas multi-celda omitido: %s", e_cel)
             fecha_raw = str(p.get("fecha") or p.get("fecha_servicio") or "").strip()
             if fecha_raw:
                 fecha_iso = fecha_raw[:10]
@@ -4283,6 +4394,14 @@ async def ejecutar_pendiente_firma(
             if isinstance(body.datos_tecnicos_json, (dict, list))
             else str(body.datos_tecnicos_json)
         )
+    _pf_dt = body.datos_tecnicos_json if isinstance(body.datos_tecnicos_json, dict) else {}
+    _pf_cel_raw = _pf_dt.get("celdas") or _pf_dt.get("celdas_json")
+    _pf_cel_str = json.dumps(_pf_cel_raw, ensure_ascii=False) if isinstance(_pf_cel_raw, list) else (str(_pf_cel_raw) if _pf_cel_raw else None)
+    _pf_n_cel = _pf_dt.get("cantidad_celdas")
+    try:
+        _pf_n_int = int(_pf_n_cel) if _pf_n_cel is not None else (len(_pf_cel_raw) if isinstance(_pf_cel_raw, list) else None)
+    except Exception:
+        _pf_n_int = None
 
     marca_eff = (body.marca or body.indicador_marca or "").strip() or None
     modelo_eff = (body.modelo or body.indicador_modelo or "").strip() or None
@@ -4372,6 +4491,19 @@ async def ejecutar_pendiente_firma(
         dt_str,
         actual_id,
     )
+    if _pf_n_int is not None or _pf_cel_str is not None:
+        try:
+            await db.execute(
+                """
+                UPDATE ordenes_servicio SET
+                    cantidad_celdas = COALESCE($1, cantidad_celdas),
+                    celdas_json     = COALESCE($2, celdas_json)
+                WHERE id = $3
+                """,
+                _pf_n_int, _pf_cel_str, actual_id,
+            )
+        except Exception:
+            pass
 
     # Persistir filas de pruebas metrológicas si fueron enviadas
     for idx, r in enumerate(body.repetibilidad or body.rep_rows or []):

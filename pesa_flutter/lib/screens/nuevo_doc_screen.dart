@@ -246,7 +246,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     {
       'code': 'OSOCC',
       'title': 'Observaciones Celda',
-      'desc': 'Diagnóstico unitario de celdas (Stock o Cliente).',
+      'desc': 'Diagnóstico de 1 a N celdas (Stock o Cliente).',
     },
   ];
 
@@ -282,6 +282,15 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   int? _tecnicoId;
   int? _tipoServId;
   int _cantidad = 1;
+  int _cantidadCeldasOsocc = 1;
+  String _osoccDestino = 'Stock'; // 'Stock' | 'Cliente'
+  final _osoccClienteDestinoCtrl = TextEditingController(
+    text: 'Básculas PESA - Laboratorio de Celdas',
+  );
+  final _osoccBaseMarcaCtrl = TextEditingController();
+  final _osoccBaseModeloCtrl = TextEditingController();
+  final _osoccBaseCapCtrl = TextEditingController();
+  String _osoccBaseUnidad = 'kg';
 
   final _sucursalCtrl = TextEditingController();
   final _direccionCtrl = TextEditingController();
@@ -334,6 +343,10 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     _observCtrl.dispose();
     _fechaCtrl.dispose();
     _folioInicialCtrl.dispose();
+    _osoccClienteDestinoCtrl.dispose();
+    _osoccBaseMarcaCtrl.dispose();
+    _osoccBaseModeloCtrl.dispose();
+    _osoccBaseCapCtrl.dispose();
     for (final eq in _equipos) {
       eq.dispose();
     }
@@ -635,6 +648,10 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
         _clienteId = cid;
         _clienteNombre = cnom;
         _correoCtrl.clear();
+        if (_tipoDoc == 'OSOCC' && cnom.isNotEmpty) {
+          _osoccDestino = 'Cliente';
+          _osoccClienteDestinoCtrl.text = cnom;
+        }
       });
       await _cargarSucursalesDeCliente(cid, cnom, autoSelectFirst: true);
     }
@@ -954,7 +971,8 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   }
 
   Future<void> _submit() async {
-    if (_clienteId == null || _clienteNombre.isEmpty) {
+    final esOsoccStock = _tipoDoc == 'OSOCC' && _osoccDestino == 'Stock';
+    if (!esOsoccStock && (_clienteId == null || _clienteNombre.isEmpty)) {
       setState(() => _error = 'Selecciona un cliente del catálogo antes de generar.');
       return;
     }
@@ -1007,6 +1025,17 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
         if (correoVal.isNotEmpty) ...{
           'correo_destino': correoVal,
           'correo_cliente': correoVal,
+        },
+        if (_tipoDoc == 'OSOCC') ...{
+          'cantidad_celdas': _cantidadCeldasOsocc,
+          'destino_celda': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+              ? _osoccClienteDestinoCtrl.text.trim()
+              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Básculas PESA - Laboratorio de Celdas'),
+          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'celda_marca': _osoccBaseMarcaCtrl.text.trim(),
+          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'celda_modelo': _osoccBaseModeloCtrl.text.trim(),
+          if (_osoccBaseCapCtrl.text.trim().isNotEmpty) 'celda_capacidad': _osoccBaseCapCtrl.text.trim(),
+          'celda_unidad_capacidad': _osoccBaseUnidad,
         },
         ...eq0,
         'equipos': equiposPayload,
@@ -1466,6 +1495,10 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
               if (_tipoDoc == code) return;
               setState(() {
                 _tipoDoc = code;
+                if (_tipoDoc == 'OSOCC' && _clienteNombre.isNotEmpty) {
+                  _osoccDestino = 'Cliente';
+                  _osoccClienteDestinoCtrl.text = _clienteNombre;
+                }
                 if (_tipoDoc != 'OS') {
                   for (final eq in _equipos) {
                     eq.limpiarRegulatorios(allowCca: false, allowDve: false);
@@ -1742,6 +1775,150 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
               ),
             ],
           ),
+
+          if (_tipoDoc == 'OSOCC') ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.surfaceMuted,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: c.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Configuración OSOCC Multi-Celda',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: c.textPrimary),
+                  ),
+                  const SizedBox(height: 10),
+                  _ResponsiveGrid(
+                    columns: cols3,
+                    spacing: 12,
+                    runSpacing: 10,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const _FieldLabel('Destino de la Celda (OSOCC) *'),
+                          const SizedBox(height: 5),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: ['Stock', 'Cliente'].map((opt) {
+                              final sel = _osoccDestino == opt;
+                              return ChoiceChip(
+                                label: Text(opt == 'Stock' ? 'Stock / Taller Interno' : 'Cliente'),
+                                selected: sel,
+                                showCheckmark: false,
+                                selectedColor: _red,
+                                backgroundColor: c.surface,
+                                side: BorderSide(color: sel ? _red : c.borderStrong),
+                                labelStyle: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
+                                  color: sel ? Colors.white : c.textPrimary,
+                                ),
+                                onSelected: (_) {
+                                  setState(() {
+                                    _osoccDestino = opt;
+                                    if (opt == 'Cliente' && _clienteNombre.isNotEmpty) {
+                                      _osoccClienteDestinoCtrl.text = _clienteNombre;
+                                    } else if (opt == 'Stock' && _osoccClienteDestinoCtrl.text.trim().isEmpty) {
+                                      _osoccClienteDestinoCtrl.text = 'Básculas PESA - Laboratorio de Celdas';
+                                    }
+                                  });
+                                },
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const _FieldLabel('Cliente / Destino en PDF (Editable)'),
+                          const SizedBox(height: 5),
+                          TextFormField(
+                            controller: _osoccClienteDestinoCtrl,
+                            decoration: _inputDeco(context, hint: 'Básculas PESA - Laboratorio de Celdas'),
+                          ),
+                        ],
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const _FieldLabel('Cantidad de Celdas en el Formato *'),
+                          const SizedBox(height: 5),
+                          _CompactIntStepper(
+                            value: _cantidadCeldasOsocc,
+                            min: 1,
+                            max: 50,
+                            suffix: _cantidadCeldasOsocc == 1 ? 'celda' : 'celdas',
+                            onChanged: (v) => setState(() => _cantidadCeldasOsocc = v.clamp(1, 50)),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'Se incluirán en un solo folio/PDF.',
+                            style: TextStyle(fontSize: 11, color: c.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Datos base de las celdas (opcional — se precargan en las $_cantidadCeldasOsocc celdas)',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 6),
+                  _ResponsiveGrid(
+                    columns: cols3,
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      TextFormField(
+                        controller: _osoccBaseMarcaCtrl,
+                        decoration: _inputDeco(context, hint: 'Marca base (opcional)'),
+                      ),
+                      TextFormField(
+                        controller: _osoccBaseModeloCtrl,
+                        decoration: _inputDeco(context, hint: 'Modelo base (opcional)'),
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextFormField(
+                              controller: _osoccBaseCapCtrl,
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              decoration: _inputDeco(context, hint: 'Capacidad (opcional)'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            width: 78,
+                            child: DropdownButtonFormField<String>(
+                              value: _osoccBaseUnidad,
+                              decoration: _inputDeco(context),
+                              items: const [
+                                DropdownMenuItem(value: 'kg', child: Text('kg')),
+                                DropdownMenuItem(value: 'lb', child: Text('lb')),
+                                DropdownMenuItem(value: 't', child: Text('t')),
+                              ],
+                              onChanged: (v) {
+                                if (v != null) setState(() => _osoccBaseUnidad = v);
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
 
           const SizedBox(height: 12),
 

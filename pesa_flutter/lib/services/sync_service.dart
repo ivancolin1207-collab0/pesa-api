@@ -1033,6 +1033,12 @@ class SyncService extends ChangeNotifier {
         if (os['aplica_excentricidad'] != null)
           'aplica_excentricidad': os['aplica_excentricidad'] == 1 || os['aplica_excentricidad'] == true,
         'unidad_medida': os['unidad_medida'] ?? 'kg',
+        if (os['datos_tecnicos_json'] != null)
+          'datos_tecnicos_json': os['datos_tecnicos_json'],
+        if (os['cantidad_celdas'] != null)
+          'cantidad_celdas': int.tryParse('${os['cantidad_celdas']}') ?? 1,
+        if (os['celdas_json'] != null)
+          'celdas_json': os['celdas_json'],
       };
 
       final backendUrl = ApiService.instance.baseUrl;
@@ -2186,6 +2192,8 @@ class SyncService extends ChangeNotifier {
               needs_push = 0,
               partidas = COALESCE(?, partidas),
               tipo_documento = COALESCE(?, tipo_documento),
+              cantidad_celdas = COALESCE(?, cantidad_celdas),
+              celdas_json = CASE WHEN ? = 1 THEN celdas_json ELSE COALESCE(?, celdas_json) END,
               datos_tecnicos_json = CASE WHEN ? = 1 THEN datos_tecnicos_json ELSE COALESCE(?, datos_tecnicos_json) END,
               correo_enviado = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(correo_enviado, 0) END,
               email_enviado = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_enviado, 0) END,
@@ -2217,6 +2225,9 @@ class SyncService extends ChangeNotifier {
           hasPdfVal,
           partidasVal,
           tipoDocVal,
+          int.tryParse('${remota['cantidad_celdas'] ?? ''}'),
+          tieneParcialPendiente ? 1 : 0,
+          remota['celdas_json']?.toString(),
           tieneParcialPendiente ? 1 : 0,
           dtVal,
           srvCorreoEnv,
@@ -2300,6 +2311,8 @@ class SyncService extends ChangeNotifier {
             'needs_push': 0,
             'partidas': partidasVal,
             'tipo_documento': tipoDocVal,
+            if (remota['cantidad_celdas'] != null) 'cantidad_celdas': int.tryParse('${remota['cantidad_celdas']}') ?? 1,
+            if (remota['celdas_json'] != null) 'celdas_json': remota['celdas_json'].toString(),
             'datos_tecnicos_json': dtVal,
             'pendiente_firma': pendienteFirmaInt,
             if (recabaIdVal != null) 'tecnico_recaba_firma_id': recabaIdVal,

@@ -204,6 +204,7 @@ ReValidationResult validarCamposObligatoriosReMap(Map<String, dynamic> data) {
 }
 
 /// Valida los campos aplicables de identificación/celda en `OSOCC` (Observaciones Celda).
+/// Soporta tanto formato unitario (N=1) como multi-celda (N=1..50).
 ReValidationResult validarCamposObligatoriosOsoccMap(Map<String, dynamic> data) {
   final faltantes = <String>[];
   final missingKeys = <String>[];
@@ -216,6 +217,30 @@ ReValidationResult validarCamposObligatoriosOsoccMap(Map<String, dynamic> data) 
   if (!esTextoObligatorioReValido(_pickFirstMap(data, ['cliente_destino', 'cliente', 'ubicacion']))) {
     addMissing('Cliente / Destino', 'cliente_destino');
   }
+
+  final rawCeldas = data['celdas'];
+  if (rawCeldas is List && rawCeldas.length > 1) {
+    for (var i = 0; i < rawCeldas.length; i++) {
+      final rawCel = rawCeldas[i];
+      if (rawCel is! Map) continue;
+      final cel = Map<String, dynamic>.from(rawCel);
+      final n = i + 1;
+      if (!esTextoObligatorioReValido(cel['marca'])) {
+        addMissing('Celda C-$n: Marca', 'celda_${n}_marca');
+      }
+      if (!esTextoObligatorioReValido(cel['modelo'])) {
+        addMissing('Celda C-$n: Modelo', 'celda_${n}_modelo');
+      }
+      if (!esTextoObligatorioReValido(_pickFirstMap(cel, ['numero_serie', 'serie', 'ns']))) {
+        addMissing('Celda C-$n: Número de Serie', 'celda_${n}_serie');
+      }
+      if (!esNumeroPositivoReValido(_pickFirstMap(cel, ['capacidad', 'capacidad_nominal', 'cap_maxima']))) {
+        addMissing('Celda C-$n: Capacidad Nominal', 'celda_${n}_capacidad');
+      }
+    }
+    return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+  }
+
   if (!esTextoObligatorioReValido(_pickFirstMap(data, ['marca', 'celda_a_marca']))) {
     addMissing('Marca', 'marca');
   }

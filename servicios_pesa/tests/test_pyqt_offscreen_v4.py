@@ -170,6 +170,63 @@ class TestPyQtOffscreenV4(unittest.TestCase):
         _stop_child_threads(mw)
         mw.close()
 
+    def test_osocc_multicelda_batch_generator_y_dialogo(self):
+        from ui.dialogs.osocc_digital_dialog import OsoccDigitalDialog
+        from ui.styles.theme import generate_stylesheet
+        from ui.theme import theme_manager
+        from ui.widgets.batch_generator_widget import BatchGeneratorWidget
+
+        prev_pref = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                qss = generate_stylesheet(mode)
+                self.assertIn('cardBadge"][selected="true"]', qss)
+                self.assertIn("#C8102E", qss)
+                self.assertIn("#FFFFFF", qss)
+
+                bg = BatchGeneratorWidget()
+                bg._on_modalidad("DIGITAL")
+                bg._on_tipo_doc("OSOCC")
+                _APP.processEvents()
+
+                self.assertFalse(bg._frame_osocc_destino.isHidden())
+                self.assertEqual(bg.spn_osocc_cantidad_celdas.minimum(), 1)
+                self.assertEqual(bg.spn_osocc_cantidad_celdas.maximum(), 50)
+                bg.spn_osocc_cantidad_celdas.setValue(6)
+                bg._actualizar_resumen()
+                self.assertIn("6 celda(s)", bg._lbl_resumen.text())
+                self.assertTrue(bool(bg._card_osocc._lbl_badge.property("selected")))
+                _stop_child_threads(bg)
+                bg.close()
+
+            # Diálogo digital OSOCC multi-celda (6 celdas) + botón acelerador
+            dlg = OsoccDigitalDialog(
+                os_id=0,
+                folio="OSOCC-26-999",
+                orden_data={"folio_os": "OSOCC-26-999", "cantidad_celdas": 6, "cliente": "AAK México"},
+            )
+            self.assertEqual(len(dlg._celdas), 6)
+            self.assertIn("0/6", dlg.lbl_progreso_celdas.text())
+
+            dlg.le_serie.setText("SER-C1")
+            dlg._sec3_widgets["exc_pos_exc_neg"][0].setText("350.5")
+            dlg._on_select_celda(1)
+            dlg.le_serie.setText("SER-C2")
+            dlg.le_base_marca.setText("Rice Lake")
+            dlg.le_base_modelo.setText("RL75058")
+            dlg.le_base_capacidad.setText("30000")
+            dlg._on_aplicar_a_todas()
+
+            self.assertEqual(dlg._celdas[0]["marca"], "Rice Lake")
+            self.assertEqual(dlg._celdas[5]["modelo"], "RL75058")
+            self.assertEqual(dlg._celdas[0]["numero_serie"], "SER-C1")
+            self.assertEqual(dlg._celdas[0]["lecturas"]["exc_pos_exc_neg"], "350.5")
+            self.assertEqual(dlg._celdas[1]["numero_serie"], "SER-C2")
+            dlg.close()
+        finally:
+            theme_manager.apply(prev_pref, persist=False)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPyQtOffscreenV4)

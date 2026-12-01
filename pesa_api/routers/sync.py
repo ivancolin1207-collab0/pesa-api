@@ -137,6 +137,8 @@ class OSCompleta(BaseModel):
     instrumento_capacidad: Optional[str]   = None
     instrumento_division:  Optional[str]   = None
     datos_tecnicos_json:   Optional[str]   = '{}'
+    cantidad_celdas:       Optional[int]   = 1
+    celdas_json:           Optional[Union[str, List[Any]]] = None
     partidas:              Optional[Union[List[dict], List[Any], str, Any]] = None
     refacciones:           Optional[Union[List[dict], List[Any], str, Any]] = None
     tipo_documento:        Optional[str]   = None
@@ -247,6 +249,9 @@ class PushPayload(BaseModel):
     exactitud:      list[PushDetalle] = Field(default_factory=list)
     datos_captura:  Optional[str] = None
     datos_tecnicos_json: Optional[Union[str, dict]] = None
+    cantidad_celdas: Optional[int] = None
+    celdas_json:    Optional[Union[str, List[dict]]] = None
+    celdas:         Optional[List[dict]] = None
     usa_sustitucion: Optional[bool] = None
     aplica_sustitucion: Optional[bool] = None
     aplica_cargas_sustitucion: Optional[bool] = None
@@ -593,6 +598,8 @@ async def sync_pull(
             COALESCE(os.instrumento_capacidad, '')   AS instrumento_capacidad,
             COALESCE(os.instrumento_division,  '')   AS instrumento_division,
             COALESCE(os.datos_tecnicos_json,   '{}') AS datos_tecnicos_json,
+            COALESCE(os.cantidad_celdas,       1)    AS cantidad_celdas,
+            os.celdas_json                           AS celdas_json,
             os.id_tipo_instrumento,
             COALESCE(os.sync_version, 1)            AS sync_version,
             COALESCE(os.updated_at, NOW())          AS updated_at,
@@ -992,6 +999,16 @@ async def sync_pull(
                                 d["inicial_calibrador"] = str(dt_obj.get("inicial_calibrador"))
                             if dt_obj.get("dve"):
                                 d["dve"] = str(dt_obj.get("dve"))
+                            _cc = dt_obj.get("cantidad_celdas")
+                            if (d.get("cantidad_celdas") in (None, 1)) and _cc is not None:
+                                try:
+                                    d["cantidad_celdas"] = int(_cc)
+                                except Exception:
+                                    pass
+                            if not d.get("celdas_json"):
+                                _cj = dt_obj.get("celdas_json") or dt_obj.get("celdas")
+                                if _cj is not None:
+                                    d["celdas_json"] = _cj if isinstance(_cj, str) else json.dumps(_cj, ensure_ascii=False)
                     except Exception:
                         pass
                 d["pts_exactitud"] = d.get("pts_exactitud") or d.get("puntos_exactitud") or 5
@@ -1413,6 +1430,29 @@ async def sync_push(
                 )
             except Exception as e_dtj:
                 logger.warning("[SYNC PUSH] Error guardando datos_tecnicos_json para %s: %s", payload.folio_os, e_dtj)
+
+        try:
+            _dt_p = (
+                payload.datos_tecnicos_json
+                if isinstance(payload.datos_tecnicos_json, dict)
+                else (json.loads(payload.datos_tecnicos_json) if isinstance(payload.datos_tecnicos_json, str) and payload.datos_tecnicos_json.strip().startswith("{") else {})
+            )
+            _cel_p = payload.celdas_json or payload.celdas or _dt_p.get("celdas") or _dt_p.get("celdas_json")
+            _n_cel_p = payload.cantidad_celdas or _dt_p.get("cantidad_celdas")
+            if _cel_p is not None or _n_cel_p is not None:
+                _cel_p_str = json.dumps(_cel_p, ensure_ascii=False) if isinstance(_cel_p, list) else (str(_cel_p) if _cel_p is not None else None)
+                _n_cel_int = int(_n_cel_p) if _n_cel_p is not None else (len(_cel_p) if isinstance(_cel_p, list) else None)
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio SET
+                        cantidad_celdas = COALESCE($1, cantidad_celdas),
+                        celdas_json     = COALESCE($2, celdas_json)
+                    WHERE id = $3
+                    """,
+                    _n_cel_int, _cel_p_str, os_id,
+                )
+        except Exception as e_cel_push:
+            logger.debug("[SYNC PUSH] Celdas multi-celda omitido para %s: %s", payload.folio_os, e_cel_push)
 
         if any(v is not None for v in (
             payload.alcance_max, payload.capacidad_maxima,

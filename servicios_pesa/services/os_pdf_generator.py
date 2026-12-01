@@ -4005,8 +4005,37 @@ class OsoccPdfGenerator(OsobPdfGenerator):
     ]
 
     def _normalize_data(self, raw_data: dict) -> dict:
-        """Compatibilidad con OsobPdfGenerator._unpack_data para normalizar payload OSOCC."""
-        return self._unpack_data(raw_data)
+        """Compatibilidad con OsobPdfGenerator._unpack_data y puente retrocompatible con N=1 en celdas."""
+        d = self._unpack_data(raw_data)
+        try:
+            from services.osocc_utils import OSOCC_PARAMETROS_ELECTRICOS, extraer_lectura_param, normalizar_osocc_payload
+            n_cel, cels = normalizar_osocc_payload(d)
+            if n_cel == 1 and cels:
+                c0 = cels[0]
+                if not d.get("marca") and c0.get("marca"):
+                    d["marca"] = c0["marca"]
+                if not d.get("modelo") and c0.get("modelo"):
+                    d["modelo"] = c0["modelo"]
+                if not d.get("ns") and c0.get("numero_serie"):
+                    d["ns"] = c0["numero_serie"]
+                if not d.get("alcance_max") and c0.get("capacidad"):
+                    d["alcance_max"] = c0["capacidad"]
+                if not d.get("unidad_capacidad") and c0.get("unidad_capacidad"):
+                    d["unidad_capacidad"] = c0["unidad_capacidad"]
+                if not d.get("observaciones") and c0.get("observacion"):
+                    d["observaciones"] = c0["observacion"]
+                if not isinstance(d.get("mediciones_electricas_celda"), dict) or not d.get("mediciones_electricas_celda"):
+                    lect = c0.get("lecturas") or {}
+                    meds_out = {}
+                    for p in OSOCC_PARAMETROS_ELECTRICOS:
+                        v = extraer_lectura_param(lect, p)
+                        if v:
+                            meds_out[p["key_py"]] = {"valor": v, "estado": c0.get("estado") or "OK"}
+                    if meds_out:
+                        d["mediciones_electricas_celda"] = meds_out
+        except Exception:
+            pass
+        return d
 
     @staticmethod
     def _draw_bp_fallback(c, x: float, y: float) -> None:
@@ -4082,12 +4111,17 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         output_path: Optional[str] = None,
         force: bool = True,
         calca: bool = False,
+        modo_preview_sin_firma: bool = False,
     ) -> str:
         if not _REPORTLAB_AVAILABLE:
             raise RuntimeError("ReportLab no está instalado.")
 
         d = self._normalize_data(os_data)
+        if modo_preview_sin_firma:
+            d["modo_preview_sin_firma"] = True
         folio = d.get("folio_os") or "OSOCC-26-001"
+        if str(folio).strip().upper().startswith("ENT-"):
+            d["es_entrenamiento"] = True
 
         if output_path is None:
             try:
@@ -4104,21 +4138,29 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         if not force and Path(output_path).exists():
             return output_path
 
+        from services.osocc_utils import normalizar_osocc_payload
+        n_celdas, celdas = normalizar_osocc_payload(d)
+
         c = rl_canvas.Canvas(output_path, pagesize=letter)
-        c.setTitle(f"Diagnóstico y Revisión de Celda de Carga — {folio}")
-        c.setAuthor("Servicios PESA — Básculas PESA")
+        c.setTitle(f"Diagnóstico y Revisión de Celda de Carga - {folio}")
+        c.setAuthor("Servicios PESA - Básculas PESA")
         c.setSubject("FORMATO DE DIAGNÓSTICO Y REVISIÓN DE CELDA DE CARGA")
 
         from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
-        is_digital = self._is_digital_filled(d) and not calca
+        is_digital = (self._is_digital_filled(d) or bool(celdas and any(cel.get("numero_serie") or any((cel.get("lecturas") or {}).values()) for cel in celdas))) and not calca
         num_copies = 2 if calca else 1
-        for _ in range(num_copies):
-            self.draw_on_canvas(c, d, digital=is_digital)
-            dibujar_marca_agua_entrenamiento(c, d)
-            c.showPage()
+
+        if n_celdas > 1:
+            for _ in range(num_copies):
+                self._draw_multicelda_document(c, d, celdas, digital=is_digital)
+        else:
+            for _ in range(num_copies):
+                self.draw_on_canvas(c, d, digital=is_digital)
+                dibujar_marca_agua_entrenamiento(c, d)
+                c.showPage()
 
         c.save()
-        logger.info("PDF OSOCC generado exitosamente: %s", output_path)
+        logger.info("PDF OSOCC generado exitosamente (%d celda(s)): %s", n_celdas, output_path)
         return output_path
 
     def generate_lote(
@@ -4143,9 +4185,11 @@ class OsoccPdfGenerator(OsobPdfGenerator):
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
         c = rl_canvas.Canvas(output_path, pagesize=letter)
-        c.setTitle(f"Lote OSOCC — {folios[0]} al {folios[-1]}")
-        c.setAuthor("Servicios PESA — Básculas PESA")
+        c.setTitle(f"Lote OSOCC - {folios[0]} al {folios[-1]}")
+        c.setAuthor("Servicios PESA - Básculas PESA")
 
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        from services.osocc_utils import normalizar_osocc_payload
         total = len(folios)
         copies = 2 if calca else 1
         for idx, folio in enumerate(folios, start=1):
@@ -4154,24 +4198,400 @@ class OsoccPdfGenerator(OsobPdfGenerator):
             if equipos_por_folio and folio in equipos_por_folio:
                 row_data.update(equipos_por_folio[folio])
             d = self._normalize_data(row_data)
-            from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+            n_celdas, celdas = normalizar_osocc_payload(d)
             for _ in range(copies):
-                self.draw_on_canvas(c, d, digital=False)
-                dibujar_marca_agua_entrenamiento(c, d)
-                if total > 1:
-                    c.setFillColor(_GRAY_DARK)
-                    c.setFont("Helvetica", 6.5)
-                    c.drawRightString(self.ML + self.CW, 23, f"Formato {idx} de {total}")
-                c.showPage()
+                if n_celdas > 1:
+                    self._draw_multicelda_document(c, d, celdas, digital=False)
+                else:
+                    self.draw_on_canvas(c, d, digital=False)
+                    dibujar_marca_agua_entrenamiento(c, d)
+                    if total > 1:
+                        c.setFillColor(_GRAY_DARK)
+                        c.setFont("Helvetica", 6.5)
+                        c.drawRightString(self.ML + self.CW, 23, f"Formato {idx} de {total}")
+                    c.showPage()
 
         c.save()
         logger.info("PDF lote OSOCC generado (%d folios): %s", total, output_path)
         return output_path
 
+    def _draw_multicelda_document(self, c, d: dict, celdas: list[dict], digital: bool = False) -> None:
+        """Renderiza un folio OSOCC multi-celda consolidado calculando el total exacto de páginas."""
+        import io as _io_osocc
+        dummy_canvas = rl_canvas.Canvas(_io_osocc.BytesIO(), pagesize=letter)
+        total_pages = self._render_multicelda_pass(dummy_canvas, d, celdas, digital=digital, total_pages=1)
+        self._render_multicelda_pass(c, d, celdas, digital=digital, total_pages=max(1, total_pages))
+
+    def _draw_multicelda_header(self, c, d: dict, total_celdas: int, compact: bool = False) -> float:
+        """Encabezado corporativo minimalista para OSOCC multi-celda (1 o más hojas)."""
+        cw = self.CW
+        y = self.H - 22.0
+        folio = str(d.get("folio_os") or "OSOCC-26-001").strip()
+        fecha_str = self._fmt_fecha(d.get("fecha"))
+        destino_raw = str(d.get("destino_celda") or d.get("destino") or "").strip().upper()
+        cli_val = str(d.get("cliente_destino") or d.get("cliente") or d.get("razon_social") or "").strip()
+        if not destino_raw:
+            destino_raw = "STOCK" if (not cli_val or any(k in cli_val.lower() for k in ("stock", "taller", "laboratorio", "basculas pesa", "básculas pesa"))) else "CLIENTE"
+        if "STOCK" in destino_raw:
+            dest_label = f"Stock: {cli_val}" if cli_val else "Stock / Laboratorio Interno"
+        else:
+            dest_label = f"Cliente: {cli_val}" if cli_val else "Cliente"
+
+        if compact:
+            c.setFillColor(_DARK_HDR)
+            c.setFont("Helvetica-Bold", 8.5)
+            c.drawString(self.ML, y - 10, "DIAGNÓSTICO Y OBSERVACIONES DE CELDAS DE CARGA")
+            c.setFillColor(_GRAY_DARK)
+            c.setFont("Helvetica", 6.8)
+            c.drawRightString(self.ML + cw, y - 10, f"Folio: {folio}  |  Total celdas: {total_celdas}")
+            c.setStrokeColor(_GRAY_MED)
+            c.setLineWidth(0.5)
+            c.line(self.ML, y - 14, self.ML + cw, y - 14)
+            return y - 22.0
+
+        hdr_h = 54.0
+        c.setFillColor(_WHITE)
+        c.setStrokeColor(_GRAY_MED)
+        c.setLineWidth(0.55)
+        c.rect(self.ML, y - hdr_h, cw, hdr_h, fill=1, stroke=1)
+        c.setFillColor(_RED)
+        c.rect(self.ML, y - 3.0, cw, 3.0, fill=1, stroke=0)
+
+        logo_path = _find_asset("logo_bp.png", "bp_logo.png", "logo_pesa.png", "basculas_pesa.png", "logo.png")
+        if logo_path:
+            try:
+                c.drawImage(logo_path, self.ML + 6, y - 31, width=96, height=24, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                self._draw_bp_fallback(c, self.ML + 6, y - 31)
+        else:
+            self._draw_bp_fallback(c, self.ML + 6, y - 31)
+
+        # Recuadro de control derecho (Folio, Fecha, Destino, Total)
+        box_w = 178.0
+        box_x = self.ML + cw - box_w
+        c.setFillColor(_GRAY_ROW)
+        c.setStrokeColor(_GRAY_MED)
+        c.setLineWidth(0.45)
+        c.rect(box_x, y - hdr_h, box_w, hdr_h - 3.0, fill=1, stroke=1)
+        c.setFillColor(_RED)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawString(box_x + 6, y - 13.5, f"FOLIO: {folio}")
+        c.setFillColor(_DARK_HDR)
+        c.setFont("Helvetica", 6.4)
+        c.drawString(box_x + 6, y - 24.0, f"Fecha: {fecha_str}")
+        max_dest = max(24, int((box_w - 12) / 3.6))
+        c.drawString(box_x + 6, y - 34.0, dest_label[:max_dest])
+        c.setFillColor(_BLACK)
+        c.setFont("Helvetica-Bold", 6.8)
+        c.drawString(box_x + 6, y - 45.0, f"Total de celdas evaluadas: {total_celdas}")
+
+        # Centro: Logo Rice Lake discreto arriba o título centrado entre logo y caja derecha
+        center_left = self.ML + 108.0
+        center_w = max(140.0, (box_x - 6.0) - center_left)
+        center_cx = center_left + center_w / 2.0
+        rl_path = _find_asset("logo_ricelake.png", "ricelake_logo.png", "rice_lake.png", "ricelake.png")
+        if rl_path:
+            try:
+                c.drawImage(rl_path, center_cx - 42, y - 21, width=84, height=15, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                pass
+        c.setFillColor(_DARK_HDR)
+        c.setFont("Helvetica-Bold", 8.6)
+        c.drawCentredString(center_cx, y - 34, "DIAGNÓSTICO Y OBSERVACIONES DE CELDAS DE CARGA")
+        c.setFillColor(_GRAY_DARK)
+        c.setFont("Helvetica", 6.0)
+        c.drawCentredString(center_cx, y - 45, "EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA, MILIVOLTAJE Y AISLAMIENTO")
+
+        return y - hdr_h - 8.0
+
+    def _finish_multicelda_page(self, c, d: dict, page_num: int, total_pages: int) -> None:
+        from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
+        dibujar_marca_agua_entrenamiento(c, d)
+        c.setFillColor(_GRAY_DARK)
+        c.setFont("Helvetica", 6.0)
+        c.drawString(self.ML, 14, "BÁSCULAS PESA - Formato Oficial OSOCC Multi-Celda  |  recepcion@basculaspesa.com.mx")
+        c.drawRightString(self.ML + self.CW, 14, f"Pág. {page_num} de {total_pages}")
+        c.showPage()
+
+    def _render_multicelda_pass(self, c, d: dict, celdas: list[dict], digital: bool, total_pages: int) -> int:
+        from services.osocc_utils import OSOCC_PARAMETROS_ELECTRICOS, extraer_lectura_param
+
+        cw = self.CW
+        bottom_limit = 30.0
+        page_num = 1
+        y = self._draw_multicelda_header(c, d, len(celdas), compact=False)
+
+        def _ensure_space(need_h: float, repeat_title: str = "") -> float:
+            nonlocal page_num, y
+            if y - need_h < bottom_limit:
+                self._finish_multicelda_page(c, d, page_num, total_pages)
+                page_num += 1
+                y = self._draw_multicelda_header(c, d, len(celdas), compact=True)
+                if repeat_title:
+                    y = self._draw_sec_hdr(c, y, repeat_title)
+                    y -= 2.0
+            return y
+
+        # ── SECCIÓN 1: TABLA RESUMEN INDIVIDUAL (N FILAS) ────────────────────
+        sec1_title = f"1. IDENTIFICACIÓN Y DICTAMEN INDIVIDUAL ({len(celdas)} CELDAS)"
+        y = _ensure_space(45.0)
+        y = self._draw_sec_hdr(c, y, sec1_title)
+        y -= 2.0
+
+        # Columnas: # | Marca | Modelo | Capacidad | N° de Serie | Estado | Observación
+        cols_s1 = [
+            ("#", 28.0),
+            ("MARCA", 72.0),
+            ("MODELO", 74.0),
+            ("CAPACIDAD", 58.0),
+            ("N° DE SERIE", 88.0),
+            ("ESTADO", 44.0),
+        ]
+        obs_w = cw - sum(w for _, w in cols_s1)
+        cols_s1.append(("OBSERVACIÓN", obs_w))
+
+        def _draw_s1_header(cur_y: float) -> float:
+            hh = 13.0
+            c.setFillColor(colors.HexColor("#2B3548"))
+            c.setStrokeColor(_GRAY_MED)
+            c.setLineWidth(0.35)
+            c.rect(self.ML, cur_y - hh, cw, hh, fill=1, stroke=1)
+            cx = self.ML
+            c.setFillColor(_WHITE)
+            c.setFont("Helvetica-Bold", 6.0)
+            for idx_col, (lbl_col, w_col) in enumerate(cols_s1):
+                if idx_col in (0, 3, 5):
+                    c.drawCentredString(cx + w_col / 2.0, cur_y - 9.0, lbl_col)
+                else:
+                    c.drawString(cx + 4.0, cur_y - 9.0, lbl_col)
+                cx += w_col
+                if idx_col < len(cols_s1) - 1:
+                    c.line(cx, cur_y - hh, cx, cur_y)
+            return cur_y - hh
+
+        y = _draw_s1_header(y)
+        for idx, cel in enumerate(celdas):
+            obs_txt = str(cel.get("observacion") or "").strip() or "-"
+            obs_lines = simpleSplit(obs_txt, "Helvetica", 6.0, obs_w - 8.0) or ["-"]
+            row_h = max(13.5, 6.0 + len(obs_lines) * 8.0)
+            if y - row_h < bottom_limit:
+                self._finish_multicelda_page(c, d, page_num, total_pages)
+                page_num += 1
+                y = self._draw_multicelda_header(c, d, len(celdas), compact=True)
+                y = self._draw_sec_hdr(c, y, f"{sec1_title} (CONT.)")
+                y -= 2.0
+                y = _draw_s1_header(y)
+
+            c.setFillColor(_GRAY_ROW if idx % 2 == 0 else _WHITE)
+            c.setStrokeColor(_GRAY_MED)
+            c.setLineWidth(0.3)
+            c.rect(self.ML, y - row_h, cw, row_h, fill=1, stroke=1)
+
+            cap_v = str(cel.get("capacidad") or "").strip()
+            uni_v = str(cel.get("unidad_capacidad") or "kg").strip()
+            cap_disp = f"{cap_v} {uni_v}".strip() if cap_v else "-"
+            est_raw = str(cel.get("estado") or "OK").strip().upper()
+            is_fail = ("FALLA" in est_raw) or ("MAL" in est_raw)
+            est_disp = "FALLA" if is_fail else "OK"
+
+            vals_row = [
+                f"C-{idx + 1}",
+                str(cel.get("marca") or "-").strip() or "-",
+                str(cel.get("modelo") or "-").strip() or "-",
+                cap_disp,
+                str(cel.get("numero_serie") or "-").strip() or "-",
+                est_disp,
+            ]
+            cx = self.ML
+            text_y = y - 9.2
+            for idx_col, ((_, w_col), v_txt) in enumerate(zip(cols_s1[:-1], vals_row)):
+                if idx_col == 5:
+                    c.setFillColor(_RED if is_fail else _DARK_HDR)
+                    c.setFont("Helvetica-Bold", 6.2)
+                elif idx_col == 0:
+                    c.setFillColor(_BLACK)
+                    c.setFont("Helvetica-Bold", 6.2)
+                else:
+                    c.setFillColor(_BLACK)
+                    c.setFont("Helvetica", 6.1)
+                max_ch = max(5, int((w_col - 6.0) / 3.45))
+                if idx_col in (0, 3, 5):
+                    c.drawCentredString(cx + w_col / 2.0, text_y, v_txt[:max_ch])
+                else:
+                    c.drawString(cx + 4.0, text_y, v_txt[:max_ch])
+                cx += w_col
+                c.setStrokeColor(_GRAY_MED)
+                c.line(cx, y - row_h, cx, y)
+
+            # Columna Observación con salto limpio
+            c.setFillColor(_BLACK)
+            c.setFont("Helvetica", 6.0)
+            for li, line_txt in enumerate(obs_lines):
+                c.drawString(cx + 4.0, y - 9.0 - li * 8.0, line_txt)
+
+            y -= row_h
+
+        y -= 7.0
+
+        # ── SECCIÓN 2: LECTURAS ELÉCTRICAS COMPARATIVAS (BLOQUES DE HASTA 6 CELDAS) ──
+        chunks = [celdas[i : i + 6] for i in range(0, len(celdas), 6)]
+        sec2_title = "2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV / MOhm)"
+        y = _ensure_space(45.0)
+        y = self._draw_sec_hdr(c, y, sec2_title, right_label="Comparativa por celda (hasta 6 celdas por bloque)")
+        y -= 2.0
+
+        w_param = 176.0
+        w_und = 38.0
+        rem_w = cw - w_param - w_und
+        hdr_h2 = 13.0
+        row_h2 = 12.6
+        for b_idx, chunk in enumerate(chunks):
+            block_need = hdr_h2 + len(OSOCC_PARAMETROS_ELECTRICOS) * row_h2 + 8.0
+            if y - block_need < bottom_limit:
+                self._finish_multicelda_page(c, d, page_num, total_pages)
+                page_num += 1
+                y = self._draw_multicelda_header(c, d, len(celdas), compact=True)
+                y = self._draw_sec_hdr(
+                    c,
+                    y,
+                    f"{sec2_title} - BLOQUE {b_idx + 1}/{len(chunks)}",
+                    right_label=f"Celdas C-{b_idx * 6 + 1} a C-{b_idx * 6 + len(chunk)}",
+                )
+                y -= 2.0
+
+            w_cel = rem_w / 6.0  # ancho constante para simetría aunque el último bloque tenga < 6 celdas
+            # Encabezado bloque
+            c.setFillColor(colors.HexColor("#2B3548"))
+            c.setStrokeColor(_GRAY_MED)
+            c.setLineWidth(0.35)
+            c.rect(self.ML, y - hdr_h2, cw, hdr_h2, fill=1, stroke=1)
+            c.setFillColor(_WHITE)
+            c.setFont("Helvetica-Bold", 6.0)
+            c.drawString(self.ML + 5.0, y - 9.0, "PARÁMETRO ELÉCTRICO")
+            c.drawCentredString(self.ML + w_param + w_und / 2.0, y - 9.0, "UND")
+            c.line(self.ML + w_param, y - hdr_h2, self.ML + w_param, y)
+            c.line(self.ML + w_param + w_und, y - hdr_h2, self.ML + w_param + w_und, y)
+
+            for ci in range(6):
+                col_x = self.ML + w_param + w_und + ci * w_cel
+                if ci < len(chunk):
+                    c_num = chunk[ci].get("numero") or (b_idx * 6 + ci + 1)
+                    c.drawCentredString(col_x + w_cel / 2.0, y - 9.0, f"C-{c_num}")
+                if ci < 5:
+                    c.line(col_x + w_cel, y - hdr_h2, col_x + w_cel, y)
+            y -= hdr_h2
+
+            for p_idx, param in enumerate(OSOCC_PARAMETROS_ELECTRICOS):
+                c.setFillColor(_GRAY_ROW if p_idx % 2 == 0 else _WHITE)
+                c.setStrokeColor(_GRAY_MED)
+                c.setLineWidth(0.28)
+                c.rect(self.ML, y - row_h2, cw, row_h2, fill=1, stroke=1)
+                c.line(self.ML + w_param, y - row_h2, self.ML + w_param, y)
+                c.line(self.ML + w_param + w_und, y - row_h2, self.ML + w_param + w_und, y)
+
+                c.setFillColor(_BLACK)
+                c.setFont("Helvetica-Bold", 5.9)
+                c.drawString(self.ML + 5.0, y - 8.7, f"{param['num']}. {param['label']}")
+
+                c.setFillColor(_GRAY_DARK)
+                c.setFont("Helvetica", 5.8)
+                c.drawCentredString(self.ML + w_param + w_und / 2.0, y - 8.7, param["unidad"])
+
+                for ci in range(6):
+                    col_x = self.ML + w_param + w_und + ci * w_cel
+                    if ci < len(chunk):
+                        val_p = extraer_lectura_param(chunk[ci].get("lecturas"), param) or "-"
+                        c.setFillColor(_BLACK if val_p != "-" else _GRAY_DARK)
+                        c.setFont("Helvetica-Bold" if val_p != "-" else "Helvetica", 6.1)
+                        max_vc = max(6, int((w_cel - 4) / 3.5))
+                        c.drawCentredString(col_x + w_cel / 2.0, y - 8.7, val_p[:max_vc])
+                    if ci < 5:
+                        c.setStrokeColor(_GRAY_MED)
+                        c.line(col_x + w_cel, y - row_h2, col_x + w_cel, y)
+
+                y -= row_h2
+
+            y -= 6.0
+
+        # ── SECCIÓN 3: OBSERVACIONES GENERALES Y FIRMAS ABIERTAS ─────────────
+        obs_gen = str(d.get("observaciones_diagnostico") or d.get("observaciones") or "").strip()
+        obs_lines_gen = simpleSplit(obs_gen, "Helvetica", 6.4, cw - 12.0) if obs_gen else []
+        obs_box_h = max(34.0, 14.0 + max(2, len(obs_lines_gen)) * 9.5)
+        sig_block_h = 64.0
+        sec3_need = 14.0 + obs_box_h + 10.0 + sig_block_h
+        if y - sec3_need < bottom_limit:
+            self._finish_multicelda_page(c, d, page_num, total_pages)
+            page_num += 1
+            y = self._draw_multicelda_header(c, d, len(celdas), compact=True)
+
+        y = self._draw_sec_hdr(c, y, "3. OBSERVACIONES GENERALES Y FIRMAS DE CONFORMIDAD")
+        y -= 3.0
+
+        c.setFillColor(_WHITE)
+        c.setStrokeColor(_GRAY_MED)
+        c.setLineWidth(0.4)
+        c.rect(self.ML, y - obs_box_h, cw, obs_box_h, fill=1, stroke=1)
+        c.setFillColor(_DARK_HDR)
+        c.setFont("Helvetica-Bold", 6.0)
+        c.drawString(self.ML + 5.0, y - 8.5, "Observaciones Generales:")
+        if obs_lines_gen:
+            c.setFillColor(_BLACK)
+            c.setFont("Helvetica", 6.3)
+            for li, line_txt in enumerate(obs_lines_gen):
+                c.drawString(self.ML + 6.0, y - 18.0 - li * 9.5, line_txt)
+        else:
+            c.setFillColor(_GRAY_DARK)
+            c.setFont("Helvetica", 6.0)
+            c.drawString(self.ML + 6.0, y - 19.0, "-")
+        y -= obs_box_h + 10.0
+
+        # Firmas abiertas limpias (sin recuadros pesados)
+        tec_nombre = str(d.get("tecnico_nombre") or d.get("tecnico") or "").strip()
+        cli_nombre = str(d.get("nombre_ing") or d.get("firma_cliente_nombre") or "").strip()
+        cli_puesto = str(d.get("puesto_ing") or d.get("area_cliente") or "").strip()
+        preview_sin_firma = bool(d.get("modo_preview_sin_firma"))
+        firma_tec_b64 = d.get("firma_tecnico") or d.get("firma_tecnico_b64") or _firma_perfil_tecnico(d)
+        firma_cli_b64 = None if preview_sin_firma else (d.get("firma_cliente") or d.get("firma_cliente_b64"))
+
+        half_w = (cw - 36.0) / 2.0
+        lx = self.ML + 8.0
+        rx = self.ML + half_w + 28.0
+        line_y = y - 34.0
+
+        if digital and firma_tec_b64:
+            self._draw_sig_b64(c, firma_tec_b64, lx + (half_w - 110.0) / 2.0, line_y + 2.0, width=110.0, height=26.0)
+        if preview_sin_firma:
+            c.setFillColor(colors.HexColor("#86868B"))
+            c.setFont("Helvetica-Oblique", 6.0)
+            c.drawCentredString(rx + half_w / 2.0, line_y + 8.0, "Pendiente de firma y conformidad del cliente")
+        elif digital and firma_cli_b64:
+            self._draw_sig_b64(c, firma_cli_b64, rx + (half_w - 110.0) / 2.0, line_y + 2.0, width=110.0, height=26.0)
+
+        c.setStrokeColor(_GRAY_DARK)
+        c.setLineWidth(0.55)
+        c.line(lx, line_y, lx + half_w, line_y)
+        c.line(rx, line_y, rx + half_w, line_y)
+
+        c.setFillColor(_DARK_HDR)
+        c.setFont("Helvetica-Bold", 6.5)
+        c.drawCentredString(lx + half_w / 2.0, line_y - 9.0, "Técnico Responsable")
+        c.drawCentredString(rx + half_w / 2.0, line_y - 9.0, "Cliente / Recibe")
+
+        c.setFillColor(_GRAY_DARK)
+        c.setFont("Helvetica", 6.0)
+        if tec_nombre:
+            c.drawCentredString(lx + half_w / 2.0, line_y - 17.5, tec_nombre[:42])
+        cli_line = f"{cli_nombre} - {cli_puesto}".strip(" -") if (cli_nombre or cli_puesto) else ""
+        if cli_line and not preview_sin_firma:
+            c.drawCentredString(rx + half_w / 2.0, line_y - 17.5, cli_line[:44])
+
+        self._finish_multicelda_page(c, d, page_num, total_pages)
+        return page_num
+
     def _is_digital_filled(self, d: dict) -> bool:
         mod = str(d.get("modalidad") or "").strip().upper()
         est = str(d.get("estado") or "").strip().upper()
-        if d.get("osocc_digital") or d.get("inspeccion_fisica_celda") or d.get("mediciones_electricas_celda") or d.get("dictamen_celda"):
+        if d.get("osocc_digital") or d.get("inspeccion_fisica_celda") or d.get("mediciones_electricas_celda") or d.get("dictamen_celda") or d.get("celdas"):
             return True
         if est in ("CERRADA", "CERRADO", "COMPLETADA", "COMPLETADA_DIGITAL", "FINALIZADA") and mod != "FISICO":
             return True

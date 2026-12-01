@@ -1390,8 +1390,8 @@ class SelectCard(QPushButton):
 
     def _apply_style(self, checked: bool) -> None:
         self._selected = bool(checked)
-        self.setProperty("selected", self._selected)
         for w in (self, self._lbl_badge, self._lbl_title, self._lbl_desc):
+            w.setProperty("selected", self._selected)
             repolish_widget(w)
 
 
@@ -1932,7 +1932,7 @@ class BatchGeneratorWidget(QWidget):
         )
         self._card_osocc = SelectCard(
             "OSOCC", "Observaciones Celda",
-            "Diagnóstico unitario de celdas (Stock o Cliente).",
+            "Diagnóstico de 1 a N celdas (Stock o Cliente).",
             accent=_RED,
         )
 
@@ -2055,12 +2055,15 @@ class BatchGeneratorWidget(QWidget):
 
         grid.addWidget(self._frame_correo_cliente)
 
-        # ── Bloque condicional OSOCC: Destino de la Celda (Cliente o Stock / Taller Interno) ──
+        # ── Bloque condicional OSOCC: Destino + Cantidad de Celdas (1..50) + Base opcional ──
         self._frame_osocc_destino = QFrame()
         self._frame_osocc_destino.setObjectName("frame_osocc_destino")
         self._frame_osocc_destino.setProperty("subCard", True)
-        _osocc_dest_lay = QHBoxLayout(self._frame_osocc_destino)
-        _osocc_dest_lay.setContentsMargins(14, 10, 14, 10)
+        _osocc_vlay = QVBoxLayout(self._frame_osocc_destino)
+        _osocc_vlay.setContentsMargins(14, 10, 14, 10)
+        _osocc_vlay.setSpacing(10)
+
+        _osocc_dest_lay = QHBoxLayout()
         _osocc_dest_lay.setSpacing(16)
 
         _col_dest_sel = QVBoxLayout()
@@ -2068,7 +2071,7 @@ class BatchGeneratorWidget(QWidget):
         _col_dest_sel.addWidget(_field_label("Destino de la Celda (OSOCC)", required=True))
         self.cmb_osocc_destino = QComboBox()
         self.cmb_osocc_destino.addItems(["Stock / Taller Interno", "Cliente"])
-        self.cmb_osocc_destino.setFixedWidth(230)
+        self.cmb_osocc_destino.setFixedWidth(220)
         self.cmb_osocc_destino.currentIndexChanged.connect(self._on_osocc_destino_changed)
         _col_dest_sel.addWidget(self.cmb_osocc_destino)
         _osocc_dest_lay.addLayout(_col_dest_sel)
@@ -2081,6 +2084,64 @@ class BatchGeneratorWidget(QWidget):
         self.le_osocc_cliente_destino.textChanged.connect(self._on_params_changed)
         _col_dest_nom.addWidget(self.le_osocc_cliente_destino)
         _osocc_dest_lay.addLayout(_col_dest_nom, stretch=1)
+
+        _col_cant_celdas = QVBoxLayout()
+        _col_cant_celdas.setSpacing(4)
+        _col_cant_celdas.addWidget(_field_label("Cantidad de Celdas en el Formato", required=True))
+        self.spn_osocc_cantidad_celdas = QSpinBox()
+        self.spn_osocc_cantidad_celdas.setRange(1, 50)
+        self.spn_osocc_cantidad_celdas.setValue(1)
+        self.spn_osocc_cantidad_celdas.setSuffix(" celda(s)")
+        self.spn_osocc_cantidad_celdas.setFixedWidth(155)
+        self.spn_osocc_cantidad_celdas.setToolTip(
+            "Todas las celdas configuradas se agruparán dentro de UN solo folio y UN solo PDF."
+        )
+        self.spn_osocc_cantidad_celdas.valueChanged.connect(self._on_params_changed)
+        _col_cant_celdas.addWidget(self.spn_osocc_cantidad_celdas)
+        _osocc_dest_lay.addLayout(_col_cant_celdas)
+        _osocc_vlay.addLayout(_osocc_dest_lay)
+
+        _lbl_base_cel = QLabel("Datos base de las celdas (opcional — se precargan en las N celdas)")
+        _lbl_base_cel.setProperty("role", "hint")
+        _osocc_vlay.addWidget(_lbl_base_cel)
+
+        _osocc_base_lay = QHBoxLayout()
+        _osocc_base_lay.setSpacing(12)
+        _col_bm = QVBoxLayout()
+        _col_bm.setSpacing(3)
+        _col_bm.addWidget(_field_label("Marca Base"))
+        self.le_osocc_base_marca = QLineEdit()
+        self.le_osocc_base_marca.setPlaceholderText("Ej. Rice Lake, Mettler")
+        self.le_osocc_base_marca.textChanged.connect(self._on_params_changed)
+        _col_bm.addWidget(self.le_osocc_base_marca)
+        _osocc_base_lay.addLayout(_col_bm, stretch=1)
+
+        _col_bmod = QVBoxLayout()
+        _col_bmod.setSpacing(3)
+        _col_bmod.addWidget(_field_label("Modelo Base"))
+        self.le_osocc_base_modelo = QLineEdit()
+        self.le_osocc_base_modelo.setPlaceholderText("Ej. RL75058, 0782")
+        self.le_osocc_base_modelo.textChanged.connect(self._on_params_changed)
+        _col_bmod.addWidget(self.le_osocc_base_modelo)
+        _osocc_base_lay.addLayout(_col_bmod, stretch=1)
+
+        _col_bcap = QVBoxLayout()
+        _col_bcap.setSpacing(3)
+        _col_bcap.addWidget(_field_label("Capacidad Indiv."))
+        _cap_unit_row = QHBoxLayout()
+        _cap_unit_row.setSpacing(6)
+        self.le_osocc_base_capacidad = QLineEdit()
+        self.le_osocc_base_capacidad.setPlaceholderText("Ej. 30000")
+        self.le_osocc_base_capacidad.textChanged.connect(self._on_params_changed)
+        self.cmb_osocc_base_unidad = QComboBox()
+        self.cmb_osocc_base_unidad.addItems(["kg", "lb", "t"])
+        self.cmb_osocc_base_unidad.setFixedWidth(72)
+        self.cmb_osocc_base_unidad.currentIndexChanged.connect(self._on_params_changed)
+        _cap_unit_row.addWidget(self.le_osocc_base_capacidad, stretch=1)
+        _cap_unit_row.addWidget(self.cmb_osocc_base_unidad)
+        _col_bcap.addLayout(_cap_unit_row)
+        _osocc_base_lay.addLayout(_col_bcap, stretch=1)
+        _osocc_vlay.addLayout(_osocc_base_lay)
 
         self._frame_osocc_destino.setVisible(False)
         grid.addWidget(self._frame_osocc_destino)
@@ -3313,6 +3374,9 @@ class BatchGeneratorWidget(QWidget):
         html += f"<b>Técnico:</b> {tecnico}<br>"
         if getattr(self, '_tipo_doc', '') == 'OS':
             html += f"<b>Servicio:</b> {servicio}<br>"
+        elif getattr(self, '_tipo_doc', '') == 'OSOCC' and hasattr(self, 'spn_osocc_cantidad_celdas'):
+            _nc_osocc = self.spn_osocc_cantidad_celdas.value()
+            html += f"<b>Celdas por formato:</b> {_nc_osocc} celda(s) en un solo folio/PDF<br>"
         html += f"<b>Cantidad de Formatos a generar:</b> {cant}"
 
         if hasattr(self, '_lbl_resumen'):
@@ -4409,6 +4473,72 @@ class BatchGeneratorWidget(QWidget):
             else ""
         )
 
+        # ── Datos específicos OSOCC ────────────────────────────────────────
+        _osocc_extra: dict = {
+            "destino_celda": (
+                ("STOCK" if self._es_osocc_stock() else "CLIENTE")
+                if self._tipo_doc == "OSOCC" else None
+            ),
+        }
+        if self._tipo_doc == "OSOCC":
+            from services.osocc_utils import clamp_cantidad_celdas, normalizar_osocc_payload
+            _n_cel_osocc = clamp_cantidad_celdas(
+                self.spn_osocc_cantidad_celdas.value()
+                if hasattr(self, "spn_osocc_cantidad_celdas")
+                else 1
+            )
+            _base_m = (
+                self.le_osocc_base_marca.text().strip()
+                if hasattr(self, "le_osocc_base_marca")
+                else ""
+            ) or (str(equipos[0].get("marca") or "").strip() if equipos else "")
+            _base_mod = (
+                self.le_osocc_base_modelo.text().strip()
+                if hasattr(self, "le_osocc_base_modelo")
+                else ""
+            ) or (str(equipos[0].get("modelo") or "").strip() if equipos else "")
+            _base_cap = (
+                self.le_osocc_base_capacidad.text().strip()
+                if hasattr(self, "le_osocc_base_capacidad")
+                else ""
+            ) or (str(equipos[0].get("capacidad_maxima") or equipos[0].get("alcance_max") or "").strip() if equipos else "")
+            _base_uni = (
+                self.cmb_osocc_base_unidad.currentText().strip()
+                if hasattr(self, "cmb_osocc_base_unidad")
+                else "kg"
+            ) or "kg"
+            _cli_dest = (
+                self.le_osocc_cliente_destino.text().strip()
+                if hasattr(self, "le_osocc_cliente_destino")
+                else ""
+            ) or cliente_nom or "Básculas PESA - Laboratorio de Celdas"
+            if equipos:
+                if _base_m and not equipos[0].get("marca"):
+                    equipos[0]["marca"] = _base_m
+                if _base_mod and not equipos[0].get("modelo"):
+                    equipos[0]["modelo"] = _base_mod
+                if _base_cap and not (equipos[0].get("capacidad_maxima") or equipos[0].get("alcance_max")):
+                    equipos[0]["capacidad_maxima"] = _base_cap
+                    equipos[0]["alcance_max"] = _base_cap
+            _n_norm, _celdas_init = normalizar_osocc_payload(
+                {"cantidad_celdas": _n_cel_osocc},
+                cantidad_celdas_hint=_n_cel_osocc,
+                base_marca=_base_m,
+                base_modelo=_base_mod,
+                base_capacidad=_base_cap,
+                base_unidad=_base_uni,
+            )
+            _osocc_extra.update({
+                "cantidad_celdas": _n_norm,
+                "celdas": _celdas_init,
+                "celda_marca": _base_m,
+                "celda_modelo": _base_mod,
+                "celda_capacidad": _base_cap,
+                "celda_unidad_capacidad": _base_uni,
+                "unidad_capacidad": _base_uni,
+                "cliente_destino": _cli_dest,
+            })
+
         datos_formato = {
             "modalidad":             self._modalidad,
             "tipo_doc":              self._tipo_doc or "OS",
@@ -4469,11 +4599,7 @@ class BatchGeneratorWidget(QWidget):
                 self.txt_lv_maniobra.toPlainText().strip()
                 if hasattr(self, "txt_lv_maniobra") and self._tipo_doc == "LV" else ""
             ),
-            # ── Datos específicos OSOCC ────────────────────────────────────────
-            "destino_celda": (
-                ("STOCK" if self._es_osocc_stock() else "CLIENTE")
-                if self._tipo_doc == "OSOCC" else None
-            ),
+            **_osocc_extra,
         }
 
         # Extraer y asignar el folio exacto escrito por el usuario
@@ -4738,6 +4864,22 @@ class BatchGeneratorWidget(QWidget):
                         _dt_dict["id_lote"] = id_lote
                         _dt_dict["rango_lote"] = _rango_lote
                         _dt_dict["equipos"] = [copy.deepcopy(datos_eq)]
+                        if str(tipo).upper() == "OSOCC":
+                            from services.osocc_utils import normalizar_osocc_payload
+                            _os_nc, _os_cels = normalizar_osocc_payload(
+                                {**datos, **datos_eq},
+                                cantidad_celdas_hint=datos.get("cantidad_celdas"),
+                                base_marca=str(datos.get("celda_marca") or _marca or ""),
+                                base_modelo=str(datos.get("celda_modelo") or _modelo or ""),
+                                base_capacidad=str(datos.get("celda_capacidad") or _cap_str or ""),
+                                base_unidad=str(datos.get("celda_unidad_capacidad") or "kg"),
+                            )
+                            _os_cels_json = json.dumps(_os_cels, ensure_ascii=False)
+                            _dt_dict["cantidad_celdas"] = _os_nc
+                            _dt_dict["celdas"] = _os_cels
+                            _dt_dict["celdas_json"] = _os_cels_json
+                            if datos.get("cliente_destino"):
+                                _dt_dict["cliente_destino"] = datos.get("cliente_destino")
                         _dt_json_str = json.dumps(_dt_dict, ensure_ascii=False, default=str)
 
                         # Upsert seguro sin ON CONFLICT: verificar si el folio ya existe
@@ -4928,6 +5070,21 @@ class BatchGeneratorWidget(QWidget):
                             except Exception:
                                 pass
 
+                        if str(tipo).upper() == "OSOCC":
+                            try:
+                                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1")
+                                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT")
+                                cur.execute(
+                                    "UPDATE ordenes_servicio SET cantidad_celdas = %s, celdas_json = %s WHERE folio_os = %s",
+                                    (
+                                        int(_dt_dict.get("cantidad_celdas") or 1),
+                                        _dt_dict.get("celdas_json"),
+                                        folio,
+                                    ),
+                                )
+                            except Exception:
+                                pass
+
                         # Persistir marcas y modelos capturados en catalogo_marcas_modelos (nunca en entrenamiento)
                         if _equipos and not es_ent_res:
                             for eq in _equipos:
@@ -5048,6 +5205,7 @@ class BatchGeneratorWidget(QWidget):
                     "folio_os":           folio,
                     "folio":              folio,
                     "cliente":            datos.get("cliente") or "Stock / Taller Básculas PESA",
+                    "cliente_destino":    datos.get("cliente_destino") or datos.get("cliente") or "Stock / Taller Básculas PESA",
                     "planta":             equipo_data.get("ubicacion") or datos.get("sucursal_nombre") or sucursal_dir_osocc or "Stock / Taller Básculas PESA",
                     "ubicacion":          equipo_data.get("ubicacion") or datos.get("cliente") or "Stock / Taller Básculas PESA",
                     "direccion":          sucursal_dir_osocc,
@@ -5056,6 +5214,9 @@ class BatchGeneratorWidget(QWidget):
                     "fecha":              datos.get("fecha"),
                     "observaciones":      datos.get("observaciones_tecnico", ""),
                     "destino_celda":      datos.get("destino_celda") or ("STOCK" if self._es_osocc_stock() else "CLIENTE"),
+                    "cantidad_celdas":    datos.get("cantidad_celdas", 1),
+                    "celdas":             copy.deepcopy(datos.get("celdas")) if datos.get("celdas") else None,
+                    "es_entrenamiento":   bool(datos.get("es_entrenamiento")),
                     **equipo_data,
                 }
                 tmp = str(output_dir / f"{folio}_tmp.pdf")

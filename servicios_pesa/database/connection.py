@@ -275,6 +275,8 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_sin_correo TEXT;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_version INTEGER DEFAULT 1;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_base64 TEXT;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT;",
         ]
         try:
             from services.equipo_service import DDL_EQUIPOS_PG_STATEMENTS

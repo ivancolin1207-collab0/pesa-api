@@ -146,6 +146,9 @@ async def lifespan(app: FastAPI):
                 # v4.1.2: Modo Entrenamiento (sandbox aislado de pruebas con folios ENT-*)
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE",
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio (es_entrenamiento, fecha DESC)",
+                # v4.3.5: Formato OSOCC multi-celda (1..50 celdas en 1 folio/PDF)
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT",
             ]:
                 await conn.execute(ddl)
             # v4.2.0: Tablas autónomas de Básculas y Celdas por Cliente

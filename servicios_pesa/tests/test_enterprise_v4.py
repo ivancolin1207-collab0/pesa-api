@@ -3871,5 +3871,268 @@ class TestV434InformePdfHoja1YHoja2Completa(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV435OsoccMultiCelda(unittest.TestCase):
+    """Pruebas unitarias e integración v4.3.5: OSOCC multi-celda (1..50 celdas en 1 folio/PDF)."""
+
+    def test_01_normalizacion_retrocompatible_y_aplicar_base(self) -> None:
+        from services.osocc_utils import (
+            aplicar_datos_base_celdas,
+            clamp_cantidad_celdas,
+            normalizar_osocc_payload,
+        )
+
+        self.assertEqual(clamp_cantidad_celdas(None), 1)
+        self.assertEqual(clamp_cantidad_celdas(0), 1)
+        self.assertEqual(clamp_cantidad_celdas(6), 6)
+        self.assertEqual(clamp_cantidad_celdas(99), 50)
+
+        # Registro unitario legado sin lista 'celdas' -> normaliza a N=1
+        legado = {
+            "folio_os": "OSOCC-26-005",
+            "marca": "Mettler Toledo",
+            "modelo": "0782",
+            "ns": "MT-9001",
+            "capacidad_nominal": "30000",
+            "pruebas_electricas": {"exc_pos_exc_neg": "385.2", "resistencia_aislamiento": ">5000"},
+        }
+        n1, c1 = normalizar_osocc_payload(legado)
+        self.assertEqual(n1, 1)
+        self.assertEqual(c1[0]["marca"], "Mettler Toledo")
+        self.assertEqual(c1[0]["numero_serie"], "MT-9001")
+        self.assertEqual(c1[0]["lecturas"]["exc_pos_exc_neg"], "385.2")
+        self.assertEqual(c1[0]["lecturas"]["aislamiento_mohm"], ">5000")
+
+        # Multi-celda N=6 pre-inicializado
+        n6, c6 = normalizar_osocc_payload(
+            {"cantidad_celdas": 6},
+            cantidad_celdas_hint=6,
+            base_marca="Rice Lake",
+            base_modelo="RL75058",
+            base_capacidad="30000",
+        )
+        self.assertEqual(n6, 6)
+        self.assertEqual([x["numero"] for x in c6], [1, 2, 3, 4, 5, 6])
+        c6[0]["numero_serie"] = "SN-001"
+        c6[0]["lecturas"]["exc_pos_exc_neg"] = "700.1"
+        c6[1]["numero_serie"] = "SN-002"
+
+        aplicar_datos_base_celdas(c6, marca="Flintec", modelo="RC3", capacidad="40000", unidad_capacidad="kg")
+        self.assertEqual(c6[0]["marca"], "Flintec")
+        self.assertEqual(c6[5]["modelo"], "RC3")
+        self.assertEqual(c6[0]["numero_serie"], "SN-001")
+        self.assertEqual(c6[0]["lecturas"]["exc_pos_exc_neg"], "700.1")
+        self.assertEqual(c6[1]["numero_serie"], "SN-002")
+
+    def test_02_crear_orden_osocc_6_celdas_en_un_solo_folio(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        class _MockBaseSettings:
+            def __init__(self, **kwargs):
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict)),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.catalogos import CrearOrdenBody, crear_orden
+
+        mock_db = MagicMock()
+        mock_db.fetchval = AsyncMock(return_value=10)
+        mock_db.fetchrow = AsyncMock(side_effect=[
+            {"max_consecutivo": 10},
+            {"razon_social": "AAK México", "direccion": "Tlalnepantla"},
+            {"nombre_completo": "Néstor Arias"},
+        ])
+        mock_db.execute = AsyncMock(return_value="INSERT 0 1")
+        user_admin = {"id": 1, "id_tecnico": 9, "rol": "admin", "roles": ["admin"]}
+
+        body = CrearOrdenBody(
+            tipo="Individual",
+            modalidad="Digital",
+            tipo_documento="OSOCC",
+            id_cliente=5,
+            id_tecnico=9,
+            cantidad=1,
+            cantidad_celdas=6,
+            celda_marca="Rice Lake",
+            celda_modelo="RL75058",
+            celda_capacidad="30000",
+            destino_celda="CLIENTE",
+            cliente_destino="AAK México",
+        )
+        res = asyncio.run(crear_orden(body, db=mock_db, current_user=user_admin))
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["folios"]), 1)
+        self.assertEqual(res["cantidad"], 1)
+        self.assertEqual(len(res["ordenes"]), 1)
+        ord0 = res["ordenes"][0]
+        self.assertEqual(ord0["cantidad_celdas"], 6)
+        self.assertEqual(len(ord0["celdas"]), 6)
+        self.assertEqual(ord0["celdas"][0]["marca"], "Rice Lake")
+        self.assertEqual(ord0["celdas"][5]["numero"], 6)
+
+    def test_03_pdfs_python_osocc_n1_n6_n10_preview_y_entrenamiento(self) -> None:
+        import io
+        import tempfile
+        from pypdf import PdfReader
+        from services.os_pdf_generator import OsoccPdfGenerator
+        from services.osocc_utils import OSOCC_PARAMETROS_ELECTRICOS
+
+        gen = OsoccPdfGenerator()
+
+        def _make_celdas(n: int) -> list[dict]:
+            out = []
+            for i in range(1, n + 1):
+                lect = {p["key_py"]: f"{350 + i}.{i % 9}" for p in OSOCC_PARAMETROS_ELECTRICOS}
+                lect["senal_salida_mv"] = f"{1.95 + i * 0.01:.2f}"
+                lect["aislamiento_mohm"] = "> 5000" if i != 3 else "1200"
+                out.append({
+                    "numero": i,
+                    "marca": "Rice Lake",
+                    "modelo": "RL75058",
+                    "capacidad": "30000",
+                    "unidad_capacidad": "kg",
+                    "numero_serie": f"SN-C{i:03d}",
+                    "estado": "Falla" if i == 3 else "OK",
+                    "observacion": "Aislamiento bajo" if i == 3 else "En tolerancia",
+                    "lecturas": lect,
+                })
+            return out
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) N=1 retrocompatible
+            p1 = str(Path(tmpdir) / "n1.pdf")
+            gen.generate(
+                {
+                    "folio_os": "OSOCC-26-101",
+                    "cliente": "Cliente Unitario",
+                    "marca": "Mettler",
+                    "modelo": "0782",
+                    "ns": "SN-UNI-1",
+                    "alcance_max": "30000",
+                    "unidad_capacidad": "kg",
+                    "modo_preview_sin_firma": True,
+                },
+                output_path=p1,
+                force=True,
+                modo_preview_sin_firma=True,
+            )
+            r1 = PdfReader(p1)
+            self.assertEqual(len(r1.pages), 1)
+            t1 = r1.pages[0].extract_text() or ""
+            self.assertIn("OSOCC-26-101", t1)
+            self.assertIn("Pendiente de firma y conformidad del cliente", t1)
+
+            # 2) N=6 consolidado en 1 folio (debe caber en 1 o 2 hojas limpias)
+            p6 = str(Path(tmpdir) / "n6.pdf")
+            gen.generate(
+                {
+                    "folio_os": "OSOCC-26-106",
+                    "cliente": "AAK México",
+                    "destino_celda": "CLIENTE",
+                    "tecnico_nombre": "Néstor Arias",
+                    "cantidad_celdas": 6,
+                    "celdas": _make_celdas(6),
+                    "observaciones": "Entrega y diagnóstico completo de 6 celdas.",
+                    "modalidad": "DIGITAL",
+                },
+                output_path=p6,
+                force=True,
+                modo_preview_sin_firma=True,
+            )
+            r6 = PdfReader(p6)
+            self.assertIn(len(r6.pages), (1, 2))
+            t6 = "\n".join(pg.extract_text() or "" for pg in r6.pages)
+            self.assertIn("Total de celdas evaluadas: 6", t6)
+            self.assertIn("C-1", t6)
+            self.assertIn("C-6", t6)
+            self.assertIn("SN-C006", t6)
+            self.assertIn("FALLA", t6)
+            self.assertIn("Pág. 1 de", t6)
+            self.assertIn("Pendiente de firma y conformidad del cliente", t6)
+            for bad in ("■", "•"):
+                self.assertNotIn(bad, t6)
+
+            # 3) N=10 multi-bloque (C-1..C-6 y C-7..C-10) + Entrenamiento
+            p10 = str(Path(tmpdir) / "n10.pdf")
+            gen.generate(
+                {
+                    "folio_os": "ENT-OSOCC-26-010",
+                    "cliente": "Planta Prueba",
+                    "es_entrenamiento": True,
+                    "cantidad_celdas": 10,
+                    "celdas": _make_celdas(10),
+                    "modalidad": "DIGITAL",
+                },
+                output_path=p10,
+                force=True,
+            )
+            r10 = PdfReader(p10)
+            self.assertIn(len(r10.pages), (1, 2))
+            t10 = "\n".join(pg.extract_text() or "" for pg in r10.pages)
+            self.assertIn("Total de celdas evaluadas: 10", t10)
+            self.assertIn("C-10", t10)
+            self.assertIn("SN-C010", t10)
+            self.assertIn("MODO ENTRENAMIENTO", t10)
+
+            # 4) N=20 paginación automática multi-página (Pág. 1 de Y .. Pág. Y de Y)
+            p20 = str(Path(tmpdir) / "n20.pdf")
+            gen.generate(
+                {
+                    "folio_os": "OSOCC-26-020",
+                    "cliente": "Planta Grande",
+                    "cantidad_celdas": 20,
+                    "celdas": _make_celdas(20),
+                    "modalidad": "DIGITAL",
+                },
+                output_path=p20,
+                force=True,
+            )
+            r20 = PdfReader(p20)
+            self.assertGreaterEqual(len(r20.pages), 2)
+            t20 = "\n".join(pg.extract_text() or "" for pg in r20.pages)
+            self.assertIn(f"Pág. 1 de {len(r20.pages)}", t20)
+            self.assertIn(f"Pág. {len(r20.pages)} de {len(r20.pages)}", t20)
+            self.assertIn("C-20", t20)
+
+    def test_04_equipo_service_multicelda_y_aislamiento_entrenamiento(self) -> None:
+        from services.equipo_service import es_orden_entrenamiento, extraer_datos_equipo_de_orden
+
+        self.assertTrue(es_orden_entrenamiento({"folio_os": "ENT-OSOCC-26-001", "es_entrenamiento": True}))
+        orden_osocc_6 = {
+            "folio_os": "OSOCC-26-777",
+            "tipo_documento": "OSOCC",
+            "id_cliente": 5,
+            "cliente_nombre": "AAK México",
+            "cantidad_celdas": 6,
+            "celdas": [
+                {"numero": i, "marca": "Rice Lake", "modelo": "RL75058", "capacidad": "30000", "unidad_capacidad": "kg", "numero_serie": f"S{i}"}
+                for i in range(1, 7)
+            ],
+        }
+        res = extraer_datos_equipo_de_orden(orden_osocc_6)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["celda_marca"], "Rice Lake")
+        self.assertEqual(res["celda_modelo"], "RL75058")
+        self.assertEqual(res["celda_cantidad"], 6)
+        ent_res = extraer_datos_equipo_de_orden({
+            **orden_osocc_6,
+            "folio_os": "ENT-OSOCC-26-001",
+            "es_entrenamiento": True,
+        })
+        self.assertIsNone(ent_res)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

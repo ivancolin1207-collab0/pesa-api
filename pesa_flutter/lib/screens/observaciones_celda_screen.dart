@@ -30,6 +30,7 @@ import '../services/pdf_service.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/osocc_helper.dart';
 import '../utils/re_validator.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
@@ -78,13 +79,24 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   final _ordenServicioRefCtrl = TextEditingController();
   String _destinoTipo = 'Stock'; // 'Cliente' | 'Stock'
 
-  // SECCIÓN 1: Datos de Identificación de la Celda
+  // Estado Multi-Celda (1..50 celdas en 1 folio/PDF)
+  List<Map<String, dynamic>> _celdas = [];
+  int _celdaActivaIdx = 0;
+  bool _sincronizandoUiCelda = false;
+  final _baseMarcaCtrl = TextEditingController();
+  final _baseModeloCtrl = TextEditingController();
+  final _baseCapCtrl = TextEditingController();
+  String _baseUnidad = 'kg';
+
+  // SECCIÓN 1: Datos de Identificación de la Celda Activa
   final _clienteDestinoCtrl = TextEditingController(text: 'Stock / Taller Básculas PESA');
   final _marcaCtrl = TextEditingController();
   final _modeloCtrl = TextEditingController();
   final _serieCtrl = TextEditingController();
   final _capMaxCtrl = TextEditingController();
   String _unidadCap = 'kg'; // 'kg' | 'lb' | 't'
+  String _estadoCeldaActiva = 'OK'; // 'OK' | 'Falla'
+  final _obsCeldaActivaCtrl = TextEditingController();
   final _sensibilidadCtrl = TextEditingController();
   final _resistenciaNomCtrl = TextEditingController();
 
@@ -172,6 +184,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       _modeloCtrl,
       _serieCtrl,
       _capMaxCtrl,
+      _obsCeldaActivaCtrl,
       _sensibilidadCtrl,
       _resistenciaNomCtrl,
       _colorExcPosCtrl,
@@ -193,11 +206,67 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   }
 
   void _programarAutoGuardado() {
-    if (_cargandoInicial || _finalizadaExitosamente) return;
+    if (_cargandoInicial || _finalizadaExitosamente || _sincronizandoUiCelda) return;
     _autoSaveDebounce?.cancel();
     _autoSaveDebounce = Timer(const Duration(milliseconds: 350), () {
       guardarBorrador();
     });
+  }
+
+  void _sincronizarUiHaciaCeldaActiva() {
+    if (_celdas.isEmpty || _celdaActivaIdx < 0 || _celdaActivaIdx >= _celdas.length) return;
+    final cel = _celdas[_celdaActivaIdx];
+    cel['numero'] = _celdaActivaIdx + 1;
+    cel['marca'] = _marcaCtrl.text.trim();
+    cel['modelo'] = _modeloCtrl.text.trim();
+    cel['numero_serie'] = _serieCtrl.text.trim();
+    cel['capacidad'] = _capMaxCtrl.text.trim();
+    cel['unidad_capacidad'] = _unidadCap;
+    cel['estado'] = _estadoCeldaActiva;
+    cel['observacion'] = _obsCeldaActivaCtrl.text.trim();
+    final lect = <String, String>{};
+    for (final spec in _pruebasElectricasSpec) {
+      final int idx = int.parse(spec['idx']!);
+      final String key = spec['key']!;
+      lect[key] = _pruebasValorCtrls[idx]?.text.trim() ?? '';
+    }
+    cel['lecturas'] = lect;
+  }
+
+  void _cargarCeldaEnUi(int index) {
+    if (index < 0 || index >= _celdas.length) return;
+    _sincronizandoUiCelda = true;
+    try {
+      _celdaActivaIdx = index;
+      final cel = _celdas[index];
+      _marcaCtrl.text = (cel['marca'] ?? '').toString();
+      _modeloCtrl.text = (cel['modelo'] ?? '').toString();
+      _serieCtrl.text = (cel['numero_serie'] ?? cel['serie'] ?? '').toString();
+      _capMaxCtrl.text = (cel['capacidad'] ?? '')
+          .toString()
+          .replaceAll(RegExp(r'\s*(kg|lb|t)$', caseSensitive: false), '')
+          .trim();
+      final uni = (cel['unidad_capacidad'] ?? 'kg').toString().trim().toLowerCase();
+      _unidadCap = ['kg', 'lb', 't'].contains(uni) ? uni : 'kg';
+      _estadoCeldaActiva =
+          (cel['estado'] ?? 'OK').toString().toLowerCase().contains('falla') ? 'Falla' : 'OK';
+      _obsCeldaActivaCtrl.text = (cel['observacion'] ?? '').toString();
+
+      final rawLect = cel['lecturas'];
+      for (int i = 0; i < _pruebasElectricasSpec.length; i++) {
+        final spec = _pruebasElectricasSpec[i];
+        final int idx = int.parse(spec['idx']!);
+        final val = extraerLecturaOsocc(rawLect, kOsoccParametrosElectricos[i]);
+        _pruebasValorCtrls[idx]?.text = val;
+        if (idx == 12) {
+          _pruebasEstado[12] = _estadoCeldaActiva == 'Falla' ? 'Fuga' : '> 5000 MΩ (OK)';
+        } else {
+          _pruebasEstado[idx] = _estadoCeldaActiva == 'Falla' ? 'Falla' : 'OK';
+        }
+      }
+    } finally {
+      _sincronizandoUiCelda = false;
+    }
   }
 
   String _pickFromMap(Map<String, dynamic> m, List<String> keys, [String def = '']) {
@@ -449,7 +518,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       }
     }
 
-    // Sección 3: Pruebas eléctricas 1..12
+    // Sección 3: Pruebas eléctricas 1..12 (compatibilidad unitaria)
     final rawPruebas = merged['pruebas_electricas_celda'] ?? merged['pruebas_electricas'];
     if (rawPruebas is Map) {
       for (final spec in _pruebasElectricasSpec) {
@@ -468,6 +537,26 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           }
         }
       }
+    }
+
+    // Normalizar lista de celdas 1..50 (retrocompatible con unitario N=1)
+    _celdas = normalizarCeldasOsocc({
+      ...merged,
+      'marca': _marcaCtrl.text.trim(),
+      'modelo': _modeloCtrl.text.trim(),
+      'numero_serie': _serieCtrl.text.trim(),
+      'capacidad': _capMaxCtrl.text.trim(),
+      'unidad_capacidad': _unidadCap,
+    });
+    _celdaActivaIdx = 0;
+    if (_celdas.isNotEmpty) {
+      final c0 = _celdas.first;
+      _baseMarcaCtrl.text = (c0['marca'] ?? '').toString();
+      _baseModeloCtrl.text = (c0['modelo'] ?? '').toString();
+      _baseCapCtrl.text = (c0['capacidad'] ?? '').toString();
+      final u0 = (c0['unidad_capacidad'] ?? 'kg').toString().trim().toLowerCase();
+      _baseUnidad = ['kg', 'lb', 't'].contains(u0) ? u0 : 'kg';
+      _cargarCeldaEnUi(0);
     }
 
     // Sección 4: Dictamen Técnico y Observaciones
@@ -544,6 +633,23 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     String? firmaCliB64,
     String? correoCliente,
   }) {
+    _sincronizarUiHaciaCeldaActiva();
+    final celdasOut = _celdas.asMap().entries.map((e) {
+      final m = Map<String, dynamic>.from(e.value);
+      m['numero'] = e.key + 1;
+      return m;
+    }).toList();
+    final c0 = celdasOut.isNotEmpty
+        ? celdasOut.first
+        : crearCeldaOsocc(
+            1,
+            marca: _marcaCtrl.text.trim(),
+            modelo: _modeloCtrl.text.trim(),
+            capacidad: _capMaxCtrl.text.trim(),
+            unidadCapacidad: _unidadCap,
+            numeroSerie: _serieCtrl.text.trim(),
+          );
+
     final checklistMap = <String, Map<String, String>>{};
     for (int i = 1; i <= 6; i++) {
       checklistMap['$i'] = {
@@ -575,8 +681,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       'sense': _senseOption,
     };
 
-    final capNum = _capMaxCtrl.text.trim();
-    final capConUnidad = capNum.isNotEmpty ? '$capNum $_unidadCap' : '';
+    final capNum0 = (c0['capacidad'] ?? _capMaxCtrl.text.trim()).toString().trim();
+    final uni0 = (c0['unidad_capacidad'] ?? _unidadCap).toString().trim();
+    final capConUnidad = capNum0.isNotEmpty ? '$capNum0 $uni0' : '';
 
     final payload = Map<String, dynamic>.from(_datosCombinados);
     payload['tipo_documento'] = 'OSOCC';
@@ -585,7 +692,12 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     payload['ref_orden'] = _ordenServicioRefCtrl.text.trim();
     payload['destino_celda'] = _destinoTipo;
 
-    // Sección 1
+    // Multi-Celda (1..50 celdas en 1 folio/PDF)
+    payload['cantidad_celdas'] = celdasOut.length;
+    payload['celdas'] = celdasOut;
+    payload['celdas_json'] = jsonEncode(celdasOut);
+
+    // Sección 1 (espejo de celda 1 para columnas resumen y retrocompatibilidad N=1)
     final cliDest = _clienteDestinoCtrl.text.trim().isNotEmpty
         ? _clienteDestinoCtrl.text.trim()
         : 'Stock / Taller Básculas PESA';
@@ -593,18 +705,18 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     payload['cliente'] = cliDest;
     payload['razon_social'] = cliDest;
     payload['ubicacion'] = cliDest;
-    payload['marca'] = _marcaCtrl.text.trim();
-    payload['modelo'] = _modeloCtrl.text.trim();
-    payload['serie'] = _serieCtrl.text.trim();
-    payload['ns'] = _serieCtrl.text.trim();
-    payload['numero_serie'] = _serieCtrl.text.trim();
-    payload['id_equipo'] = _serieCtrl.text.trim();
+    payload['marca'] = (c0['marca'] ?? '').toString();
+    payload['modelo'] = (c0['modelo'] ?? '').toString();
+    payload['serie'] = (c0['numero_serie'] ?? '').toString();
+    payload['ns'] = (c0['numero_serie'] ?? '').toString();
+    payload['numero_serie'] = (c0['numero_serie'] ?? '').toString();
+    payload['id_equipo'] = (c0['numero_serie'] ?? '').toString();
     payload['capacidad_nominal'] = capConUnidad;
-    payload['capacidad_maxima'] = capNum;
-    payload['alcance_max'] = capNum;
+    payload['capacidad_maxima'] = capNum0;
+    payload['alcance_max'] = capNum0;
     payload['instrumento_capacidad'] = capConUnidad;
-    payload['unidad_capacidad'] = _unidadCap;
-    payload['unidad_medida'] = _unidadCap;
+    payload['unidad_capacidad'] = uni0;
+    payload['unidad_medida'] = uni0;
     payload['sensibilidad_nominal'] = _sensibilidadCtrl.text.trim();
     payload['resistencia_nominal'] = _resistenciaNomCtrl.text.trim();
     payload['configuracion_cables'] = cablesMap;
@@ -738,17 +850,21 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                ubicacion = ?,
                observaciones = ?,
                dictamen = ?,
+               cantidad_celdas = ?,
+               celdas_json = ?,
                datos_tecnicos_json = ?
            WHERE folio_os = ? OR folio = ?''',
         [
-          _marcaCtrl.text.trim(),
-          _modeloCtrl.text.trim(),
-          _serieCtrl.text.trim(),
-          _serieCtrl.text.trim(),
-          _capMaxCtrl.text.trim(),
+          (payload['marca'] ?? '').toString(),
+          (payload['modelo'] ?? '').toString(),
+          (payload['ns'] ?? '').toString(),
+          (payload['id_equipo'] ?? '').toString(),
+          (payload['alcance_max'] ?? '').toString(),
           _clienteDestinoCtrl.text.trim(),
           _obsTecnicasCtrl.text.trim(),
           _dictamenEstado,
+          _celdas.length,
+          (payload['celdas_json'] ?? '[]').toString(),
           jsonStr,
           folio,
           folio,
@@ -771,15 +887,36 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   };
 
   List<String> validarCamposObligatoriosOsocc({bool mostrarAviso = true}) {
+    _sincronizarUiHaciaCeldaActiva();
     final res = validarCamposObligatoriosOsoccMap({
       'cliente_destino': _clienteDestinoCtrl.text.trim(),
       'marca': _marcaCtrl.text.trim(),
       'modelo': _modeloCtrl.text.trim(),
       'serie': _serieCtrl.text.trim(),
       'capacidad_nominal': _capMaxCtrl.text.trim(),
+      'cantidad_celdas': _celdas.length,
+      'celdas': _celdas,
     });
+    String mappedFirstKey = res.missingKeys.isNotEmpty ? res.missingKeys.first : '';
+    final setKeys = <String>{};
+    for (final mk in res.missingKeys) {
+      final m = RegExp(r'^celda_(\d+)_(.+)$').firstMatch(mk);
+      if (m != null) {
+        final celIdx = (int.tryParse(m.group(1)!) ?? 1) - 1;
+        final subKey = m.group(2) == 'capacidad' ? 'capacidad_nominal' : m.group(2)!;
+        if (mk == mappedFirstKey) {
+          mappedFirstKey = subKey;
+          if (celIdx >= 0 && celIdx < _celdas.length && celIdx != _celdaActivaIdx) {
+            _cargarCeldaEnUi(celIdx);
+          }
+        }
+        setKeys.add(subKey);
+      } else {
+        setKeys.add(mk);
+      }
+    }
     if (mounted) {
-      setState(() => _missingFieldKeys = res.missingKeys.toSet());
+      setState(() => _missingFieldKeys = setKeys);
     }
     if (!res.isValid) {
       if (mostrarAviso && mounted) {
@@ -797,10 +934,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           ),
         );
       }
-      if (res.missingKeys.isNotEmpty) {
-        final firstKey = res.missingKeys.first;
+      if (mappedFirstKey.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          final ctx = _fieldKeys[firstKey]?.currentContext;
+          final ctx = _fieldKeys[mappedFirstKey]?.currentContext;
           if (ctx != null) {
             Scrollable.ensureVisible(
               ctx,
@@ -1027,20 +1163,24 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                  tipo_documento = 'OSOCC',
                  tipo_servicio = 'Formato de Diagnóstico y Revisión de Celda de Carga',
                  correo_cliente = ?,
+                 cantidad_celdas = ?,
+                 celdas_json = ?,
                  datos_tecnicos_json = ?
              WHERE folio_os = ? OR folio = ?''',
           [
             fechaEjecucionHoy,
             _clienteDestinoCtrl.text.trim(),
-            _marcaCtrl.text.trim(),
-            _modeloCtrl.text.trim(),
-            _serieCtrl.text.trim(),
-            _serieCtrl.text.trim(),
-            _capMaxCtrl.text.trim(),
+            (payload['marca'] ?? '').toString(),
+            (payload['modelo'] ?? '').toString(),
+            (payload['ns'] ?? '').toString(),
+            (payload['id_equipo'] ?? '').toString(),
+            (payload['alcance_max'] ?? '').toString(),
             _clienteDestinoCtrl.text.trim(),
             _obsTecnicasCtrl.text.trim(),
             _dictamenEstado,
             correoCapturado,
+            _celdas.length,
+            (payload['celdas_json'] ?? '[]').toString(),
             datosJsonStr,
             folio,
             folio,
@@ -1101,13 +1241,15 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
             'cliente': _clienteDestinoCtrl.text.trim(),
-            'marca': _marcaCtrl.text.trim(),
-            'modelo': _modeloCtrl.text.trim(),
-            'ns': _serieCtrl.text.trim(),
-            'id_equipo': _serieCtrl.text.trim(),
-            'alcance_max': _capMaxCtrl.text.trim(),
+            'marca': (payload['marca'] ?? '').toString(),
+            'modelo': (payload['modelo'] ?? '').toString(),
+            'ns': (payload['ns'] ?? '').toString(),
+            'id_equipo': (payload['id_equipo'] ?? '').toString(),
+            'alcance_max': (payload['alcance_max'] ?? '').toString(),
             'ubicacion': _clienteDestinoCtrl.text.trim(),
             'pdf_path_local': pdfPath,
+            'cantidad_celdas': _celdas.length,
+            'celdas_json': payload['celdas_json'],
             'datos_tecnicos_json': datosJsonStr,
             'correo_cliente': correoCapturado,
             'email_enviado': (subio && correoCapturado.isNotEmpty) ? 1 : 0,
@@ -1129,10 +1271,10 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           'tipo_documento': 'OSOCC',
           'fecha': fechaEjecucionHoy,
           'cliente': _clienteDestinoCtrl.text.trim(),
-          'celda_marca': _marcaCtrl.text.trim(),
-          'celda_modelo': _modeloCtrl.text.trim(),
-          'celda_capacidad': '${_capMaxCtrl.text.trim()} $_unidadCap'.trim(),
-          'celda_cantidad': 1,
+          'celda_marca': (payload['marca'] ?? '').toString(),
+          'celda_modelo': (payload['modelo'] ?? '').toString(),
+          'celda_capacidad': (payload['capacidad_nominal'] ?? '').toString(),
+          'celda_cantidad': _celdas.length,
           'observaciones': _obsTecnicasCtrl.text.trim(),
         });
       } catch (_) {}
@@ -1216,11 +1358,15 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   void dispose() {
     _autoSaveDebounce?.cancel();
     _ordenServicioRefCtrl.dispose();
+    _baseMarcaCtrl.dispose();
+    _baseModeloCtrl.dispose();
+    _baseCapCtrl.dispose();
     _clienteDestinoCtrl.dispose();
     _marcaCtrl.dispose();
     _modeloCtrl.dispose();
     _serieCtrl.dispose();
     _capMaxCtrl.dispose();
+    _obsCeldaActivaCtrl.dispose();
     _sensibilidadCtrl.dispose();
     _resistenciaNomCtrl.dispose();
     _colorExcPosCtrl.dispose();
@@ -1338,9 +1484,13 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                   children: [
                     _buildHeaderControlCard(folio, fechaRaw),
                     const SizedBox(height: 12),
-                    _buildSeccion1Card(),
+                    _buildMultiCeldaControlCard(),
                     const SizedBox(height: 12),
-                    _buildSeccion2Card(),
+                    _buildSeccion1Card(),
+                    if (_celdas.length <= 1) ...[
+                      const SizedBox(height: 12),
+                      _buildSeccion2Card(),
+                    ],
                     const SizedBox(height: 12),
                     _buildSeccion3Card(),
                     const SizedBox(height: 12),
@@ -1552,7 +1702,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                     border: Border.all(color: c.borderStrong),
                   ),
                   child: Text(
-                    'OSOCC DIGITAL (1 CELDA)',
+                    _celdas.length > 1
+                        ? 'OSOCC DIGITAL (${_celdas.length} CELDAS)'
+                        : 'OSOCC DIGITAL (1 CELDA)',
                     style: TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.bold,
@@ -1639,8 +1791,51 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     );
   }
 
-  Widget _buildSeccion1Card() {
+  Future<void> _confirmarQuitarUltimaCelda() async {
+    if (_celdas.length <= 1) return;
+    _sincronizarUiHaciaCeldaActiva();
+    final ultima = _celdas.last;
+    final lect = (ultima['lecturas'] is Map) ? ultima['lecturas'] as Map : const {};
+    final tieneDatos = (ultima['numero_serie'] ?? '').toString().trim().isNotEmpty ||
+        (ultima['observacion'] ?? '').toString().trim().isNotEmpty ||
+        lect.values.any((v) => (v ?? '').toString().trim().isNotEmpty);
+    if (tieneDatos) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Quitar última celda'),
+          content: Text(
+            'La celda C-${_celdas.length} ya tiene datos capturados. ¿Seguro que deseas quitarla?',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: _pesaRed, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Quitar'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    setState(() {
+      _celdas.removeLast();
+      if (_celdaActivaIdx >= _celdas.length) {
+        _cargarCeldaEnUi(_celdas.length - 1);
+      }
+    });
+    _programarAutoGuardado();
+  }
+
+  Widget _buildMultiCeldaControlCard() {
     final c = PesaColors.of(context);
+    final n = _celdas.isEmpty ? 1 : _celdas.length;
+    final completas = contarCeldasOsoccCompletas(_celdas);
+    final tituloProgreso = n == 1
+        ? 'Diagnóstico de 1 Celda — $completas/1 completa'
+        : 'Diagnóstico de $n Celdas — $completas/$n completas';
+
     return Card(
       elevation: 0,
       color: c.surface,
@@ -1653,7 +1848,242 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _buildSectionHeader('1. DATOS DE IDENTIFICACIÓN DE LA CELDA'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
+              children: [
+                Text(
+                  tituloProgreso,
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: c.textPrimary),
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: n >= kMaxCeldasOsocc
+                          ? null
+                          : () {
+                              _sincronizarUiHaciaCeldaActiva();
+                              setState(() {
+                                _celdas.add(
+                                  crearCeldaOsocc(
+                                    _celdas.length + 1,
+                                    marca: _baseMarcaCtrl.text.trim(),
+                                    modelo: _baseModeloCtrl.text.trim(),
+                                    capacidad: _baseCapCtrl.text.trim(),
+                                    unidadCapacidad: _baseUnidad,
+                                  ),
+                                );
+                                _cargarCeldaEnUi(_celdas.length - 1);
+                              });
+                              _programarAutoGuardado();
+                            },
+                      icon: const Icon(Icons.add_rounded, size: 16),
+                      label: const Text('+ Agregar celda', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: c.textPrimary,
+                        side: BorderSide(color: c.borderStrong),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                    if (n > 1)
+                      OutlinedButton.icon(
+                        onPressed: _confirmarQuitarUltimaCelda,
+                        icon: const Icon(Icons.remove_circle_outline, size: 16),
+                        label: const Text('Quitar última', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _pesaRed,
+                          side: BorderSide(color: c.borderStrong),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+            if (n > 1) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: c.surfaceMuted,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: c.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Acelerador: datos comunes para las $n celdas (conserva N/S y lecturas)',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textSecondary),
+                    ),
+                    const SizedBox(height: 8),
+                    FoldableFormGrid(
+                      unfoldedColumns: 2,
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        _buildTextField(_baseMarcaCtrl, 'Marca común'),
+                        _buildTextField(_baseModeloCtrl, 'Modelo común'),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _buildTextField(
+                                _baseCapCtrl,
+                                'Capacidad',
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 78,
+                              child: DropdownButtonFormField<String>(
+                                value: _baseUnidad,
+                                decoration: InputDecoration(
+                                  labelText: 'Und',
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                items: const [
+                                  DropdownMenuItem(value: 'kg', child: Text('kg')),
+                                  DropdownMenuItem(value: 'lb', child: Text('lb')),
+                                  DropdownMenuItem(value: 't', child: Text('t')),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) setState(() => _baseUnidad = v);
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        SizedBox(
+                          height: 44,
+                          child: OutlinedButton.icon(
+                            onPressed: () {
+                              _sincronizarUiHaciaCeldaActiva();
+                              setState(() {
+                                aplicarDatosBaseACeldas(
+                                  _celdas,
+                                  marca: _baseMarcaCtrl.text.trim(),
+                                  modelo: _baseModeloCtrl.text.trim(),
+                                  capacidad: _baseCapCtrl.text.trim(),
+                                  unidad: _baseUnidad,
+                                );
+                                _cargarCeldaEnUi(_celdaActivaIdx);
+                              });
+                              _programarAutoGuardado();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Marca/Modelo/Capacidad aplicados a las $n celdas.'),
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.done_all_rounded, size: 16),
+                            label: Text('Aplicar a las $n celdas', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: c.textPrimary,
+                              side: BorderSide(color: c.borderStrong),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: List.generate(_celdas.length, (idx) {
+                    final cel = _celdas[idx];
+                    final sel = idx == _celdaActivaIdx;
+                    final comp = esCeldaOsoccCompleta(cel);
+                    final isFalla = (cel['estado'] ?? '').toString().toLowerCase().contains('falla');
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        showCheckmark: false,
+                        selected: sel,
+                        selectedColor: PesaColors.brand,
+                        backgroundColor: c.surfaceMuted,
+                        side: BorderSide(color: sel ? PesaColors.brand : c.borderStrong),
+                        label: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'C-${idx + 1}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: sel ? Colors.white : c.textPrimary,
+                              ),
+                            ),
+                            if (comp) ...[
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.check_rounded,
+                                size: 14,
+                                color: sel ? Colors.white : c.dotGreen,
+                              ),
+                            ],
+                            if (isFalla) ...[
+                              const SizedBox(width: 4),
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  color: sel ? Colors.white : PesaColors.brand,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        onSelected: (_) {
+                          if (idx == _celdaActivaIdx) return;
+                          _sincronizarUiHaciaCeldaActiva();
+                          setState(() => _cargarCeldaEnUi(idx));
+                        },
+                      ),
+                    );
+                  }),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSeccion1Card() {
+    final c = PesaColors.of(context);
+    final esMulti = _celdas.length > 1;
+    final celdaNum = _celdaActivaIdx + 1;
+    return Card(
+      elevation: 0,
+      color: c.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildSectionHeader(
+              esMulti
+                  ? '1. DATOS DE CELDA C-$celdaNum DE ${_celdas.length}'
+                  : '1. DATOS DE IDENTIFICACIÓN DE LA CELDA',
+            ),
             if (_equiposCliente.isNotEmpty) ...[
               const SizedBox(height: 8),
               OutlinedButton.icon(
@@ -1746,54 +2176,100 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                   ],
                 ),
                 _buildTextField(
-                  _sensibilidadCtrl,
-                  'Sensibilidad Nominal (mV/V)',
-                  hint: 'Ej. 2.0 mV/V, 3.0 mV/V',
+                  _obsCeldaActivaCtrl,
+                  'Observación de celda C-${_celdaActivaIdx + 1} (opcional)',
+                  hint: 'Ej. Lectura fuera de rango o cable dañado',
                 ),
-                _buildTextField(
-                  _resistenciaNomCtrl,
-                  'Resistencia Nominal Ent./Sal. (Ohms)',
-                  hint: 'Ej. 350 Ω / 700 Ω',
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Configuración de Cables / Colores:',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: c.textPrimary),
-            ),
-            const SizedBox(height: 8),
-            FoldableFormGrid(
-              unfoldedColumns: 3,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _buildTextField(_colorExcPosCtrl, 'Exc+'),
-                _buildTextField(_colorExcNegCtrl, 'Exc-'),
-                _buildTextField(_colorSigPosCtrl, 'Sig+'),
-                _buildTextField(_colorSigNegCtrl, 'Sig-'),
-                _buildTextField(_colorBlindajeCtrl, 'Blindaje'),
-                DropdownButtonFormField<String>(
-                  value: _senseOption,
-                  decoration: InputDecoration(
-                    labelText: 'Sense',
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-                  ),
-                  items: const [
-                    DropdownMenuItem(value: 'No', child: Text('No')),
-                    DropdownMenuItem(value: 'Sí', child: Text('Sí')),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Estado de Celda C-${_celdaActivaIdx + 1}',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textSecondary),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 8,
+                      children: ['OK', 'Falla'].map((opt) {
+                        final sel = _estadoCeldaActiva == opt;
+                        final activeColor = opt == 'Falla' ? _pesaRed : c.textPrimary;
+                        return ChoiceChip(
+                          label: Text(opt),
+                          selected: sel,
+                          showCheckmark: false,
+                          selectedColor: activeColor,
+                          backgroundColor: c.elevated,
+                          side: BorderSide(color: sel ? activeColor : c.borderStrong),
+                          labelStyle: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: sel ? Colors.white : c.textPrimary,
+                          ),
+                          onSelected: (_) {
+                            setState(() {
+                              _estadoCeldaActiva = opt;
+                              _sincronizarUiHaciaCeldaActiva();
+                            });
+                            _programarAutoGuardado();
+                          },
+                        );
+                      }).toList(),
+                    ),
                   ],
-                  onChanged: (v) {
-                    if (v != null) {
-                      setState(() => _senseOption = v);
-                      _programarAutoGuardado();
-                    }
-                  },
                 ),
+                if (_celdas.length <= 1) ...[
+                  _buildTextField(
+                    _sensibilidadCtrl,
+                    'Sensibilidad Nominal (mV/V)',
+                    hint: 'Ej. 2.0 mV/V, 3.0 mV/V',
+                  ),
+                  _buildTextField(
+                    _resistenciaNomCtrl,
+                    'Resistencia Nominal Ent./Sal. (Ohms)',
+                    hint: 'Ej. 350 Ω / 700 Ω',
+                  ),
+                ],
               ],
             ),
+            if (_celdas.length <= 1) ...[
+              const SizedBox(height: 12),
+              Text(
+                'Configuración de Cables / Colores:',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: c.textPrimary),
+              ),
+              const SizedBox(height: 8),
+              FoldableFormGrid(
+                unfoldedColumns: 3,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _buildTextField(_colorExcPosCtrl, 'Exc+'),
+                  _buildTextField(_colorExcNegCtrl, 'Exc-'),
+                  _buildTextField(_colorSigPosCtrl, 'Sig+'),
+                  _buildTextField(_colorSigNegCtrl, 'Sig-'),
+                  _buildTextField(_colorBlindajeCtrl, 'Blindaje'),
+                  DropdownButtonFormField<String>(
+                    value: _senseOption,
+                    decoration: InputDecoration(
+                      labelText: 'Sense',
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'No', child: Text('No')),
+                      DropdownMenuItem(value: 'Sí', child: Text('Sí')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _senseOption = v);
+                        _programarAutoGuardado();
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
@@ -1973,8 +2449,10 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildSectionHeader(
-              '3. PRUEBAS Y MEDICIONES ELÉCTRICAS UNITARIAS (SIN CARGA)',
-              subtitle: '1 Celda Unitaria',
+              _celdas.length > 1
+                  ? 'LECTURAS ELÉCTRICAS — CELDA C-${_celdaActivaIdx + 1} DE ${_celdas.length}'
+                  : '3. PRUEBAS Y MEDICIONES ELÉCTRICAS UNITARIAS (SIN CARGA)',
+              subtitle: _celdas.length > 1 ? 'Ohms / mV / MOhm' : '1 Celda Unitaria',
             ),
             const SizedBox(height: 10),
             if (!cover) ...[
@@ -2211,48 +2689,50 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                 contentPadding: const EdgeInsets.all(10),
               ),
             ),
-            const SizedBox(height: 14),
-            Text(
-              'Dictamen Final de la Celda:',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: c.textPrimary),
-            ),
-            const SizedBox(height: 6),
-            for (final opt in dictamenOptions)
-              Container(
-                margin: const EdgeInsets.only(bottom: 6),
-                decoration: BoxDecoration(
-                  color: _dictamenEstado == opt['val']
-                      ? (opt['color'] as Color).withValues(alpha: c.isDark ? 0.16 : 0.1)
-                      : c.surfaceMuted,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
+            if (_celdas.length <= 1) ...[
+              const SizedBox(height: 14),
+              Text(
+                'Dictamen Final de la Celda:',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: c.textPrimary),
+              ),
+              const SizedBox(height: 6),
+              for (final opt in dictamenOptions)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(
                     color: _dictamenEstado == opt['val']
-                        ? (opt['color'] as Color)
-                        : c.border,
-                    width: _dictamenEstado == opt['val'] ? 1.5 : 1,
-                  ),
-                ),
-                child: RadioListTile<String>(
-                  dense: true,
-                  value: opt['val'] as String,
-                  groupValue: _dictamenEstado,
-                  activeColor: opt['color'] as Color,
-                  title: Text(
-                    opt['label'] as String,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: _dictamenEstado == opt['val'] ? FontWeight.bold : FontWeight.w500,
-                      color: _dictamenEstado == opt['val'] ? (opt['color'] as Color) : c.textPrimary,
+                        ? (opt['color'] as Color).withValues(alpha: c.isDark ? 0.16 : 0.1)
+                        : c.surfaceMuted,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: _dictamenEstado == opt['val']
+                          ? (opt['color'] as Color)
+                          : c.border,
+                      width: _dictamenEstado == opt['val'] ? 1.5 : 1,
                     ),
                   ),
-                  onChanged: (v) {
-                    if (v != null) {
-                      setState(() => _dictamenEstado = v);
-                      _programarAutoGuardado();
-                    }
-                  },
+                  child: RadioListTile<String>(
+                    dense: true,
+                    value: opt['val'] as String,
+                    groupValue: _dictamenEstado,
+                    activeColor: opt['color'] as Color,
+                    title: Text(
+                      opt['label'] as String,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: _dictamenEstado == opt['val'] ? FontWeight.bold : FontWeight.w500,
+                        color: _dictamenEstado == opt['val'] ? (opt['color'] as Color) : c.textPrimary,
+                      ),
+                    ),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _dictamenEstado = v);
+                        _programarAutoGuardado();
+                      }
+                    },
+                  ),
                 ),
-              ),
+            ],
           ],
         ),
       ),

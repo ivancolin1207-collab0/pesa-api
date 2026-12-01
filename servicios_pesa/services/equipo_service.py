@@ -790,12 +790,21 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
     celda_tipo = _pick_first(dt.get("celda_tipo"), dt.get("tipo_celda"), dt.get("tipo_estructura"))
 
     if tipo_doc == "OSOCC":
-        # En OSOCC los campos marca/modelo/capacidad_nominal describen una celda unitaria,
-        # nunca deben sobrescribir la marca/modelo de la báscula completa ni bajar el número de celdas.
-        u_cap = _pick_first(dt.get("unidad_capacidad")) or "kg"
-        celda_marca = celda_marca or _pick_first(dt.get("marca"), marca)
-        celda_modelo = celda_modelo or _pick_first(dt.get("modelo"), modelo)
-        celda_capacidad = celda_capacidad or _format_num_str(dt.get("capacidad_nominal"), u_cap)
+        # En OSOCC soporta 1 o N celdas en un solo folio/PDF sin crashear ni borrar datos de la báscula.
+        from services.osocc_utils import normalizar_osocc_payload
+        n_celdas_osocc, celdas_osocc = normalizar_osocc_payload({**orden, **dt, "datos_tecnicos_json": dt})
+        primera_con_marca = next((c for c in celdas_osocc if c.get("marca") or c.get("modelo") or c.get("capacidad")), celdas_osocc[0] if celdas_osocc else {})
+        u_cap = _pick_first(primera_con_marca.get("unidad_capacidad"), dt.get("unidad_capacidad")) or "kg"
+        celda_marca = celda_marca or _pick_first(primera_con_marca.get("marca"), dt.get("marca"), marca)
+        celda_modelo = celda_modelo or _pick_first(primera_con_marca.get("modelo"), dt.get("modelo"), modelo)
+        celda_capacidad = celda_capacidad or _format_num_str(
+            primera_con_marca.get("capacidad") or dt.get("capacidad_nominal"), u_cap
+        )
+        try:
+            cant_dt = int(orden.get("cantidad_celdas") or dt.get("cantidad_celdas") or len(celdas_osocc) or 1)
+        except Exception:
+            cant_dt = len(celdas_osocc) or 1
+        celda_cantidad = max(int(celda_cantidad or 1), int(n_celdas_osocc or 1), cant_dt)
         marca = _pick_first(dt.get("equipo_marca"), orden.get("equipo_marca"))
         modelo = _pick_first(dt.get("equipo_modelo"), orden.get("equipo_modelo"))
         numero_serie = _pick_first(dt.get("equipo_ns"), orden.get("equipo_ns"), orden.get("id_equipo_ns"))
