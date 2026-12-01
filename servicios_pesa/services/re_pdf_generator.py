@@ -13,9 +13,27 @@ Estructura:
 import logging
 import math
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_re_pdf_text(val: Any) -> str:
+    """Normaliza caracteres Unicode incompatibles con Helvetica (evita cuadros negros)."""
+    s = str(val or "")
+    if not s:
+        return ""
+    for ch, rep in (
+        ("\u2014", "-"),
+        ("\u2013", "-"),
+        ("\u2212", "-"),
+        ("\u2022", "-"),
+        ("\u25a0", ""),
+        ("\u25a1", ""),
+        ("\u2026", "..."),
+    ):
+        s = s.replace(ch, rep)
+    return s
 
 # [FIX colors] import top-level garantizado
 from reportlab.lib import colors
@@ -127,8 +145,8 @@ class RePdfGenerator:
             n_celdas = max(1, n_a + n_b)
 
         c = rl_canvas.Canvas(output_path, pagesize=letter)
-        folio_txt = rv_data.get("folio_re") or rv_data.get("folio_os", "—")
-        c.setTitle(f"RE — {folio_txt}"); c.setAuthor("Servicios PESA")
+        folio_txt = _clean_re_pdf_text(rv_data.get("folio_re") or rv_data.get("folio_os", "-"))
+        c.setTitle(f"RE - {folio_txt}"); c.setAuthor("Servicios PESA")
         def _render_all(canvas_obj):
             """Dibuja el documento completo en una sola página."""
             y = self.H
@@ -140,7 +158,7 @@ class RePdfGenerator:
             y = self._draw_celdas_header(canvas_obj, y, rv_data)
             if rv_data.get("tipo_estructura"):
                 y = self._draw_estructura_diagrama(canvas_obj, y, rv_data)
-            lbl_celdas = f"LECTURAS SIN CARGA — {n_celdas} CELDA{'S' if n_celdas > 1 else ''}  (Ohms / mV)"
+            lbl_celdas = f"LECTURAS SIN CARGA - {n_celdas} CELDA{'S' if n_celdas > 1 else ''}  (Ohms / mV)"
             y = self._draw_section(canvas_obj, 3, lbl_celdas, y)
             y = self._draw_ohms_table_re(canvas_obj, y, n_celdas, mixtas, n_a, n_b, rv_data)
             y = self._draw_section(canvas_obj, 4, "FUNCIONALIDAD DE CELDAS E INDICADOR", y)
@@ -200,7 +218,7 @@ class RePdfGenerator:
         c.rect(right_x, ctrl_y + ctrl_h - 12, right_w, 12, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 6.5)
         c.drawCentredString(right_x + right_w / 2, ctrl_y + ctrl_h - 9, "FOLIO / RE")
-        folio_txt = rv.get("folio_re") or rv.get("folio_os", "—")
+        folio_txt = _clean_re_pdf_text(rv.get("folio_re") or rv.get("folio_os", "-"))
         c.setFillColor(_RED); c.setFont("Helvetica-Bold", 12)
         c.drawCentredString(right_x + right_w / 2, ctrl_y + 6, folio_txt)
 
@@ -274,17 +292,17 @@ class RePdfGenerator:
             ("DIRECCION COMPLETA",     None,         self.CW),
         ]:
             if key:
-                val = str(rv.get(key, "") or "").strip()
+                val = _clean_re_pdf_text(str(rv.get(key, "") or "").strip())
             else:
                 # Patrón unificado de 5 claves — mismo orden que OS, RMA, LP, LV
-                val = (
+                val = _clean_re_pdf_text((
                     rv.get("direccion") or
                     rv.get("sucursal_direccion") or
                     rv.get("direccion_planta") or
                     rv.get("cliente_direccion") or
                     rv.get("sucursal") or
                     ""
-                ).strip()
+                ).strip())
             c.setFillColor(_GRAY_DK); c.setFont("Helvetica-Bold", 6)
             c.drawString(self.ML + 2, y - 4, label + ":")
             if val:
@@ -303,7 +321,7 @@ class RePdfGenerator:
             for k in keys:
                 v = rv.get(k)
                 if v is not None and str(v).strip() not in ("", "None", "null"):
-                    return str(v).strip()
+                    return _clean_re_pdf_text(str(v).strip())
             return ""
 
         def field_row(items):
@@ -340,7 +358,7 @@ class RePdfGenerator:
 
 
     def _draw_celdas_header(self, c, y, rv):
-        BLANK = "—"; row_h = 12; cw = self.CW
+        BLANK = "-"; row_h = 12; cw = self.CW
         mixtas = bool(rv.get("celdas_mixtas"))
         col_w = [cw * 0.10, cw * 0.26, cw * 0.30, cw * 0.20, cw * 0.14]
         hdrs  = ["TIPO", "MARCA", "MODELO", "CAPACIDAD INDIV.", "CANTIDAD"]
@@ -361,8 +379,11 @@ class RePdfGenerator:
         def draw_row(lbl, marca, modelo, cap, cant, fill):
             nonlocal y
             c.setFillColor(fill); c.rect(self.ML, y - row_h, cw, row_h, fill=1, stroke=0)
-            vals = [lbl, str(marca or BLANK)[:20], str(modelo or BLANK)[:24],
-                    str(cap or BLANK)[:18], str(cant) if cant else BLANK]
+            m_txt = _clean_re_pdf_text(marca).strip() or BLANK
+            mo_txt = _clean_re_pdf_text(modelo).strip() or BLANK
+            ca_txt = _clean_re_pdf_text(cap).strip() or BLANK
+            cn_txt = _clean_re_pdf_text(cant).strip() if cant else BLANK
+            vals = [lbl, m_txt[:20], mo_txt[:24], ca_txt[:18], cn_txt]
             c.setFont("Helvetica", 7); cx2 = self.ML
             for i, (val, cw_col) in enumerate(zip(vals, col_w)):
                 # Línea sólida gris fina (sin guiones punteados)
@@ -606,7 +627,7 @@ class RePdfGenerator:
 
         cw = self.CW
         ancho_util = cw - 12
-        obs_raw = str(rv.get("observaciones", "") or rv.get("observaciones_tecnico", "") or "").strip()
+        obs_raw = _clean_re_pdf_text(str(rv.get("observaciones", "") or rv.get("observaciones_tecnico", "") or "").strip())
         font_name = "Helvetica"
         font_size = 7.0 if len(obs_raw) > 300 else (7.8 if len(obs_raw) > 160 else 8.5)
         line_height = font_size + 2.0
@@ -646,7 +667,7 @@ class RePdfGenerator:
         if str(tecnico_raw).strip().lower() in valores_omitir:
             tecnico_texto = ""
         else:
-            tecnico_texto = str(tecnico_raw).strip()
+            tecnico_texto = _clean_re_pdf_text(str(tecnico_raw).strip())
 
         cliente_company = str(rv.get("cliente") or rv.get("razon_social") or "").strip().lower()
         rec_raw = (
@@ -656,7 +677,7 @@ class RePdfGenerator:
             or rv.get("nombre_ing")
             or ""
         )
-        rec_texto = str(rec_raw).strip()
+        rec_texto = _clean_re_pdf_text(str(rec_raw).strip())
         if rec_texto.lower() == cliente_company:
             rec_texto = ""
 
@@ -688,7 +709,7 @@ class RePdfGenerator:
         y -= 6
         c.setFillColor(_DARK_HDR); c.rect(self.ML, y - 12, self.CW, 12, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 7)
-        c.drawString(self.ML + 4, y - 9, f"DIAGRAMA DE ESTRUCTURA — {tipo_label}")
+        c.drawString(self.ML + 4, y - 9, f"DIAGRAMA DE ESTRUCTURA - {tipo_label}")
         y -= 12
         diag_h = 55; y -= 2
         c.setFillColor(_GRAY_LT); c.rect(self.ML, y - diag_h, self.CW, diag_h, fill=1, stroke=0)
@@ -783,6 +804,10 @@ class RePdfGenerator:
     def _draw_ohms_table(self, c, y, celdas): return y
     def _draw_funcionalidad(self, c, y, celdas, perifericos, rv): return y
     def _draw_observaciones_firmas(self, c, y, rv): return self._draw_firmas(c, y, rv)
+
+    def generate_re_pdf(self, re_data=None, output_path=None, **kwargs):
+        """Alias compatible con llamadas legacy desde batch_generator_widget."""
+        return self.generate(rv_data=re_data, output_path=output_path, force=True, **kwargs)
 
 
 re_pdf_generator = RePdfGenerator()

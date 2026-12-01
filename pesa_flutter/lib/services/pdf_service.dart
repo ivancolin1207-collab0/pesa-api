@@ -2013,14 +2013,25 @@ class PdfService {
     const grayMed = PdfColor.fromInt(0xFFCCCCCC);
     const grayDk = PdfColor.fromInt(0xFF888888);
 
+    String cleanRePdf(String raw) {
+      return raw
+          .replaceAll('\u2014', '-')
+          .replaceAll('\u2013', '-')
+          .replaceAll('\u2212', '-')
+          .replaceAll('\u2022', '-')
+          .replaceAll('\u25a0', '')
+          .replaceAll('\u25a1', '')
+          .replaceAll('\u2026', '...');
+    }
+
     String pick(List<String> keys, [String def = '']) {
       for (final k in keys) {
         final v = rvData[k];
         if (v != null && v.toString().trim().isNotEmpty && v.toString().trim() != 'null') {
-          return v.toString().trim();
+          return cleanRePdf(v.toString().trim());
         }
       }
-      return def;
+      return cleanRePdf(def);
     }
 
     pw.Widget buildSectionBar(int numSec, String title) {
@@ -2099,9 +2110,9 @@ class PdfService {
     final divMin = formatearDivisionMinima(pick(['div_minima', 'division_minima', 'instrumento_division']));
     final ubicacion = pick(['ubicacion', 'ubicacion_interna', 'planta']);
 
-    final celdaAMarca = pick(['celda_a_marca', 'marca_celda'], marcaInd);
-    final celdaAModelo = pick(['celda_a_modelo', 'modelo_celda'], modeloInd);
-    final celdaACap = pick(['celda_a_capacidad', 'capacidad_celda'], capMax);
+    final celdaAMarca = pick(['celda_a_marca', 'celdas_marca_1', 'marca_celda', 'celda_marca']);
+    final celdaAModelo = pick(['celda_a_modelo', 'celdas_modelo_1', 'modelo_celda', 'celda_modelo']);
+    final celdaACap = pick(['celda_a_capacidad', 'celdas_capacidad_1', 'capacidad_celda', 'celda_capacidad']);
     final celdaACant = pick(['celda_a_cantidad'], '$n');
     final mixtas = rvData['celdas_mixtas'] == true || rvData['celdas_mixtas'] == 1;
     final celdaBMarca = pick(['celda_b_marca']);

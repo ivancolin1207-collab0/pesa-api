@@ -21,7 +21,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from pesa_api.core.config import settings
 from pesa_api.core.database import get_db
@@ -4149,23 +4149,44 @@ async def asignar_orden_admin(
 # ══════════════════════════════════════════════════════════════════════════════
 
 class PendienteFirmaBody(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    tipo_documento: Optional[str] = None
+    modalidad: Optional[str] = None
     firma_tecnico: Optional[str] = None
     firma_tecnico_b64: Optional[str] = None
     observaciones: Optional[str] = None
     dictamen: Optional[str] = None
     marca: Optional[str] = None
+    indicador_marca: Optional[str] = None
     modelo: Optional[str] = None
+    indicador_modelo: Optional[str] = None
     ns: Optional[str] = None
     serie: Optional[str] = None
+    indicador_serie: Optional[str] = None
     ubicacion: Optional[str] = None
     id_equipo: Optional[str] = None
     id_indicador: Optional[str] = None
-    alcance_max: Optional[float] = None
-    capacidad_maxima: Optional[float] = None
-    div_minima: Optional[float] = None
-    division_minima: Optional[float] = None
+    indicador_id: Optional[str] = None
+    alcance_max: Optional[Union[float, int, str]] = None
+    capacidad_maxima: Optional[Union[float, int, str]] = None
+    cap_maxima: Optional[Union[float, int, str]] = None
+    div_minima: Optional[Union[float, int, str]] = None
+    division_minima: Optional[Union[float, int, str]] = None
     unidad_medida: Optional[str] = None
     tipo_instrumento: Optional[str] = None
+    celda_a_marca: Optional[str] = None
+    celda_a_modelo: Optional[str] = None
+    celda_a_capacidad: Optional[str] = None
+    celda_a_cantidad: Optional[int] = None
+    celdas_mixtas: Optional[bool] = None
+    celda_b_marca: Optional[str] = None
+    celda_b_modelo: Optional[str] = None
+    celda_b_capacidad: Optional[str] = None
+    celda_b_cantidad: Optional[int] = None
+    celdas_grupos: Optional[List[Dict[str, Any]]] = None
+    num_celdas: Optional[int] = None
+    tipo_estructura: Optional[str] = None
     numero_cca: Optional[str] = None
     numero_dve: Optional[str] = None
     holograma_anterior: Optional[str] = None
@@ -4209,6 +4230,10 @@ async def ejecutar_pendiente_firma(
     row = await db.fetchrow(
         """
         SELECT os.id, os.folio_os, os.id_tecnico, os.estado, os.tecnico_recaba_firma_id,
+               os.tipo_documento, os.modalidad, os.marca, os.modelo, os.ns, os.id_equipo, os.ubicacion,
+               os.alcance_max, os.capacidad_maxima, os.div_minima, os.division_minima,
+               os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad,
+               os.datos_tecnicos_json, COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                COALESCE(tc.nombre_completo, '') AS tecnico_nombre,
                tc.firma_digital AS perfil_firma_tecnico,
                NULLIF(TRIM(COALESCE(os.firma_tecnico, os.firma_tecnico_b64, '')), '') AS firma_tecnico_actual
@@ -4228,6 +4253,21 @@ async def ejecutar_pendiente_firma(
     actual_id = row["id"]
     actual_folio = row["folio_os"]
 
+    from pesa_api.routers.equipos import (
+        parse_opt_float_re,
+        sincronizar_equipo_por_folio_async,
+        validar_y_sincronizar_re_payload,
+    )
+
+    body_dict = body.model_dump(exclude_unset=True)
+    await validar_y_sincronizar_re_payload(
+        folio=actual_folio,
+        tipo_documento=row.get("tipo_documento"),
+        payload=body_dict,
+        existing_row=dict(row),
+        modalidad=body.modalidad or row.get("modalidad"),
+    )
+
     # Asegurar firma del técnico responsable original (enviada o de su perfil en cat_tecnicos)
     firma_tec = (
         (body.firma_tecnico or body.firma_tecnico_b64 or "").strip()
@@ -4244,10 +4284,16 @@ async def ejecutar_pendiente_firma(
             else str(body.datos_tecnicos_json)
         )
 
-    ns_eff = (body.ns or body.serie or "").strip() or None
-    id_eq_eff = (body.id_equipo or body.id_indicador or "").strip() or None
-    cap_eff = body.alcance_max if body.alcance_max is not None else body.capacidad_maxima
-    div_eff = body.div_minima if body.div_minima is not None else body.division_minima
+    marca_eff = (body.marca or body.indicador_marca or "").strip() or None
+    modelo_eff = (body.modelo or body.indicador_modelo or "").strip() or None
+    ns_eff = (body.ns or body.serie or body.indicador_serie or "").strip() or None
+    id_eq_eff = (body.id_equipo or body.id_indicador or body.indicador_id or "").strip() or None
+    cap_eff = parse_opt_float_re(
+        body.alcance_max if body.alcance_max is not None else (
+            body.capacidad_maxima if body.capacidad_maxima is not None else body.cap_maxima
+        )
+    )
+    div_eff = parse_opt_float_re(body.div_minima if body.div_minima is not None else body.division_minima)
     sust_eff = (
         body.aplica_cargas_sustitucion
         if body.aplica_cargas_sustitucion is not None
@@ -4303,8 +4349,8 @@ async def ejecutar_pendiente_firma(
         firma_tec,
         body.observaciones,
         body.dictamen,
-        body.marca,
-        body.modelo,
+        marca_eff,
+        modelo_eff,
         ns_eff,
         body.ubicacion,
         id_eq_eff,
@@ -4372,6 +4418,38 @@ async def ejecutar_pendiente_firma(
             float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
             float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
         )
+
+    # Guardar columnas específicas de celdas si fueron enviadas y sincronizar equipos_cliente
+    dt_p = body.datos_tecnicos_json if isinstance(body.datos_tecnicos_json, dict) else {}
+    celda_m = (body.celda_a_marca or dt_p.get("celda_a_marca") or "").strip() or None
+    celda_mod = (body.celda_a_modelo or dt_p.get("celda_a_modelo") or "").strip() or None
+    celda_cap = (body.celda_a_capacidad or dt_p.get("celda_a_capacidad") or "").strip() or None
+    celda_cant = body.celda_a_cantidad or dt_p.get("celda_a_cantidad") or body.num_celdas
+    if any(v is not None for v in (celda_m, celda_mod, celda_cap, celda_cant)):
+        try:
+            await db.execute(
+                """
+                UPDATE ordenes_servicio SET
+                    celda_a_marca     = COALESCE($1, celda_a_marca),
+                    celda_a_modelo    = COALESCE($2, celda_a_modelo),
+                    celda_a_capacidad = COALESCE($3, celda_a_capacidad),
+                    celda_a_cantidad  = COALESCE($4, celda_a_cantidad)
+                WHERE id = $5
+                """,
+                celda_m,
+                celda_mod,
+                celda_cap,
+                int(celda_cant) if celda_cant is not None else None,
+                actual_id,
+            )
+        except Exception:
+            pass
+
+    if not row.get("es_entrenamiento") and not str(actual_folio or "").strip().upper().startswith("ENT-"):
+        try:
+            await sincronizar_equipo_por_folio_async(db, actual_folio)
+        except Exception as exc_eq:
+            logger.warning("[PENDIENTE_FIRMA] Auto-sync equipo omitido (%s): %s", actual_folio, exc_eq)
 
     logger.info(
         "[PENDIENTE_FIRMA] %s guardada pendiente de firma (responsable=%s, firma_tec=%s)",

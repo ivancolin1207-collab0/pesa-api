@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import logging
+import re as _re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -28,11 +29,59 @@ if _SERVICIOS_DIR not in sys.path:
 
 from services.equipo_service import (  # noqa: E402
     asegurar_tablas_equipos_async,
+    es_documento_re,
     formatear_resumen_celdas,
     limpiar_valor_real,
     merge_campos_no_destructivo,
     normalizar_identificador,
+    sincronizar_equipo_por_folio_async,
+    validar_campos_obligatorios_re,
 )
+
+
+def parse_opt_float_re(val: Any) -> Optional[float]:
+    """Extrae un float positivo/numérico de campos como '2500 kg' o '0.5' para columnas FLOAT."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    s_norm = _re.sub(r"(?<=\d)[,\s](?=\d{3}(?:\D|$))", "", s)
+    if "," in s_norm and "." not in s_norm:
+        s_norm = s_norm.replace(",", ".")
+    m = _re.search(r"(-?\d+(?:\.\d+)?)", s_norm)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
+
+
+async def validar_y_sincronizar_re_payload(
+    *,
+    folio: str,
+    tipo_documento: Any,
+    payload: Optional[dict[str, Any]],
+    existing_row: Optional[dict[str, Any]] = None,
+    permitir_fisico_sin_campos: bool = False,
+    modalidad: Any = None,
+) -> None:
+    """Valida los 10 campos obligatorios de RE (HTTP 400 si falta alguno)."""
+    if not es_documento_re(folio, tipo_documento, payload):
+        return
+    eff_mod = str(modalidad or (payload.get("modalidad") if isinstance(payload, dict) else "") or (existing_row.get("modalidad") if isinstance(existing_row, dict) else "") or "").strip().upper()
+    has_dt = bool(isinstance(payload, dict) and payload.get("datos_tecnicos_json"))
+    if permitir_fisico_sin_campos and eff_mod == "FISICO" and not has_dt:
+        return
+    faltantes = validar_campos_obligatorios_re(payload, existing_row=existing_row)
+    if faltantes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Faltan campos obligatorios en Revisión de Báscula (RE): {', '.join(faltantes)}",
+        )
 
 router = APIRouter()
 logger = logging.getLogger("pesa_api.equipos")

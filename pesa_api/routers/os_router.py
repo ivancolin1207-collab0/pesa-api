@@ -575,6 +575,10 @@ async def upload_pdf_tablet_os(
     row = await db.fetchrow(
         """
         SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
+               tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+               alcance_max, capacidad_maxima, div_minima, division_minima,
+               celda_a_marca, celda_a_modelo, celda_a_capacidad,
+               datos_tecnicos_json, COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento,
                NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
         FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
         """,
@@ -583,6 +587,30 @@ async def upload_pdf_tablet_os(
     if row is None:
         raise HTTPException(status_code=404, detail=f"OS '{clean_folio}' no encontrada")
     verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
+
+    p_pre: dict = {}
+    if data:
+        try:
+            dec = json.loads(data)
+            if isinstance(dec, dict):
+                p_pre = dec
+        except Exception:
+            p_pre = {}
+
+    from pesa_api.routers.equipos import (
+        parse_opt_float_re,
+        sincronizar_equipo_por_folio_async,
+        validar_y_sincronizar_re_payload,
+    )
+
+    await validar_y_sincronizar_re_payload(
+        folio=row["folio_os"],
+        tipo_documento=row.get("tipo_documento"),
+        payload=p_pre,
+        existing_row=dict(row),
+        permitir_fisico_sin_campos=True,
+        modalidad=p_pre.get("modalidad") or row.get("modalidad"),
+    )
 
     mi_id_up = current_user.get("id_tecnico")
     rec_id_up = row.get("tecnico_recaba_firma_id")
@@ -702,14 +730,24 @@ async def upload_pdf_tablet_os(
                 except Exception:
                     pass
 
-            marca_up = str(p.get("marca") or dt_map.get("marca") or "").strip() or None
-            modelo_up = str(p.get("modelo") or dt_map.get("modelo") or "").strip() or None
+            marca_up = str(p.get("marca") or p.get("indicador_marca") or dt_map.get("marca") or dt_map.get("indicador_marca") or "").strip() or None
+            modelo_up = str(p.get("modelo") or p.get("indicador_modelo") or dt_map.get("modelo") or dt_map.get("indicador_modelo") or "").strip() or None
             id_eq_up = str(
                 p.get("id_indicador") or p.get("id_equipo") or p.get("indicador_id")
-                or dt_map.get("id_indicador") or dt_map.get("id_equipo") or ""
+                or dt_map.get("id_indicador") or dt_map.get("id_equipo") or dt_map.get("indicador_id") or ""
             ).strip() or None
-            ns_up = str(p.get("ns") or p.get("serie") or dt_map.get("ns") or dt_map.get("serie") or "").strip() or None
+            ns_up = str(p.get("ns") or p.get("serie") or p.get("indicador_serie") or dt_map.get("ns") or dt_map.get("serie") or dt_map.get("indicador_serie") or "").strip() or None
             ubic_up = str(p.get("ubicacion") or dt_map.get("ubicacion") or "").strip() or None
+            cap_num_up = parse_opt_float_re(p.get("alcance_max") or p.get("capacidad_maxima") or p.get("cap_maxima") or dt_map.get("alcance_max") or dt_map.get("capacidad_maxima") or dt_map.get("cap_maxima"))
+            div_num_up = parse_opt_float_re(p.get("div_minima") or p.get("division_minima") or dt_map.get("div_minima") or dt_map.get("division_minima"))
+            celda_m_up = str(p.get("celda_a_marca") or dt_map.get("celda_a_marca") or "").strip() or None
+            celda_mod_up = str(p.get("celda_a_modelo") or dt_map.get("celda_a_modelo") or "").strip() or None
+            celda_cap_up = str(p.get("celda_a_capacidad") or dt_map.get("celda_a_capacidad") or "").strip() or None
+            celda_cant_raw = p.get("celda_a_cantidad") or dt_map.get("celda_a_cantidad") or p.get("num_celdas") or dt_map.get("num_celdas")
+            try:
+                celda_cant_up = int(celda_cant_raw) if celda_cant_raw is not None and str(celda_cant_raw).strip() else None
+            except Exception:
+                celda_cant_up = None
             cca_raw = str(p.get("numero_cca") or p.get("cca") or dt_map.get("numero_cca") or dt_map.get("cca") or "").strip()
             dve_raw = str(p.get("numero_dve") or p.get("folio_dve") or dt_map.get("numero_dve") or dt_map.get("folio_dve") or "").strip()
             cca_up = None if (not cca_raw or re.match(r"^CCA\.\d{2}\.?$", cca_raw, re.IGNORECASE)) else cca_raw
@@ -751,12 +789,32 @@ async def upload_pdf_tablet_os(
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
                 recab_por_p,
             )
-            if p.get("datos_tecnicos_json"):
+            if p.get("datos_tecnicos_json") or p:
                 try:
-                    dt_str = json.dumps(p["datos_tecnicos_json"], ensure_ascii=False) if isinstance(p["datos_tecnicos_json"], dict) else str(p["datos_tecnicos_json"])
+                    dt_src = p.get("datos_tecnicos_json") or p
+                    dt_str = json.dumps(dt_src, ensure_ascii=False) if isinstance(dt_src, dict) else str(dt_src)
                     await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
                 except Exception as e_dt:
                     logger.warning("[UPLOAD-PDF OS] No se pudo guardar datos_tecnicos_json: %s", e_dt)
+            if any(v is not None for v in (cap_num_up, div_num_up, celda_m_up, celda_mod_up, celda_cap_up, celda_cant_up)):
+                try:
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio SET
+                            alcance_max       = COALESCE($1, alcance_max),
+                            capacidad_maxima  = COALESCE($1, capacidad_maxima),
+                            div_minima        = COALESCE($2, div_minima),
+                            division_minima   = COALESCE($2, division_minima),
+                            celda_a_marca     = COALESCE($3, celda_a_marca),
+                            celda_a_modelo    = COALESCE($4, celda_a_modelo),
+                            celda_a_capacidad = COALESCE($5, celda_a_capacidad),
+                            celda_a_cantidad  = COALESCE($6, celda_a_cantidad)
+                        WHERE id = $7
+                        """,
+                        cap_num_up, div_num_up, celda_m_up, celda_mod_up, celda_cap_up, celda_cant_up, actual_id,
+                    )
+                except Exception:
+                    pass
             fecha_raw = str(p.get("fecha") or p.get("fecha_servicio") or "").strip()
             if fecha_raw:
                 fecha_iso = fecha_raw[:10]
@@ -830,6 +888,12 @@ async def upload_pdf_tablet_os(
         except Exception as e_cc:
             logger.warning("[UPLOAD-PDF OS] No se pudo guardar correo_cliente: %s", e_cc)
 
+    if not row.get("es_entrenamiento") and not str(actual_folio or "").strip().upper().startswith("ENT-"):
+        try:
+            await sincronizar_equipo_por_folio_async(db, actual_folio)
+        except Exception as e_eq_up:
+            logger.warning("[UPLOAD-PDF OS] Auto-sync equipo omitido (%s): %s", actual_folio, e_eq_up)
+
     try:
         import asyncio
         from pesa_api.core.email_service import enviar_email_orden
@@ -862,6 +926,10 @@ async def sync_data_os(
     row = await db.fetchrow(
         """
         SELECT id, folio_os, id_tecnico, tecnico_recaba_firma_id,
+               tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+               alcance_max, capacidad_maxima, div_minima, division_minima,
+               celda_a_marca, celda_a_modelo, celda_a_capacidad,
+               datos_tecnicos_json, COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento,
                NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
         FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
         """,
@@ -870,6 +938,25 @@ async def sync_data_os(
     if row is None:
         raise HTTPException(status_code=404, detail=f"OS '{clean_folio}' no encontrada")
     verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
+
+    estado_final = payload.get("nuevo_estado") or payload.get("estado") or "COMPLETADA"
+    es_pend_firma_sd = str(estado_final).strip().upper() == "PENDIENTE_FIRMA"
+    es_cierre_o_pend_sd = str(estado_final).strip().upper() in (
+        "PENDIENTE_FIRMA", "COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "FIRMADA"
+    )
+    from pesa_api.routers.equipos import (
+        parse_opt_float_re,
+        sincronizar_equipo_por_folio_async,
+        validar_y_sincronizar_re_payload,
+    )
+    if es_cierre_o_pend_sd:
+        await validar_y_sincronizar_re_payload(
+            folio=row["folio_os"],
+            tipo_documento=row.get("tipo_documento"),
+            payload=payload,
+            existing_row=dict(row),
+            modalidad=payload.get("modalidad") or row.get("modalidad"),
+        )
 
     mi_id_sd = current_user.get("id_tecnico")
     rec_id_sd = row.get("tecnico_recaba_firma_id")
@@ -887,9 +974,6 @@ async def sync_data_os(
 
     actual_id = row["id"]
     actual_folio = row["folio_os"]
-
-    estado_final = payload.get("nuevo_estado") or payload.get("estado") or "COMPLETADA"
-    es_pend_firma_sd = str(estado_final).strip().upper() == "PENDIENTE_FIRMA"
 
     await db.execute(
         """
@@ -934,6 +1018,46 @@ async def sync_data_os(
             await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
         except Exception as e_dt_sd:
             logger.warning("[SYNC DATA] No se pudo guardar datos_tecnicos_json: %s", e_dt_sd)
+
+    try:
+        m_sd = str(payload.get("marca") or payload.get("indicador_marca") or "").strip() or None
+        mo_sd = str(payload.get("modelo") or payload.get("indicador_modelo") or "").strip() or None
+        ns_sd = str(payload.get("ns") or payload.get("serie") or payload.get("indicador_serie") or "").strip() or None
+        id_sd = str(payload.get("id_equipo") or payload.get("id_indicador") or payload.get("indicador_id") or "").strip() or None
+        ub_sd = str(payload.get("ubicacion") or "").strip() or None
+        cap_sd = parse_opt_float_re(payload.get("alcance_max") or payload.get("capacidad_maxima") or payload.get("cap_maxima"))
+        div_sd = parse_opt_float_re(payload.get("div_minima") or payload.get("division_minima"))
+        cm_sd = str(payload.get("celda_a_marca") or "").strip() or None
+        cmod_sd = str(payload.get("celda_a_modelo") or "").strip() or None
+        ccap_sd = str(payload.get("celda_a_capacidad") or "").strip() or None
+        if any(v is not None for v in (m_sd, mo_sd, ns_sd, id_sd, ub_sd, cap_sd, div_sd, cm_sd, cmod_sd, ccap_sd)):
+            await db.execute(
+                """
+                UPDATE ordenes_servicio SET
+                    marca             = COALESCE($1, marca),
+                    modelo            = COALESCE($2, modelo),
+                    ns                = COALESCE($3, ns),
+                    id_equipo         = COALESCE($4, id_equipo),
+                    ubicacion         = COALESCE($5, ubicacion),
+                    alcance_max       = COALESCE($6, alcance_max),
+                    capacidad_maxima  = COALESCE($6, capacidad_maxima),
+                    div_minima        = COALESCE($7, div_minima),
+                    division_minima   = COALESCE($7, division_minima),
+                    celda_a_marca     = COALESCE($8, celda_a_marca),
+                    celda_a_modelo    = COALESCE($9, celda_a_modelo),
+                    celda_a_capacidad = COALESCE($10, celda_a_capacidad)
+                WHERE id = $11
+                """,
+                m_sd, mo_sd, ns_sd, id_sd, ub_sd, cap_sd, div_sd, cm_sd, cmod_sd, ccap_sd, actual_id,
+            )
+    except Exception:
+        pass
+
+    if not row.get("es_entrenamiento") and not str(actual_folio or "").strip().upper().startswith("ENT-"):
+        try:
+            await sincronizar_equipo_por_folio_async(db, actual_folio)
+        except Exception:
+            pass
 
     fecha_raw_sd = str(payload.get("fecha") or payload.get("fecha_servicio") or "").strip()
     if fecha_raw_sd:

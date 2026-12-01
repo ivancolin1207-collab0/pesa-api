@@ -5,7 +5,7 @@ inspección visual con Cumple/No Cumple, periféricos y estado final.
 """
 import logging
 from datetime import date
-from typing import Optional
+from typing import Any, Optional
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -445,16 +445,17 @@ class REFormWidget(QWidget):
         def f(r, c, lbl, attr, w=160, cs=1):
             lab = QLabel(lbl); lab.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
             fld = QLineEdit(); fld.setStyleSheet(_FIELD_STYLE); fld.setFixedHeight(32)
+            fld.textChanged.connect(lambda _t, widget=fld: widget.setStyleSheet(_FIELD_STYLE))
             setattr(self, attr, fld)
             gl.addWidget(lab, r*2, c, 1, cs); gl.addWidget(fld, r*2+1, c, 1, cs)
 
-        f(1, 0, "MARCA",                "_txt_marca", 160)
-        f(1, 1, "MODELO",               "_txt_modelo", 160)
-        f(1, 2, "NÚMERO DE SERIE",       "_txt_ns", 160)
-        f(1, 3, "ALCANCE MÁXIMO",        "_txt_alcance", 130)
+        f(1, 0, "MARCA INDICADOR *",     "_txt_marca", 160)
+        f(1, 1, "MODELO INDICADOR *",    "_txt_modelo", 160)
+        f(1, 2, "No. DE SERIE *",        "_txt_ns", 160)
+        f(1, 3, "CAPACIDAD MÁX. *",      "_txt_alcance", 130)
 
         f(2, 0, "TIPO DE INSTRUMENTO",   "_txt_tipo_inst", 160)
-        f(2, 1, "DIVISIÓN MÍNIMA",       "_txt_div_min", 130)
+        f(2, 1, "DIVISIÓN MÍN. (d) *",   "_txt_div_min", 130)
         f(2, 2, "DIV. VERIFICACIÓN",     "_txt_div_ver", 130)
         f(2, 3, "NÚMERO CCA",            "_txt_cca", 130)
         import datetime
@@ -463,8 +464,8 @@ class REFormWidget(QWidget):
         if not self._txt_cca.text():
             self._txt_cca.setText(f"CCA.{_anio}.")
 
-        f(3, 0, "UBICACIÓN EXACTA",      "_txt_ubicacion", 200, 2)
-        f(3, 2, "ID INTERNO",            "_txt_id_interno", 130)
+        f(3, 0, "UBICACIÓN *",           "_txt_ubicacion", 200, 2)
+        f(3, 2, "ID INDICADOR *",        "_txt_id_interno", 130)
         f(3, 3, "HOLOGRAMA ANTERIOR",    "_txt_holograma", 130)
 
         # Tipo de báscula + celdas
@@ -493,6 +494,48 @@ class REFormWidget(QWidget):
         row_nc.addStretch()
         gl.addWidget(lbl_nc, 8, 2, 1, 2)
         gl.addLayout(row_nc, 9, 2, 1, 2)
+
+        # Subbloque Celdas de Carga (3 campos obligatorios Grupo A + Grupo B opcional Mixto)
+        lbl_modo_c = QLabel("ARREGLO DE CELDAS DE CARGA")
+        lbl_modo_c.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        self._cmb_celdas_modo = QComboBox()
+        self._cmb_celdas_modo.addItems(["Homogéneo (Único)", "Mixto (Grupo A + Grupo B)"])
+        self._cmb_celdas_modo.setFixedHeight(32)
+        gl.addWidget(lbl_modo_c, 10, 0, 1, 2)
+        gl.addWidget(self._cmb_celdas_modo, 11, 0, 1, 2)
+
+        f(6, 0, "MARCA DE CELDAS *",        "_txt_celda_a_marca", 160)
+        f(6, 1, "MODELO DE CELDAS *",       "_txt_celda_a_modelo", 160)
+        f(6, 2, "CAPACIDAD INDIV. *",       "_txt_celda_a_cap", 160, 2)
+
+        self._widget_celdas_b = QWidget()
+        self._widget_celdas_b.setStyleSheet("background: transparent;")
+        gb_lay = QGridLayout(self._widget_celdas_b)
+        gb_lay.setContentsMargins(0, 4, 0, 0)
+        gb_lay.setHorizontalSpacing(16)
+        gb_lay.setVerticalSpacing(4)
+        for col_idx, (lbl_b, attr_b, ph_b) in enumerate([
+            ("MARCA CELDAS GRUPO B *", " _txt_celda_b_marca", "Ej. Rice Lake"),
+            ("MODELO CELDAS GRUPO B *", " _txt_celda_b_modelo", "Ej. RL30000I"),
+            ("CAPACIDAD INDIV. B *", " _txt_celda_b_cap", "Ej. 5000 lb"),
+        ]):
+            attr_clean = attr_b.strip()
+            lb = QLabel(lbl_b); lb.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+            ed = QLineEdit(); ed.setPlaceholderText(ph_b); ed.setFixedHeight(32); ed.setStyleSheet(_FIELD_STYLE)
+            ed.textChanged.connect(lambda _t, w=ed: w.setStyleSheet(_FIELD_STYLE))
+            setattr(self, attr_clean, ed)
+            gb_lay.addWidget(lb, 0, col_idx)
+            gb_lay.addWidget(ed, 1, col_idx)
+        lb_cant_b = QLabel("CANT. GRUPO B"); lb_cant_b.setStyleSheet("color:#86868B; font-size:10px; font-weight:700;")
+        self._spin_celda_b_cant = QSpinBox()
+        self._spin_celda_b_cant.setRange(1, 12); self._spin_celda_b_cant.setValue(2); self._spin_celda_b_cant.setFixedHeight(32)
+        gb_lay.addWidget(lb_cant_b, 0, 3)
+        gb_lay.addWidget(self._spin_celda_b_cant, 1, 3)
+        gl.addWidget(self._widget_celdas_b, 14, 0, 1, 4)
+        self._widget_celdas_b.setVisible(False)
+        self._cmb_celdas_modo.currentIndexChanged.connect(
+            lambda idx: self._widget_celdas_b.setVisible(idx == 1)
+        )
 
         self._form_layout.addWidget(grp)
 
@@ -867,8 +910,14 @@ class REFormWidget(QWidget):
         self._txt_alcance.setText(eq.get("capacidad_maxima") or "")
         self._txt_div_min.setText(eq.get("division_minima") or "")
         self._txt_tipo_inst.setText(eq.get("tipo_instrumento") or "")
-        self._txt_ubicacion.setText(eq.get("ubicacion_interna") or "")
-        self._txt_id_interno.setText(eq.get("id_indicador_equipo") or "")
+        self._txt_ubicacion.setText(eq.get("ubicacion_interna") or eq.get("ubicacion") or "")
+        self._txt_id_interno.setText(eq.get("id_indicador_equipo") or eq.get("id_equipo") or "")
+        if hasattr(self, "_txt_celda_a_marca"):
+            self._txt_celda_a_marca.setText(eq.get("celda_marca") or "")
+        if hasattr(self, "_txt_celda_a_modelo"):
+            self._txt_celda_a_modelo.setText(eq.get("celda_modelo") or "")
+        if hasattr(self, "_txt_celda_a_cap"):
+            self._txt_celda_a_cap.setText(eq.get("celda_capacidad") or "")
 
     def _load_historial(self) -> None:
         try:
@@ -933,16 +982,93 @@ class REFormWidget(QWidget):
             result.append({"tipo": key, "descripcion": desc, **d})
         return result
 
+    def _build_re_validation_payload(self) -> dict[str, Any]:
+        es_mixto = self._cmb_celdas_modo.currentIndex() == 1
+        return {
+            "tipo_documento": "RE",
+            "indicador_marca": self._txt_marca.text().strip(),
+            "marca": self._txt_marca.text().strip(),
+            "indicador_modelo": self._txt_modelo.text().strip(),
+            "modelo": self._txt_modelo.text().strip(),
+            "indicador_serie": self._txt_ns.text().strip(),
+            "ns": self._txt_ns.text().strip(),
+            "indicador_id": self._txt_id_interno.text().strip(),
+            "id_equipo": self._txt_id_interno.text().strip(),
+            "cap_maxima": self._txt_alcance.text().strip(),
+            "capacidad_maxima": self._txt_alcance.text().strip(),
+            "div_minima": self._txt_div_min.text().strip(),
+            "division_minima": self._txt_div_min.text().strip(),
+            "ubicacion": self._txt_ubicacion.text().strip(),
+            "celdas_mixtas": es_mixto,
+            "celda_a_marca": self._txt_celda_a_marca.text().strip(),
+            "celda_a_modelo": self._txt_celda_a_modelo.text().strip(),
+            "celda_a_capacidad": self._txt_celda_a_cap.text().strip(),
+            "celda_a_cantidad": self._num_celdas,
+            "celda_b_marca": self._txt_celda_b_marca.text().strip() if es_mixto else "",
+            "celda_b_modelo": self._txt_celda_b_modelo.text().strip() if es_mixto else "",
+            "celda_b_capacidad": self._txt_celda_b_cap.text().strip() if es_mixto else "",
+            "celda_b_cantidad": self._spin_celda_b_cant.value() if es_mixto else None,
+        }
+
+    def validar_campos_obligatorios(self, *, mostrar_alerta: bool = True) -> list[str]:
+        """Valida los 10 campos obligatorios de RE y resalta en rojo corporativo los faltantes."""
+        from services.equipo_service import validar_campos_obligatorios_re
+        from ui.theme import theme_manager
+
+        faltantes = validar_campos_obligatorios_re(self._build_re_validation_payload())
+        err_color = "#F03E55" if theme_manager.is_dark else "#C8102E"
+        err_style = (
+            f"QLineEdit {{ border: 2px solid {err_color}; border-radius: 6px; padding: 2px 6px; }}"
+        )
+        mapa_widgets = {
+            "Marca Indicador": self._txt_marca,
+            "Modelo Indicador": self._txt_modelo,
+            "No. de Serie": self._txt_ns,
+            "ID Indicador": self._txt_id_interno,
+            "Capacidad Máx.": self._txt_alcance,
+            "División Mín. (d)": self._txt_div_min,
+            "Ubicación": self._txt_ubicacion,
+            "Marca de Celdas": self._txt_celda_a_marca,
+            "Modelo de Celdas": self._txt_celda_a_modelo,
+            "Capacidad Indiv. de Celdas": self._txt_celda_a_cap,
+            "Marca de Celdas (Grupo B)": self._txt_celda_b_marca,
+            "Modelo de Celdas (Grupo B)": self._txt_celda_b_modelo,
+            "Capacidad Indiv. de Celdas (Grupo B)": self._txt_celda_b_cap,
+        }
+        primer_widget = None
+        for label, w in mapa_widgets.items():
+            if label in faltantes:
+                w.setStyleSheet(err_style)
+                if primer_widget is None:
+                    primer_widget = w
+            else:
+                w.setStyleSheet(_FIELD_STYLE)
+
+        if faltantes:
+            if primer_widget is not None:
+                primer_widget.setFocus()
+            if mostrar_alerta:
+                QMessageBox.warning(
+                    self,
+                    "Campos Obligatorios Incompletos (RE)",
+                    "Completa los datos obligatorios antes de continuar:\n\n• "
+                    + "\n• ".join(faltantes),
+                )
+        return faltantes
+
     # ── Guardar ───────────────────────────────────────────────────────────────
     def _save(self) -> None:
         if not self._combo_cliente.currentData():
             QMessageBox.warning(self, "Validación", "Seleccione un cliente.")
+            return
+        if self.validar_campos_obligatorios(mostrar_alerta=True):
             return
 
         fecha_q = self._date_edit.date()
         sucursal_id  = self._combo_sucursal.currentData()
         eq_cat_id    = self._combo_equipo_cat.currentData()
         direccion    = self._txt_direccion.text().strip()
+        es_mixto     = self._cmb_celdas_modo.currentIndex() == 1
         data = {
             "fecha":              date(fecha_q.year(), fecha_q.month(), fecha_q.day()),
             "id_cliente":         self._combo_cliente.currentData(),
@@ -954,8 +1080,19 @@ class REFormWidget(QWidget):
             "numero_serie":       self._txt_ns.text().strip() or None,
             "id_indicador_equipo": self._txt_id_interno.text().strip() or None,
             "ubicacion_interna":  self._txt_ubicacion.text().strip() or None,
+            "capacidad_maxima":   self._txt_alcance.text().strip() or None,
+            "division_minima":    self._txt_div_min.text().strip() or None,
             "tipo_bascula":       self._combo_tipo_bascula.currentText().strip() or None,
             "num_celdas":         self._num_celdas,
+            "celdas_mixtas":      es_mixto,
+            "celda_a_marca":      self._txt_celda_a_marca.text().strip() or None,
+            "celda_a_modelo":     self._txt_celda_a_modelo.text().strip() or None,
+            "celda_a_capacidad":  self._txt_celda_a_cap.text().strip() or None,
+            "celda_a_cantidad":   self._num_celdas,
+            "celda_b_marca":      self._txt_celda_b_marca.text().strip() or None if es_mixto else None,
+            "celda_b_modelo":     self._txt_celda_b_modelo.text().strip() or None if es_mixto else None,
+            "celda_b_capacidad":  self._txt_celda_b_cap.text().strip() or None if es_mixto else None,
+            "celda_b_cantidad":   self._spin_celda_b_cant.value() if es_mixto else None,
             "horario":            self._txt_horario.text().strip() or None,
             "contacto_nombre":    None,
             "contacto_telefono":  None,
@@ -998,6 +1135,8 @@ class REFormWidget(QWidget):
             self._btn_guardar.setText("Guardar Reporte")
 
     def _generate_pdf(self) -> None:
+        if self.validar_campos_obligatorios(mostrar_alerta=True):
+            return
         rev_id = getattr(self, "_last_revision_id", None)
         if not rev_id:
             QMessageBox.warning(self, "Sin Reporte", "Guarde el reporte primero.")
@@ -1012,6 +1151,26 @@ class REFormWidget(QWidget):
             celdas      = revision_bascula_repo.get_celdas(rev_id)
             inspeccion  = revision_bascula_repo.get_inspeccion(rev_id)
             perifericos = revision_bascula_repo.get_perifericos(rev_id)
+
+            es_mixto = self._cmb_celdas_modo.currentIndex() == 1
+            rv_data.update({
+                "indicador_marca": self._txt_marca.text().strip(),
+                "indicador_modelo": self._txt_modelo.text().strip(),
+                "indicador_serie": self._txt_ns.text().strip(),
+                "indicador_id": self._txt_id_interno.text().strip(),
+                "cap_maxima": self._txt_alcance.text().strip(),
+                "div_minima": self._txt_div_min.text().strip(),
+                "ubicacion": self._txt_ubicacion.text().strip(),
+                "celdas_mixtas": es_mixto,
+                "celda_a_marca": self._txt_celda_a_marca.text().strip(),
+                "celda_a_modelo": self._txt_celda_a_modelo.text().strip(),
+                "celda_a_capacidad": self._txt_celda_a_cap.text().strip(),
+                "celda_a_cantidad": self._num_celdas,
+                "celda_b_marca": self._txt_celda_b_marca.text().strip() if es_mixto else "",
+                "celda_b_modelo": self._txt_celda_b_modelo.text().strip() if es_mixto else "",
+                "celda_b_capacidad": self._txt_celda_b_cap.text().strip() if es_mixto else "",
+                "celda_b_cantidad": self._spin_celda_b_cant.value() if es_mixto else None,
+            })
 
             # Inyectar dirección unificada desde el widget
             direccion_widget = self._txt_direccion.text().strip()
@@ -1061,8 +1220,13 @@ class REFormWidget(QWidget):
         for w in [self._txt_marca, self._txt_modelo, self._txt_ns,
                   self._txt_alcance, self._txt_tipo_inst, self._txt_div_min,
                   self._txt_div_ver, self._txt_cca, self._txt_ubicacion,
-                  self._txt_id_interno, self._txt_holograma]:
+                  self._txt_id_interno, self._txt_holograma,
+                  self._txt_celda_a_marca, self._txt_celda_a_modelo, self._txt_celda_a_cap,
+                  self._txt_celda_b_marca, self._txt_celda_b_modelo, self._txt_celda_b_cap]:
             w.clear()
+            w.setStyleSheet(_FIELD_STYLE)
+        self._cmb_celdas_modo.setCurrentIndex(0)
+        self._widget_celdas_b.setVisible(False)
         for row in self._inspeccion_rows:
             row._state = None; row._obs.clear(); row._update_styles()
         self._txt_obs_generales.clear()

@@ -26,6 +26,7 @@ import '../services/pdf_service.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/re_validator.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
@@ -78,9 +79,33 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
   final _celdaAMarcaCtrl = TextEditingController();
   final _celdaAModeloCtrl = TextEditingController();
   final _celdaACapCtrl = TextEditingController();
+  final _celdaBMarcaCtrl = TextEditingController();
+  final _celdaBModeloCtrl = TextEditingController();
+  final _celdaBCapCtrl = TextEditingController();
 
   String _tipoEstructura = 'PLATAFORMA';
   int _numCeldas = 4; // Soportando 1 a 12 celdas
+  bool _celdasMixtas = false;
+  int _celdaBCant = 2;
+  Set<String> _missingFieldKeys = <String>{};
+  final Map<String, GlobalKey> _fieldKeys = {
+    for (final k in const [
+      'indicador_marca',
+      'indicador_modelo',
+      'indicador_serie',
+      'indicador_id',
+      'cap_maxima',
+      'div_minima',
+      'ubicacion',
+      'celda_a_marca',
+      'celda_a_modelo',
+      'celda_a_capacidad',
+      'celda_b_marca',
+      'celda_b_modelo',
+      'celda_b_capacidad',
+    ])
+      k: GlobalKey(),
+  };
   List<Map<String, dynamic>> _equiposCliente = [];
   Map<String, dynamic>? _equipoCoincidente;
 
@@ -270,9 +295,18 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       'planta',
     ]);
 
-    _celdaAMarcaCtrl.text = _pickFromMap(merged, ['celda_a_marca', 'marca_celda'], _marcaIndCtrl.text);
-    _celdaAModeloCtrl.text = _pickFromMap(merged, ['celda_a_modelo', 'modelo_celda'], _modeloIndCtrl.text);
-    _celdaACapCtrl.text = _pickFromMap(merged, ['celda_a_capacidad', 'capacidad_celda'], _capMaxCtrl.text);
+    _celdaAMarcaCtrl.text = _pickFromMap(merged, ['celda_a_marca', 'celdas_marca_1', 'marca_celda', 'celda_marca']);
+    _celdaAModeloCtrl.text = _pickFromMap(merged, ['celda_a_modelo', 'celdas_modelo_1', 'modelo_celda', 'celda_modelo']);
+    _celdaACapCtrl.text = _pickFromMap(merged, ['celda_a_capacidad', 'celdas_capacidad_1', 'capacidad_celda', 'celda_capacidad']);
+    final mixtasPre = merged['celdas_mixtas'] == true || merged['celdas_mixtas'] == 1 || '${merged['celdas_mixtas'] ?? ''}'.toLowerCase() == 'true';
+    _celdasMixtas = mixtasPre;
+    _celdaBMarcaCtrl.text = _pickFromMap(merged, ['celda_b_marca', 'celdas_marca_2']);
+    _celdaBModeloCtrl.text = _pickFromMap(merged, ['celda_b_modelo', 'celdas_modelo_2']);
+    _celdaBCapCtrl.text = _pickFromMap(merged, ['celda_b_capacidad', 'celdas_capacidad_2']);
+    final cantBPre = int.tryParse(_pickFromMap(merged, ['celda_b_cantidad', 'celdas_cantidad_2']));
+    if (cantBPre != null && cantBPre >= 1 && cantBPre <= 12) {
+      _celdaBCant = cantBPre;
+    }
 
     final rawEst = _pickFromMap(merged, ['tipo_estructura', 'tipo_instrumento', 'tipo_equipo'], 'PLATAFORMA').toUpperCase();
     if (rawEst.contains('CAMION')) {
@@ -422,7 +456,9 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       } catch (_) {}
     }
 
-    await _correoCtrl.inicializarDesdeOrden(_datosCombinados);
+    try {
+      await _correoCtrl.inicializarDesdeOrden(_datosCombinados);
+    } catch (_) {}
     if (mounted) setState(() {});
   }
 
@@ -472,6 +508,13 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     payload['celda_a_modelo'] = _celdaAModeloCtrl.text.trim();
     payload['celda_a_capacidad'] = _celdaACapCtrl.text.trim();
     payload['celda_a_cantidad'] = _numCeldas;
+    payload['celdas_mixtas'] = _celdasMixtas;
+    if (_celdasMixtas) {
+      payload['celda_b_marca'] = _celdaBMarcaCtrl.text.trim();
+      payload['celda_b_modelo'] = _celdaBModeloCtrl.text.trim();
+      payload['celda_b_capacidad'] = _celdaBCapCtrl.text.trim();
+      payload['celda_b_cantidad'] = _celdaBCant;
+    }
     payload['num_celdas'] = _numCeldas;
     payload['puntos_apoyo'] = _numCeldas;
     payload['tipo_estructura'] = _tipoEstructura;
@@ -520,7 +563,116 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     } catch (_) {}
   }
 
+  /// Valida estrictamente los 10 campos obligatorios de RE (más Grupo B si es Mixto).
+  /// Bloquea el avance hacia Vista Previa, Pendiente de Firma o Finalizar si falta alguno.
+  List<String> validarCamposObligatoriosRevision({bool mostrarAviso = true}) {
+    final payload = _construirPayloadRevision();
+    final res = validarCamposObligatoriosReMap(payload);
+    if (mounted) {
+      setState(() => _missingFieldKeys = res.missingKeys.toSet());
+    }
+    if (!res.isValid) {
+      if (mostrarAviso && mounted) {
+        final c = PesaColors.of(context);
+        final errColor = c.isDark ? const Color(0xFFF03E55) : const Color(0xFFC8102E);
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: errColor,
+            duration: const Duration(seconds: 5),
+            content: Text(
+              res.mensajeResumen,
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+            ),
+          ),
+        );
+      }
+      if (res.missingKeys.isNotEmpty) {
+        final firstKey = res.missingKeys.first;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final ctx = _fieldKeys[firstKey]?.currentContext;
+          if (ctx != null) {
+            Scrollable.ensureVisible(
+              ctx,
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOut,
+              alignment: 0.2,
+            );
+          }
+        });
+      }
+    }
+    return res.faltantes;
+  }
+
+  Future<void> _guardarPendienteDeFirmaRe() async {
+    if (validarCamposObligatoriosRevision().isNotEmpty) {
+      return;
+    }
+    final folio = (widget.orden['folio_os'] ?? widget.orden['folio'] ?? '').toString().trim();
+    if (folio.isEmpty) return;
+    setState(() => _guardando = true);
+    try {
+      String? firmaTecB64;
+      if (_usarFirmaPre && _firmaTecPre != null) {
+        firmaTecB64 = base64Encode(_firmaTecPre!);
+      } else if (_sigTecnicoCtrl.isNotEmpty) {
+        final png = await _sigTecnicoCtrl.toPngBytes();
+        if (png != null && png.isNotEmpty) firmaTecB64 = base64Encode(png);
+      }
+      final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final payload = _construirPayloadRevision(
+        fechaEjecucionHoy: fechaHoy,
+        firmaTecB64: firmaTecB64,
+      );
+      await _guardarBorradorSilencioso();
+      try {
+        await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
+          ...widget.orden,
+          ...payload,
+          'folio_os': folio,
+          'tipo_documento': 'RE',
+          'fecha': fechaHoy,
+          'capacidad_max': _capMaxCtrl.text.trim(),
+          'division_min': _divMinCtrl.text.trim(),
+        });
+      } catch (_) {}
+
+      final synced = await context.read<SyncService>().guardarPendienteFirmaYSincronizar(
+            folio: folio,
+            payload: {
+              ...payload,
+              'datos_tecnicos_json': payload,
+              if (firmaTecB64 != null) 'firma_tecnico': firmaTecB64,
+            },
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: synced ? const Color(0xFF1A7F64) : const Color(0xFFB45309),
+          content: Text(
+            synced
+                ? 'Revisión guardada en nube pendiente de firma del cliente'
+                : 'Revisión guardada localmente pendiente de firma (se subirá al reconectar)',
+          ),
+        ),
+      );
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error al guardar pendiente de firma: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
   Future<void> _abrirVistaPreviaRe() async {
+    if (validarCamposObligatoriosRevision().isNotEmpty) {
+      return;
+    }
     final tieneFirmaTec = (_usarFirmaPre && _firmaTecPre != null) || _sigTecnicoCtrl.isNotEmpty;
     if (!tieneFirmaTec) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -590,6 +742,9 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
   }
 
   Future<void> _finalizar() async {
+    if (validarCamposObligatoriosRevision().isNotEmpty) {
+      return;
+    }
     if (!_vistaPreviaAprobada) {
       await _abrirVistaPreviaRe();
       return;
@@ -905,6 +1060,9 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     _celdaAMarcaCtrl.dispose();
     _celdaAModeloCtrl.dispose();
     _celdaACapCtrl.dispose();
+    _celdaBMarcaCtrl.dispose();
+    _celdaBModeloCtrl.dispose();
+    _celdaBCapCtrl.dispose();
     for (final row in _ohmsCtrls) {
       for (final ctrl in row) {
         ctrl.dispose();
@@ -1084,6 +1242,26 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                         ),
                       ),
                     ),
+                    if (!SyncService.esModoRecabarFirmaParaUsuario(widget.orden)) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 44,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: c.textPrimary,
+                            backgroundColor: c.surface,
+                            side: BorderSide(color: c.borderStrong),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                          onPressed: _guardando ? null : _guardarPendienteDeFirmaRe,
+                          icon: Icon(Icons.schedule_send_outlined, size: 17, color: c.dotAmber),
+                          label: const Text(
+                            'Guardar Pendiente de Firma (Cliente ausente)',
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ],
               ),
@@ -1201,13 +1379,14 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                     alignment: WrapAlignment.spaceBetween,
                     children: [
                       Row(
-                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.linear_scale, color: c.brandAccent, size: 20),
                           const SizedBox(width: 8),
-                          Text(
-                            'NÚMERO DE CELDAS (PUNTOS DE APOYO):',
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary),
+                          Expanded(
+                            child: Text(
+                              'NÚMERO DE CELDAS (PUNTOS DE APOYO):',
+                              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary),
+                            ),
                           ),
                         ],
                       ),
@@ -1309,6 +1488,9 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                               if (cmod.isNotEmpty) _celdaAModeloCtrl.text = cmod;
                               if (ccap.isNotEmpty) _celdaACapCtrl.text = ccap;
                               if (ccant != null && ccant >= 1 && ccant <= 12) _numCeldas = ccant;
+                              if (_missingFieldKeys.isNotEmpty) {
+                                _missingFieldKeys = validarCamposObligatoriosReMap(_construirPayloadRevision()).missingKeys.toSet();
+                              }
                             });
                             _guardarBorradorSilencioso();
                           }
@@ -1332,13 +1514,13 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                 // Fila 1 de Indicador: Marca, Modelo, Serie, ID Indicador
                 Row(
                   children: [
-                    Expanded(child: _buildCompactField('MARCA INDICADOR', _marcaIndCtrl)),
+                    Expanded(child: _buildCompactField('MARCA INDICADOR *', _marcaIndCtrl, fieldKey: 'indicador_marca')),
                     const SizedBox(width: 8),
-                    Expanded(child: _buildCompactField('MODELO INDICADOR', _modeloIndCtrl)),
+                    Expanded(child: _buildCompactField('MODELO INDICADOR *', _modeloIndCtrl, fieldKey: 'indicador_modelo')),
                     const SizedBox(width: 8),
-                    Expanded(child: _buildCompactField('No. DE SERIE', _serieIndCtrl)),
+                    Expanded(child: _buildCompactField('No. DE SERIE *', _serieIndCtrl, fieldKey: 'indicador_serie')),
                     const SizedBox(width: 8),
-                    Expanded(child: _buildCompactField('ID INDICADOR', _idIndCtrl)),
+                    Expanded(child: _buildCompactField('ID INDICADOR *', _idIndCtrl, fieldKey: 'indicador_id')),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -1346,11 +1528,11 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                 // Fila 2 de Indicador: Capacidad Máx., División Mín., Ubicación, Estructura
                 Row(
                   children: [
-                    Expanded(child: _buildCompactField('CAPACIDAD MÁX.', _capMaxCtrl)),
+                    Expanded(child: _buildCompactField('CAPACIDAD MÁX. *', _capMaxCtrl, fieldKey: 'cap_maxima')),
                     const SizedBox(width: 8),
-                    Expanded(child: _buildCompactField('DIVISIÓN MÍN. (d)', _divMinCtrl)),
+                    Expanded(child: _buildCompactField('DIVISIÓN MÍN. (d) *', _divMinCtrl, fieldKey: 'div_minima')),
                     const SizedBox(width: 8),
-                    Expanded(flex: 2, child: _buildCompactField('UBICACIÓN', _ubicacionCtrl)),
+                    Expanded(flex: 2, child: _buildCompactField('UBICACIÓN *', _ubicacionCtrl, fieldKey: 'ubicacion')),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -1366,27 +1548,53 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.spaceBetween,
                         children: [
                           Text(
-                            'DATOS DE CELDAS DE CARGA',
+                            _celdasMixtas ? 'DATOS DE CELDAS (MIXTO A + B)' : 'DATOS DE CELDAS DE CARGA',
                             style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: c.textSecondary),
                           ),
-                          DropdownButtonHideUnderline(
-                            child: DropdownButton<String>(
-                              value: _tipoEstructura,
-                              dropdownColor: c.surface,
-                              isDense: true,
-                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: c.brandAccent),
-                              items: const [
-                                DropdownMenuItem(value: 'PLATAFORMA', child: Text('Estructura: PLATAFORMA')),
-                                DropdownMenuItem(value: 'CAMIONERA', child: Text('Estructura: CAMIONERA')),
-                                DropdownMenuItem(value: 'TOLVA_TANQUE', child: Text('Estructura: TOLVA / TANQUE')),
-                              ],
-                              onChanged: (v) {
-                                if (v != null) setState(() => _tipoEstructura = v);
-                              },
+                          FilterChip(
+                            selected: _celdasMixtas,
+                            showCheckmark: true,
+                            selectedColor: c.surfaceElevated,
+                            backgroundColor: c.surface,
+                            side: BorderSide(color: _celdasMixtas ? c.brandAccent : c.borderStrong),
+                            label: Text(
+                              _celdasMixtas ? 'Modo Mixto (A + B)' : 'Homogéneo (Cambiar a Mixto)',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: _celdasMixtas ? c.brandAccent : c.textSecondary,
+                              ),
+                            ),
+                            onSelected: (v) {
+                              setState(() => _celdasMixtas = v);
+                              _guardarBorradorSilencioso();
+                            },
+                          ),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 230),
+                            child: DropdownButtonHideUnderline(
+                              child: DropdownButton<String>(
+                                value: _tipoEstructura,
+                                isExpanded: true,
+                                dropdownColor: c.surface,
+                                isDense: true,
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: c.brandAccent),
+                                items: const [
+                                  DropdownMenuItem(value: 'PLATAFORMA', child: Text('Estructura: PLATAFORMA', overflow: TextOverflow.ellipsis)),
+                                  DropdownMenuItem(value: 'CAMIONERA', child: Text('Estructura: CAMIONERA', overflow: TextOverflow.ellipsis)),
+                                  DropdownMenuItem(value: 'TOLVA_TANQUE', child: Text('Estructura: TOLVA / TANQUE', overflow: TextOverflow.ellipsis)),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) setState(() => _tipoEstructura = v);
+                                },
+                              ),
                             ),
                           ),
                         ],
@@ -1394,13 +1602,25 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                       const SizedBox(height: 8),
                       Row(
                         children: [
-                          Expanded(child: _buildCompactField('MARCA CELDA', _celdaAMarcaCtrl)),
+                          Expanded(child: _buildCompactField('MARCA CELDA *', _celdaAMarcaCtrl, fieldKey: 'celda_a_marca')),
                           const SizedBox(width: 8),
-                          Expanded(child: _buildCompactField('MODELO CELDA', _celdaAModeloCtrl)),
+                          Expanded(child: _buildCompactField('MODELO CELDA *', _celdaAModeloCtrl, fieldKey: 'celda_a_modelo')),
                           const SizedBox(width: 8),
-                          Expanded(child: _buildCompactField('CAPACIDAD INDIV.', _celdaACapCtrl)),
+                          Expanded(child: _buildCompactField('CAPACIDAD INDIV. *', _celdaACapCtrl, fieldKey: 'celda_a_capacidad')),
                         ],
                       ),
+                      if (_celdasMixtas) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(child: _buildCompactField('MARCA CELDA B *', _celdaBMarcaCtrl, fieldKey: 'celda_b_marca')),
+                            const SizedBox(width: 8),
+                            Expanded(child: _buildCompactField('MODELO CELDA B *', _celdaBModeloCtrl, fieldKey: 'celda_b_modelo')),
+                            const SizedBox(width: 8),
+                            Expanded(child: _buildCompactField('CAPACIDAD INDIV. B *', _celdaBCapCtrl, fieldKey: 'celda_b_capacidad')),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1480,24 +1700,49 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     );
   }
 
-  Widget _buildCompactField(String label, TextEditingController ctrl) {
+  Widget _buildCompactField(String label, TextEditingController ctrl, {String? fieldKey}) {
     final c = PesaColors.of(context);
-    return TextField(
+    final isMissing = fieldKey != null && _missingFieldKeys.contains(fieldKey);
+    final errColor = c.isDark ? const Color(0xFFF03E55) : const Color(0xFFC8102E);
+    final fieldWidget = TextField(
       controller: ctrl,
       scrollPadding: const EdgeInsets.only(bottom: 180),
       style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
-      onChanged: (_) => _guardarBorradorSilencioso(),
+      onChanged: (_) {
+        if (fieldKey != null && _missingFieldKeys.contains(fieldKey)) {
+          setState(() => _missingFieldKeys.remove(fieldKey));
+        }
+        _guardarBorradorSilencioso();
+      },
       decoration: InputDecoration(
         labelText: label,
-        labelStyle: TextStyle(fontSize: 11, color: c.textSecondary),
+        labelStyle: TextStyle(
+          fontSize: 11,
+          color: isMissing ? errColor : c.textSecondary,
+          fontWeight: isMissing ? FontWeight.w700 : FontWeight.w500,
+        ),
         isDense: true,
         filled: true,
         fillColor: c.elevated,
         contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: BorderSide(color: c.border)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: BorderSide(color: c.border)),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: isMissing ? errColor : c.border, width: isMissing ? 1.8 : 1.0),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: isMissing ? errColor : c.border, width: isMissing ? 1.8 : 1.0),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: isMissing ? errColor : c.brandAccent, width: 1.8),
+        ),
       ),
     );
+    if (fieldKey != null && _fieldKeys.containsKey(fieldKey)) {
+      return KeyedSubtree(key: _fieldKeys[fieldKey], child: fieldWidget);
+    }
+    return fieldWidget;
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1807,10 +2052,14 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'INDICADOR / DISPLAY',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                const Expanded(
+                  child: Text(
+                    'INDICADOR / DISPLAY',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                  ),
                 ),
+                const SizedBox(width: 6),
                 InkWell(
                   onTap: () {
                     final allChecked = indItems.every((k) => _funcIndicador[k] == true);
@@ -1830,7 +2079,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
             ),
           ),
           for (int i = 0; i < indItems.length; i++)
-            Container(
+            Material(
               color: i.isEven ? c.surfaceMuted : c.surface,
               child: CheckboxListTile(
                 dense: true,
@@ -1872,10 +2121,14 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'ESTADO INDIVIDUAL DE CELDAS',
-                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                const Expanded(
+                  child: Text(
+                    'ESTADO INDIVIDUAL DE CELDAS',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                  ),
                 ),
+                const SizedBox(width: 6),
                 InkWell(
                   onTap: () {
                     setState(() {
@@ -2132,7 +2385,13 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('FIRMA DEL CLIENTE *', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary)),
+            Expanded(
+              child: Text(
+                'FIRMA DEL CLIENTE *',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary),
+              ),
+            ),
             TextButton.icon(
               onPressed: () => _sigClienteCtrl.clear(),
               icon: const Icon(Icons.refresh, size: 16),
@@ -2166,7 +2425,13 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('FIRMA DEL TÉCNICO *', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary)),
+            Expanded(
+              child: Text(
+                'FIRMA DEL TÉCNICO *',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.textPrimary),
+              ),
+            ),
             if (_firmaTecPre != null)
               Row(
                 mainAxisSize: MainAxisSize.min,

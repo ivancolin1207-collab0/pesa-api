@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pesa_api.core.database import get_db
 from pesa_api.core.security import get_current_user, require_roles
@@ -200,6 +200,8 @@ class PushDetalle(BaseModel):
 
 class PushPayload(BaseModel):
     """Payload de sincronización enviado por la tablet."""
+    model_config = ConfigDict(extra="allow")
+
     folio_os:           str
     device_id:          str = Field(..., description="UUID único del dispositivo tablet")
     sync_version_base:  int = Field(..., description="sync_version que tenía la tablet al empezar a editar")
@@ -253,10 +255,10 @@ class PushPayload(BaseModel):
     num_enlaces_sustitucion: Optional[int] = None
     num_enlaces: Optional[int] = None
     factor_sustitucion: Optional[str] = None
-    capacidad_maxima: Optional[float] = None
-    alcance_max:      Optional[float] = None
-    division_minima:  Optional[float] = None
-    div_minima:       Optional[float] = None
+    capacidad_maxima: Optional[Union[float, int, str]] = None
+    alcance_max:      Optional[Union[float, int, str]] = None
+    division_minima:  Optional[Union[float, int, str]] = None
+    div_minima:       Optional[Union[float, int, str]] = None
     tipo_instrumento: Optional[str] = None
     cliente:          Optional[str] = None
     area_cliente:     Optional[str] = None
@@ -1057,6 +1059,9 @@ async def sync_push(
                    id_tecnico, id_tipo_servicio, id_clase_exactitud,
                    tecnico_recaba_firma_id,
                    COALESCE(pendiente_firma, FALSE) AS pendiente_firma,
+                   tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+                   alcance_max, capacidad_maxima, div_minima, division_minima,
+                   celda_a_marca, celda_a_modelo, celda_a_capacidad, datos_tecnicos_json,
                    NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
             FROM ordenes_servicio
             WHERE folio_os = $1
@@ -1150,6 +1155,23 @@ async def sync_push(
             nuevo_estatus = "En Proceso"
         else:
             nuevo_estatus = None
+
+        from pesa_api.routers.equipos import parse_opt_float_re, validar_y_sincronizar_re_payload
+
+        if (
+            not payload.parcial_instrumento
+            and str(nuevo_estado or "").strip().upper() in (
+                "PENDIENTE_FIRMA", "COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "FIRMADA"
+            )
+        ):
+            await validar_y_sincronizar_re_payload(
+                folio=payload.folio_os,
+                tipo_documento=row.get("tipo_documento"),
+                payload=payload.model_dump(exclude_unset=True),
+                existing_row=dict(row),
+                permitir_fisico_sin_campos=True,
+                modalidad=payload.modalidad or row.get("modalidad"),
+            )
 
         # REGLA INQUEBRANTABLE: Si quien cierra/envía es técnico que recaba firma (y NO el responsable
         # original), JAMÁS sobrescribir la firma_tecnico original ni id_tecnico.
@@ -1406,8 +1428,8 @@ async def sync_push(
         )):
             try:
                 import re as _re
-                cap_v = payload.alcance_max if payload.alcance_max is not None else payload.capacidad_maxima
-                div_v = payload.div_minima if payload.div_minima is not None else payload.division_minima
+                cap_v = parse_opt_float_re(payload.alcance_max if payload.alcance_max is not None else payload.capacidad_maxima)
+                div_v = parse_opt_float_re(payload.div_minima if payload.div_minima is not None else payload.division_minima)
                 cca_raw = payload.numero_cca if payload.numero_cca is not None else payload.cca
                 dve_raw = payload.numero_dve if payload.numero_dve is not None else payload.folio_dve
                 cca_v = "" if (cca_raw is not None and _re.match(r"^(CCA|DVE)\.\d{2}\.?$", str(cca_raw).strip(), flags=_re.I)) else cca_raw

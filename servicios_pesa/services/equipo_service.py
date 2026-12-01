@@ -193,8 +193,8 @@ _GENERIC_PLACEHOLDERS: frozenset[str] = frozenset({
     "sin sn", "sin s/n", "sin serie", "sin numero de serie", "sin no de serie",
     "sin no. de serie", "sin id", "sin modelo", "sin marca", "sin dato",
     "sin datos", "sin especificar", "sin registrar", "no aplica", "no tiene",
-    "ninguno", "ninguna", "none", "null", "undefined", "-", "--", "---", "0",
-    "0.0", "x", "xx", "xxx", "??", "???", "????", "?", "pendiente", "por definir",
+    "ninguno", "ninguna", "none", "null", "undefined", "-", "--", "---", "—", "–", "−", "•",
+    "0", "0.0", "x", "xx", "xxx", "??", "???", "????", "?", "pendiente", "por definir",
 })
 
 _REVISION_TIPOS: frozenset[str] = frozenset({"RE", "OSOB", "OSOCC"})
@@ -251,6 +251,148 @@ def _normalizar_texto_clave(val: Any) -> str:
         return ""
     s = _strip_accents(real).lower()
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _texto_obligatorio_re_valido(val: Any) -> bool:
+    """True si `val` es texto real no vacío y distinto de guiones o placeholders."""
+    if val is None or isinstance(val, bool):
+        return False
+    s = re.sub(r"\s+", " ", str(val)).strip()
+    if not s:
+        return False
+    # Rechazar cualquier cadena compuesta solo por guiones / separadores / símbolos vacíos
+    if re.fullmatch(r"[-—–−_./•\s?]+", s):
+        return False
+    return limpiar_valor_real(s) is not None
+
+
+def _numero_positivo_re_valido(val: Any) -> bool:
+    """True si `val` contiene un número real > 0 (ej. '2500 kg', '0.5 g', 5000)."""
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return val > 0
+    s = re.sub(r"\s+", " ", str(val)).strip()
+    if not s or re.fullmatch(r"[-—–−_./•\s?]+", s):
+        return False
+    if re.match(r"^\s*-\s*\d", s):
+        return False
+    s_norm = re.sub(r"(?<=\d)[,\s](?=\d{3}(?:\D|$))", "", s)
+    if "," in s_norm and "." not in s_norm:
+        s_norm = s_norm.replace(",", ".")
+    m = re.search(r"(\d+(?:\.\d+)?|\.\d+)", s_norm)
+    if not m:
+        return False
+    try:
+        return float(m.group(1)) > 0.0
+    except Exception:
+        return False
+
+
+def es_documento_re(
+    folio: Any = None,
+    tipo_documento: Any = None,
+    payload: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Determina si una orden/payload corresponde al formato RE (Revisión de Báscula/Celdas)."""
+    t = str(tipo_documento or (payload.get("tipo_documento") if isinstance(payload, dict) else "") or "").strip().upper()
+    if t == "RE":
+        return True
+    f = str(folio or (payload.get("folio_os") if isinstance(payload, dict) else "") or (payload.get("folio") if isinstance(payload, dict) else "") or "").strip().upper()
+    return f.startswith("RE-") or f.startswith("ENT-RE-")
+
+
+def validar_campos_obligatorios_re(
+    payload: Optional[dict[str, Any]],
+    *,
+    existing_row: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    """Valida los 10 campos obligatorios de Revisión de Báscula y Celdas (`RE`).
+
+    Retorna la lista ordenada de nombres legibles de campos faltantes o inválidos.
+    Si el modo es mixto (`celdas_mixtas` / `celdas_grupos`), exige también los campos de celda
+    de cada grupo adicional.
+    """
+    merged: dict[str, Any] = {}
+    if isinstance(existing_row, dict):
+        ex_dt = _parse_json_dict(existing_row.get("datos_tecnicos_json"))
+        for k, v in ex_dt.items():
+            if v is not None:
+                merged[k] = v
+        for k, v in existing_row.items():
+            if k == "datos_tecnicos_json":
+                continue
+            if v is not None and str(v).strip() != "":
+                merged[k] = v
+
+    if isinstance(payload, dict):
+        pay_dt = _parse_json_dict(payload.get("datos_tecnicos_json"))
+        for k, v in pay_dt.items():
+            if v is not None:
+                merged[k] = v
+        for k, v in payload.items():
+            if k == "datos_tecnicos_json":
+                continue
+            if v is not None:
+                merged[k] = v
+
+    def _pick_raw(*keys: str) -> Any:
+        for k in keys:
+            if k in merged and merged[k] is not None:
+                v = merged[k]
+                if isinstance(v, str) and v.strip() == "":
+                    continue
+                return v
+        return None
+
+    faltantes: list[str] = []
+
+    # Sección 2 — Equipo / Indicador (7 campos)
+    if not _texto_obligatorio_re_valido(_pick_raw("indicador_marca", "marca", "instrumento_marca")):
+        faltantes.append("Marca Indicador")
+    if not _texto_obligatorio_re_valido(_pick_raw("indicador_modelo", "modelo", "instrumento_modelo")):
+        faltantes.append("Modelo Indicador")
+    if not _texto_obligatorio_re_valido(_pick_raw("indicador_serie", "indicador_sn", "ns", "serie", "numero_serie", "instrumento_serie")):
+        faltantes.append("No. de Serie")
+    if not _texto_obligatorio_re_valido(_pick_raw("indicador_id", "id_indicador", "id_equipo", "id_indicador_equipo", "instrumento_id")):
+        faltantes.append("ID Indicador")
+    if not _numero_positivo_re_valido(_pick_raw("cap_maxima", "capacidad_maxima", "alcance_max", "instrumento_capacidad", "capacidad_max", "capacidad")):
+        faltantes.append("Capacidad Máx.")
+    if not _numero_positivo_re_valido(_pick_raw("div_minima", "division_minima", "instrumento_division", "division_min", "division")):
+        faltantes.append("División Mín. (d)")
+    if not _texto_obligatorio_re_valido(_pick_raw("ubicacion", "ubicacion_interna")):
+        faltantes.append("Ubicación")
+
+    # Sección Celdas de Carga (3 campos Grupo A / Homogéneo + Grupos mixtos si aplica)
+    if not _texto_obligatorio_re_valido(_pick_raw("celda_a_marca", "celdas_marca_1", "celda_marca", "marca_celda")):
+        faltantes.append("Marca de Celdas")
+    if not _texto_obligatorio_re_valido(_pick_raw("celda_a_modelo", "celdas_modelo_1", "celda_modelo", "modelo_celda")):
+        faltantes.append("Modelo de Celdas")
+    if not _numero_positivo_re_valido(_pick_raw("celda_a_capacidad", "celdas_capacidad_1", "celda_capacidad", "capacidad_celda")):
+        faltantes.append("Capacidad Indiv. de Celdas")
+
+    es_mixto = _to_bool(merged.get("celdas_mixtas")) is True
+    if es_mixto:
+        if not _texto_obligatorio_re_valido(_pick_raw("celda_b_marca", "celdas_marca_2")):
+            faltantes.append("Marca de Celdas (Grupo B)")
+        if not _texto_obligatorio_re_valido(_pick_raw("celda_b_modelo", "celdas_modelo_2")):
+            faltantes.append("Modelo de Celdas (Grupo B)")
+        if not _numero_positivo_re_valido(_pick_raw("celda_b_capacidad", "celdas_capacidad_2")):
+            faltantes.append("Capacidad Indiv. de Celdas (Grupo B)")
+
+    grupos = merged.get("celdas_grupos")
+    if isinstance(grupos, list) and len(grupos) > 0:
+        for idx, g in enumerate(grupos, 1):
+            if not isinstance(g, dict):
+                continue
+            if not _texto_obligatorio_re_valido(g.get("marca")):
+                faltantes.append(f"Marca de Celdas (Grupo {idx})")
+            if not _texto_obligatorio_re_valido(g.get("modelo")):
+                faltantes.append(f"Modelo de Celdas (Grupo {idx})")
+            if not _numero_positivo_re_valido(g.get("capacidad") or g.get("capacidad_indiv")):
+                faltantes.append(f"Capacidad Indiv. de Celdas (Grupo {idx})")
+
+    return faltantes
 
 
 def es_orden_entrenamiento(orden: dict[str, Any]) -> bool:
@@ -566,10 +708,16 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
 
     unidad = _pick_first(orden.get("unidad_medida"), dt.get("unidad_medida"), eq0.get("unidad_medida")) or "kg"
 
-    marca = _pick_first(orden.get("marca"), dt.get("marca"), eq0.get("marca"))
-    modelo = _pick_first(orden.get("modelo"), dt.get("modelo"), eq0.get("modelo"))
-    numero_serie = _pick_first(orden.get("ns"), orden.get("serie"), orden.get("numero_serie"), dt.get("ns"), dt.get("serie"), eq0.get("ns"), eq0.get("numero_serie"))
-    id_equipo = _pick_first(orden.get("id_equipo"), orden.get("id_indicador"), dt.get("id_equipo"), dt.get("id_indicador"), eq0.get("id_indicador"), eq0.get("id_equipo"))
+    marca = _pick_first(orden.get("indicador_marca"), orden.get("marca"), dt.get("indicador_marca"), dt.get("marca"), eq0.get("marca"))
+    modelo = _pick_first(orden.get("indicador_modelo"), orden.get("modelo"), dt.get("indicador_modelo"), dt.get("modelo"), eq0.get("modelo"))
+    numero_serie = _pick_first(
+        orden.get("indicador_serie"), orden.get("indicador_sn"), orden.get("ns"), orden.get("serie"), orden.get("numero_serie"),
+        dt.get("indicador_serie"), dt.get("indicador_sn"), dt.get("ns"), dt.get("serie"), eq0.get("ns"), eq0.get("numero_serie"),
+    )
+    id_equipo = _pick_first(
+        orden.get("indicador_id"), orden.get("id_equipo"), orden.get("id_indicador"),
+        dt.get("indicador_id"), dt.get("id_equipo"), dt.get("id_indicador"), eq0.get("id_indicador"), eq0.get("id_equipo"),
+    )
     ubicacion = _pick_first(orden.get("ubicacion"), orden.get("ubicacion_interna"), dt.get("ubicacion"), eq0.get("ubicacion"))
     tipo_instrumento = _pick_first(orden.get("tipo_instrumento"), orden.get("tipo_bascula"), dt.get("tipo_instrumento"), eq0.get("tipo_instrumento"))
 
@@ -577,6 +725,7 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         orden.get("instrumento_capacidad"),
         orden.get("cap_maxima"),
         dt.get("instrumento_capacidad"),
+        dt.get("cap_maxima"),
         dt.get("capacidad_maxima"),
         eq0.get("capacidad_max"),
         _format_num_str(orden.get("alcance_max"), unidad),
@@ -585,6 +734,7 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         orden.get("instrumento_division"),
         orden.get("div_minima_txt"),
         dt.get("instrumento_division"),
+        dt.get("div_minima"),
         dt.get("division_minima"),
         eq0.get("division_min"),
         _format_num_str(orden.get("div_minima"), unidad),

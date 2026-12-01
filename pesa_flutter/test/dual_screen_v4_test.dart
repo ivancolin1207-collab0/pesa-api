@@ -23,6 +23,7 @@ import 'package:pesa_tablet/screens/settings_screen.dart';
 import 'package:pesa_tablet/screens/recabar_firmas_screen.dart';
 import 'package:pesa_tablet/screens/informes_ajuste_screen.dart';
 import 'package:pesa_tablet/screens/basculas_celdas_screen.dart';
+import 'package:pesa_tablet/screens/revision_bascula_screen.dart';
 import 'package:pesa_tablet/services/api_service.dart';
 import 'package:pesa_tablet/services/auth_service.dart';
 import 'package:pesa_tablet/services/local_db_service.dart';
@@ -31,6 +32,7 @@ import 'package:pesa_tablet/services/pdf_service.dart';
 import 'package:pesa_tablet/services/sync_service.dart';
 import 'package:pesa_tablet/services/tipo_servicio_rules.dart';
 import 'package:pesa_tablet/theme/pesa_theme.dart';
+import 'package:pesa_tablet/utils/re_validator.dart';
 import 'package:pesa_tablet/widgets/cliente_correo_poka_yoke.dart';
 import 'package:pesa_tablet/widgets/enlaces_sustitucion_table.dart';
 import 'package:pesa_tablet/widgets/equipo_expediente_widgets.dart';
@@ -1185,6 +1187,182 @@ void main() {
           await tester.pump(const Duration(milliseconds: 100));
           expect(find.textContaining('Básculas y Celdas'), findsWidgets);
           expect(find.textContaining('RL20000I-750'), findsWidgets);
+        }
+      }
+    });
+  });
+
+  group('v4.3.2 Validación Poka-Yoke RE (10 campos) y PDF sin glifos rotos', () {
+    Map<String, dynamic> completoRe() => {
+          'indicador_marca': 'Rice Lake',
+          'indicador_modelo': '880 2A',
+          'indicador_serie': '1982500069',
+          'indicador_id': 'PLAT-PVC-01',
+          'cap_maxima': '400 kg',
+          'div_minima': '0.1 kg',
+          'ubicacion': 'Mezclas Planta 1',
+          'celda_a_marca': 'Rice Lake',
+          'celda_a_modelo': 'RL20000I-750',
+          'celda_a_capacidad': '750 lb',
+        };
+
+    test('validarCamposObligatoriosReMap bloquea los 10 campos obligatorios y Mixto, aprueba cuando completos', () {
+      expect(validarCamposObligatoriosReMap(completoRe()).isValid, isTrue);
+
+      // Caso real RE-26-631 sin modelo, serie, id, capacidad, división, ubicación ni modelo/cap de celda
+      final re631 = validarCamposObligatoriosReMap({
+        'indicador_marca': 'Rice Lake',
+        'celda_a_marca': 'Rice Lake',
+      });
+      expect(re631.isValid, isFalse);
+      expect(
+        re631.faltantes,
+        containsAll([
+          'Modelo Indicador',
+          'No. de Serie',
+          'ID Indicador',
+          'Capacidad Máx.',
+          'División Mín. (d)',
+          'Ubicación',
+          'Modelo de Celdas',
+          'Capacidad Indiv. de Celdas',
+        ]),
+      );
+
+      final casos = <List<String>>[
+        ['indicador_marca', 'Marca Indicador', ''],
+        ['indicador_modelo', 'Modelo Indicador', '—'],
+        ['indicador_serie', 'No. de Serie', '-'],
+        ['indicador_id', 'ID Indicador', '   '],
+        ['cap_maxima', 'Capacidad Máx.', '0 kg'],
+        ['div_minima', 'División Mín. (d)', '0'],
+        ['ubicacion', 'Ubicación', '—'],
+        ['celda_a_marca', 'Marca de Celdas', '-'],
+        ['celda_a_modelo', 'Modelo de Celdas', '—'],
+        ['celda_a_capacidad', 'Capacidad Indiv. de Celdas', '0 lb'],
+      ];
+      for (final c in casos) {
+        final mut = Map<String, dynamic>.from(completoRe());
+        mut[c[0]] = c[2];
+        final r = validarCamposObligatoriosReMap(mut);
+        expect(r.isValid, isFalse, reason: 'Debió rechazar ${c[1]} con ${c[2]}');
+        expect(r.faltantes, contains(c[1]));
+      }
+
+      // Modo mixto exige Grupo B completo
+      final mixto = Map<String, dynamic>.from(completoRe())..['celdas_mixtas'] = true;
+      final rMix = validarCamposObligatoriosReMap(mixto);
+      expect(rMix.isValid, isFalse);
+      expect(rMix.faltantes, contains('Modelo de Celdas (Grupo B)'));
+
+      mixto['celda_b_marca'] = 'Mettler';
+      mixto['celda_b_modelo'] = '0745A';
+      mixto['celda_b_capacidad'] = '20 t';
+      expect(validarCamposObligatoriosReMap(mixto).isValid, isTrue);
+    });
+
+    test('PdfService buildPdfRevisionCeldasBytes genera PDF RE libre de glifos rotos Unicode', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final bytes = await PdfService.instance.buildPdfRevisionCeldasBytes(
+        rvData: {
+          'folio_os': 'RE-26-889',
+          'cliente': 'Plastics Technology de Mexico',
+          'direccion': 'Carretera El Capulin km 18.5',
+          'tipo_estructura': 'PLATAFORMA',
+          ...completoRe(),
+          'observaciones': 'Sin humedad — revision normal • ok',
+          'tecnico_nombre': 'Nestor Arias',
+        },
+        numCeldas: 4,
+        lecturasOhms: List.generate(11, (_) => ['386', '386', '387', '387']),
+        funcIndicador: const {'Indicador de Peso': true, 'Caja Sumadora': true},
+        estadoCeldas: const ['OK', 'OK', 'OK', 'OK'],
+        estadoCables: 'OK',
+        estadoConectores: 'OK',
+        modoPreviewSinFirma: true,
+      );
+      expect(bytes.length, greaterThan(1500));
+      final raw = latin1.decode(bytes, allowInvalid: true);
+      expect(raw.startsWith('%PDF'), isTrue);
+      final streams = StringBuffer();
+      final reg = RegExp(r'stream\r?\n([\s\S]*?)\r?\n?endstream');
+      for (final m in reg.allMatches(raw)) {
+        final chunk = m.group(1);
+        if (chunk == null) continue;
+        try {
+          final inflated = zlib.decode(latin1.encode(chunk));
+          streams.writeln(latin1.decode(inflated, allowInvalid: true));
+        } catch (_) {
+          streams.writeln(chunk);
+        }
+      }
+      final litReg = RegExp(r'\(([^()\\]*(?:\\.[^()\\]*)*)\)');
+      final tokens = <String>[];
+      for (final m in litReg.allMatches(streams.toString())) {
+        final tok = (m.group(1) ?? '')
+            .replaceAll(r'\(', '(')
+            .replaceAll(r'\)', ')')
+            .replaceAll(r'\\', r'\')
+            .trim();
+        if (tok.isNotEmpty) tokens.add(tok);
+      }
+      final pdfText = tokens.join(' ').replaceAll(RegExp(r'\s+'), ' ');
+      expect(pdfText, contains('DIAGRAMA DE ESTRUCTURA - PLATAFORMA'));
+      expect(pdfText, contains('LECTURAS SIN CARGA - 4 CELDAS'));
+      expect(pdfText.contains('\u2014'), isFalse);
+      expect(pdfText.contains('\u2013'), isFalse);
+      expect(pdfText.contains('\u2022'), isFalse);
+      expect(pdfText.contains('\u25a0'), isFalse);
+    });
+
+    testWidgets('RevisionBasculaScreen bloquea avance cuando faltan campos obligatorios en Claro y Oscuro', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      for (final size in const [Size(380, 840), Size(840, 920)]) {
+        for (final theme in [PesaTheme.lightTheme, PesaTheme.darkTheme]) {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<AuthService>(create: (_) => AuthService()),
+                ChangeNotifierProvider<SyncService>(create: (_) => SyncService()),
+              ],
+              child: MaterialApp(
+                theme: theme,
+                home: const RevisionBasculaScreen(
+                  orden: {
+                    'folio_os': 'RE-26-631',
+                    'tipo_documento': 'RE',
+                    'cliente': 'Modern Metal Alloys S.A. de C.V.',
+                    'marca': 'Rice Lake',
+                    'celda_a_marca': 'Rice Lake',
+                    'num_celdas': 4,
+                  },
+                ),
+              ),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 120));
+
+          final btnPreview = find.text('REVISAR VISTA PREVIA (SIN FIRMA)');
+          await tester.scrollUntilVisible(
+            btnPreview,
+            400.0,
+            scrollable: find.byType(Scrollable).first,
+          );
+          expect(btnPreview, findsOneWidget);
+          await tester.tap(btnPreview);
+          await tester.pump(const Duration(milliseconds: 120));
+
+          expect(
+            find.textContaining('Completa los datos obligatorios antes de continuar:'),
+            findsOneWidget,
+          );
         }
       }
     });

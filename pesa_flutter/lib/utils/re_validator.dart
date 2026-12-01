@@ -1,0 +1,233 @@
+/// Validador estricto Poka-Yoke para formatos de Revisión de Báscula / Celdas (RE)
+/// y Observaciones de Celda (OSOCC).
+///
+/// Regla de negocio:
+/// - No bloquea el guardado parcial de borrador mientras el técnico captura en campo.
+/// - Bloquea avanzar a Vista Previa (Sin Firma), Guardar Pendiente de Firma o Finalizar
+///   si falta alguno de los 10 campos obligatorios (o Grupo B en arreglo mixto).
+class ReValidationResult {
+  final List<String> faltantes;
+  final List<String> missingKeys;
+
+  const ReValidationResult({
+    required this.faltantes,
+    required this.missingKeys,
+  });
+
+  bool get isValid => faltantes.isEmpty;
+
+  String get mensajeResumen => faltantes.isEmpty
+      ? ''
+      : 'Completa los datos obligatorios antes de continuar: ${faltantes.join(', ')}';
+}
+
+const Set<String> _rePlaceholders = {
+  '',
+  'na',
+  'n/a',
+  'n.a',
+  'n.a.',
+  'nd',
+  'n/d',
+  'sn',
+  's/n',
+  's.n',
+  's/d',
+  'sin sn',
+  'sin s/n',
+  'sin serie',
+  'sin numero de serie',
+  'sin no de serie',
+  'sin no. de serie',
+  'sin id',
+  'sin modelo',
+  'sin marca',
+  'sin dato',
+  'sin datos',
+  'sin especificar',
+  'sin registrar',
+  'no aplica',
+  'no tiene',
+  'ninguno',
+  'ninguna',
+  'none',
+  'null',
+  'undefined',
+  '-',
+  '--',
+  '---',
+  '\u2014',
+  '\u2013',
+  '\u2212',
+  '\u2022',
+  '0',
+  '0.0',
+  'x',
+  'xx',
+  'xxx',
+  '?',
+  '??',
+  '???',
+  '????',
+  'pendiente',
+  'por definir',
+};
+
+final RegExp _reOnlyDashesOrSymbols = RegExp(r'^[-—–−_./•\s?]+$');
+final RegExp _reLeadingMinus = RegExp(r'^\s*-\s*\d');
+final RegExp _reThousands = RegExp(r'(?<=\d)[,\s](?=\d{3}(?:\D|$))');
+final RegExp _reFirstNumber = RegExp(r'(\d+(?:\.\d+)?|\.\d+)');
+
+String _stripBasicAccents(String s) {
+  const from = 'áéíóúüñÁÉÍÓÚÜÑ';
+  const to = 'aeiouunAEIOUUN';
+  var out = s;
+  for (var i = 0; i < from.length; i++) {
+    out = out.replaceAll(from[i], to[i]);
+  }
+  return out;
+}
+
+bool esTextoObligatorioReValido(dynamic val) {
+  if (val == null || val is bool) return false;
+  final s = val.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (s.isEmpty) return false;
+  if (_reOnlyDashesOrSymbols.hasMatch(s)) return false;
+  final norm = _stripBasicAccents(s).toLowerCase().replaceAll(RegExp(r'^[ .,:;]+|[ .,:;]+$'), '');
+  return !_rePlaceholders.contains(norm);
+}
+
+bool esNumeroPositivoReValido(dynamic val) {
+  if (val == null || val is bool) return false;
+  if (val is num) return val > 0;
+  final s = val.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (s.isEmpty || _reOnlyDashesOrSymbols.hasMatch(s)) return false;
+  if (_reLeadingMinus.hasMatch(s)) return false;
+  var norm = s.replaceAll(_reThousands, '');
+  if (norm.contains(',') && !norm.contains('.')) {
+    norm = norm.replaceAll(',', '.');
+  }
+  final m = _reFirstNumber.firstMatch(norm);
+  if (m == null) return false;
+  final parsed = double.tryParse(m.group(1)!);
+  return parsed != null && parsed > 0.0;
+}
+
+dynamic _pickFirstMap(Map<String, dynamic> data, List<String> keys) {
+  for (final k in keys) {
+    final v = data[k];
+    if (v == null) continue;
+    if (v is String && v.trim().isEmpty) continue;
+    return v;
+  }
+  return null;
+}
+
+/// Valida los 10 campos obligatorios de Revisión de Báscula y Celdas (`RE`),
+/// más los grupos adicionales si `celdas_mixtas == true` o `celdas_grupos` no está vacío.
+ReValidationResult validarCamposObligatoriosReMap(Map<String, dynamic> data) {
+  final faltantes = <String>[];
+  final missingKeys = <String>[];
+
+  void addMissing(String label, String key) {
+    faltantes.add(label);
+    missingKeys.add(key);
+  }
+
+  // Sección 2: Datos del Equipo / Indicador (7 campos)
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['indicador_marca', 'marca', 'instrumento_marca']))) {
+    addMissing('Marca Indicador', 'indicador_marca');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['indicador_modelo', 'modelo', 'instrumento_modelo']))) {
+    addMissing('Modelo Indicador', 'indicador_modelo');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['indicador_serie', 'indicador_sn', 'ns', 'serie', 'numero_serie', 'instrumento_serie']))) {
+    addMissing('No. de Serie', 'indicador_serie');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['indicador_id', 'id_indicador', 'id_equipo', 'instrumento_id']))) {
+    addMissing('ID Indicador', 'indicador_id');
+  }
+  if (!esNumeroPositivoReValido(_pickFirstMap(data, ['cap_maxima', 'capacidad_maxima', 'alcance_max', 'instrumento_capacidad', 'capacidad']))) {
+    addMissing('Capacidad Máx.', 'cap_maxima');
+  }
+  if (!esNumeroPositivoReValido(_pickFirstMap(data, ['div_minima', 'division_minima', 'instrumento_division', 'division']))) {
+    addMissing('División Mín. (d)', 'div_minima');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['ubicacion', 'ubicacion_interna']))) {
+    addMissing('Ubicación', 'ubicacion');
+  }
+
+  // Sección Celdas de Carga (3 campos Grupo A / Homogéneo)
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['celda_a_marca', 'celdas_marca_1', 'celda_marca', 'marca_celda']))) {
+    addMissing('Marca de Celdas', 'celda_a_marca');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['celda_a_modelo', 'celdas_modelo_1', 'celda_modelo', 'modelo_celda']))) {
+    addMissing('Modelo de Celdas', 'celda_a_modelo');
+  }
+  if (!esNumeroPositivoReValido(_pickFirstMap(data, ['celda_a_capacidad', 'celdas_capacidad_1', 'celda_capacidad', 'capacidad_celda']))) {
+    addMissing('Capacidad Indiv. de Celdas', 'celda_a_capacidad');
+  }
+
+  final rawMix = data['celdas_mixtas'];
+  final esMixto = rawMix == true || rawMix == 1 || '${rawMix ?? ''}'.toLowerCase() == 'true';
+  if (esMixto) {
+    if (!esTextoObligatorioReValido(_pickFirstMap(data, ['celda_b_marca', 'celdas_marca_2']))) {
+      addMissing('Marca de Celdas (Grupo B)', 'celda_b_marca');
+    }
+    if (!esTextoObligatorioReValido(_pickFirstMap(data, ['celda_b_modelo', 'celdas_modelo_2']))) {
+      addMissing('Modelo de Celdas (Grupo B)', 'celda_b_modelo');
+    }
+    if (!esNumeroPositivoReValido(_pickFirstMap(data, ['celda_b_capacidad', 'celdas_capacidad_2']))) {
+      addMissing('Capacidad Indiv. de Celdas (Grupo B)', 'celda_b_capacidad');
+    }
+  }
+
+  final grupos = data['celdas_grupos'];
+  if (grupos is List) {
+    for (var i = 0; i < grupos.length; i++) {
+      final g = grupos[i];
+      if (g is! Map) continue;
+      final n = i + 1;
+      if (!esTextoObligatorioReValido(g['marca'])) {
+        addMissing('Marca de Celdas (Grupo $n)', 'grupo_${n}_marca');
+      }
+      if (!esTextoObligatorioReValido(g['modelo'])) {
+        addMissing('Modelo de Celdas (Grupo $n)', 'grupo_${n}_modelo');
+      }
+      if (!esNumeroPositivoReValido(g['capacidad'] ?? g['capacidad_indiv'])) {
+        addMissing('Capacidad Indiv. de Celdas (Grupo $n)', 'grupo_${n}_capacidad');
+      }
+    }
+  }
+
+  return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+}
+
+/// Valida los campos aplicables de identificación/celda en `OSOCC` (Observaciones Celda).
+ReValidationResult validarCamposObligatoriosOsoccMap(Map<String, dynamic> data) {
+  final faltantes = <String>[];
+  final missingKeys = <String>[];
+
+  void addMissing(String label, String key) {
+    faltantes.add(label);
+    missingKeys.add(key);
+  }
+
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['cliente_destino', 'cliente', 'ubicacion']))) {
+    addMissing('Cliente / Destino', 'cliente_destino');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['marca', 'celda_a_marca']))) {
+    addMissing('Marca', 'marca');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['modelo', 'celda_a_modelo']))) {
+    addMissing('Modelo', 'modelo');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['serie', 'ns', 'numero_serie']))) {
+    addMissing('Número de Serie', 'serie');
+  }
+  if (!esNumeroPositivoReValido(_pickFirstMap(data, ['capacidad_nominal', 'cap_maxima', 'celda_a_capacidad']))) {
+    addMissing('Capacidad Nominal (Max)', 'capacidad_nominal');
+  }
+
+  return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+}

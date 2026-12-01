@@ -30,6 +30,7 @@ import '../services/pdf_service.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/re_validator.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
@@ -660,6 +661,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   }
 
   Future<void> _guardarPendienteDeFirmaOsocc() async {
+    if (validarCamposObligatoriosOsocc().isNotEmpty) {
+      return;
+    }
     final folio = (widget.orden['folio_os'] ?? widget.orden['folio'] ?? '').toString().trim();
     if (folio.isEmpty) return;
     setState(() => _guardando = true);
@@ -757,7 +761,64 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     } catch (_) {}
   }
 
+  Set<String> _missingFieldKeys = <String>{};
+  final Map<String, GlobalKey> _fieldKeys = {
+    'cliente_destino': GlobalKey(),
+    'marca': GlobalKey(),
+    'modelo': GlobalKey(),
+    'serie': GlobalKey(),
+    'capacidad_nominal': GlobalKey(),
+  };
+
+  List<String> validarCamposObligatoriosOsocc({bool mostrarAviso = true}) {
+    final res = validarCamposObligatoriosOsoccMap({
+      'cliente_destino': _clienteDestinoCtrl.text.trim(),
+      'marca': _marcaCtrl.text.trim(),
+      'modelo': _modeloCtrl.text.trim(),
+      'serie': _serieCtrl.text.trim(),
+      'capacidad_nominal': _capMaxCtrl.text.trim(),
+    });
+    if (mounted) {
+      setState(() => _missingFieldKeys = res.missingKeys.toSet());
+    }
+    if (!res.isValid) {
+      if (mostrarAviso && mounted) {
+        final c = PesaColors.of(context);
+        final errColor = c.isDark ? const Color(0xFFF03E55) : const Color(0xFFC8102E);
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: errColor,
+            duration: const Duration(seconds: 5),
+            content: Text(
+              res.mensajeResumen,
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+            ),
+          ),
+        );
+      }
+      if (res.missingKeys.isNotEmpty) {
+        final firstKey = res.missingKeys.first;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final ctx = _fieldKeys[firstKey]?.currentContext;
+          if (ctx != null) {
+            Scrollable.ensureVisible(
+              ctx,
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOut,
+              alignment: 0.2,
+            );
+          }
+        });
+      }
+    }
+    return res.faltantes;
+  }
+
   Future<void> _abrirVistaPreviaSinFirma() async {
+    if (validarCamposObligatoriosOsocc().isNotEmpty) {
+      return;
+    }
     final tieneFirmaTec = (_usarFirmaPre && _firmaTecPre != null) || _sigTecnicoCtrl.isNotEmpty;
     if (!tieneFirmaTec) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -817,6 +878,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
   }
 
   Future<void> _finalizar() async {
+    if (validarCamposObligatoriosOsocc().isNotEmpty) {
+      return;
+    }
     if (!_vistaPreviaAprobada) {
       await _abrirVistaPreviaSinFirma();
       return;
@@ -1631,8 +1695,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
             const SizedBox(height: 12),
             _buildTextField(
               _clienteDestinoCtrl,
-              'Cliente / Destino',
+              'Cliente / Destino *',
               hint: 'Stock / Taller Básculas PESA o Razón Social del Cliente',
+              fieldKey: 'cliente_destino',
             ),
             const SizedBox(height: 10),
             FoldableFormGrid(
@@ -1640,17 +1705,18 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
               spacing: 10,
               runSpacing: 10,
               children: [
-                _buildTextField(_marcaCtrl, 'Marca'),
-                _buildTextField(_modeloCtrl, 'Modelo'),
-                _buildTextField(_serieCtrl, 'Número de Serie'),
+                _buildTextField(_marcaCtrl, 'Marca *', fieldKey: 'marca'),
+                _buildTextField(_modeloCtrl, 'Modelo *', fieldKey: 'modelo'),
+                _buildTextField(_serieCtrl, 'Número de Serie *', fieldKey: 'serie'),
                 Row(
                   children: [
                     Expanded(
                       child: _buildTextField(
                         _capMaxCtrl,
-                        'Capacidad Nominal (Max)',
+                        'Capacidad Nominal (Max) *',
                         hint: 'Ej. 50000',
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        fieldKey: 'capacidad_nominal',
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -2366,18 +2432,43 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     String label, {
     String? hint,
     TextInputType keyboardType = TextInputType.text,
+    String? fieldKey,
   }) {
-    return TextField(
+    final c = PesaColors.of(context);
+    final isMissing = fieldKey != null && _missingFieldKeys.contains(fieldKey);
+    final errColor = c.isDark ? const Color(0xFFF03E55) : const Color(0xFFC8102E);
+    final widgetField = TextField(
       controller: ctrl,
       keyboardType: keyboardType,
       style: const TextStyle(fontSize: 13),
+      onChanged: (_) {
+        if (fieldKey != null && _missingFieldKeys.contains(fieldKey)) {
+          setState(() => _missingFieldKeys.remove(fieldKey));
+        }
+      },
       decoration: InputDecoration(
         labelText: label,
+        labelStyle: isMissing ? TextStyle(color: errColor, fontWeight: FontWeight.w700) : null,
         hintText: hint,
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: isMissing ? errColor : c.border, width: isMissing ? 1.8 : 1.0),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: isMissing ? errColor : c.border, width: isMissing ? 1.8 : 1.0),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: isMissing ? errColor : c.brandAccent, width: 1.8),
+        ),
       ),
     );
+    if (fieldKey != null && _fieldKeys.containsKey(fieldKey)) {
+      return KeyedSubtree(key: _fieldKeys[fieldKey], child: widgetField);
+    }
+    return widgetField;
   }
 }

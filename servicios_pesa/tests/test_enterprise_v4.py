@@ -2915,5 +2915,300 @@ class TestV431NameErrorAuditYBasculasCeldas(unittest.TestCase):
             theme_manager.apply(prev, persist=False)
 
 
+class TestV432ValidacionObligatoriaREYGlifosPDF(unittest.TestCase):
+    """v4.3.2: Validación estricta 10 campos RE + HTTP 400 + PDF RE sin glifos rotos + equipos_cliente."""
+
+    @staticmethod
+    def _payload_completo() -> dict[str, Any]:
+        return {
+            "folio_os": "RE-26-799",
+            "tipo_documento": "RE",
+            "indicador_marca": "Rice Lake",
+            "marca": "Rice Lake",
+            "indicador_modelo": "880 2A",
+            "modelo": "880 2A",
+            "indicador_serie": "1982500069",
+            "ns": "1982500069",
+            "indicador_id": "PLAT-PVC-01",
+            "id_equipo": "PLAT-PVC-01",
+            "cap_maxima": "400 kg",
+            "capacidad_maxima": 400.0,
+            "div_minima": "0.1 kg",
+            "division_minima": 0.1,
+            "ubicacion": "Mezclas Planta 1",
+            "celda_a_marca": "Rice Lake",
+            "celda_a_modelo": "RL20000I-750",
+            "celda_a_capacidad": "750 lb",
+            "celda_a_cantidad": 4,
+            "num_celdas": 4,
+            "tipo_estructura": "PLATAFORMA",
+        }
+
+    def test_01_validacion_10_campos_re_y_http_400_en_endpoints(self) -> None:
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from fastapi import HTTPException
+        from pydantic import BaseModel
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from services.equipo_service import validar_campos_obligatorios_re
+        from pesa_api.routers.catalogos import PendienteFirmaBody, ejecutar_pendiente_firma
+        from pesa_api.routers.os_router import sync_data_os, upload_pdf_tablet_os
+        from pesa_api.routers.sync import PushPayload, sync_push
+
+        # 1. Caso exacto de RE-26-631 sin Modelo/NS/ID/Cap/d/Ubicación/Modelo celda/Capacidad celda
+        incompleto_631 = {
+            "folio_os": "RE-26-631",
+            "tipo_documento": "RE",
+            "marca": "Rice Lake",
+            "celda_a_marca": "Rice Lake",
+        }
+        falt_631 = validar_campos_obligatorios_re(incompleto_631)
+        for esperado in (
+            "Modelo Indicador",
+            "No. de Serie",
+            "ID Indicador",
+            "Capacidad Máx.",
+            "División Mín. (d)",
+            "Ubicación",
+            "Modelo de Celdas",
+            "Capacidad Indiv. de Celdas",
+        ):
+            self.assertIn(esperado, falt_631)
+
+        # 2. Cada uno de los 10 campos faltante por separado (incluyendo guiones/ceros)
+        base = self._payload_completo()
+        self.assertEqual(validar_campos_obligatorios_re(base), [])
+
+        casos_invalidos = [
+            (["indicador_marca", "marca"], "Marca Indicador", ""),
+            (["indicador_modelo", "modelo"], "Modelo Indicador", "—"),
+            (["indicador_serie", "ns"], "No. de Serie", "-"),
+            (["indicador_id", "id_equipo"], "ID Indicador", "   "),
+            (["cap_maxima", "capacidad_maxima"], "Capacidad Máx.", "0 kg"),
+            (["div_minima", "division_minima"], "División Mín. (d)", "0"),
+            (["ubicacion"], "Ubicación", "—"),
+            (["celda_a_marca"], "Marca de Celdas", "—"),
+            (["celda_a_modelo"], "Modelo de Celdas", "-"),
+            (["celda_a_capacidad"], "Capacidad Indiv. de Celdas", "0 lb"),
+        ]
+        for keys, label_esp, bad_val in casos_invalidos:
+            mut = dict(base)
+            for k in keys:
+                mut[k] = bad_val
+            falt = validar_campos_obligatorios_re(mut)
+            self.assertIn(label_esp, falt, f"Debió rechazar {label_esp} con valor {bad_val!r}")
+
+        # 3. Modo Mixto exige Grupo B completo
+        mixto_inc = dict(base)
+        mixto_inc["celdas_mixtas"] = True
+        falt_mix = validar_campos_obligatorios_re(mixto_inc)
+        self.assertIn("Marca de Celdas (Grupo B)", falt_mix)
+        self.assertIn("Modelo de Celdas (Grupo B)", falt_mix)
+        self.assertIn("Capacidad Indiv. de Celdas (Grupo B)", falt_mix)
+
+        # 4. Endpoints FastAPI: HTTP 400 cuando falta cualquier campo en pendiente-firma / cerrar / sync
+        row_db_vacio = {
+            "id": 999,
+            "folio_os": "RE-26-631",
+            "id_tecnico": 7,
+            "estado": "ASIGNADA",
+            "tecnico_recaba_firma_id": None,
+            "tecnico_nombre": "Néstor Arias",
+            "perfil_firma_tecnico": None,
+            "firma_tecnico_actual": None,
+            "tipo_documento": "RE",
+            "modalidad": "DIGITAL",
+            "marca": "Rice Lake",
+            "modelo": None,
+            "ns": None,
+            "id_equipo": None,
+            "ubicacion": None,
+            "alcance_max": None,
+            "capacidad_maxima": None,
+            "div_minima": None,
+            "division_minima": None,
+            "celda_a_marca": "Rice Lake",
+            "celda_a_modelo": None,
+            "celda_a_capacidad": None,
+            "datos_tecnicos_json": None,
+            "es_entrenamiento": False,
+            "sync_version": 1,
+            "id_tipo_servicio": 2,
+            "id_clase_exactitud": None,
+            "pendiente_firma": False,
+        }
+        mock_db = MagicMock()
+        mock_db.fetchrow = AsyncMock(return_value=dict(row_db_vacio))
+        mock_db.fetchval = AsyncMock(return_value=None)
+        mock_db.execute = AsyncMock(return_value="UPDATE 1")
+        user_admin = {"id": 1, "id_tecnico": 7, "rol": "admin", "roles": ["admin"]}
+
+        # 4a) pendiente-firma -> 400
+        with self.assertRaises(HTTPException) as ctx_pf:
+            asyncio.run(ejecutar_pendiente_firma("RE-26-631", PendienteFirmaBody(observaciones="Incompleto"), mock_db, user_admin))
+        self.assertEqual(ctx_pf.exception.status_code, 400)
+        self.assertIn("Modelo Indicador", str(ctx_pf.exception.detail))
+
+        # 4b) sync-data cierre -> 400
+        with self.assertRaises(HTTPException) as ctx_sd:
+            asyncio.run(sync_data_os("RE-26-631", {"estado": "COMPLETADA"}, mock_db, user_admin))
+        self.assertEqual(ctx_sd.exception.status_code, 400)
+        self.assertIn("Capacidad Indiv. de Celdas", str(ctx_sd.exception.detail))
+
+        # 4c) upload-pdf digital -> 400
+        fake_req = SimpleNamespace(
+            headers={"content-type": "application/json"},
+            json=AsyncMock(return_value={
+                "folio": "RE-26-631",
+                "pdf_base64": "JVBERi0xLjQK",
+                "data": {"tipo_documento": "RE", "modalidad": "DIGITAL", "marca": "Rice Lake"},
+            }),
+        )
+        with self.assertRaises(HTTPException) as ctx_up:
+            asyncio.run(upload_pdf_tablet_os("RE-26-631", fake_req, mock_db, user_admin))
+        self.assertEqual(ctx_up.exception.status_code, 400)
+        self.assertIn("No. de Serie", str(ctx_up.exception.detail))
+
+        # 4d) sync_push cierre sin campos -> 400, PERO parcial_instrumento=True SÍ permite guardar avance
+        push_cierre = PushPayload(
+            folio_os="RE-26-631",
+            device_id="dev-1",
+            sync_version_base=1,
+            nuevo_estado="COMPLETADA_DIGITAL",
+            modalidad="DIGITAL",
+        )
+        with self.assertRaises(HTTPException) as ctx_sp:
+            asyncio.run(sync_push(push_cierre, mock_db, user_admin))
+        self.assertEqual(ctx_sp.exception.status_code, 400)
+
+        push_parcial = PushPayload(
+            folio_os="RE-26-631",
+            device_id="dev-1",
+            sync_version_base=1,
+            nuevo_estado="EN_PROCESO",
+            parcial_instrumento=True,
+            marca="Rice Lake",
+        )
+        res_parcial = asyncio.run(sync_push(push_parcial, mock_db, user_admin))
+        self.assertEqual(res_parcial.estado, "EN_PROCESO")
+
+    def test_02_pdf_re_sin_glifos_rotos_y_sync_10_campos_en_equipos_cliente(self) -> None:
+        import json
+        import os
+        import sqlite3
+        import tempfile
+        from pypdf import PdfReader
+        from services.equipo_service import DDL_EQUIPOS_SQLITE, sincronizar_equipo_desde_orden_sqlite
+        from services.re_pdf_generator import re_pdf_generator
+
+        re_data = {
+            "folio_os": "RE-26-888",
+            "folio_re": "RE-26-888",
+            "fecha": "2026-12-01",
+            "cliente": "Plastics Technology de México",
+            "direccion": "Carretera El Capulín km 18.5",
+            "tipo_estructura": "PLATAFORMA",
+            "indicador_marca": "Rice Lake",
+            "indicador_modelo": "880 2A",
+            "indicador_serie": "1982500069",
+            "indicador_id": "PLAT-PVC-01",
+            "cap_maxima": "400 kg",
+            "div_minima": "0.1 kg",
+            "ubicacion": "Mezclas Planta 1",
+            "celda_a_marca": "Rice Lake",
+            "celda_a_modelo": "RL20000I-750",
+            "celda_a_capacidad": "750 lb",
+            "celda_a_cantidad": 4,
+            "num_celdas": 4,
+            "observaciones": "Revisión completada — sin humedad • estado normal",
+            "tecnico_nombre": "Néstor Arias",
+            "estado": "FINALIZADA",
+        }
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            pdf_path = tmp.name
+        try:
+            re_pdf_generator.generate(rv_data=re_data, output_path=pdf_path, force=True, digital=True)
+            reader = PdfReader(pdf_path)
+            full_text = "\n".join((pg.extract_text() or "") for pg in reader.pages)
+            self.assertIn("DIAGRAMA DE ESTRUCTURA - PLATAFORMA", full_text)
+            self.assertIn("LECTURAS SIN CARGA - 4 CELDAS", full_text)
+            for glifo in ("\u2014", "\u2013", "\u2022", "\u25a0", "■"):
+                self.assertNotIn(glifo, full_text)
+        finally:
+            if os.path.exists(pdf_path):
+                os.remove(pdf_path)
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(DDL_EQUIPOS_SQLITE)
+        eq_id = sincronizar_equipo_desde_orden_sqlite(conn, {
+            **re_data,
+            "id_cliente": 10,
+            "cliente_nombre": "Plastics Technology de México",
+            "datos_tecnicos_json": json.dumps(re_data, ensure_ascii=False),
+        })
+        self.assertIsNotNone(eq_id)
+        row = conn.execute("SELECT * FROM equipos_cliente WHERE id = ?", (eq_id,)).fetchone()
+        self.assertEqual(row["marca"], "Rice Lake")
+        self.assertEqual(row["modelo"], "880 2A")
+        self.assertEqual(row["numero_serie"], "1982500069")
+        self.assertEqual(row["id_equipo"], "PLAT-PVC-01")
+        self.assertEqual(row["capacidad_max"], "400 kg")
+        self.assertEqual(row["division_min"], "0.1 kg")
+        self.assertEqual(row["ubicacion"], "Mezclas Planta 1")
+        self.assertEqual(row["celda_marca"], "Rice Lake")
+        self.assertEqual(row["celda_modelo"], "RL20000I-750")
+        self.assertEqual(row["celda_capacidad"], "750 lb")
+        conn.close()
+
+    def test_03_pyqt6_re_form_widget_bloquea_faltantes_light_y_dark(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.re_form_widget import REFormWidget
+
+        app = QApplication.instance() or QApplication([])
+        prev = getattr(theme_manager, "_preference", "light")
+        try:
+            for m in ("light", "dark"):
+                theme_manager.apply(m, persist=False)
+                w = REFormWidget()
+                falt_vacio = w.validar_campos_obligatorios(mostrar_alerta=False)
+                self.assertEqual(len(falt_vacio), 10)
+                exp_border = "#F03E55" if m == "dark" else "#C8102E"
+                self.assertIn(exp_border, w._txt_modelo.styleSheet())
+                self.assertIn(exp_border, w._txt_celda_a_modelo.styleSheet())
+
+                w._txt_marca.setText("Rice Lake")
+                w._txt_modelo.setText("880 2A")
+                w._txt_ns.setText("1982500069")
+                w._txt_id_interno.setText("PLAT-01")
+                w._txt_alcance.setText("400 kg")
+                w._txt_div_min.setText("0.1 kg")
+                w._txt_ubicacion.setText("Mezclas")
+                w._txt_celda_a_marca.setText("Rice Lake")
+                w._txt_celda_a_modelo.setText("RL20000I-750")
+                w._txt_celda_a_cap.setText("750 lb")
+                self.assertEqual(w.validar_campos_obligatorios(mostrar_alerta=False), [])
+        finally:
+            theme_manager.apply(prev, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
