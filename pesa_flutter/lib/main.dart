@@ -25,6 +25,7 @@ import 'screens/control_recepcion_screen.dart';
 import 'screens/mi_firma_screen.dart';
 import 'screens/recabar_firmas_screen.dart';
 import 'screens/informes_ajuste_screen.dart';
+import 'screens/basculas_celdas_screen.dart';
 import 'screens/pdf_viewer_screen.dart';
 import 'screens/remision_captura_screen.dart';
 import 'screens/revision_bascula_screen.dart';
@@ -226,6 +227,10 @@ final _router = GoRouter(
     GoRoute(
       path: '/informes-ajuste',
       builder: (ctx, state) => const InformesAjusteScreen(),
+    ),
+    GoRoute(
+      path: '/basculas-celdas',
+      builder: (ctx, state) => const BasculasCeldasScreen(),
     ),
     GoRoute(
       path: '/nuevo-doc',

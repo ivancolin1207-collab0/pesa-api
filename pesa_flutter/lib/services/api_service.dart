@@ -2281,6 +2281,41 @@ class ApiService {
     return null;
   }
 
+  Future<Map<String, dynamic>> getEquipos({
+    int? clienteId,
+    int? sucursalId,
+    String q = '',
+    bool soloConCeldas = false,
+    int limit = 150,
+    int offset = 0,
+  }) async {
+    final qp = <String>[
+      'limit=$limit',
+      'offset=$offset',
+      if (clienteId != null && clienteId > 0) 'cliente_id=$clienteId',
+      if (sucursalId != null && sucursalId > 0) 'sucursal_id=$sucursalId',
+      if (soloConCeldas) 'solo_con_celdas=true',
+      if (q.trim().isNotEmpty) 'q=${Uri.encodeQueryComponent(q.trim())}',
+    ].join('&');
+    for (final path in ['/api/equipos?$qp', '/api/v1/equipos?$qp']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is Map<String, dynamic>) return decoded;
+        }
+      } catch (e) {
+        debugPrint('[API] getEquipos ($path) error: $e');
+      }
+    }
+    return {'total': 0, 'equipos': <Map<String, dynamic>>[]};
+  }
+
   Future<Map<String, dynamic>?> getEquipoDetalle(int equipoId) async {
     for (final path in ['/api/equipos/$equipoId', '/api/v1/equipos/$equipoId']) {
       try {

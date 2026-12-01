@@ -88,23 +88,25 @@ DDL_EQUIPOS_PG_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_eq_cli_updated ON equipos_cliente (updated_at DESC)",
     """
     CREATE TABLE IF NOT EXISTS equipos_historial (
-        id              SERIAL PRIMARY KEY,
-        equipo_id       INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
-        folio           TEXT NOT NULL,
-        tipo_doc        TEXT NOT NULL,
-        fecha           DATE,
-        tecnico_id      INTEGER,
-        tecnico_nombre  TEXT,
-        tipo_servicio   TEXT,
-        estado          TEXT,
-        resumen_tecnico TEXT,
-        celdas_snapshot TEXT,
-        pdf_url         TEXT,
-        pdf_path        TEXT,
-        created_at      TIMESTAMP DEFAULT NOW(),
+        id                  SERIAL PRIMARY KEY,
+        equipo_id           INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
+        folio               TEXT NOT NULL,
+        tipo_doc            TEXT NOT NULL,
+        fecha               DATE,
+        tecnico_id          INTEGER,
+        tecnico_nombre      TEXT,
+        tipo_servicio       TEXT,
+        estado              TEXT,
+        resumen_tecnico     TEXT,
+        celdas_snapshot     TEXT,
+        detalle_celdas_json TEXT,
+        pdf_url             TEXT,
+        pdf_path            TEXT,
+        created_at          TIMESTAMP DEFAULT NOW(),
         CONSTRAINT uq_equipos_historial_equipo_folio UNIQUE (equipo_id, folio)
     )
     """,
+    "ALTER TABLE equipos_historial ADD COLUMN IF NOT EXISTS detalle_celdas_json TEXT",
     "CREATE INDEX IF NOT EXISTS idx_eq_hist_equipo_fecha ON equipos_historial (equipo_id, fecha DESC, id DESC)",
 ]
 
@@ -162,20 +164,21 @@ CREATE INDEX IF NOT EXISTS idx_eq_cli_sn ON equipos_cliente (cliente_id, numero_
 CREATE INDEX IF NOT EXISTS idx_eq_cli_id ON equipos_cliente (cliente_id, id_equipo_norm);
 
 CREATE TABLE IF NOT EXISTS equipos_historial (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    equipo_id       INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
-    folio           TEXT NOT NULL,
-    tipo_doc        TEXT NOT NULL,
-    fecha           TEXT,
-    tecnico_id      INTEGER,
-    tecnico_nombre  TEXT,
-    tipo_servicio   TEXT,
-    estado          TEXT,
-    resumen_tecnico TEXT,
-    celdas_snapshot TEXT,
-    pdf_url         TEXT,
-    pdf_path        TEXT,
-    created_at      TEXT DEFAULT (datetime('now')),
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipo_id           INTEGER NOT NULL REFERENCES equipos_cliente(id) ON DELETE CASCADE,
+    folio               TEXT NOT NULL,
+    tipo_doc            TEXT NOT NULL,
+    fecha               TEXT,
+    tecnico_id          INTEGER,
+    tecnico_nombre      TEXT,
+    tipo_servicio       TEXT,
+    estado              TEXT,
+    resumen_tecnico     TEXT,
+    celdas_snapshot     TEXT,
+    detalle_celdas_json TEXT,
+    pdf_url             TEXT,
+    pdf_path            TEXT,
+    created_at          TEXT DEFAULT (datetime('now')),
     UNIQUE (equipo_id, folio)
 );
 CREATE INDEX IF NOT EXISTS idx_eq_hist_equipo_fecha ON equipos_historial (equipo_id, fecha DESC, id DESC);
@@ -191,7 +194,7 @@ _GENERIC_PLACEHOLDERS: frozenset[str] = frozenset({
     "sin no. de serie", "sin id", "sin modelo", "sin marca", "sin dato",
     "sin datos", "sin especificar", "sin registrar", "no aplica", "no tiene",
     "ninguno", "ninguna", "none", "null", "undefined", "-", "--", "---", "0",
-    "0.0", "x", "xx", "xxx", "????", "?", "pendiente", "por definir",
+    "0.0", "x", "xx", "xxx", "??", "???", "????", "?", "pendiente", "por definir",
 })
 
 _REVISION_TIPOS: frozenset[str] = frozenset({"RE", "OSOB", "OSOCC"})
@@ -380,12 +383,16 @@ def formatear_resumen_celdas(eq: dict[str, Any]) -> str:
     cant = _to_int(eq.get("celda_cantidad"))
     tipo = limpiar_valor_real(eq.get("celda_tipo"))
 
-    partes_base = [p for p in (marca, modelo) if p]
+    partes_base: list[str] = []
+    if marca:
+        partes_base.append(marca)
+    if modelo and (not marca or modelo.lower() != marca.lower()):
+        partes_base.append(modelo)
     base = " ".join(partes_base)
     if not base and tipo:
         base = tipo
     detalles: list[str] = []
-    if cap:
+    if cap and (not base or cap.lower() != base.lower()):
         detalles.append(cap)
     if cant:
         detalles.append(f"×{cant}")
@@ -396,6 +403,137 @@ def formatear_resumen_celdas(eq: dict[str, Any]) -> str:
     if detalles:
         return " ".join(detalles)
     return "—"
+
+
+_ELECT_PARAM_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("excitacion exc+ / exc-", "Ohms"),
+    ("resistencia sig+ / sig-", "Ohms"),
+    ("resistencia exc+ / sig+", "Ohms"),
+    ("resistencia exc+ / sig-", "Ohms"),
+    ("resistencia exc- / sig+", "Ohms"),
+    ("resistencia exc- / sig-", "Ohms"),
+    ("resistencia sig- + exc+", "Ohms"),
+    ("resistencia sig- + exc-", "Ohms"),
+    ("resistencia exc-+ / sig+", "Ohms"),
+    ("resistencia exc-+ / sig-", "Ohms"),
+    ("señal de salida", "mV"),
+)
+
+_MULTIWORD_CELL_BRANDS: frozenset[str] = frozenset({
+    "rice lake", "mettler toledo", "avery weigh-tronix", "weigh tronix",
+    "ohaus", "hbm", "vishay", "sensortronics", "celtron", "tcs", "zemic", "kelba",
+})
+
+
+def _parse_celdas_pdf_row(line_txt: str) -> dict[str, Any]:
+    """Parsea la línea de celdas del PDF RE: `Unico Rice Lake RL20000I-750 750lb 3`."""
+    tokens = [t for t in str(line_txt or "").strip().split() if t]
+    if len(tokens) < 3:
+        return {}
+    out: dict[str, Any] = {}
+    if tokens[0].lower() in ("unico", "único", "mixto", "homogeneo", "homogéneo"):
+        out["celda_tipo"] = "Unico" if tokens[0].lower() in ("unico", "único") else tokens[0]
+        tokens = tokens[1:]
+    if tokens and re.fullmatch(r"\d{1,2}", tokens[-1]):
+        out["celda_cantidad"] = int(tokens[-1])
+        tokens = tokens[:-1]
+    if len(tokens) >= 2 and tokens[-1].lower() in ("lb", "lbs", "kg", "kgs", "t", "ton", "tons", "g"):
+        cap_raw = f"{tokens[-2]} {tokens[-1]}"
+        tokens = tokens[:-2]
+        out["celda_capacidad"] = limpiar_valor_real(cap_raw)
+    elif tokens:
+        cap_raw = tokens[-1]
+        tokens = tokens[:-1]
+        out["celda_capacidad"] = limpiar_valor_real(cap_raw)
+
+    if len(tokens) >= 2 and " ".join(tokens[:2]).lower() in _MULTIWORD_CELL_BRANDS:
+        out["celda_marca"] = limpiar_valor_real(" ".join(tokens[:2]))
+        out["celda_modelo"] = limpiar_valor_real(" ".join(tokens[2:]))
+    elif len(tokens) >= 2:
+        out["celda_marca"] = limpiar_valor_real(tokens[0])
+        out["celda_modelo"] = limpiar_valor_real(" ".join(tokens[1:]))
+    elif len(tokens) == 1:
+        out["celda_modelo"] = limpiar_valor_real(tokens[0])
+    return out
+
+
+def extraer_campos_re_desde_pdf_bytes(pdf_bytes: bytes) -> dict[str, Any]:
+    """Extrae especificaciones de plataforma, celdas de carga, lecturas Ohms/mV y
+    funcionalidad desde un PDF histórico de Revisión RE o OSOCC.
+    """
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+        return {}
+    try:
+        import io as _io
+        from pypdf import PdfReader
+        txt = "\n".join((p.extract_text() or "") for p in PdfReader(_io.BytesIO(pdf_bytes)).pages)
+    except Exception:
+        return {}
+
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    res: dict[str, Any] = {}
+    lecturas: list[dict[str, Any]] = []
+    func_ind: dict[str, bool] = {}
+    estados_celdas: list[str] = []
+
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if low.startswith("capacidad max") and nxt and "division" not in nxt.lower():
+            res["capacidad_max"] = limpiar_valor_real(nxt)
+        elif low.startswith("division min") and nxt and "ubicacion" not in nxt.lower():
+            res["division_min"] = limpiar_valor_real(nxt)
+        elif low.startswith("tipo marca modelo capacidad") and nxt:
+            parsed_row = _parse_celdas_pdf_row(nxt)
+            for k, v in parsed_row.items():
+                if v is not None:
+                    res[k] = v
+        elif low.startswith("diagrama de estructura "):
+            est_txt = ln[len("DIAGRAMA DE ESTRUCTURA "):].strip()
+            if est_txt:
+                res["tipo_estructura"] = est_txt
+        elif any(low.startswith(pref) for pref, _ in _ELECT_PARAM_PREFIXES):
+            m = re.search(r"\b(Ohms|mV)\b\s+(.+)$", ln, re.IGNORECASE)
+            if m:
+                und = m.group(1)
+                vals = m.group(2).split()
+                param_name = ln[:m.start()].strip()
+                lecturas.append({"param": param_name, "und": und, "valores": vals})
+        elif low.startswith("x ") and "celda " not in low and "cables:" not in low:
+            func_ind[ln[2:].strip()] = True
+        elif low.startswith("celda ") and ":" in ln:
+            # Ejemplo: "Celda 1: X OK Falla"
+            after = ln.split(":", 1)[1].lower()
+            estados_celdas.append("Falla" if "x falla" in after else "OK")
+        elif "cables:" in low and "conectores:" in low:
+            m_cab = re.search(r"cables:\s*(x\s+ok|x\s+falla)", low)
+            m_con = re.search(r"conectores:\s*(x\s+ok|x\s+falla)", low)
+            if m_cab:
+                res["estado_cables"] = "Falla" if "falla" in m_cab.group(1) else "OK"
+            if m_con:
+                res["estado_conectores"] = "Falla" if "falla" in m_con.group(1) else "OK"
+
+    if lecturas:
+        res["lecturas_ohms_pdf"] = lecturas
+    if func_ind:
+        res["func_indicador"] = func_ind
+    if estados_celdas:
+        res["estado_celdas"] = estados_celdas
+    return res
+
+
+def _extraer_texto_desde_b64_pdf_orden(orden: dict[str, Any]) -> dict[str, Any]:
+    raw_b64 = orden.get("pdf_b64_re") or orden.get("pdf_base64") or orden.get("pdf_b64")
+    if not raw_b64 or len(str(raw_b64)) < 100:
+        return {}
+    try:
+        import base64 as _b64
+        s = str(raw_b64).strip()
+        if "," in s and s.lower().startswith("data:"):
+            s = s.split(",", 1)[1].strip()
+        return extraer_campos_re_desde_pdf_bytes(_b64.b64decode(s))
+    except Exception:
+        return {}
 
 
 def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -477,11 +615,29 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
             ind_modelo = ind_mm
 
     # Celdas de carga y caja de sumas (RE, OSOCC o columnas en OS)
-    celda_marca = _pick_first(orden.get("celda_a_marca"), dt.get("celda_a_marca"), dt.get("celda_marca"))
-    celda_modelo = _pick_first(orden.get("celda_a_modelo"), dt.get("celda_a_modelo"), dt.get("celda_modelo"))
-    celda_capacidad = _pick_first(orden.get("celda_a_capacidad"), dt.get("celda_a_capacidad"), dt.get("celda_capacidad"))
-    celda_cantidad = _to_int(orden.get("celda_a_cantidad")) or _to_int(dt.get("celda_a_cantidad")) or _to_int(dt.get("num_celdas")) or _to_int(orden.get("num_celdas_camionera")) or _to_int(dt.get("celda_cantidad"))
-    celda_tipo = _pick_first(dt.get("celda_tipo"), dt.get("tipo_celda"))
+    celda_marca = _pick_first(
+        orden.get("celda_a_marca"), orden.get("celdas_marca_1"),
+        dt.get("celda_a_marca"), dt.get("celdas_marca_1"), dt.get("celda_marca"), dt.get("marca_celda"),
+    )
+    celda_modelo = _pick_first(
+        orden.get("celda_a_modelo"), orden.get("celdas_modelo_1"),
+        dt.get("celda_a_modelo"), dt.get("celdas_modelo_1"), dt.get("celda_modelo"), dt.get("modelo_celda"),
+    )
+    celda_capacidad = _pick_first(
+        orden.get("celda_a_capacidad"), orden.get("celdas_capacidad_1"),
+        dt.get("celda_a_capacidad"), dt.get("celdas_capacidad_1"), dt.get("celda_capacidad"), dt.get("capacidad_celda"),
+    )
+    celda_cantidad = (
+        _to_int(orden.get("celda_a_cantidad"))
+        or _to_int(orden.get("celdas_cantidad_1"))
+        or _to_int(dt.get("celda_a_cantidad"))
+        or _to_int(dt.get("celdas_cantidad_1"))
+        or _to_int(orden.get("numero_celdas"))
+        or _to_int(dt.get("num_celdas"))
+        or _to_int(orden.get("num_celdas_camionera"))
+        or _to_int(dt.get("celda_cantidad"))
+    )
+    celda_tipo = _pick_first(dt.get("celda_tipo"), dt.get("tipo_celda"), dt.get("tipo_estructura"))
 
     if tipo_doc == "OSOCC":
         # En OSOCC los campos marca/modelo/capacidad_nominal describen una celda unitaria,
@@ -494,9 +650,41 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         modelo = _pick_first(dt.get("equipo_modelo"), orden.get("equipo_modelo"))
         numero_serie = _pick_first(dt.get("equipo_ns"), orden.get("equipo_ns"), orden.get("id_equipo_ns"))
 
+    lecturas_ohms = dt.get("lecturas_ohms")
+    estado_celdas = dt.get("estado_celdas")
+    estado_cables = limpiar_valor_real(dt.get("estado_cables"))
+    estado_conectores = limpiar_valor_real(dt.get("estado_conectores"))
+    func_indicador = dt.get("func_indicador") if isinstance(dt.get("func_indicador"), dict) else None
+    tipo_estructura = _pick_first(dt.get("tipo_estructura"))
+
+    # Fallback para formatos históricos RE / OSOCC cuya tabla completa quedó en el PDF binario
+    if tipo_doc in ("RE", "OSOCC") and (not celda_modelo or not lecturas_ohms or not capacidad_max):
+        pdf_parsed = _extraer_texto_desde_b64_pdf_orden(orden)
+        if pdf_parsed:
+            capacidad_max = capacidad_max or pdf_parsed.get("capacidad_max")
+            division_min = division_min or pdf_parsed.get("division_min")
+            celda_marca = celda_marca or pdf_parsed.get("celda_marca")
+            celda_modelo = celda_modelo or pdf_parsed.get("celda_modelo")
+            celda_capacidad = celda_capacidad or pdf_parsed.get("celda_capacidad")
+            celda_cantidad = celda_cantidad or pdf_parsed.get("celda_cantidad")
+            celda_tipo = celda_tipo or pdf_parsed.get("celda_tipo")
+            tipo_estructura = tipo_estructura or pdf_parsed.get("tipo_estructura")
+            if not lecturas_ohms and pdf_parsed.get("lecturas_ohms_pdf"):
+                lecturas_ohms = pdf_parsed["lecturas_ohms_pdf"]
+            if not estado_celdas and pdf_parsed.get("estado_celdas"):
+                estado_celdas = pdf_parsed["estado_celdas"]
+            if not estado_cables and pdf_parsed.get("estado_cables"):
+                estado_cables = pdf_parsed["estado_cables"]
+            if not estado_conectores and pdf_parsed.get("estado_conectores"):
+                estado_conectores = pdf_parsed["estado_conectores"]
+            if not func_indicador and pdf_parsed.get("func_indicador"):
+                func_indicador = pdf_parsed["func_indicador"]
+
     caja_marca = _pick_first(dt.get("caja_sumas_marca"), dt.get("caja_union_marca"))
     caja_modelo = _pick_first(dt.get("caja_sumas_modelo"), dt.get("caja_union_modelo"))
     caja_canales = _to_int(dt.get("caja_sumas_canales") or dt.get("num_canales_caja"))
+    if not caja_modelo and isinstance(func_indicador, dict) and "Caja Sumadora" in func_indicador:
+        caja_modelo = "OK" if func_indicador.get("Caja Sumadora") else "Con falla"
 
     # En RE también puede venir datos de capacidad / tipo en dt
     if tipo_doc == "RE" and not marca and ind_marca:
@@ -508,19 +696,27 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
 
     obs_tec = _pick_first(orden.get("observaciones_tecnico"), orden.get("observaciones"), dt.get("observaciones"), dt.get("notas"))
 
-    # Resumen técnico para historial
+    # Resumen técnico legible para historial
     resumen_parts: list[str] = []
     if tipo_doc == "RE":
-        for lbl, k in (("Celdas", "estado_celdas"), ("Cables", "estado_cables"), ("Conectores", "estado_conectores"), ("Indicador", "func_indicador")):
-            v = limpiar_valor_real(dt.get(k))
-            if v:
-                resumen_parts.append(f"{lbl}: {v}")
         c_res = formatear_resumen_celdas({
             "celda_marca": celda_marca, "celda_modelo": celda_modelo,
-            "celda_capacidad": celda_capacidad, "celda_cantidad": celda_cantidad,
+            "celda_capacidad": celda_capacidad, "celda_cantidad": celda_cantidad, "celda_tipo": celda_tipo,
         })
         if c_res != "—":
-            resumen_parts.insert(0, f"Celdas {c_res}")
+            resumen_parts.append(f"Celdas {c_res}")
+        if isinstance(estado_celdas, list) and estado_celdas:
+            est_fmt = ", ".join(f"C{idx+1}:{v}" for idx, v in enumerate(estado_celdas[: (celda_cantidad or len(estado_celdas))]) if v)
+            if est_fmt:
+                resumen_parts.append(f"Estado ({est_fmt})")
+        elif limpiar_valor_real(estado_celdas):
+            resumen_parts.append(f"Celdas: {limpiar_valor_real(estado_celdas)}")
+        if estado_cables:
+            resumen_parts.append(f"Cables: {estado_cables}")
+        if estado_conectores:
+            resumen_parts.append(f"Conectores: {estado_conectores}")
+        if isinstance(func_indicador, dict) and "Caja Sumadora" in func_indicador:
+            resumen_parts.append(f"Caja Sumadora: {'OK' if func_indicador.get('Caja Sumadora') else 'Falla'}")
     elif tipo_doc == "OSOB":
         v_dict = limpiar_valor_real(dt.get("dictamen_estado"))
         if v_dict:
@@ -534,18 +730,31 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         resumen_parts.append(obs_tec[:220])
     resumen_tecnico = " · ".join(resumen_parts) if resumen_parts else None
 
-    celdas_snapshot_dict = {
+    detalle_celdas_dict = {
         k: v for k, v in {
             "celda_marca": celda_marca,
             "celda_modelo": celda_modelo,
             "celda_capacidad": celda_capacidad,
             "celda_cantidad": celda_cantidad,
-            "indicador_marca": ind_marca,
-            "indicador_modelo": ind_modelo,
-            "indicador_sn": ind_sn,
+            "celda_tipo": celda_tipo,
+            "tipo_estructura": tipo_estructura,
+            "indicador_marca": ind_marca or marca,
+            "indicador_modelo": ind_modelo or modelo,
+            "indicador_sn": ind_sn or numero_serie,
             "caja_sumas_marca": caja_marca,
             "caja_sumas_modelo": caja_modelo,
+            "caja_sumas_canales": caja_canales,
+            "estado_celdas": estado_celdas,
+            "estado_cables": estado_cables,
+            "estado_conectores": estado_conectores,
+            "func_indicador": func_indicador,
+            "lecturas_ohms": lecturas_ohms,
+            "observaciones": obs_tec,
         }.items() if v is not None
+    }
+    celdas_snapshot_dict = {
+        k: v for k, v in detalle_celdas_dict.items()
+        if k in ("celda_marca", "celda_modelo", "celda_capacidad", "celda_cantidad", "indicador_marca", "indicador_modelo", "indicador_sn", "caja_sumas_marca", "caja_sumas_modelo")
     }
 
     # Identidad mínima: no crear fichas fantasma sin ningún dato del instrumento/celda
@@ -598,6 +807,7 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         "estado": _pick_first(orden.get("estado")) or "PROCESO",
         "resumen_tecnico": resumen_tecnico,
         "celdas_snapshot": json.dumps(celdas_snapshot_dict, ensure_ascii=False) if celdas_snapshot_dict else None,
+        "detalle_celdas_json": json.dumps(detalle_celdas_dict, ensure_ascii=False) if detalle_celdas_dict else None,
         "pdf_url": _pick_first(orden.get("pdf_url")),
         "pdf_path": _pick_first(orden.get("pdf_path")),
     }
@@ -767,8 +977,11 @@ _ORDEN_ENRIQUECIDA_SQL_ASYNC = """
         os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion,
         os.indicador_marca, os.indicador_modelo, os.indicador_sn, os.indicador_id, os.indicador_serie,
         os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad, os.celda_a_cantidad,
+        os.celdas_marca_1, os.celdas_modelo_1, os.celdas_capacidad_1, os.celdas_cantidad_1,
         os.numero_celdas, os.observaciones, os.observaciones_tecnico,
         os.motivo_no_utilizada, os.datos_tecnicos_json, os.pdf_url, os.pdf_path,
+        CASE WHEN UPPER(COALESCE(os.folio_os, '')) LIKE 'RE-%' OR UPPER(COALESCE(os.folio_os, '')) LIKE 'OSOCC-%'
+             THEN COALESCE(os.pdf_base64, os.pdf_b64) ELSE NULL END AS pdf_b64_re,
         COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente) AS cliente_nombre,
         COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), '') AS sucursal_nombre,
         COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico) AS tecnico_nombre,
@@ -788,13 +1001,19 @@ _ORDEN_ENRIQUECIDA_SQL_ASYNC = """
 """
 
 
-async def sincronizar_equipo_desde_orden_async(conn, orden: dict[str, Any]) -> Optional[int]:
+async def sincronizar_equipo_desde_orden_async(
+    conn,
+    orden: dict[str, Any],
+    *,
+    asegurar_tablas: bool = True,
+) -> Optional[int]:
     """Analiza una orden real y crea/fusiona su ficha en equipos_cliente + equipos_historial."""
     inc = extraer_datos_equipo_de_orden(orden)
     if not inc:
         return None
 
-    await asegurar_tablas_equipos_async(conn)
+    if asegurar_tablas:
+        await asegurar_tablas_equipos_async(conn)
 
     cid = inc.get("cliente_id")
     cname_norm = _normalizar_texto_clave(inc.get("cliente_nombre"))
@@ -902,23 +1121,24 @@ async def sincronizar_equipo_desde_orden_async(conn, orden: dict[str, Any]) -> O
         """
         INSERT INTO equipos_historial (
             equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
-            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, detalle_celdas_json, pdf_url, pdf_path
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT (equipo_id, folio) DO UPDATE SET
-            tipo_doc        = EXCLUDED.tipo_doc,
-            fecha           = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
-            tecnico_id      = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
-            tecnico_nombre  = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
-            tipo_servicio   = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
-            estado          = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
-            resumen_tecnico = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
-            celdas_snapshot = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
-            pdf_url         = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
-            pdf_path        = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
+            tipo_doc            = EXCLUDED.tipo_doc,
+            fecha               = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
+            tecnico_id          = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
+            tecnico_nombre      = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
+            tipo_servicio       = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
+            estado              = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
+            resumen_tecnico     = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
+            celdas_snapshot     = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+            detalle_celdas_json = COALESCE(NULLIF(EXCLUDED.detalle_celdas_json, ''), equipos_historial.detalle_celdas_json),
+            pdf_url             = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
+            pdf_path            = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
         """,
         equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
         inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
-        inc.get("pdf_url"), inc.get("pdf_path"),
+        inc.get("detalle_celdas_json"), inc.get("pdf_url"), inc.get("pdf_path"),
     )
 
     await conn.execute(
@@ -963,7 +1183,7 @@ async def backfill_equipos_desde_historial(conn) -> dict[str, int]:
     procesadas = 0
     for r in rows:
         analizadas += 1
-        eq_id = await sincronizar_equipo_desde_orden_async(conn, dict(r))
+        eq_id = await sincronizar_equipo_desde_orden_async(conn, dict(r), asegurar_tablas=False)
         if eq_id:
             procesadas += 1
 
@@ -1060,6 +1280,12 @@ async def backfill_equipos_desde_historial(conn) -> dict[str, int]:
 # ══════════════════════════════════════════════════════════════════════════════
 def asegurar_tablas_equipos_sqlite(conn) -> None:
     conn.executescript(DDL_EQUIPOS_SQLITE)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(equipos_historial)").fetchall()}
+        if "detalle_celdas_json" not in cols:
+            conn.execute("ALTER TABLE equipos_historial ADD COLUMN detalle_celdas_json TEXT")
+    except Exception:
+        pass
 
 
 def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Optional[int]:
@@ -1173,8 +1399,8 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
         """
         INSERT INTO equipos_historial (
             equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
-            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            tipo_servicio, estado, resumen_tecnico, celdas_snapshot, detalle_celdas_json, pdf_url, pdf_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(equipo_id, folio) DO UPDATE SET
             tipo_doc = excluded.tipo_doc,
             fecha = COALESCE(excluded.fecha, equipos_historial.fecha),
@@ -1184,13 +1410,14 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
             estado = COALESCE(NULLIF(excluded.estado, ''), equipos_historial.estado),
             resumen_tecnico = COALESCE(NULLIF(excluded.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
             celdas_snapshot = COALESCE(NULLIF(excluded.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+            detalle_celdas_json = COALESCE(NULLIF(excluded.detalle_celdas_json, ''), equipos_historial.detalle_celdas_json),
             pdf_url = COALESCE(NULLIF(excluded.pdf_url, ''), equipos_historial.pdf_url),
             pdf_path = COALESCE(NULLIF(excluded.pdf_path, ''), equipos_historial.pdf_path)
         """,
         (
             equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha_iso"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
             inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
-            inc.get("pdf_url"), inc.get("pdf_path"),
+            inc.get("detalle_celdas_json"), inc.get("pdf_url"), inc.get("pdf_path"),
         ),
     )
     conn.execute(
@@ -1237,7 +1464,7 @@ def _sqlite_dict_factory(cursor, row) -> dict[str, Any]:
 # ══════════════════════════════════════════════════════════════════════════════
 # Capa Psycopg2 Sync (para Escritorio Windows PyQt6)
 # ══════════════════════════════════════════════════════════════════════════════
-_ORDEN_ENRIQUECIDA_SQL_PG = _ORDEN_ENRIQUECIDA_SQL_ASYNC
+_ORDEN_ENRIQUECIDA_SQL_PG = _ORDEN_ENRIQUECIDA_SQL_ASYNC.replace("%", "%%")
 
 
 def _cur_fetchall_dicts(cur) -> list[dict[str, Any]]:
@@ -1256,16 +1483,21 @@ def _cur_fetchone_dict(cur) -> Optional[dict[str, Any]]:
 class EquipoDesktopRepo:
     """Repositorio síncrono psycopg2 thread-safe para Escritorio PyQt6."""
 
+    _schema_ready: bool = False
+
     @staticmethod
     def _get_pool():
         from database.connection import db_pool
         return db_pool
 
     @classmethod
-    def asegurar_tablas_conn(cls, conn) -> None:
+    def asegurar_tablas_conn(cls, conn, *, force: bool = False) -> None:
+        if cls._schema_ready and not force:
+            return
         with conn.cursor() as cur:
             for stmt in DDL_EQUIPOS_PG_STATEMENTS:
                 cur.execute(stmt)
+        cls._schema_ready = True
 
     @classmethod
     def asegurar_tablas(cls) -> None:
@@ -1278,11 +1510,18 @@ class EquipoDesktopRepo:
             pool.release_connection(conn)
 
     @classmethod
-    def sincronizar_orden_conn(cls, conn, orden: dict[str, Any]) -> Optional[int]:
+    def sincronizar_orden_conn(
+        cls,
+        conn,
+        orden: dict[str, Any],
+        *,
+        asegurar_tablas: bool = True,
+    ) -> Optional[int]:
         inc = extraer_datos_equipo_de_orden(orden)
         if not inc:
             return None
-        cls.asegurar_tablas_conn(conn)
+        if asegurar_tablas:
+            cls.asegurar_tablas_conn(conn)
         cid = inc.get("cliente_id")
         cname_norm = _normalizar_texto_clave(inc.get("cliente_nombre"))
 
@@ -1387,24 +1626,25 @@ class EquipoDesktopRepo:
                 """
                 INSERT INTO equipos_historial (
                     equipo_id, folio, tipo_doc, fecha, tecnico_id, tecnico_nombre,
-                    tipo_servicio, estado, resumen_tecnico, celdas_snapshot, pdf_url, pdf_path
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    tipo_servicio, estado, resumen_tecnico, celdas_snapshot, detalle_celdas_json, pdf_url, pdf_path
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (equipo_id, folio) DO UPDATE SET
-                    tipo_doc        = EXCLUDED.tipo_doc,
-                    fecha           = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
-                    tecnico_id      = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
-                    tecnico_nombre  = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
-                    tipo_servicio   = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
-                    estado          = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
-                    resumen_tecnico = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
-                    celdas_snapshot = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
-                    pdf_url         = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
-                    pdf_path        = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
+                    tipo_doc            = EXCLUDED.tipo_doc,
+                    fecha               = COALESCE(EXCLUDED.fecha, equipos_historial.fecha),
+                    tecnico_id          = COALESCE(EXCLUDED.tecnico_id, equipos_historial.tecnico_id),
+                    tecnico_nombre      = COALESCE(NULLIF(EXCLUDED.tecnico_nombre, ''), equipos_historial.tecnico_nombre),
+                    tipo_servicio       = COALESCE(NULLIF(EXCLUDED.tipo_servicio, ''), equipos_historial.tipo_servicio),
+                    estado              = COALESCE(NULLIF(EXCLUDED.estado, ''), equipos_historial.estado),
+                    resumen_tecnico     = COALESCE(NULLIF(EXCLUDED.resumen_tecnico, ''), equipos_historial.resumen_tecnico),
+                    celdas_snapshot     = COALESCE(NULLIF(EXCLUDED.celdas_snapshot, ''), equipos_historial.celdas_snapshot),
+                    detalle_celdas_json = COALESCE(NULLIF(EXCLUDED.detalle_celdas_json, ''), equipos_historial.detalle_celdas_json),
+                    pdf_url             = COALESCE(NULLIF(EXCLUDED.pdf_url, ''), equipos_historial.pdf_url),
+                    pdf_path            = COALESCE(NULLIF(EXCLUDED.pdf_path, ''), equipos_historial.pdf_path)
                 """,
                 (
                     equipo_id, inc["folio"], inc["tipo_doc"], inc.get("fecha"), inc.get("tecnico_id"), inc.get("tecnico_nombre"),
                     inc.get("tipo_servicio"), inc.get("estado"), inc.get("resumen_tecnico"), inc.get("celdas_snapshot"),
-                    inc.get("pdf_url"), inc.get("pdf_path"),
+                    inc.get("detalle_celdas_json"), inc.get("pdf_url"), inc.get("pdf_path"),
                 ),
             )
             cur.execute(
@@ -1456,24 +1696,27 @@ class EquipoDesktopRepo:
         pool = cls._get_pool()
         conn = pool.get_connection()
         try:
-            cls.asegurar_tablas_conn(conn)
+            cls.asegurar_tablas_conn(conn, force=True)
+            conn.commit()
             with conn.cursor() as cur:
                 cur.execute(
                     _ORDEN_ENRIQUECIDA_SQL_PG
                     + """
                     WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
-                      AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
+                      AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'
                       AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA')
                     ORDER BY os.fecha ASC NULLS FIRST, os.id ASC
-                    """
+                    """,
+                    (),
                 )
                 rows = _cur_fetchall_dicts(cur)
+            conn.commit()
 
             analizadas = 0
             sincronizadas = 0
             for row in rows:
                 analizadas += 1
-                if cls.sincronizar_orden_conn(conn, row):
+                if cls.sincronizar_orden_conn(conn, row, asegurar_tablas=False):
                     sincronizadas += 1
 
             # Absorber equipos heredados de cliente_equipos / cliente_instrumentos sin crear historial falso
@@ -1565,6 +1808,10 @@ class EquipoDesktopRepo:
                 total_celdas = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COUNT(*) FROM equipos_historial")
                 total_hist = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    "SELECT COUNT(*) FROM equipos_historial WHERE UPPER(tipo_doc) IN ('RE', 'OSOCC')"
+                )
+                total_rev_celdas = int(cur.fetchone()[0] or 0)
             conn.commit()
             return {
                 "ordenes_analizadas": analizadas,
@@ -1572,6 +1819,7 @@ class EquipoDesktopRepo:
                 "equipos_registrados": total_eq,
                 "equipos_con_celdas": total_celdas,
                 "historial_eventos": total_hist,
+                "revisiones_celdas_re_osocc": total_rev_celdas,
                 "legacy_absorbidos": legacy_absorbidos,
             }
         except Exception:
@@ -1584,12 +1832,17 @@ class EquipoDesktopRepo:
             pool.release_connection(conn)
 
     @classmethod
+    def backfill_desde_historial(cls) -> dict[str, int]:
+        return cls.backfill_sync()
+
+    @classmethod
     def listar_equipos(
         cls,
         cliente_id: Optional[int] = None,
         sucursal_id: Optional[int] = None,
         q: str = "",
         solo_con_revision: bool = False,
+        solo_con_celdas: bool = False,
         limit: int = 200,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -1605,8 +1858,11 @@ class EquipoDesktopRepo:
             if sucursal_id:
                 where.append("ec.sucursal_id = %s")
                 params.append(int(sucursal_id))
-            if solo_con_revision:
-                where.append("(ec.ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(ec.celda_modelo),'') <> '' OR COALESCE(TRIM(ec.celda_marca),'') <> '')")
+            if solo_con_revision or solo_con_celdas:
+                where.append(
+                    "(ec.ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(ec.celda_modelo),'') <> '' "
+                    "OR COALESCE(TRIM(ec.celda_marca),'') <> '' OR ec.celda_cantidad IS NOT NULL)"
+                )
             q_clean = (q or "").strip()
             if q_clean:
                 like = f"%{q_clean}%"
@@ -1614,9 +1870,11 @@ class EquipoDesktopRepo:
                     "(COALESCE(ec.id_equipo,'') ILIKE %s OR COALESCE(ec.numero_serie,'') ILIKE %s "
                     "OR COALESCE(ec.marca,'') ILIKE %s OR COALESCE(ec.modelo,'') ILIKE %s "
                     "OR COALESCE(ec.ubicacion,'') ILIKE %s OR COALESCE(ec.celda_modelo,'') ILIKE %s "
-                    "OR COALESCE(ec.celda_marca,'') ILIKE %s OR COALESCE(ec.cliente_nombre,'') ILIKE %s)"
+                    "OR COALESCE(ec.celda_marca,'') ILIKE %s OR COALESCE(ec.cliente_nombre,'') ILIKE %s "
+                    "OR COALESCE(ec.ultima_revision_folio,'') ILIKE %s "
+                    "OR EXISTS (SELECT 1 FROM equipos_historial ehq WHERE ehq.equipo_id = ec.id AND ehq.folio ILIKE %s))"
                 )
-                params.extend([like] * 8)
+                params.extend([like] * 10)
 
             where_sql = " AND ".join(where)
             with conn.cursor() as cur:
@@ -1627,12 +1885,19 @@ class EquipoDesktopRepo:
                     SELECT
                         ec.*,
                         COALESCE(NULLIF(TRIM(ec.cliente_nombre), ''), cl.razon_social, '') AS cliente_nombre_resuelto,
-                        COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto
+                        COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto,
+                        COALESCE(rev_cnt.total_rev, 0) AS total_revisiones
                     FROM equipos_cliente ec
                     LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
                            ON cl.id = ec.cliente_id
                     LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
                            ON cs.id = ec.sucursal_id
+                    LEFT JOIN (
+                        SELECT equipo_id, COUNT(*) AS total_rev
+                        FROM equipos_historial
+                        WHERE UPPER(tipo_doc) IN ('RE', 'OSOCC', 'OSOB')
+                        GROUP BY equipo_id
+                    ) rev_cnt ON rev_cnt.equipo_id = ec.id
                     WHERE {where_sql}
                     ORDER BY ec.ultima_fecha_servicio DESC NULLS LAST, ec.updated_at DESC, ec.id DESC
                     LIMIT %s OFFSET %s
@@ -1646,7 +1911,11 @@ class EquipoDesktopRepo:
                 r["sucursal_nombre"] = r.pop("sucursal_nombre_resuelto", None) or r.get("sucursal_nombre") or ""
                 r["id_indicador"] = r.get("id_equipo") or ""
                 r["resumen_celdas"] = formatear_resumen_celdas(r)
-                for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "created_at", "updated_at"):
+                r["ultima_fecha_revision"] = r.get("ultima_revision_fecha")
+                r["ultimo_tecnico_revision"] = r.get("ultima_revision_tecnico")
+                r["ultimo_folio_revision"] = r.get("ultima_revision_folio")
+                r["ultima_fecha_os"] = r.get("ultima_fecha_servicio")
+                for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "ultima_fecha_revision", "ultima_fecha_os", "created_at", "updated_at"):
                     if isinstance(r.get(df), (_dt.date, _dt.datetime)):
                         r[df] = r[df].isoformat()[:10] if isinstance(r[df], _dt.date) and not isinstance(r[df], _dt.datetime) else r[df].isoformat()
             return {"total": total, "equipos": rows}
@@ -1682,7 +1951,8 @@ class EquipoDesktopRepo:
 
                 cur.execute(
                     """
-                    SELECT eh.*, os.pdf_url AS os_pdf_url, os.pdf_path AS os_pdf_path
+                    SELECT eh.*, os.id AS os_id, os.pdf_url AS os_pdf_url, os.pdf_path AS os_pdf_path,
+                           (COALESCE(LENGTH(os.pdf_base64), 0) > 100 OR COALESCE(LENGTH(os.pdf_b64), 0) > 100) AS has_pdf
                     FROM equipos_historial eh
                     LEFT JOIN ordenes_servicio os ON os.folio_os = eh.folio
                     WHERE eh.equipo_id = %s
@@ -1691,19 +1961,55 @@ class EquipoDesktopRepo:
                     (int(equipo_id),),
                 )
                 hist = _cur_fetchall_dicts(cur)
+                rev_celdas: list[dict[str, Any]] = []
+                ord_serv: list[dict[str, Any]] = []
                 for h in hist:
                     h["pdf_url"] = h.get("pdf_url") or h.pop("os_pdf_url", None)
                     h["pdf_path"] = h.get("pdf_path") or h.pop("os_pdf_path", None)
+                    raw_det = h.get("detalle_celdas_json") or h.get("celdas_snapshot")
+                    det_parsed = _parse_json_dict(raw_det) if raw_det else {}
+                    h["detalle_celdas"] = det_parsed
                     for df in ("fecha", "created_at"):
                         if isinstance(h.get(df), (_dt.date, _dt.datetime)):
                             h[df] = h[df].isoformat()[:10] if isinstance(h[df], _dt.date) and not isinstance(h[df], _dt.datetime) else h[df].isoformat()
+                    if str(h.get("tipo_doc") or "").upper() in ("RE", "OSOCC", "OSOB"):
+                        rev_celdas.append(h)
+                    else:
+                        ord_serv.append(h)
                 for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "created_at", "updated_at"):
                     if isinstance(eq.get(df), (_dt.date, _dt.datetime)):
                         eq[df] = eq[df].isoformat()[:10] if isinstance(eq[df], _dt.date) and not isinstance(eq[df], _dt.datetime) else eq[df].isoformat()
                 eq["historial"] = hist
+                eq["revisiones_celdas"] = rev_celdas
+                eq["ordenes_servicio"] = ord_serv
+                eq["total_revisiones"] = len(rev_celdas)
                 return eq
         finally:
             pool.release_connection(conn)
+
+    @classmethod
+    def obtener_pdf_folio_bytes(cls, folio: str) -> Optional[bytes]:
+        """Recupera los bytes PDF reales almacenados en PostgreSQL para cualquier folio histórico."""
+        pool = cls._get_pool()
+        conn = pool.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COALESCE(NULLIF(pdf_base64, ''), NULLIF(pdf_b64, '')) FROM ordenes_servicio WHERE folio_os = %s LIMIT 1",
+                    (str(folio or "").strip(),),
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    import base64 as _b64
+                    s = str(row[0]).strip()
+                    if "," in s and s.lower().startswith("data:"):
+                        s = s.split(",", 1)[1].strip()
+                    return _b64.b64decode(s)
+        except Exception as exc:
+            logger.debug("obtener_pdf_folio_bytes(%s): %s", folio, exc)
+        finally:
+            pool.release_connection(conn)
+        return None
 
     @classmethod
     def guardar_equipo_manual(cls, equipo_id: Optional[int], data: dict[str, Any]) -> dict[str, Any]:

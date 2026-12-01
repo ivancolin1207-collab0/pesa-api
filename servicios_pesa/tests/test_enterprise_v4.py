@@ -2680,5 +2680,240 @@ class TestV430InformesAjusteNOM010YFirmas(unittest.TestCase):
             self.assertNotIn(RECEPCION_EMAIL, sent_to_ent)
 
 
+class TestV431NameErrorAuditYBasculasCeldas(unittest.TestCase):
+    """Pruebas v4.3.1: 0 NameError AST en todo servicios_pesa, parser PDF RE/OSOCC y BasculasCeldasTab."""
+
+    def test_01_auditoria_ast_cero_nombres_indefinidos(self) -> None:
+        import ast
+        import builtins
+        from pathlib import Path
+
+        builtins_set = set(dir(builtins)) | {
+            "__name__", "__file__", "__doc__", "__package__", "__spec__",
+            "__cached__", "__all__", "__builtins__", "__loader__", "WindowsError",
+        }
+        root = Path(__file__).resolve().parents[1]
+        errors: list[str] = []
+
+        for py_path in sorted(root.rglob("*.py")):
+            if py_path.name.startswith("._"):
+                continue
+            if any(part.startswith("dist") or part in {".venv", "build", "__pycache__", "_internal"} for part in py_path.parts):
+                continue
+            raw = py_path.read_bytes()
+            if b"\x00" in raw:
+                continue
+            src = raw.decode("utf-8-sig", errors="replace")
+            tree = ast.parse(src, filename=str(py_path))
+
+            class _ScopeAudit(ast.NodeVisitor):
+                def __init__(self) -> None:
+                    self.scopes: list[set[str]] = [set(builtins_set)]
+
+                def define(self, name: str) -> None:
+                    if name:
+                        self.scopes[-1].add(name)
+
+                def _targets(self, t) -> None:
+                    if isinstance(t, ast.Name):
+                        self.define(t.id)
+                    elif isinstance(t, (ast.Tuple, ast.List)):
+                        for e in t.elts:
+                            self._targets(e)
+                    elif isinstance(t, ast.Starred):
+                        self._targets(t.value)
+
+                def _predefine(self, stmts) -> None:
+                    for s in stmts:
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            self.define(s.name)
+                        elif isinstance(s, ast.Import):
+                            for a in s.names:
+                                self.define(a.asname or a.name.split(".")[0])
+                        elif isinstance(s, ast.ImportFrom):
+                            if any(a.name == "*" for a in s.names):
+                                self.define("*")
+                            for a in s.names:
+                                if a.name != "*":
+                                    self.define(a.asname or a.name)
+                        elif isinstance(s, ast.Assign):
+                            for t in s.targets:
+                                self._targets(t)
+                        elif isinstance(s, ast.AnnAssign):
+                            self._targets(s.target)
+                        elif isinstance(s, (ast.For, ast.AsyncFor)):
+                            self._targets(s.target)
+                            self._predefine(s.body)
+                            self._predefine(s.orelse)
+                        elif isinstance(s, ast.While):
+                            self._predefine(s.body)
+                            self._predefine(s.orelse)
+                        elif isinstance(s, (ast.With, ast.AsyncWith)):
+                            for it in s.items:
+                                if it.optional_vars:
+                                    self._targets(it.optional_vars)
+                            self._predefine(s.body)
+                        elif isinstance(s, ast.If):
+                            self._predefine(s.body)
+                            self._predefine(s.orelse)
+                        elif isinstance(s, ast.Try):
+                            self._predefine(s.body)
+                            for h in s.handlers:
+                                if h.name:
+                                    self.define(h.name)
+                                self._predefine(h.body)
+                            self._predefine(s.orelse)
+                            self._predefine(s.finalbody)
+                        elif isinstance(s, (ast.Global, ast.Nonlocal)):
+                            for n in s.names:
+                                self.define(n)
+
+                def visit_Module(self, node):
+                    self._predefine(node.body)
+                    self.generic_visit(node)
+
+                def visit_ClassDef(self, node):
+                    for d in node.decorator_list: self.visit(d)
+                    for b in node.bases: self.visit(b)
+                    for kw in node.keywords: self.visit(kw)
+                    self.define(node.name)
+                    self.scopes.append(set())
+                    self._predefine(node.body)
+                    for st in node.body: self.visit(st)
+                    self.scopes.pop()
+
+                def _visit_fn(self, node):
+                    for d in node.decorator_list: self.visit(d)
+                    for d in node.args.defaults + [x for x in node.args.kw_defaults if x]: self.visit(d)
+                    self.define(node.name)
+                    self.scopes.append(set())
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        self.define(a.arg)
+                    if node.args.vararg: self.define(node.args.vararg.arg)
+                    if node.args.kwarg: self.define(node.args.kwarg.arg)
+                    self._predefine(node.body)
+                    for st in node.body: self.visit(st)
+                    self.scopes.pop()
+
+                visit_FunctionDef = _visit_fn
+                visit_AsyncFunctionDef = _visit_fn
+
+                def visit_Lambda(self, node):
+                    for d in node.args.defaults + [x for x in node.args.kw_defaults if x]: self.visit(d)
+                    self.scopes.append(set())
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        self.define(a.arg)
+                    if node.args.vararg: self.define(node.args.vararg.arg)
+                    if node.args.kwarg: self.define(node.args.kwarg.arg)
+                    self.visit(node.body)
+                    self.scopes.pop()
+
+                def _comp(self, node, elts):
+                    self.scopes.append(set())
+                    for g in node.generators:
+                        self.visit(g.iter)
+                        self._targets(g.target)
+                        for ifc in g.ifs: self.visit(ifc)
+                    for e in elts: self.visit(e)
+                    self.scopes.pop()
+
+                def visit_ListComp(self, node): self._comp(node, [node.elt])
+                def visit_SetComp(self, node): self._comp(node, [node.elt])
+                def visit_GeneratorExp(self, node): self._comp(node, [node.elt])
+                def visit_DictComp(self, node): self._comp(node, [node.key, node.value])
+
+                def visit_NamedExpr(self, node):
+                    self.visit(node.value)
+                    self.scopes[-1].add(node.target.id)
+
+                def visit_ExceptHandler(self, node):
+                    if node.type: self.visit(node.type)
+                    self.scopes.append(set())
+                    if node.name: self.define(node.name)
+                    self._predefine(node.body)
+                    for st in node.body: self.visit(st)
+                    self.scopes.pop()
+
+                def visit_Name(self, node):
+                    if isinstance(node.ctx, ast.Load):
+                        if not any(node.id in sc or "*" in sc for sc in self.scopes):
+                            errors.append(f"{py_path.name}:{node.lineno}: {node.id}")
+
+            _ScopeAudit().visit(tree)
+
+        self.assertEqual(errors, [], f"Se detectaron nombres indefinidos: {errors[:10]}")
+
+    def test_02_parser_re_pdf_y_json_en_equipo_service(self) -> None:
+        from services.equipo_service import _parse_celdas_pdf_row, extraer_datos_equipo_de_orden
+        import json
+
+        r1 = _parse_celdas_pdf_row("Unico Rice Lake RL20000I-750 750lb 3")
+        self.assertEqual(r1["celda_marca"], "Rice Lake")
+        self.assertEqual(r1["celda_modelo"], "RL20000I-750")
+        self.assertEqual(r1["celda_capacidad"], "750lb")
+        self.assertEqual(r1["celda_cantidad"], 3)
+
+        r2 = _parse_celdas_pdf_row("Unico rice lake RL75058B-75k 75000 lb 6")
+        self.assertEqual(r2["celda_marca"], "rice lake")
+        self.assertEqual(r2["celda_modelo"], "RL75058B-75k")
+        self.assertEqual(r2["celda_capacidad"], "75000 lb")
+        self.assertEqual(r2["celda_cantidad"], 6)
+
+        ext = extraer_datos_equipo_de_orden({
+            "folio_os": "RE-26-629",
+            "tipo_documento": "RE",
+            "id_cliente": 50,
+            "cliente_nombre": "Cliente Industrial",
+            "marca": "Rice Lake",
+            "modelo": "480",
+            "ns": "SN-TEST-RE",
+            "id_equipo": "PLAT-01",
+            "datos_tecnicos_json": json.dumps({
+                "celda_a_marca": "trancell",
+                "celda_a_modelo": "SBS-10K",
+                "celda_a_capacidad": "10000 lb",
+                "celda_a_cantidad": 4,
+                "estado_celdas": ["OK", "OK", "OK", "OK"],
+                "func_indicador": {"Caja Sumadora": True},
+                "lecturas_ohms": [["386", "387", "387", "386"]],
+            }),
+        })
+        self.assertIsNotNone(ext)
+        self.assertEqual(ext["celda_marca"], "trancell")
+        self.assertEqual(ext["celda_modelo"], "SBS-10K")
+        self.assertEqual(ext["celda_cantidad"], 4)
+        self.assertEqual(ext["caja_sumas_modelo"], "OK")
+        self.assertIn("lecturas_ohms", json.loads(ext["detalle_celdas_json"]))
+
+    def test_03_dashboard_extraer_correo_sin_nameerror_y_basculas_celdas_offscreen(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.dashboard_widget import DashboardWidget
+        from ui.widgets.basculas_celdas_tab import BasculasCeldasTab
+        from ui.main_window import _NAV_ITEMS
+
+        app = QApplication.instance() or QApplication([])
+        self.assertTrue(any(it[0] == "basculas_celdas" for it in _NAV_ITEMS))
+
+        # Simula tupla exacta de DashboardWidget._extraer_orden_meta_de_row (31 cols) sin NameError: folio
+        row_sim = [""] * 31
+        row_sim[0] = "RE-26-624"
+        row_sim[22] = True
+        row_sim[23] = "client@plasticstech.com"
+        row_sim[30] = "recepcion@basculaspesa.com.mx"
+        etiqueta, specs, cca, dve, info_mail = DashboardWidget._extraer_orden_meta_de_row(tuple(row_sim))
+        self.assertTrue(etiqueta)
+        self.assertTrue(bool(info_mail))
+
+        prev = getattr(theme_manager, "_preference", "light")
+        try:
+            for m in ("light", "dark"):
+                theme_manager.apply(m, persist=False)
+                tab = BasculasCeldasTab()
+                self.assertEqual(tab.table.columnCount(), 6)
+        finally:
+            theme_manager.apply(prev, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

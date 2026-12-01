@@ -85,7 +85,22 @@ def _serializar_equipo_row(row: dict[str, Any]) -> dict[str, Any]:
         out["sucursal_nombre"] = suc_res
     out["id_indicador"] = out.get("id_equipo") or ""
     out["resumen_celdas"] = formatear_resumen_celdas(out)
-    for k in ("ultima_fecha_servicio", "ultima_revision_fecha", "created_at", "updated_at", "fecha"):
+    out["ultima_fecha_revision"] = out.get("ultima_revision_fecha")
+    out["ultimo_tecnico_revision"] = out.get("ultima_revision_tecnico")
+    out["ultimo_folio_revision"] = out.get("ultima_revision_folio")
+    out["ultima_fecha_os"] = out.get("ultima_fecha_servicio")
+    raw_det = out.get("detalle_celdas_json") or out.get("celdas_snapshot")
+    if raw_det:
+        try:
+            import json as _json
+            out["detalle_celdas"] = _json.loads(raw_det) if isinstance(raw_det, str) else raw_det
+        except Exception:
+            out["detalle_celdas"] = {}
+    for k in (
+        "ultima_fecha_servicio", "ultima_revision_fecha",
+        "ultima_fecha_revision", "ultima_fecha_os",
+        "created_at", "updated_at", "fecha",
+    ):
         v = out.get(k)
         if isinstance(v, _dt.datetime):
             out[k] = v.isoformat()
@@ -101,6 +116,7 @@ async def listar_equipos(
     sucursal_id: Optional[int] = Query(None),
     q: Optional[str] = Query(None),
     solo_con_revision: bool = Query(False),
+    solo_con_celdas: bool = Query(False),
     limit: int = Query(150, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db=Depends(get_db),
@@ -120,9 +136,10 @@ async def listar_equipos(
         where.append(f"ec.sucursal_id = ${idx}")
         params.append(int(sucursal_id))
         idx += 1
-    if solo_con_revision:
+    if solo_con_revision or solo_con_celdas:
         where.append(
-            "(ec.ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(ec.celda_modelo),'') <> '' OR COALESCE(TRIM(ec.celda_marca),'') <> '')"
+            "(ec.ultima_revision_folio IS NOT NULL OR COALESCE(TRIM(ec.celda_modelo),'') <> '' "
+            "OR COALESCE(TRIM(ec.celda_marca),'') <> '' OR ec.celda_cantidad IS NOT NULL)"
         )
     q_clean = (q or "").strip()
     if q_clean:
@@ -131,7 +148,9 @@ async def listar_equipos(
             f"(COALESCE(ec.id_equipo,'') ILIKE ${idx} OR COALESCE(ec.numero_serie,'') ILIKE ${idx} "
             f"OR COALESCE(ec.marca,'') ILIKE ${idx} OR COALESCE(ec.modelo,'') ILIKE ${idx} "
             f"OR COALESCE(ec.ubicacion,'') ILIKE ${idx} OR COALESCE(ec.celda_modelo,'') ILIKE ${idx} "
-            f"OR COALESCE(ec.celda_marca,'') ILIKE ${idx} OR COALESCE(ec.cliente_nombre,'') ILIKE ${idx})"
+            f"OR COALESCE(ec.celda_marca,'') ILIKE ${idx} OR COALESCE(ec.cliente_nombre,'') ILIKE ${idx} "
+            f"OR COALESCE(ec.ultima_revision_folio,'') ILIKE ${idx} "
+            f"OR EXISTS (SELECT 1 FROM equipos_historial ehq WHERE ehq.equipo_id = ec.id AND ehq.folio ILIKE ${idx}))"
         )
         params.append(like)
         idx += 1
@@ -145,12 +164,19 @@ async def listar_equipos(
         SELECT
             ec.*,
             COALESCE(NULLIF(TRIM(ec.cliente_nombre), ''), cl.razon_social, '') AS cliente_nombre_resuelto,
-            COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto
+            COALESCE(NULLIF(TRIM(ec.sucursal_nombre), ''), cs.nombre_sucursal, '') AS sucursal_nombre_resuelto,
+            COALESCE(rev_cnt.total_rev, 0) AS total_revisiones
         FROM equipos_cliente ec
         LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social FROM cat_clientes ORDER BY id) cl
                ON cl.id = ec.cliente_id
         LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal FROM cliente_sucursales ORDER BY id) cs
                ON cs.id = ec.sucursal_id
+        LEFT JOIN (
+            SELECT equipo_id, COUNT(*) AS total_rev
+            FROM equipos_historial
+            WHERE UPPER(tipo_doc) IN ('RE', 'OSOCC', 'OSOB')
+            GROUP BY equipo_id
+        ) rev_cnt ON rev_cnt.equipo_id = ec.id
         WHERE {where_sql}
         ORDER BY ec.ultima_fecha_servicio DESC NULLS LAST, ec.updated_at DESC, ec.id DESC
         LIMIT ${idx} OFFSET ${idx + 1}
@@ -210,7 +236,8 @@ async def get_equipo_detalle(
     equipo = _serializar_equipo_row(dict(row))
     hist_rows = await db.fetch(
         """
-        SELECT eh.*, os.pdf_url AS os_pdf_url, os.pdf_path AS os_pdf_path
+        SELECT eh.*, os.id AS os_id, os.pdf_url AS os_pdf_url, os.pdf_path AS os_pdf_path,
+               (COALESCE(LENGTH(os.pdf_base64), 0) > 100 OR COALESCE(LENGTH(os.pdf_b64), 0) > 100) AS has_pdf
         FROM equipos_historial eh
         LEFT JOIN ordenes_servicio os ON os.folio_os = eh.folio
         WHERE eh.equipo_id = $1
@@ -219,12 +246,22 @@ async def get_equipo_detalle(
         equipo["id"],
     )
     historial: list[dict[str, Any]] = []
+    rev_celdas: list[dict[str, Any]] = []
+    ord_serv: list[dict[str, Any]] = []
     for h in hist_rows:
         hd = dict(h)
-        hd["pdf_url"] = hd.get("pdf_url") or hd.pop("os_pdf_url", None)
+        hd["pdf_url"] = hd.get("pdf_url") or hd.pop("os_pdf_url", None) or (f"/api/v1/os/{hd.get('folio')}/pdf" if hd.get("folio") and hd.get("has_pdf") else None)
         hd["pdf_path"] = hd.get("pdf_path") or hd.pop("os_pdf_path", None)
-        historial.append(_serializar_equipo_row(hd))
+        ser = _serializar_equipo_row(hd)
+        historial.append(ser)
+        if str(ser.get("tipo_doc") or "").upper() in ("RE", "OSOCC", "OSOB"):
+            rev_celdas.append(ser)
+        else:
+            ord_serv.append(ser)
     equipo["historial"] = historial
+    equipo["revisiones_celdas"] = rev_celdas
+    equipo["ordenes_servicio"] = ord_serv
+    equipo["total_revisiones"] = len(rev_celdas)
     return equipo
 
 
@@ -233,7 +270,7 @@ async def get_equipo_detalle(
 async def crear_equipo_manual(
     body: EquipoCuradoBody,
     db=Depends(get_db),
-    current_user: dict = Depends(require_roles("admin", "administrador")),
+    current_user: dict = Depends(require_roles("admin", "administrador", "logistica")),
 ):
     await asegurar_tablas_equipos_async(db)
     id_eq = limpiar_valor_real(body.id_equipo)
@@ -278,7 +315,7 @@ async def actualizar_equipo_manual(
     equipo_id: int,
     body: EquipoCuradoBody,
     db=Depends(get_db),
-    current_user: dict = Depends(require_roles("admin", "administrador")),
+    current_user: dict = Depends(require_roles("admin", "administrador", "logistica")),
 ):
     await asegurar_tablas_equipos_async(db)
     existing = await db.fetchrow("SELECT * FROM equipos_cliente WHERE id = $1", equipo_id)
@@ -329,7 +366,7 @@ async def fusionar_equipos(
     equipo_id: int,
     body: FusionarEquipoBody,
     db=Depends(get_db),
-    current_user: dict = Depends(require_roles("admin", "administrador")),
+    current_user: dict = Depends(require_roles("admin", "administrador", "logistica")),
 ):
     if body.source_equipo_id == equipo_id:
         raise HTTPException(status_code=400, detail="No puedes fusionar un equipo consigo mismo.")

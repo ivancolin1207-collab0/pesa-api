@@ -97,7 +97,7 @@ def puede_revisar_informe(rol_o_user) -> bool:
         rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
     else:
         rol = str(rol_o_user or "")
-    canon = normalizar_rol(rol)
+    canon = normalize_role(rol)
     return canon in ("admin", "logistica", "recepcion")
 
 
@@ -107,7 +107,7 @@ def puede_gestionar_patrones(rol_o_user) -> bool:
         rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
     else:
         rol = str(rol_o_user or "")
-    canon = normalizar_rol(rol)
+    canon = normalize_role(rol)
     return canon in ("admin", "logistica")
 
 
@@ -194,26 +194,26 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "control_recepcion", "informes_ajuste", "mi_firma", "lote", "buscar_os",
+        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
-        "dashboard", "informes_ajuste", "mi_firma", "lote", "buscar_os",
+        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos",
     ],
     "servicio": [
-        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     # Calibrador: mismo menú que técnico + acceso a buscar OS (para ver calibraciones)
     "calibrador": [
-        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     # Inspector: mismo menú que técnico + acceso a buscar OS (para ver inspecciones)
     "inspector": [
-        "dashboard", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "control_recepcion", "informes_ajuste", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
 }
 

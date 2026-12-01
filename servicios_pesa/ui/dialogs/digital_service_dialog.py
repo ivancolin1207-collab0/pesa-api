@@ -31,6 +31,7 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
+from services.metrology import formatear_division_minima
 
 from PyQt6.QtCore import (
     Qt, QDate, QPoint, QPointF, QSize, pyqtSignal, QTimer

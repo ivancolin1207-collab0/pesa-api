@@ -5,6 +5,7 @@ Servicios PESA v2.3
 from __future__ import annotations
 import json, logging, os, sys, subprocess, base64
 from typing import Optional
+from services.metrology import formatear_division_minima
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QTextEdit, QComboBox, QScrollArea, QWidget,

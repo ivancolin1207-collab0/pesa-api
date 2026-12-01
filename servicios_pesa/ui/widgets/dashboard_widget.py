@@ -3570,14 +3570,14 @@ class DashboardWidget(QWidget):
         enviado_flag = bool(row[22]) if len(row) > 22 and row[22] is not None else False
         dest_mail = str(row[23] or "").strip() if len(row) > 23 and row[23] is not None else ""
         fecha_mail = row[24] if len(row) > 24 else None
-        es_ent_row = str(folio or "").strip().upper().startswith("ENT-")
+        es_ent_row = str(folio_raw or "").strip().upper().startswith("ENT-")
         cc_mail = (
             str(row[30] or "").strip()
             if len(row) > 30 and row[30] is not None and str(row[30]).strip()
             else ("" if es_ent_row else "recepcion@basculaspesa.com.mx")
         )
         info_correo = formatear_info_envio_correo({
-            "folio_os": folio,
+            "folio_os": folio_raw,
             "es_entrenamiento": es_ent_row,
             "correo_enviado": enviado_flag,
             "correo_destino": dest_mail,

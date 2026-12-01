@@ -67,6 +67,7 @@ _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
     ("informes_ajuste",   "informes_ajuste",   "Informes de Ajuste",   "Informes NOM-010-SCFI-1994, revisión y envío PDF", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
+    ("basculas_celdas",   "basculas_celdas",   "Básculas y Celdas",    "Expediente de plataformas, celdas y revisiones RE/OSOCC", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("lote",              "lote",              "Generar Formatos",     "Asistente de generación de OS, RMA y RE",        ["admin", "logistica"]),
     ("buscar_os",         "buscar_os",         "Buscar / Historial",   "Buscar, editar y consultar órdenes",             ["admin", "logistica", "recepcion", "calibrador", "inspector"]),
@@ -145,6 +146,17 @@ class VectorNavIcon(QWidget):
             dl(p, 14.0, 16.5, 17.0, 16.5)
             dl(p, 17.0, 16.5, 17.0, 13.5)
             dl(p, 4.5, 10.0, 15.5, 10.0)
+        elif k == "basculas_celdas":
+            # Plataforma de báscula + celda
+            dl(p, 3.0, 14.5, 17.0, 14.5)
+            p.drawRoundedRect(QRectF(4.2, 11.2, 11.6, 3.3), 1.0, 1.0)
+            dl(p, 10.0, 11.2, 10.0, 6.2)
+            p.drawRoundedRect(QRectF(6.0, 3.2, 8.0, 3.0), 1.0, 1.0)
+        elif k == "informes_ajuste":
+            p.drawRoundedRect(QRectF(4.0, 2.5, 12.0, 15.0), 2.0, 2.0)
+            dl(p, 6.8, 7.0, 13.2, 7.0)
+            dl(p, 6.8, 10.2, 13.2, 10.2)
+            dl(p, 6.8, 13.4, 10.8, 13.4)
         elif k == "catalogos":
             p.drawEllipse(QRectF(3.5, 3.0, 13.0, 4.2))
             dl(p, 3.5, 5.1, 3.5, 14.8)
@@ -1091,6 +1103,10 @@ class MainWindow(QMainWindow):
             elif key == "informes_ajuste":
                 from ui.widgets.informes_ajuste_tab import InformesAjusteTab
                 return InformesAjusteTab()
+
+            elif key == "basculas_celdas":
+                from ui.widgets.basculas_celdas_tab import BasculasCeldasTab
+                return BasculasCeldasTab()
 
             elif key == "nueva_os":
                 _cls = OSFormWidget

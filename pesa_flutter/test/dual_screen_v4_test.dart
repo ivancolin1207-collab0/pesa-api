@@ -22,6 +22,7 @@ import 'package:pesa_tablet/screens/pdf_preview_aprobacion_screen.dart';
 import 'package:pesa_tablet/screens/settings_screen.dart';
 import 'package:pesa_tablet/screens/recabar_firmas_screen.dart';
 import 'package:pesa_tablet/screens/informes_ajuste_screen.dart';
+import 'package:pesa_tablet/screens/basculas_celdas_screen.dart';
 import 'package:pesa_tablet/services/api_service.dart';
 import 'package:pesa_tablet/services/auth_service.dart';
 import 'package:pesa_tablet/services/local_db_service.dart';
@@ -1123,6 +1124,68 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.textContaining('Informes de Servicio'), findsWidgets);
+      }
+    });
+
+    testWidgets('BasculasCeldasScreen renderiza en Cover y Unfolded (Claro/Oscuro)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final auth = AuthService();
+      final mockEquipos = [
+        {
+          'id': 122,
+          'cliente_nombre': 'Plastics Technology de México',
+          'sucursal_nombre': 'San José Iturbide',
+          'id_equipo': 'PVC',
+          'numero_serie': '1982500069',
+          'marca': 'Rice Lake',
+          'modelo': '880 2A',
+          'ubicacion': 'Mezclas',
+          'capacidad_max': '400 kg',
+          'division_min': '0.5 kg',
+          'celda_marca': 'Rice Lake',
+          'celda_modelo': 'RL20000I-750',
+          'celda_capacidad': '750lb',
+          'celda_cantidad': 3,
+          'resumen_celdas': 'Rice Lake RL20000I-750 (750lb ×3)',
+          'ultima_revision_folio': 'RE-26-624',
+          'ultima_revision_fecha': '2026-11-24',
+          'ultima_revision_tecnico': 'Néstor Arias',
+          'historial': [
+            {
+              'folio': 'RE-26-624',
+              'tipo_doc': 'RE',
+              'fecha': '2026-11-24',
+              'tecnico_nombre': 'Néstor Arias',
+              'resumen_tecnico': 'Celdas Rice Lake RL20000I-750 (750lb ×3)',
+            }
+          ],
+        }
+      ];
+
+      for (final size in const [Size(380, 840), Size(840, 920)]) {
+        for (final theme in [PesaTheme.lightTheme, PesaTheme.darkTheme]) {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<AuthService>.value(value: auth),
+                ChangeNotifierProvider<SyncService>(create: (_) => SyncService()),
+              ],
+              child: MaterialApp(
+                theme: theme,
+                home: BasculasCeldasScreen(initialEquipos: mockEquipos),
+              ),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(find.textContaining('Básculas y Celdas'), findsWidgets);
+          expect(find.textContaining('RL20000I-750'), findsWidgets);
+        }
       }
     });
   });

@@ -23,6 +23,7 @@ const _navItemsAll = [
   _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
   _NavItem(icon: Icons.fact_check_outlined,       label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
   _NavItem(icon: Icons.assignment_turned_in_outlined, label: 'Informes de Ajuste', shortLabel: 'Ajustes',   route: '/informes-ajuste'),
+  _NavItem(icon: Icons.scale_outlined,            label: 'Básculas y Celdas',    shortLabel: 'Básculas',  route: '/basculas-celdas'),
   _NavItem(icon: Icons.add_box_outlined,          label: 'Generar Formatos',     shortLabel: 'Generar',   route: '/nuevo-doc'),
   _NavItem(icon: Icons.history_outlined,          label: 'Buscar / Historial',   shortLabel: 'Historial', route: '/historial'),
   _NavItem(icon: Icons.document_scanner_outlined, label: 'Adjuntar Escaneo',     shortLabel: 'Escaneo',   route: '/escaneo'),
@@ -35,7 +36,7 @@ const _navItemsAll = [
 const _adminOnlyLabels = {'Generar Formatos', 'Generar / Asignar'};
 const _adminOnlyRoutes = {'/catalogos', '/settings', '/nuevo-doc', '/recabar-firmas'};
 const _tecnicoOnlyRoutes = <String>{};
-const _recepcionAllowedRoutes = {'/os', '/control-recepcion', '/informes-ajuste', '/historial', '/escaneo', '/mi-firma'};
+const _recepcionAllowedRoutes = {'/os', '/control-recepcion', '/informes-ajuste', '/basculas-celdas', '/historial', '/escaneo', '/mi-firma'};
 
 bool _isTecnicoRole(String? role) {
   if (role == null || role.isEmpty) return false;

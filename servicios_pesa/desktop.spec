@@ -60,6 +60,7 @@ all_hidden = sorted(list(set(
         'nom010_engine',
         'informe_ajuste_pdf',
         'ui.widgets.informes_ajuste_tab',
+        'ui.widgets.basculas_celdas_tab',
         'ui.widgets.patrones_pesas_tab',
         'database',
         'database.connection',
