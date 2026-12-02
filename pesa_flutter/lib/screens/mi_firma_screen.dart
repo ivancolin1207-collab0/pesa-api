@@ -15,6 +15,7 @@ import '../widgets/app_shell.dart';
 import '../widgets/captura_firma_tecnico_dialog.dart';
 import '../widgets/pesa_components.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 
 class MiFirmaScreen extends StatefulWidget {
   const MiFirmaScreen({super.key});
@@ -147,8 +148,8 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
           AuthService.resolveKnownIdTecnico(username) ??
           0;
 
-      Uint8List? bytes = await _ctrl.toPngBytes(width: 560, height: 220);
-      bytes ??= await _ctrl.toPngBytes();
+      Uint8List? bytes = await exportSignatureToCleanPng(_ctrl, width: 560, height: 220);
+      bytes ??= await exportSignatureToCleanPng(_ctrl);
       if (bytes == null || bytes.lengthInBytes < 64) {
         throw Exception('No se pudo exportar la firma como imagen PNG.');
       }

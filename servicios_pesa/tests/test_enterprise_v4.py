@@ -3900,7 +3900,7 @@ class TestV435OsoccMultiCelda(unittest.TestCase):
         self.assertEqual(c1[0]["marca"], "Mettler Toledo")
         self.assertEqual(c1[0]["numero_serie"], "MT-9001")
         self.assertEqual(c1[0]["lecturas"]["exc_pos_exc_neg"], "385.2")
-        self.assertEqual(c1[0]["lecturas"]["aislamiento_mohm"], ">5000")
+        self.assertNotIn("aislamiento_mohm", c1[0]["lecturas"])
 
         # Multi-celda N=6 pre-inicializado
         n6, c6 = normalizar_osocc_payload(
@@ -3996,7 +3996,6 @@ class TestV435OsoccMultiCelda(unittest.TestCase):
             for i in range(1, n + 1):
                 lect = {p["key_py"]: f"{350 + i}.{i % 9}" for p in OSOCC_PARAMETROS_ELECTRICOS}
                 lect["senal_salida_mv"] = f"{1.95 + i * 0.01:.2f}"
-                lect["aislamiento_mohm"] = "> 5000" if i != 3 else "1200"
                 out.append({
                     "numero": i,
                     "marca": "Rice Lake",
@@ -4005,7 +4004,7 @@ class TestV435OsoccMultiCelda(unittest.TestCase):
                     "unidad_capacidad": "kg",
                     "numero_serie": f"SN-C{i:03d}",
                     "estado": "Falla" if i == 3 else "OK",
-                    "observacion": "Aislamiento bajo" if i == 3 else "En tolerancia",
+                    "observacion": "Señal fuera de rango" if i == 3 else "En tolerancia",
                     "lecturas": lect,
                 })
             return out
@@ -4323,6 +4322,352 @@ class TestV436InformesMultiPatrones(unittest.TestCase):
                     self.assertIn("5. FIRMAS DE RESPONSABILIDAD", txt_s)
                 finally:
                     doc_s.close()
+
+
+class TestV437InformesBandejaOsoccKpiCalidad(unittest.TestCase):
+    """Pruebas v4.3.7: fix ValueError fechas, bandeja por técnico, OSOCC 11 params + firma limpia, KPI Calidad PDF."""
+
+    def test_01_informes_os_26_844_fecha_sin_valueerror(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication
+        from services.informe_ajuste_service import _recalcular_y_normalizar_payload, parsear_fecha_iso
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        self.assertEqual(parsear_fecha_iso("2026-12-23"), "2026-12-23")
+        self.assertEqual(parsear_fecha_iso("23/12/2026"), "2026-12-23")
+        self.assertIsNone(parsear_fecha_iso(""))
+
+        _app = QApplication.instance() or QApplication([])
+        with patch.object(InformesAjusteTab, "recargar_todo", lambda _self: None):
+            inf = InformesAjusteTab()
+        try:
+            borrador = {
+                "os_id": 619,
+                "folio_os": "OS-26-844",
+                "cliente_nombre": "Plastics Technology de México",
+                "fecha_servicio": "2026-11-23",
+                "fecha_proximo_servicio": "",
+                "capacidad_maxima": 1500,
+                "division_e": 0.5,
+                "unidad_medida": "kg",
+                "mediciones": [{"punto": 1, "carga_conocida": 40, "indicacion_inicial": 40.5, "indicacion_final": 40}],
+            }
+            inf._cargar_en_formulario(borrador, is_new=True)
+            # Simula exactamente la secuencia que detonaba int('2026-12-23') vía textChanged -> _schedule_preview_refresh
+            inf.ed_fecha.setText("2026-11-23")
+            inf.ed_prox_servicio.setText("2026-12-23")
+            inf._aplicar_chip_prox_servicio(1)
+            self.assertEqual(inf.ed_prox_servicio.text(), "2026-12-23")
+            payload = inf._recolectar_payload()
+            norm = _recalcular_y_normalizar_payload(payload)
+            self.assertEqual(norm["fecha_servicio"], "2026-11-23")
+            self.assertEqual(norm["fecha_proximo_servicio"], "2026-12-23")
+        finally:
+            inf.close()
+
+    def test_02_bandeja_informes_por_tecnico_y_endpoint_fastapi(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict)),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=type("BS", (), {"__init__": lambda self, **kw: [setattr(self, k, v) for k, v in kw.items()]}))),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.informes_ajuste_router import listar_bandeja_informes_ajuste
+
+        infs_mock = [
+            {
+                "id": 10, "numero_informe": "INF-AJ-26-010", "folio_os": "OS-26-840",
+                "cliente_nombre": "Cliente A", "tecnico_id": 9, "tecnico_nombre": "Néstor Arias",
+                "estado": "BORRADOR", "es_entrenamiento": False, "capacidad_maxima": 500, "division_e": 0.1,
+            },
+        ]
+        os_pend_mock = [
+            {
+                "os_id": 619, "folio_os": "OS-26-844", "fecha_servicio": "2026-11-23",
+                "cliente_id": 1, "cliente_nombre": "Plastics", "tecnico_id": 9, "tecnico_nombre": "Néstor Arias",
+                "tipo_servicio": "Ajuste", "marca": "Rice Lake", "modelo": "1280", "numero_serie": "S1", "es_entrenamiento": False,
+            },
+            {
+                "os_id": 620, "folio_os": "OS-26-845", "fecha_servicio": "2026-11-24",
+                "cliente_id": 2, "cliente_nombre": "Acero", "tecnico_id": 8, "tecnico_nombre": "Alan Guevara",
+                "tipo_servicio": "Ajuste y CCA", "marca": "Mettler", "modelo": "IND", "numero_serie": "S2", "es_entrenamiento": False,
+            },
+            {
+                "os_id": 621, "folio_os": "ENT-OS-26-001", "fecha_servicio": "2026-11-25",
+                "cliente_id": 2, "cliente_nombre": "Demo", "tecnico_id": 9, "tecnico_nombre": "Néstor Arias",
+                "tipo_servicio": "Ajuste", "marca": "X", "modelo": "Y", "numero_serie": "S3", "es_entrenamiento": True,
+            },
+        ]
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value="OK")
+        mock_db.fetch = AsyncMock(side_effect=lambda q, *_a: infs_mock if "FROM informes_servicio" in q and "LEFT JOIN" not in q else os_pend_mock)
+        mock_db.fetchrow = AsyncMock(return_value=None)
+
+        user_tec = {"id": 9, "id_tecnico": 9, "rol": "tecnico", "roles": ["tecnico"], "nombre_completo": "Néstor Arias"}
+        d_tec = asyncio.run(
+            listar_bandeja_informes_ajuste(
+                filtro="", estado="", tecnico="", incluir_entrenamiento=False, limit=300, db=mock_db, current_user=user_tec
+            )
+        )
+        folios_tec = [x["folio_os"] for x in d_tec["items"]]
+        self.assertIn("OS-26-844", folios_tec)
+        self.assertIn("OS-26-840", folios_tec)
+        self.assertNotIn("OS-26-845", folios_tec)
+        self.assertNotIn("ENT-OS-26-001", folios_tec)
+        self.assertEqual(d_tec["conteos"]["sin_informe"], 1)
+
+        # Admin ve todas las OS reales (sin entrenamiento)
+        user_adm = {"id": 1, "id_tecnico": 0, "rol": "admin", "roles": ["admin"], "nombre_completo": "Iván Colín"}
+        d_adm = asyncio.run(
+            listar_bandeja_informes_ajuste(
+                filtro="", estado="", tecnico="", incluir_entrenamiento=False, limit=300, db=mock_db, current_user=user_adm
+            )
+        )
+        folios_adm = [x["folio_os"] for x in d_adm["items"]]
+        self.assertEqual(set(folios_adm), {"OS-26-844", "OS-26-845", "OS-26-840"})
+
+    def test_03_pdf_osocc_6_celdas_11_parametros_y_firma_limpia_sin_rojo(self) -> None:
+        import base64
+        import io
+        import tempfile
+        import pymupdf
+        from PIL import Image, ImageDraw
+        from services.os_pdf_generator import OsoccPdfGenerator
+        from services.osocc_utils import OSOCC_PARAMETROS_ELECTRICOS
+
+        self.assertEqual(len(OSOCC_PARAMETROS_ELECTRICOS), 11)
+        # Crear firma RGBA con fondo transparente y trazo negro puro (#000000)
+        im_sig = Image.new("RGBA", (240, 90), (0, 0, 0, 0))
+        drw = ImageDraw.Draw(im_sig)
+        drw.line([(20, 60), (80, 20), (140, 70), (210, 25)], fill=(0, 0, 0, 255), width=4)
+        buf_sig = io.BytesIO()
+        im_sig.save(buf_sig, format="PNG")
+        sig_b64 = base64.b64encode(buf_sig.getvalue()).decode("ascii")
+
+        celdas = []
+        for i in range(1, 7):
+            lect = {p["key_py"]: f"{350 + i}" for p in OSOCC_PARAMETROS_ELECTRICOS}
+            lect["senal_salida_mv"] = "1.95"
+            celdas.append({
+                "numero": i, "marca": "Precicell", "modelo": "BP-1042",
+                "capacidad": "100", "unidad_capacidad": "kg",
+                "numero_serie": f"25110378{i:02d}", "estado": "OK",
+                "lecturas": lect,
+            })
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_pdf = str(Path(tmpdir) / "osocc6_sig.pdf")
+            OsoccPdfGenerator().generate(
+                {
+                    "folio_os": "OSOCC-26-099",
+                    "cliente": "Hoogendoorn",
+                    "destino_celda": "CLIENTE",
+                    "tecnico_nombre": "Fernando Arias",
+                    "nombre_ing": "Paulista Nuñez",
+                    "firma_tecnico_b64": sig_b64,
+                    "firma_cliente_b64": sig_b64,
+                    "cantidad_celdas": 6,
+                    "celdas": celdas,
+                    "modalidad": "DIGITAL",
+                },
+                output_path=out_pdf,
+                force=True,
+                modo_preview_sin_firma=False,
+            )
+            doc = pymupdf.open(out_pdf)
+            try:
+                txt = "\n".join(pg.get_text("text") for pg in doc)
+                self.assertIn("1. Excitación Exc+ / Exc-", txt)
+                self.assertIn("11. Señal de Salida (Milivoltaje)", txt)
+                self.assertNotIn("Resistencia de Aislamiento", txt)
+                self.assertNotIn("MOhm", txt)
+
+                # Verificar visualmente la zona inferior derecha de firmas: 0 píxeles rojos (#C8102E)
+                pix = doc[-1].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False)
+                img_page = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                crop_cli = img_page.crop((int(pix.width * 0.55), int(pix.height * 0.62), int(pix.width * 0.90), int(pix.height * 0.80)))
+                red_pixels = [
+                    px for px in crop_cli.getdata()
+                    if px[0] > 170 and px[1] < 60 and px[2] < 70
+                ]
+                self.assertEqual(len(red_pixels), 0, f"Se detectaron píxeles rojos en firma cliente: {len(red_pixels)}")
+            finally:
+                doc.close()
+
+    def test_04_endpoints_kpi_calidad_rbac_validacion_y_resumen(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from fastapi import HTTPException
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict)),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=type("BS", (), {"__init__": lambda self, **kw: [setattr(self, k, v) for k, v in kw.items()]}))),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.core.security import require_roles
+        from pesa_api.routers.kpi_calidad_router import (
+            EvaluarPdfKpiBody,
+            get_documentos_kpi_calidad,
+            get_resumen_kpi_calidad,
+            post_evaluar_pdf_kpi,
+        )
+
+        audit_store = {}
+        universo_base = [
+            {
+                "origen": "ORDEN", "folio": "OS-26-844", "tipo_documento": "OS",
+                "tecnico_id": 9, "tecnico_nombre": "Néstor Arias", "cliente_nombre": "Plastics",
+                "fecha_documento": "2026-11-23", "es_entrenamiento": False,
+                "estatus_auditoria": "PENDIENTE", "observaciones_falla": "", "auditado_por": "", "auditado_at": None, "sort_id": 619,
+            },
+            {
+                "origen": "INFORME", "folio": "INF-AJ-26-010", "tipo_documento": "INFORME_AJUSTE",
+                "tecnico_id": 9, "tecnico_nombre": "Néstor Arias", "cliente_nombre": "Acero",
+                "fecha_documento": "2026-11-24", "es_entrenamiento": False,
+                "estatus_auditoria": "PENDIENTE", "observaciones_falla": "", "auditado_por": "", "auditado_at": None, "sort_id": 10,
+            },
+        ]
+
+        async def _fake_fetch(sql, *_args):
+            if "WITH universo" in sql:
+                out = []
+                for row in universo_base:
+                    r = dict(row)
+                    k = (r["origen"], r["folio"])
+                    if k in audit_store:
+                        r.update(audit_store[k])
+                    out.append(r)
+                return out
+            return []
+
+        async def _fake_execute(sql, *args):
+            if "INSERT INTO auditoria_pdf_kpi" in sql:
+                orig, fol, _tipo, _tid, _tnom, _cli, _fec, est, obs, por, dt = args
+                audit_store[(orig, fol)] = {
+                    "estatus_auditoria": est, "observaciones_falla": obs,
+                    "auditado_por": por, "auditado_at": dt,
+                }
+            return "OK"
+
+        mock_db = MagicMock()
+        mock_db.fetch = AsyncMock(side_effect=_fake_fetch)
+        mock_db.execute = AsyncMock(side_effect=_fake_execute)
+
+        guard_admin = require_roles("admin", "administrador")
+        user_tec = {"id": 9, "id_tecnico": 9, "rol": "servicio", "roles": ["servicio"], "nombre_completo": "Néstor Arias"}
+        user_adm = {"id": 1, "rol": "admin", "roles": ["admin"], "nombre_completo": "Iván Colín"}
+
+        # Técnico / Logística / Recepción -> HTTP 403 en guard RBAC de los endpoints
+        for rol_no_adm in ("servicio", "logistica", "recepcion", "tecnico"):
+            with self.assertRaises(HTTPException) as cm403:
+                asyncio.run(guard_admin(current_user={"id": 9, "rol": rol_no_adm, "roles": [rol_no_adm]}))
+            self.assertEqual(cm403.exception.status_code, 403)
+        self.assertEqual(asyncio.run(guard_admin(current_user=user_adm))["rol"], "admin")
+
+        # Admin -> rechaza 400 si falta observación en CON_FALLAS
+        with self.assertRaises(HTTPException) as cm400:
+            asyncio.run(
+                post_evaluar_pdf_kpi(
+                    EvaluarPdfKpiBody(origen="ORDEN", folio="OS-26-844", estatus_auditoria="CON_FALLAS", observaciones_falla="abc"),
+                    db=mock_db,
+                    current_user=user_adm,
+                )
+            )
+        self.assertEqual(cm400.exception.status_code, 400)
+
+        r_ok1 = asyncio.run(
+            post_evaluar_pdf_kpi(
+                EvaluarPdfKpiBody(origen="ORDEN", folio="OS-26-844", estatus_auditoria="BIEN", observaciones_falla=""),
+                db=mock_db,
+                current_user=user_adm,
+            )
+        )
+        self.assertTrue(r_ok1["ok"])
+        r_ok2 = asyncio.run(
+            post_evaluar_pdf_kpi(
+                EvaluarPdfKpiBody(
+                    origen="INFORME", folio="INF-AJ-26-010",
+                    estatus_auditoria="CON_FALLAS", observaciones_falla="Falta firma de revisor",
+                ),
+                db=mock_db,
+                current_user=user_adm,
+            )
+        )
+        self.assertTrue(r_ok2["ok"])
+
+        js = asyncio.run(get_resumen_kpi_calidad(desde="", hasta="", tecnico="", tipo="", db=mock_db, current_user=user_adm))
+        self.assertEqual(js["total_pdfs"], 2)
+        self.assertEqual(js["aprobados_bien"], 1)
+        self.assertEqual(js["con_fallas"], 1)
+        self.assertEqual(js["porcentaje_calidad"], 50.0)
+        docs = asyncio.run(
+            get_documentos_kpi_calidad(
+                desde="", hasta="", tecnico="", tipo="", estatus_auditoria="", q="", page=1, limit=35,
+                db=mock_db, current_user=user_adm,
+            )
+        )
+        self.assertEqual(docs["total"], 2)
+        self.assertNotIn("pdf_base64", docs["items"][0])
+
+    def test_05_offscreen_informes_y_kpi_calidad_tab_light_dark(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+        from ui.widgets.kpi_calidad_tab import KpiCalidadTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                    inf = InformesAjusteTab()
+                with patch.object(KpiCalidadTab, "recargar_todo", lambda _s: None):
+                    kpi = KpiCalidadTab()
+                kpi._on_data_done(
+                    kpi._load_seq,
+                    {
+                        "items": [
+                            {
+                                "origen": "ORDEN", "folio": "OS-26-844", "tipo_documento": "OS",
+                                "fecha_documento": "2026-11-23", "cliente_nombre": "Plastics",
+                                "tecnico_nombre": "Néstor Arias", "estatus_auditoria": "PENDIENTE",
+                            }
+                        ],
+                        "total": 1, "page": 1, "total_pages": 1,
+                        "resumen": {
+                            "total_pdfs": 1, "pendientes_auditar": 1, "auditados": 0,
+                            "aprobados_bien": 0, "con_fallas": 0, "porcentaje_calidad": 0.0,
+                            "por_tecnico": [{"tecnico_nombre": "Néstor Arias", "total_pdfs": 1, "auditados": 0, "bien": 0, "con_fallas": 0, "porcentaje_calidad": 0.0}],
+                        },
+                    },
+                )
+                self.assertEqual(kpi.tbl_docs.rowCount(), 1)
+                self.assertEqual(kpi.tbl_tecnicos.rowCount(), 1)
+                inf.close()
+                kpi.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
 
 
 if __name__ == "__main__":

@@ -94,6 +94,20 @@ def _decode_b64_image(raw_b64: Optional[str]) -> Optional[ImageReader]:
         data = base64.b64decode(s)
         if not data:
             return None
+        try:
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(data))
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                flat = Image.alpha_composite(bg, rgba).convert("RGB")
+                buf = io.BytesIO()
+                flat.save(buf, format="PNG")
+                buf.seek(0)
+                return ImageReader(buf)
+        except Exception:
+            pass
         return ImageReader(io.BytesIO(data))
     except Exception:
         return None
@@ -129,8 +143,13 @@ def _fmt_num(val: Any, unit: str = "", sep_miles: bool = True) -> str:
 def _fmt_fecha(val: Any) -> str:
     if not val:
         return datetime.now().strftime("%d/%m/%Y")
+    if hasattr(val, "strftime"):
+        try:
+            return val.strftime("%d/%m/%Y")
+        except Exception:
+            pass
     s = _clean_pdf_txt(val, "")
-    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y", "%d-%m-%Y"):
         try:
             return datetime.strptime(s[:len(fmt)], fmt).strftime("%d/%m/%Y")
         except Exception:

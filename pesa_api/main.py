@@ -24,7 +24,7 @@ from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, control_recepcion,
-    informes_ajuste_router,
+    informes_ajuste_router, kpi_calidad_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -258,6 +258,9 @@ app.include_router(control_recepcion.router, prefix="/api/v1/recepcion",      ta
 # ── Informes de Ajuste NOM-010, Patrones y Mi Firma (v4.3.0) ───────────
 app.include_router(informes_ajuste_router.router, prefix="/api/v1",           tags=["Informes de Ajuste V1"])
 app.include_router(informes_ajuste_router.router, prefix="/api",              tags=["Informes de Ajuste Legacy"])
+# ── KPI Calidad PDF (exclusivo ADMIN — v4.3.7) ────────────────────────
+app.include_router(kpi_calidad_router.router, prefix="/api/admin/kpi-calidad",    tags=["KPI Calidad PDF"])
+app.include_router(kpi_calidad_router.router, prefix="/api/v1/admin/kpi-calidad", tags=["KPI Calidad PDF V1"])
 
 # ── Archivos Estáticos (PDFs y adjuntos) ──────────────────────────────────────
 import os

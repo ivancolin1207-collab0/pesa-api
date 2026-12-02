@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'metrology_helper.dart';
 import 'tipo_servicio_rules.dart' as tsr;
 import '../utils/osocc_helper.dart';
+import '../utils/signature_png_exporter.dart';
 
 
 String formatoMilesEspacio(dynamic valor) {
@@ -2895,13 +2896,15 @@ class PdfService {
     if (rawTec.isNotEmpty) {
       try {
         final clean = rawTec.contains(',') ? rawTec.split(',').last : rawTec;
-        firmaTecImg = pw.MemoryImage(base64Decode(clean));
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(clean));
+        if (cleanBytes != null) firmaTecImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
     if (rawCli.isNotEmpty) {
       try {
         final clean = rawCli.contains(',') ? rawCli.split(',').last : rawCli;
-        firmaCliImg = pw.MemoryImage(base64Decode(clean));
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(clean));
+        if (cleanBytes != null) firmaCliImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
 
@@ -3488,13 +3491,15 @@ class PdfService {
     if (rawTec.isNotEmpty) {
       try {
         final clean = rawTec.contains(',') ? rawTec.split(',').last : rawTec;
-        firmaTecImg = pw.MemoryImage(base64Decode(clean));
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(clean));
+        if (cleanBytes != null) firmaTecImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
     if (rawCli.isNotEmpty) {
       try {
         final clean = rawCli.contains(',') ? rawCli.split(',').last : rawCli;
-        firmaCliImg = pw.MemoryImage(base64Decode(clean));
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(clean));
+        if (cleanBytes != null) firmaCliImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
 
@@ -3757,7 +3762,7 @@ class PdfService {
                                 style: pw.TextStyle(fontSize: 8.8, fontWeight: pw.FontWeight.bold, color: _dark),
                               ),
                               pw.Text(
-                                'EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA, MILIVOLTAJE Y AISLAMIENTO',
+                                'EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA Y MILIVOLTAJE',
                                 textAlign: pw.TextAlign.center,
                                 style: const pw.TextStyle(fontSize: 5.8, color: _grayD),
                               ),
@@ -3817,7 +3822,7 @@ class PdfService {
               children: s1Rows,
             ),
             pw.SizedBox(height: 8),
-            secHeader('2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV / MOhm)'),
+            secHeader('2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV)'),
             pw.SizedBox(height: 2),
             for (int bIdx = 0; bIdx < chunks.length; bIdx++) buildLecturasChunkWidget(bIdx, chunks[bIdx]),
             pw.SizedBox(height: 4),
@@ -4010,7 +4015,6 @@ class PdfService {
       {'idx': '9', 'key': 'exc_neg_pos_sig_pos', 'label': 'Resistencia Exc-+ / Sig+', 'und': 'Ohms'},
       {'idx': '10', 'key': 'exc_neg_pos_sig_neg', 'label': 'Resistencia Exc-+ / Sig-', 'und': 'Ohms'},
       {'idx': '11', 'key': 'senal_salida_mv', 'label': 'Señal de Salida (Milivoltaje)', 'und': 'mV'},
-      {'idx': '12', 'key': 'resistencia_aislamiento', 'label': 'Resistencia de Aislamiento', 'und': 'MOhm'},
     ];
 
     pw.Widget buildPruebaElecRow(Map<String, String> spec) {
@@ -4025,9 +4029,7 @@ class PdfService {
       }
       final bool isFail = estStr.contains('FALLA') || estStr.contains('FUGA');
       final bool isOk = !isFail && estStr.isNotEmpty;
-      final String estadoTxt = idx == 12
-          ? '${markBox(isOk)} > 5000 MOhm (OK)   ${markBox(isFail)} Fuga'
-          : '${markBox(isOk)} OK   ${markBox(isFail)} Falla';
+      final String estadoTxt = '${markBox(isOk)} OK   ${markBox(isFail)} Falla';
 
       return pw.Container(
         padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 2),

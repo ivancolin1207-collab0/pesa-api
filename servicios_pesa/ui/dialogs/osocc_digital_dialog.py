@@ -82,7 +82,7 @@ class OsoccDigitalDialog(QDialog):
             p["key_py"],
             f"{p['num']}. {p['label']}",
             p["unidad"],
-            ["> 5000 MOhm (OK)", "Fuga"] if p["key_py"] == "aislamiento_mohm" else ["OK", "Falla"],
+            ["OK", "Falla"],
         )
         for p in OSOCC_PARAMETROS_ELECTRICOS
     ]
@@ -415,7 +415,7 @@ class OsoccDigitalDialog(QDialog):
         bl.addWidget(self._sec2_box)
 
         # SECCIÓN 3. LECTURAS ELÉCTRICAS DE LA CELDA ACTIVA
-        self._sec3_box = QGroupBox("LECTURAS ELÉCTRICAS (OHMS / mV / MOhm) — CELDA ACTIVA")
+        self._sec3_box = QGroupBox("LECTURAS ELÉCTRICAS (OHMS / mV) — CELDA ACTIVA")
         g3 = QGridLayout(self._sec3_box)
         g3.addWidget(QLabel("<b>PARÁMETRO ELÉCTRICO</b>"), 0, 0)
         g3.addWidget(QLabel("<b>UND</b>"), 0, 1)
@@ -646,7 +646,7 @@ class OsoccDigitalDialog(QDialog):
                 f"SECCIÓN 1. IDENTIFICACIÓN Y ESTADO DE CELDA C-{idx + 1} DE {len(self._celdas)}"
             )
             self._sec3_box.setTitle(
-                f"LECTURAS ELÉCTRICAS (OHMS / mV / MOhm) — CELDA C-{idx + 1}"
+                f"LECTURAS ELÉCTRICAS (OHMS / mV) — CELDA C-{idx + 1}"
             )
             self._w_unitario_extra.setVisible(not es_multi)
             self._sec2_box.setVisible(not es_multi)

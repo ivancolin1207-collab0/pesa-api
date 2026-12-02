@@ -3960,7 +3960,26 @@ class OsobPdfGenerator:
             if "," in clean:
                 clean = clean.split(",", 1)[1]
             raw = base64.b64decode(clean)
-            img = ImageReader(io.BytesIO(raw))
+            if not raw:
+                return
+            buf = io.BytesIO(raw)
+            try:
+                from PIL import Image
+
+                im = Image.open(io.BytesIO(raw))
+                if im.mode in ("RGBA", "LA", "P"):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    flat = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    flat = im.convert("RGB")
+                out_buf = io.BytesIO()
+                flat.save(out_buf, format="PNG")
+                out_buf.seek(0)
+                buf = out_buf
+            except Exception:
+                buf.seek(0)
+            img = ImageReader(buf)
             c.drawImage(img, x, y, width=width, height=height, preserveAspectRatio=True, mask="auto")
         except Exception as exc:
             logger.debug("No se pudo incrustar firma en OSOB PDF: %s", exc)
@@ -3995,7 +4014,6 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         ("exc_ambos_sig_pos", "9. Resistencia Exc-+ / Sig+", "Ohms", "OK", "Falla"),
         ("exc_ambos_sig_neg", "10. Resistencia Exc-+ / Sig-", "Ohms", "OK", "Falla"),
         ("senal_salida_mv", "11. Señal de Salida (Milivoltaje)", "mV", "OK", "Falla"),
-        ("aislamiento_mohm", "12. Resistencia de Aislamiento", "MOhm", "> 5000 MOhm (OK)", "Fuga"),
     ]
 
     DICTAMENES = [
@@ -4300,7 +4318,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.drawCentredString(center_cx, y - 34, "DIAGNÓSTICO Y OBSERVACIONES DE CELDAS DE CARGA")
         c.setFillColor(_GRAY_DARK)
         c.setFont("Helvetica", 6.0)
-        c.drawCentredString(center_cx, y - 45, "EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA, MILIVOLTAJE Y AISLAMIENTO")
+        c.drawCentredString(center_cx, y - 45, "EVALUACIÓN INTEGRAL POR FOLIO ÚNICO - RESISTENCIA Y MILIVOLTAJE")
 
         return y - hdr_h - 8.0
 
@@ -4435,7 +4453,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
 
         # ── SECCIÓN 2: LECTURAS ELÉCTRICAS COMPARATIVAS (BLOQUES DE HASTA 6 CELDAS) ──
         chunks = [celdas[i : i + 6] for i in range(0, len(celdas), 6)]
-        sec2_title = "2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV / MOhm)"
+        sec2_title = "2. LECTURAS ELÉCTRICAS COMPARATIVAS (OHMS / mV)"
         y = _ensure_space(45.0)
         y = self._draw_sec_hdr(c, y, sec2_title, right_label="Comparativa por celda (hasta 6 celdas por bloque)")
         y -= 2.0
@@ -4695,7 +4713,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.drawCentredString(self.ML + cw / 2, y - 16, "FORMATO DE DIAGNÓSTICO Y REVISIÓN DE CELDA DE CARGA")
         c.setFillColor(_GRAY_DARK)
         c.setFont("Helvetica", 6.2)
-        c.drawCentredString(self.ML + cw / 2, y - 25, "DIAGNÓSTICO UNITARIO DE RESISTENCIA, MILIVOLTAJE, AISLAMIENTO E INTEGRIDAD MECÁNICA")
+        c.drawCentredString(self.ML + cw / 2, y - 25, "DIAGNÓSTICO UNITARIO DE RESISTENCIA, MILIVOLTAJE E INTEGRIDAD MECÁNICA")
 
         # Subtítulo / Cabecera de control:
         # Folio: OSOCC-26-XXX | Fecha: DD / MM / 2026 | Ref. / Orden: _______________ | Destino: [ ] Cliente   [ ] Stock / Laboratorio Interno

@@ -21,6 +21,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
 class LevantamientoMetrologicoScreen extends StatefulWidget {
@@ -304,7 +305,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
 
       String? fCliB64;
       if (_ctrlFirmaCli.isNotEmpty) {
-        final b = await _ctrlFirmaCli.toPngBytes();
+        final b = await exportSignatureToCleanPng(_ctrlFirmaCli);
         if (b != null) fCliB64 = base64Encode(b);
       }
 

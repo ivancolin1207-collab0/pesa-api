@@ -23,6 +23,7 @@ import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/pesa_components.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 
 class FirmaScreen extends StatefulWidget {
   final int osId;
@@ -978,7 +979,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         tecBase64 = _firmaTecBase64Guardada!;
       } else if (!modoRecabarFirma) {
         final auth     = context.read<AuthService>();
-        final Uint8List? imgTec = await _ctrlTecnico.toPngBytes();
+        final Uint8List? imgTec = await exportSignatureToCleanPng(_ctrlTecnico);
         tecBase64 = imgTec != null ? base64Encode(imgTec) : '';
         // Solo se registra como firma de PERFIL si el técnico aún no tiene una.
         // Un trazo hecho para esta orden NO debe reemplazar la firma oficial
@@ -1004,7 +1005,7 @@ class _FirmaScreenState extends State<FirmaScreen>
       if (_firmaCliPrecargada && _firmaCliBase64Guardada != null && _firmaCliBase64Guardada!.isNotEmpty) {
         cliBase64 = _firmaCliBase64Guardada!;
       } else if (_ctrlCliente.isNotEmpty) {
-        final Uint8List? imgCli = await _ctrlCliente.toPngBytes();
+        final Uint8List? imgCli = await exportSignatureToCleanPng(_ctrlCliente);
         cliBase64 = imgCli != null ? base64Encode(imgCli) : '';
       }
       final folio     = widget.capturaData['folio_os'] as String? ?? '';

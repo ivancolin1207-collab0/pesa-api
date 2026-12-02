@@ -41,13 +41,106 @@ DEFAULT_NORMA_APLICABLE = "NOM-010-SCFI-1994"
 ESTADO_BORRADOR = "BORRADOR"
 ESTADO_PENDIENTE_REVISION = "PENDIENTE_REVISION"
 ESTADO_APROBADO = "APROBADO"
+ESTADO_SIN_INFORME = "SIN_INFORME"
+
+
+def parsear_fecha_iso(valor: Any) -> Optional[str]:
+    """Convierte fecha/datetime o texto ('YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', ISO) a 'YYYY-MM-DD' seguro sin int(cadena)."""
+    if valor is None:
+        return None
+    if isinstance(valor, datetime):
+        return valor.date().isoformat()
+    if isinstance(valor, date):
+        return valor.isoformat()
+    s = str(valor).strip()
+    if not s or s.lower() in ("none", "null", "nat", "-"):
+        return None
+    head = s[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(head, fmt).date().isoformat()
+        except Exception:
+            pass
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except Exception:
+            return None
+    m2 = re.search(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m2:
+        try:
+            return date(int(m2.group(3)), int(m2.group(2)), int(m2.group(1))).isoformat()
+        except Exception:
+            return None
+    return None
+
+
+def parsear_float_seguro(valor: Any, default: Optional[float] = None) -> Optional[float]:
+    if valor is None or isinstance(valor, bool):
+        return default
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    s = str(valor).strip().replace(",", "")
+    if not s:
+        return default
+    try:
+        return float(s)
+    except Exception:
+        return default
+
+
+def parsear_int_seguro(valor: Any, default: Optional[int] = None) -> Optional[int]:
+    if valor is None or isinstance(valor, bool):
+        return default
+    if isinstance(valor, int):
+        return valor
+    s = str(valor).strip().replace(",", "")
+    if not s:
+        return default
+    try:
+        return int(s)
+    except Exception:
+        try:
+            return int(float(s))
+        except Exception:
+            return default
+
+
+def normalizar_nombre_tecnico(nombre: Any) -> str:
+    s = str(nombre or "").strip().lower()
+    for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u"), ("ñ", "n")):
+        s = s.replace(a, b)
+    return " ".join(s.split())
+
+
+def coincide_tecnico_usuario(
+    row_tec_id: Any,
+    row_tec_nombre: Any,
+    user_tec_id: Any = None,
+    user_nombre: Any = "",
+) -> bool:
+    """Determina si una orden o informe pertenece al técnico autenticado."""
+    rid = parsear_int_seguro(row_tec_id)
+    uid = parsear_int_seguro(user_tec_id)
+    if uid is not None and uid > 0 and rid is not None and rid > 0:
+        if rid == uid:
+            return True
+    rn = normalizar_nombre_tecnico(row_tec_nombre)
+    un = normalizar_nombre_tecnico(user_nombre)
+    if un and rn:
+        if rn == un or un in rn or rn in un:
+            return True
+    return False
 
 
 def normalizar_estado_informe(estado: Any) -> str:
-    """Normaliza estados actuales y heredados al flujo estricto BORRADOR -> PENDIENTE_REVISION -> APROBADO."""
+    """Normaliza estados actuales y heredados al flujo estricto SIN_INFORME / BORRADOR -> PENDIENTE_REVISION -> APROBADO."""
     s = str(estado or "").strip().upper()
     for a, b in (("Á", "A"), ("É", "E"), ("Í", "I"), ("Ó", "O"), ("Ú", "U")):
         s = s.replace(a, b)
+    if s in ("SIN_INFORME", "SIN INFORME", "PENDIENTE_INFORME", "PENDIENTE DE INFORME"):
+        return ESTADO_SIN_INFORME
     if s in ("APROBADO", "REVISADO Y FIRMADO", "REVISADO_Y_FIRMADO", "ENVIADO"):
         return ESTADO_APROBADO
     if s in ("PENDIENTE_REVISION", "PENDIENTE DE REVISION", "EN REVISION", "EN_REVISION"):
@@ -86,6 +179,126 @@ def puede_revisar_informe(rol_o_user: Any) -> bool:
 def puede_gestionar_patrones(rol_o_user: Any) -> bool:
     """Permite crear/editar/desactivar patrones de referencia a ADMIN y LOGÍSTICA."""
     return _normalizar_rol_texto(rol_o_user) in ("admin", "logistica")
+
+
+def filtrar_y_unificar_bandeja(
+    informes: List[Dict[str, Any]],
+    os_pendientes: List[Dict[str, Any]],
+    *,
+    rol: str = "admin",
+    user_tecnico_id: Optional[int] = None,
+    user_nombre: str = "",
+    filtro_texto: str = "",
+    tecnico_filtro: str = "",
+    estado_filtro: str = "",
+    incluir_entrenamiento: bool = False,
+) -> Dict[str, Any]:
+    """Unifica informes existentes y OS de Ajuste sin informe aplicando RBAC por rol y técnico."""
+    es_revisor = puede_revisar_informe(rol)
+    folios_con_informe: set[str] = set()
+    unificados: List[Dict[str, Any]] = []
+
+    for inf in informes or []:
+        row = dict(inf)
+        fol = str(row.get("folio_os") or "").strip().upper()
+        num = str(row.get("numero_informe") or "").strip().upper()
+        es_ent = bool(row.get("es_entrenamiento")) or fol.startswith("ENT-") or num.startswith("ENT-")
+        if not incluir_entrenamiento and es_ent:
+            continue
+        if fol:
+            folios_con_informe.add(fol)
+        row["estado"] = normalizar_estado_informe(row.get("estado"))
+        row["es_pendiente_sin_informe"] = False
+        unificados.append(row)
+
+    vistos_pend: set[str] = set()
+    for os_r in os_pendientes or []:
+        row_os = dict(os_r)
+        fol_raw = str(row_os.get("folio_os") or "").strip()
+        fol_up = fol_raw.upper()
+        if not fol_up or fol_up in folios_con_informe or fol_up in vistos_pend:
+            continue
+        es_ent = bool(row_os.get("es_entrenamiento")) or fol_up.startswith("ENT-")
+        if not incluir_entrenamiento and es_ent:
+            continue
+        vistos_pend.add(fol_up)
+        f_serv = parsear_fecha_iso(row_os.get("fecha_servicio") or row_os.get("fecha")) or ""
+        unificados.append({
+            "id": None,
+            "os_id": row_os.get("os_id") or row_os.get("id"),
+            "numero_informe": "",
+            "folio_os": fol_raw,
+            "cliente_id": row_os.get("cliente_id") or row_os.get("id_cliente"),
+            "cliente_nombre": str(row_os.get("cliente_nombre") or row_os.get("cliente") or ""),
+            "tecnico_id": row_os.get("tecnico_id") or row_os.get("id_tecnico"),
+            "tecnico_nombre": str(row_os.get("tecnico_nombre") or row_os.get("tecnico") or ""),
+            "tipo_servicio": str(row_os.get("tipo_servicio") or "Ajuste"),
+            "marca": str(row_os.get("marca") or ""),
+            "modelo": str(row_os.get("modelo") or ""),
+            "numero_serie": str(row_os.get("numero_serie") or row_os.get("serie") or ""),
+            "fecha_servicio": f_serv,
+            "fecha_emision": f_serv,
+            "estado": ESTADO_SIN_INFORME,
+            "es_entrenamiento": es_ent,
+            "es_pendiente_sin_informe": True,
+        })
+
+    # Regla estricta por rol: TECNICO solo ve lo propio (OS e informes); ADMIN/LOGÍSTICA/RECEPCIÓN ven todo
+    if not es_revisor:
+        unificados = [
+            r for r in unificados
+            if coincide_tecnico_usuario(r.get("tecnico_id"), r.get("tecnico_nombre"), user_tecnico_id, user_nombre)
+        ]
+
+    tecnicos_set = sorted(
+        {str(r.get("tecnico_nombre") or "").strip() for r in unificados if str(r.get("tecnico_nombre") or "").strip()},
+        key=lambda x: normalizar_nombre_tecnico(x),
+    )
+
+    # Filtro opcional por técnico (solo si el caller pidió filtrar y tiene permiso o coincide)
+    tf_norm = normalizar_nombre_tecnico(tecnico_filtro)
+    if tf_norm and tf_norm not in ("todos", "todos los tecnicos"):
+        unificados = [
+            r for r in unificados
+            if normalizar_nombre_tecnico(r.get("tecnico_nombre")) == tf_norm
+            or tf_norm in normalizar_nombre_tecnico(r.get("tecnico_nombre"))
+        ]
+
+    q = str(filtro_texto or "").strip().lower()
+    if q:
+        unificados = [
+            r for r in unificados
+            if any(
+                q in str(r.get(k) or "").lower()
+                for k in ("numero_informe", "folio_os", "cliente_nombre", "tecnico_nombre", "numero_serie", "marca", "modelo")
+            )
+        ]
+
+    conteos = {
+        "sin_informe": sum(1 for r in unificados if r.get("estado") == ESTADO_SIN_INFORME),
+        "borrador": sum(1 for r in unificados if r.get("estado") == ESTADO_BORRADOR),
+        "pendiente_revision": sum(1 for r in unificados if r.get("estado") == ESTADO_PENDIENTE_REVISION),
+        "aprobado": sum(1 for r in unificados if r.get("estado") == ESTADO_APROBADO),
+        "todos": len(unificados),
+    }
+
+    est_q = str(estado_filtro or "").strip().upper()
+    if est_q and est_q != "TODOS":
+        est_norm = normalizar_estado_informe(est_q)
+        unificados = [r for r in unificados if r.get("estado") == est_norm]
+
+    # Orden: SIN_INFORME primero por fecha/folio descendente, luego informes por id/fecha descendente
+    unificados.sort(
+        key=lambda r: (
+            0 if r.get("estado") == ESTADO_SIN_INFORME else 1,
+            -(parsear_int_seguro(r.get("id") or r.get("os_id"), 0) or 0),
+        )
+    )
+    return {
+        "items": unificados,
+        "conteos": conteos,
+        "tecnicos_disponibles": tecnicos_set,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1232,7 +1445,9 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
     data["metodo_ajuste"] = str(data.get("metodo_ajuste") or DEFAULT_METODO_AJUSTE)
     data["norma_aplicable"] = str(data.get("norma_aplicable") or DEFAULT_NORMA_APLICABLE)
-    data["fecha_proximo_servicio"] = str(data.get("fecha_proximo_servicio") or "")[:10] if data.get("fecha_proximo_servicio") else ""
+    data["fecha_servicio"] = parsear_fecha_iso(data.get("fecha_servicio")) or date.today().isoformat()
+    data["fecha_emision"] = parsear_fecha_iso(data.get("fecha_emision")) or date.today().isoformat()
+    data["fecha_proximo_servicio"] = parsear_fecha_iso(data.get("fecha_proximo_servicio")) or ""
     data["max_error_inicial"] = eval_res["max_error_inicial"]
     data["max_error_final"] = eval_res["max_error_final"]
     if not data.get("dictamen") or str(data.get("dictamen")).strip() in (
@@ -1771,6 +1986,82 @@ class InformeAjusteDesktopRepo:
         finally:
             self._put_pg_conn(conn)
 
+    def listar_bandeja(
+        self,
+        *,
+        rol: str = "admin",
+        user_tecnico_id: Optional[int] = None,
+        user_nombre: str = "",
+        filtro_texto: str = "",
+        tecnico_filtro: str = "",
+        estado_filtro: str = "",
+        incluir_entrenamiento: bool = False,
+        limit: int = 300,
+    ) -> Dict[str, Any]:
+        """Obtiene informes reales + OS de Ajuste cerradas/con PDF sin informe (SIN_INFORME)."""
+        conn = self._get_pg_conn()
+        if conn is None:
+            return {"items": [], "conteos": {"sin_informe": 0, "borrador": 0, "pendiente_revision": 0, "aprobado": 0, "todos": 0}, "tecnicos_disponibles": []}
+        try:
+            solo_ent_arg = None if incluir_entrenamiento else False
+            informes = self.listar_informes(solo_entrenamiento=solo_ent_arg, limit=max(limit, 300))
+            with conn.cursor() as cur:
+                filtro_ent = (
+                    ""
+                    if incluir_entrenamiento
+                    else "AND COALESCE(os.es_entrenamiento, FALSE) = FALSE AND os.folio_os NOT LIKE 'ENT-%%'"
+                )
+                cur.execute(
+                    f"""
+                    SELECT os.id AS os_id, os.folio_os, os.fecha AS fecha_servicio,
+                           os.id_cliente AS cliente_id,
+                           COALESCE(c.razon_social, os.cliente, '') AS cliente_nombre,
+                           os.id_tecnico AS tecnico_id,
+                           COALESCE(t.nombre_completo, os.tecnico, '') AS tecnico_nombre,
+                           COALESCE(ts.nombre, os.tipo_servicio, 'Ajuste') AS tipo_servicio,
+                           COALESCE(os.marca, '') AS marca,
+                           COALESCE(os.modelo, '') AS modelo,
+                           COALESCE(os.ns, os.indicador_sn, os.indicador_serie, '') AS numero_serie,
+                           COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento
+                    FROM ordenes_servicio os
+                    LEFT JOIN cat_clientes c ON c.id = os.id_cliente
+                    LEFT JOIN cat_tecnicos t ON t.id = os.id_tecnico
+                    LEFT JOIN cat_tipo_servicio ts ON ts.id = os.id_tipo_servicio
+                    LEFT JOIN informes_servicio inf ON UPPER(TRIM(inf.folio_os)) = UPPER(TRIM(os.folio_os))
+                    WHERE inf.id IS NULL
+                      AND os.folio_os IS NOT NULL
+                      AND LOWER(COALESCE(os.estado, '')) NOT IN ('cancelada', 'cancelado', 'anulada')
+                      {filtro_ent}
+                      AND (
+                          LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%ajuste%%'
+                          OR LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%calib%%'
+                      )
+                      AND (
+                          UPPER(COALESCE(os.estado, '')) IN ('FIRMADA', 'CERRADA', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'FINALIZADA', 'ESCANEADA')
+                          OR COALESCE(os.pdf_generado, FALSE) = TRUE
+                          OR COALESCE(os.has_pdf, FALSE) = TRUE
+                      )
+                    ORDER BY os.id DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
+                cols_os = [d[0] for d in cur.description]
+                os_pendientes = [dict(zip(cols_os, r)) for r in cur.fetchall()]
+            return filtrar_y_unificar_bandeja(
+                informes,
+                os_pendientes,
+                rol=rol,
+                user_tecnico_id=user_tecnico_id,
+                user_nombre=user_nombre,
+                filtro_texto=filtro_texto,
+                tecnico_filtro=tecnico_filtro,
+                estado_filtro=estado_filtro,
+                incluir_entrenamiento=incluir_entrenamiento,
+            )
+        finally:
+            self._put_pg_conn(conn)
+
     def obtener_informe(self, informe_id: int) -> Optional[Dict[str, Any]]:
         conn = self._get_pg_conn()
         if conn is None:
@@ -1820,7 +2111,9 @@ class InformeAjusteDesktopRepo:
         try:
             with conn.cursor() as cur:
                 es_ent = bool(norm.get("es_entrenamiento")) or str(norm.get("folio_os") or "").upper().startswith("ENT-")
-                prox_date = norm.get("fecha_proximo_servicio") or None
+                prox_date = parsear_fecha_iso(norm.get("fecha_proximo_servicio"))
+                f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio")) or date.today().isoformat()
+                f_emis_iso = parsear_fecha_iso(norm.get("fecha_emision")) or date.today().isoformat()
                 if not informe_id:
                     num = norm.get("numero_informe") or generar_siguiente_numero_informe_sync(cur, es_entrenamiento=es_ent)
                     estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_a_revision else ESTADO_BORRADOR
@@ -1859,8 +2152,8 @@ class InformeAjusteDesktopRepo:
                         (
                             num, norm.get("os_id"), norm.get("folio_os") or "", norm.get("equipo_id"), norm.get("cliente_id"),
                             norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "",
-                            norm.get("fecha_servicio") or date.today().isoformat(),
-                            norm.get("fecha_emision") or date.today().isoformat(),
+                            f_serv_iso,
+                            f_emis_iso,
                             prox_date,
                             norm.get("marca") or "", norm.get("modelo") or "", norm.get("numero_serie") or "",
                             norm.get("id_instrumento") or "", norm.get("ubicacion") or "", norm.get("tipo_instrumento") or "",
@@ -1914,7 +2207,7 @@ class InformeAjusteDesktopRepo:
                     """,
                     (
                         merged.get("cliente_nombre") or "", merged.get("cliente_direccion") or "",
-                        merged.get("fecha_servicio") or date.today().isoformat(),
+                        f_serv_iso,
                         prox_date,
                         merged.get("marca") or "", merged.get("modelo") or "", merged.get("numero_serie") or "",
                         merged.get("id_instrumento") or "", merged.get("ubicacion") or "", merged.get("tipo_instrumento") or "",

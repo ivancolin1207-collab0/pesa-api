@@ -66,6 +66,7 @@ ConfiguracionWidget = None
 _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
+    ("kpi_calidad",       "kpi_calidad",       "KPI Calidad PDF",      "Auditoría visual de PDFs y calidad por técnico", ["admin"]),
     ("informes_ajuste",   "informes_ajuste",   "Informes de Ajuste",   "Informes NOM-010-SCFI-1994, revisión y envío PDF", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("basculas_celdas",   "basculas_celdas",   "Básculas y Celdas",    "Expediente de plataformas, celdas y revisiones RE/OSOCC", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
@@ -157,6 +158,11 @@ class VectorNavIcon(QWidget):
             dl(p, 6.8, 7.0, 13.2, 7.0)
             dl(p, 6.8, 10.2, 13.2, 10.2)
             dl(p, 6.8, 13.4, 10.8, 13.4)
+        elif k == "kpi_calidad":
+            p.drawRoundedRect(QRectF(2.8, 2.8, 14.4, 14.4), 2.2, 2.2)
+            dl(p, 6.5, 13.5, 6.5, 10.2)
+            dl(p, 10.0, 13.5, 10.0, 6.8)
+            dl(p, 13.5, 13.5, 13.5, 8.6)
         elif k == "catalogos":
             p.drawEllipse(QRectF(3.5, 3.0, 13.0, 4.2))
             dl(p, 3.5, 5.1, 3.5, 14.8)
@@ -1107,6 +1113,10 @@ class MainWindow(QMainWindow):
             elif key == "basculas_celdas":
                 from ui.widgets.basculas_celdas_tab import BasculasCeldasTab
                 return BasculasCeldasTab()
+
+            elif key == "kpi_calidad":
+                from ui.widgets.kpi_calidad_tab import KpiCalidadTab
+                return KpiCalidadTab()
 
             elif key == "nueva_os":
                 _cls = OSFormWidget

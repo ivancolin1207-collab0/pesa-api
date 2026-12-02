@@ -20,6 +20,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
 import 'pdf_preview_aprobacion_screen.dart';
@@ -313,7 +314,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
     try {
       String? firmaTecB64;
       if (_ctrlFirmaTecnico.isNotEmpty) {
-        final b = await _ctrlFirmaTecnico.toPngBytes();
+        final b = await exportSignatureToCleanPng(_ctrlFirmaTecnico);
         if (b != null && b.isNotEmpty) firmaTecB64 = base64Encode(b);
       } else if (_firmaTecnicoExistente != null && _firmaTecnicoExistente!.isNotEmpty) {
         firmaTecB64 = base64Encode(_firmaTecnicoExistente!);
@@ -411,7 +412,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
 
     String? firmaTecB64;
     if (_ctrlFirmaTecnico.isNotEmpty) {
-      final bytes = await _ctrlFirmaTecnico.toPngBytes();
+      final bytes = await exportSignatureToCleanPng(_ctrlFirmaTecnico);
       if (bytes != null) firmaTecB64 = base64Encode(bytes);
     } else if (_firmaTecnicoExistente != null) {
       firmaTecB64 = base64Encode(_firmaTecnicoExistente!);
@@ -491,7 +492,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
     // 2. Validar firma del técnico
     String? firmaTecB64;
     if (_ctrlFirmaTecnico.isNotEmpty) {
-      final bytes = await _ctrlFirmaTecnico.toPngBytes();
+      final bytes = await exportSignatureToCleanPng(_ctrlFirmaTecnico);
       if (bytes != null) firmaTecB64 = base64Encode(bytes);
     } else if (_firmaTecnicoExistente != null) {
       firmaTecB64 = base64Encode(_firmaTecnicoExistente!);
@@ -529,7 +530,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
 
     String? firmaCliB64;
     if (_ctrlFirmaCliente.isNotEmpty) {
-      final bytes = await _ctrlFirmaCliente.toPngBytes();
+      final bytes = await exportSignatureToCleanPng(_ctrlFirmaCliente);
       if (bytes != null) firmaCliB64 = base64Encode(bytes);
     }
 

@@ -14,6 +14,7 @@ import '../theme/pesa_theme.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/pesa_components.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 
 class RecabarFirmasScreen extends StatefulWidget {
   const RecabarFirmasScreen({super.key});
@@ -112,7 +113,7 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
     }
     setState(() => _saving = true);
     try {
-      final Uint8List? png = await _ctrl.toPngBytes();
+      final Uint8List? png = await exportSignatureToCleanPng(_ctrl);
       if (png == null || png.isEmpty) {
         throw Exception('No se pudo exportar la imagen PNG de la firma.');
       }

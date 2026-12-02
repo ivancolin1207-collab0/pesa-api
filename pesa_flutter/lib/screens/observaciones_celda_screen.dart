@@ -5,7 +5,7 @@
 // Secciones exactas e inalterables (1 Celda Unitaria):
 //   SECCIÓN 1. DATOS DE IDENTIFICACIÓN DE LA CELDA
 //   SECCIÓN 2. INSPECCIÓN FÍSICA Y MECÁNICA DE LA CELDA (Puntos 1 al 6)
-//   SECCIÓN 3. PRUEBAS Y MEDICIONES ELÉCTRICAS UNITARIAS (SIN CARGA) (12 parámetros)
+//   SECCIÓN 3. PRUEBAS Y MEDICIONES ELÉCTRICAS UNITARIAS (SIN CARGA) (11 parámetros)
 //   SECCIÓN 4. DICTAMEN TÉCNICO Y OBSERVACIONES
 //   SECCIÓN 5. FIRMAS DE RESPONSABILIDAD
 
@@ -32,6 +32,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../utils/osocc_helper.dart';
 import '../utils/re_validator.dart';
+import '../utils/signature_png_exporter.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
@@ -72,7 +73,6 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     {'idx': '9', 'key': 'exc_neg_pos_sig_pos', 'label': 'Resistencia Exc-+ / Sig+', 'unidad': 'Ohms'},
     {'idx': '10', 'key': 'exc_neg_pos_sig_neg', 'label': 'Resistencia Exc-+ / Sig-', 'unidad': 'Ohms'},
     {'idx': '11', 'key': 'senal_salida_mv', 'label': 'Señal de Salida (Milivoltaje)', 'unidad': 'mV'},
-    {'idx': '12', 'key': 'resistencia_aislamiento', 'label': 'Resistencia de Aislamiento', 'unidad': 'MΩ'},
   ];
 
   // Cabecera de control
@@ -784,7 +784,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       if (_usarFirmaPre && _firmaTecPre != null) {
         firmaTecB64 = base64Encode(_firmaTecPre!);
       } else if (_sigTecnicoCtrl.isNotEmpty) {
-        final png = await _sigTecnicoCtrl.toPngBytes();
+        final png = await exportSignatureToCleanPng(_sigTecnicoCtrl);
         if (png != null && png.isNotEmpty) firmaTecB64 = base64Encode(png);
       }
       final payload = _construirPayload(firmaTecB64: firmaTecB64);
@@ -970,7 +970,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     try {
       final folio = (widget.orden['folio_os'] ?? widget.orden['folio'] ?? 'OSOCC-26-001').toString().trim();
       final Uint8List? sigTecBytes =
-          (_usarFirmaPre && _firmaTecPre != null) ? _firmaTecPre : await _sigTecnicoCtrl.toPngBytes();
+          (_usarFirmaPre && _firmaTecPre != null) ? sanitizeSignaturePngBytes(_firmaTecPre) : await exportSignatureToCleanPng(_sigTecnicoCtrl);
       final String? firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final payloadPreview = _construirPayload(
@@ -1072,9 +1072,9 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     setState(() => _guardando = true);
     try {
       final localId = widget.orden['local_id'] as int? ?? 0;
-      final sigCliBytes = _sigClienteCtrl.isNotEmpty ? await _sigClienteCtrl.toPngBytes() : null;
+      final sigCliBytes = _sigClienteCtrl.isNotEmpty ? await exportSignatureToCleanPng(_sigClienteCtrl) : null;
       final Uint8List? sigTecBytes =
-          (_usarFirmaPre && _firmaTecPre != null) ? _firmaTecPre : await _sigTecnicoCtrl.toPngBytes();
+          (_usarFirmaPre && _firmaTecPre != null) ? sanitizeSignaturePngBytes(_firmaTecPre) : await exportSignatureToCleanPng(_sigTecnicoCtrl);
 
       final String? firmaCliB64 = sigCliBytes != null ? base64Encode(sigCliBytes) : null;
       final String? firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;
@@ -2452,7 +2452,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
               _celdas.length > 1
                   ? 'LECTURAS ELÉCTRICAS — CELDA C-${_celdaActivaIdx + 1} DE ${_celdas.length}'
                   : '3. PRUEBAS Y MEDICIONES ELÉCTRICAS UNITARIAS (SIN CARGA)',
-              subtitle: _celdas.length > 1 ? 'Ohms / mV / MOhm' : '1 Celda Unitaria',
+              subtitle: _celdas.length > 1 ? 'Ohms / mV' : '1 Celda Unitaria',
             ),
             const SizedBox(height: 10),
             if (!cover) ...[

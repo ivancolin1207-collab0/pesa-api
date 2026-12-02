@@ -56,8 +56,13 @@ from services.informe_ajuste_service import (
     ESTADO_APROBADO,
     ESTADO_BORRADOR,
     ESTADO_PENDIENTE_REVISION,
+    ESTADO_SIN_INFORME,
     InformeAjusteDesktopRepo,
+    coincide_tecnico_usuario,
     normalizar_estado_informe,
+    normalizar_nombre_tecnico,
+    parsear_fecha_iso,
+    parsear_int_seguro,
     puede_revisar_informe,
 )
 from ui.theme import PALETTE, show_toast, theme_manager
@@ -66,12 +71,12 @@ logger = logging.getLogger("ui.informes_ajuste_tab")
 
 
 def _add_months_iso(base_iso: str, months: int) -> str:
-    try:
-        y, m, d = [int(x) for x in str(base_iso or "")[:10].split("-")]
-        dt = date(y, m, d)
-    except Exception:
+    iso = parsear_fecha_iso(base_iso)
+    if iso:
+        dt = date.fromisoformat(iso)
+    else:
         dt = date.today()
-    tot_m = dt.month - 1 + months
+    tot_m = dt.month - 1 + (parsear_int_seguro(months, 0) or 0)
     ny = dt.year + tot_m // 12
     nm = (tot_m % 12) + 1
     import calendar
@@ -103,6 +108,8 @@ def _fmt_cell(val: Any) -> str:
 
 def _estado_badge_meta(estado: str) -> tuple[str, str]:
     est = normalizar_estado_informe(estado)
+    if est == ESTADO_SIN_INFORME:
+        return ("Pendiente de Informe", PALETTE.get("dot_amber", "#FF9500"))
     if est == ESTADO_APROBADO:
         return ("Aprobado", PALETTE.get("dot_green", "#34C759"))
     if est == ESTADO_PENDIENTE_REVISION:
@@ -228,16 +235,37 @@ class _SignalsBridge(QObject):
 
 
 class _ListWorker(QRunnable):
-    def __init__(self, seq: int, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+    def __init__(
+        self,
+        seq: int,
+        repo: InformeAjusteDesktopRepo,
+        bridge: _SignalsBridge,
+        *,
+        rol: str = "admin",
+        user_tecnico_id: Optional[int] = None,
+        user_nombre: str = "",
+        incluir_entrenamiento: bool = False,
+    ) -> None:
         super().__init__()
         self._seq = seq
         self._repo = repo
         self._bridge = bridge
+        self._rol = rol
+        self._user_tecnico_id = user_tecnico_id
+        self._user_nombre = user_nombre
+        self._incluir_entrenamiento = bool(incluir_entrenamiento)
 
     def run(self) -> None:
         try:
             pats = self._repo.listar_patrones(solo_activos=True)
-            infs = self._repo.listar_informes(limit=500)
+            bandeja = self._repo.listar_bandeja(
+                rol=self._rol,
+                user_tecnico_id=self._user_tecnico_id,
+                user_nombre=self._user_nombre,
+                incluir_entrenamiento=self._incluir_entrenamiento,
+                limit=500,
+            )
+            infs = bandeja.get("items") or []
             try:
                 self._bridge.list_done.emit(self._seq, infs, pats)
             except RuntimeError:
@@ -460,7 +488,12 @@ class InformesAjusteTab(QWidget):
         self._preview_scale: float = 1.45
         self._fit_width: bool = True
         self._updating_ui = False
-        self._filtro_estado_tab: str = "TODOS"
+        rol_ini = self._session_rol_efectivo()
+        self._filtro_estado_tab: str = (
+            ESTADO_SIN_INFORME if (rol_ini and not puede_revisar_informe(rol_ini)) else "TODOS"
+        )
+        self._filtro_tecnico_nombre: str = ""
+        self._user_override_tab: bool = False
         self._current_page: int = 1
         self._total_pages: int = 1
         self._list_seq: int = 0
@@ -533,18 +566,18 @@ class InformesAjusteTab(QWidget):
         hdr.addWidget(self.btn_refresh)
 
         self.btn_desde_os = QPushButton("+ Nuevo desde OS de Ajuste")
-        self.btn_desde_os.setProperty("variant", "primary")
+        self.btn_desde_os.setProperty("variant", "secondary")
         self.btn_desde_os.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_desde_os.clicked.connect(self._abrir_selector_os)
         hdr.addWidget(self.btn_desde_os)
         lay.addLayout(hdr)
 
-        # Barra de filtros (buscador 300ms + píldoras segmentadas)
+        # Barra de filtros (píldoras segmentadas + filtro técnico + entrenamiento + buscador 300ms)
         fbar = QFrame()
         fbar.setProperty("card", True)
         fl = QHBoxLayout(fbar)
         fl.setContentsMargins(12, 8, 12, 8)
-        fl.setSpacing(10)
+        fl.setSpacing(8)
 
         seg = QFrame()
         seg.setProperty("segmented", True)
@@ -553,21 +586,35 @@ class InformesAjusteTab(QWidget):
         seg_l.setSpacing(3)
         self._grp_estado = QButtonGroup(self)
         self._grp_estado.setExclusive(True)
+        self._seg_buttons: Dict[str, QPushButton] = {}
         for lbl_txt, key in (
-            ("Todos", "TODOS"),
+            ("Pendientes de Informe (0)", ESTADO_SIN_INFORME),
             ("Borrador", ESTADO_BORRADOR),
             ("En Revisión", ESTADO_PENDIENTE_REVISION),
             ("Aprobados", ESTADO_APROBADO),
+            ("Todos", "TODOS"),
         ):
             btn = QPushButton(lbl_txt)
             btn.setProperty("segmentBtn", True)
             btn.setCheckable(True)
-            btn.setChecked(key == "TODOS")
+            btn.setChecked(key == self._filtro_estado_tab)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c, k=key: self._set_filtro_estado(k))
+            btn.clicked.connect(lambda _c, k=key: self._set_filtro_estado(k, manual=True))
             self._grp_estado.addButton(btn)
+            self._seg_buttons[key] = btn
             seg_l.addWidget(btn)
         fl.addWidget(seg)
+
+        self.cmb_filtro_tecnico = QComboBox()
+        self.cmb_filtro_tecnico.setMinimumWidth(165)
+        self.cmb_filtro_tecnico.addItem("Todos los técnicos", "")
+        self.cmb_filtro_tecnico.currentIndexChanged.connect(self._on_tecnico_filtro_changed)
+        fl.addWidget(self.cmb_filtro_tecnico)
+
+        self.chk_ent_bandeja = QCheckBox("Entrenamiento")
+        self.chk_ent_bandeja.setChecked(False)
+        self.chk_ent_bandeja.toggled.connect(lambda _v: self.recargar_todo())
+        fl.addWidget(self.chk_ent_bandeja)
 
         self.ed_buscar = QLineEdit()
         self.ed_buscar.setPlaceholderText("Buscar por No. Informe, folio OS, cliente o serie...")
@@ -586,9 +633,9 @@ class InformesAjusteTab(QWidget):
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(0)
 
-        self.tbl_bandeja = QTableWidget(0, 7)
+        self.tbl_bandeja = QTableWidget(0, 8)
         self.tbl_bandeja.setHorizontalHeaderLabels([
-            "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Fecha", "Estado", "Acciones",
+            "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Técnico", "Fecha", "Estado", "Acciones",
         ])
         self.tbl_bandeja.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_bandeja.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -603,8 +650,9 @@ class InformesAjusteTab(QWidget):
         bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         bh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         bh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(6, 110)
+        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(7, 146)
         self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
         tl.addWidget(self.tbl_bandeja, 1)
 
@@ -1203,6 +1251,27 @@ class InformesAjusteTab(QWidget):
         elif hasattr(self, "_current_data") and self._current_data:
             self._sync_action_buttons_by_state_and_role()
 
+    def _session_rol_efectivo(self) -> str:
+        roles = getattr(session, "_roles", None) or []
+        rol = str(getattr(session, "role", "") or getattr(session, "rol", "") or "").strip()
+        if not rol and roles:
+            rol = str(roles[0] or "").strip()
+        return rol
+
+    def _sync_bandeja_role_defaults(self) -> None:
+        rol = self._session_rol_efectivo()
+        es_revisor = (not rol) or puede_revisar_informe(rol)
+        if hasattr(self, "cmb_filtro_tecnico"):
+            self.cmb_filtro_tecnico.setVisible(es_revisor)
+        if hasattr(self, "tbl_bandeja"):
+            self.tbl_bandeja.setColumnHidden(4, not es_revisor)
+        if not self._user_override_tab and hasattr(self, "_seg_buttons"):
+            target = "TODOS" if es_revisor else ESTADO_SIN_INFORME
+            self._filtro_estado_tab = target
+            b = self._seg_buttons.get(target)
+            if b is not None:
+                b.setChecked(True)
+
     # =========================================================================
     # Bandeja (Vista 0) — Carga asíncrona y paginación <= 35 filas
     # =========================================================================
@@ -1210,16 +1279,57 @@ class InformesAjusteTab(QWidget):
         self._list_seq += 1
         if hasattr(self, "lbl_bandeja_status"):
             self.lbl_bandeja_status.setText("Actualizando...")
-        QThreadPool.globalInstance().start(_ListWorker(self._list_seq, self._repo, self._bridge))
+        rol = self._session_rol_efectivo() or "admin"
+        uid_tec = getattr(session, "id_tecnico", None) or getattr(session, "user_id", None)
+        u_nombre = str(getattr(session, "nombre_completo", "") or getattr(session, "username", "") or "")
+        inc_ent = self.chk_ent_bandeja.isChecked() if hasattr(self, "chk_ent_bandeja") else False
+        QThreadPool.globalInstance().start(
+            _ListWorker(
+                self._list_seq,
+                self._repo,
+                self._bridge,
+                rol=rol,
+                user_tecnico_id=uid_tec,
+                user_nombre=u_nombre,
+                incluir_entrenamiento=inc_ent,
+            )
+        )
 
     def _on_list_done(self, seq: int, informes: list, patrones: list) -> None:
         if seq != self._list_seq:
             return
         self._patrones_cat = patrones or []
         self._informes = informes or []
+        self._sync_bandeja_role_defaults()
+        self._poblar_combo_tecnicos_bandeja()
         if hasattr(self, "lbl_bandeja_status"):
-            self.lbl_bandeja_status.setText(f"{len(self._informes)} informes")
+            self.lbl_bandeja_status.setText(f"{len(self._informes)} registros")
         self._poblar_checklist_patrones()
+        self._render_bandeja()
+
+    def _poblar_combo_tecnicos_bandeja(self) -> None:
+        if not hasattr(self, "cmb_filtro_tecnico"):
+            return
+        prev = self.cmb_filtro_tecnico.currentData() or ""
+        tecs = sorted(
+            {str(r.get("tecnico_nombre") or "").strip() for r in self._informes if str(r.get("tecnico_nombre") or "").strip()},
+            key=lambda x: normalizar_nombre_tecnico(x),
+        )
+        self.cmb_filtro_tecnico.blockSignals(True)
+        try:
+            self.cmb_filtro_tecnico.clear()
+            self.cmb_filtro_tecnico.addItem("Todos los técnicos", "")
+            for t in tecs:
+                self.cmb_filtro_tecnico.addItem(t, t)
+            idx = self.cmb_filtro_tecnico.findData(prev)
+            self.cmb_filtro_tecnico.setCurrentIndex(idx if idx >= 0 else 0)
+            self._filtro_tecnico_nombre = self.cmb_filtro_tecnico.currentData() or ""
+        finally:
+            self.cmb_filtro_tecnico.blockSignals(False)
+
+    def _on_tecnico_filtro_changed(self, _idx: int = 0) -> None:
+        self._filtro_tecnico_nombre = self.cmb_filtro_tecnico.currentData() or ""
+        self._current_page = 1
         self._render_bandeja()
 
     def _on_list_err(self, seq: int, msg: str) -> None:
@@ -1228,7 +1338,9 @@ class InformesAjusteTab(QWidget):
         if hasattr(self, "lbl_bandeja_status"):
             self.lbl_bandeja_status.setText(f"Error: {msg}")
 
-    def _set_filtro_estado(self, estado_key: str) -> None:
+    def _set_filtro_estado(self, estado_key: str, manual: bool = False) -> None:
+        if manual:
+            self._user_override_tab = True
         self._filtro_estado_tab = estado_key
         self._current_page = 1
         self._render_bandeja()
@@ -1252,18 +1364,51 @@ class InformesAjusteTab(QWidget):
             self._render_bandeja()
 
     def _render_bandeja(self) -> None:
+        rol = self._session_rol_efectivo()
+        es_revisor = (not rol) or puede_revisar_informe(rol)
+        uid_tec = getattr(session, "id_tecnico", None) or getattr(session, "user_id", None)
+        u_nombre = str(getattr(session, "nombre_completo", "") or getattr(session, "username", "") or "")
+        inc_ent = self.chk_ent_bandeja.isChecked() if hasattr(self, "chk_ent_bandeja") else False
+
         q = self.ed_buscar.text().strip().lower()
-        filtrados = []
+        tf_norm = normalizar_nombre_tecnico(self._filtro_tecnico_nombre)
+
+        base_filtrados: List[Dict[str, Any]] = []
         for r in self._informes:
-            est_r = normalizar_estado_informe(r.get("estado"))
-            if self._filtro_estado_tab != "TODOS" and est_r != self._filtro_estado_tab:
+            fol_up = str(r.get("folio_os") or "").strip().upper()
+            num_up = str(r.get("numero_informe") or "").strip().upper()
+            es_ent = bool(r.get("es_entrenamiento")) or fol_up.startswith("ENT-") or num_up.startswith("ENT-")
+            if not inc_ent and es_ent:
+                continue
+            if not es_revisor and not coincide_tecnico_usuario(r.get("tecnico_id"), r.get("tecnico_nombre"), uid_tec, u_nombre):
+                continue
+            if es_revisor and tf_norm and normalizar_nombre_tecnico(r.get("tecnico_nombre")) != tf_norm:
                 continue
             if q and not any(
                 q in str(r.get(k) or "").lower()
-                for k in ("numero_informe", "folio_os", "cliente_nombre", "numero_serie", "marca", "modelo")
+                for k in ("numero_informe", "folio_os", "cliente_nombre", "tecnico_nombre", "numero_serie", "marca", "modelo")
             ):
                 continue
-            filtrados.append(r)
+            base_filtrados.append(r)
+
+        cnt_sin = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_SIN_INFORME)
+        cnt_borr = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_BORRADOR)
+        cnt_rev = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_PENDIENTE_REVISION)
+        cnt_apr = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO)
+        if hasattr(self, "_seg_buttons"):
+            if ESTADO_SIN_INFORME in self._seg_buttons:
+                self._seg_buttons[ESTADO_SIN_INFORME].setText(f"Pendientes de Informe ({cnt_sin})")
+            if ESTADO_BORRADOR in self._seg_buttons:
+                self._seg_buttons[ESTADO_BORRADOR].setText(f"Borrador ({cnt_borr})" if cnt_borr else "Borrador")
+            if ESTADO_PENDIENTE_REVISION in self._seg_buttons:
+                self._seg_buttons[ESTADO_PENDIENTE_REVISION].setText(f"En Revisión ({cnt_rev})" if cnt_rev else "En Revisión")
+            if ESTADO_APROBADO in self._seg_buttons:
+                self._seg_buttons[ESTADO_APROBADO].setText(f"Aprobados ({cnt_apr})" if cnt_apr else "Aprobados")
+
+        filtrados = [
+            r for r in base_filtrados
+            if self._filtro_estado_tab == "TODOS" or normalizar_estado_informe(r.get("estado")) == self._filtro_estado_tab
+        ]
 
         total = len(filtrados)
         self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
@@ -1274,7 +1419,7 @@ class InformesAjusteTab(QWidget):
         if total == 0:
             self.lbl_page_summary.setText("Sin informes que coincidan")
         else:
-            self.lbl_page_summary.setText(f"Mostrando {start + 1}–{start + len(vis)} de {total} informes")
+            self.lbl_page_summary.setText(f"Mostrando {start + 1}–{start + len(vis)} de {total} registros")
         self.lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
         self.btn_page_prev.setEnabled(self._current_page > 1)
         self.btn_page_next.setEnabled(self._current_page < self._total_pages)
@@ -1284,22 +1429,27 @@ class InformesAjusteTab(QWidget):
         try:
             self.tbl_bandeja.setRowCount(len(vis))
             for i, r in enumerate(vis):
-                num_inf = str(r.get("numero_informe") or "")
+                est_norm = normalizar_estado_informe(r.get("estado"))
+                es_sin = est_norm == ESTADO_SIN_INFORME
+                num_inf = "Pendiente" if es_sin else str(r.get("numero_informe") or "")
                 fol_os = str(r.get("folio_os") or "")
                 cli = str(r.get("cliente_nombre") or "")
                 eq = f"{r.get('marca', '')} {r.get('modelo', '')}".strip()
                 if r.get("numero_serie"):
                     eq = f"{eq} · S/N {r.get('numero_serie')}".strip(" ·")
+                tec_nom = str(r.get("tecnico_nombre") or "—")
                 fecha = str(r.get("fecha_servicio") or r.get("fecha_emision") or "")[:10]
-                est_label, dot_color = _estado_badge_meta(str(r.get("estado") or ESTADO_BORRADOR))
+                est_label, dot_color = _estado_badge_meta(est_norm)
 
-                for c_i, val in enumerate((num_inf, fol_os, cli, eq or "—", fecha)):
+                for c_i, val in enumerate((num_inf, fol_os, cli, eq or "—", tec_nom, fecha)):
                     it = QTableWidgetItem(val)
-                    it.setData(Qt.ItemDataRole.UserRole, r.get("id"))
+                    it.setData(Qt.ItemDataRole.UserRole, {"id": r.get("id"), "folio_os": fol_os, "es_sin": es_sin})
                     if c_i == 0:
                         f = it.font()
                         f.setBold(True)
                         it.setFont(f)
+                        if es_sin:
+                            it.setForeground(QColor(PALETTE.get("text_secondary", "#6E6E73")))
                     self.tbl_bandeja.setItem(i, c_i, it)
 
                 # Celda monocromática de estado (sin fondos pastel)
@@ -1317,20 +1467,27 @@ class InformesAjusteTab(QWidget):
                 el.addWidget(dot)
                 el.addWidget(lbl_e)
                 el.addStretch()
-                self.tbl_bandeja.setCellWidget(i, 5, est_wrap)
+                self.tbl_bandeja.setCellWidget(i, 6, est_wrap)
 
                 act_wrap = QWidget()
                 act_wrap.setObjectName("inf_act_cell")
                 act_wrap.setStyleSheet("QWidget#inf_act_cell { background: transparent; border: none; }")
                 al = QHBoxLayout(act_wrap)
                 al.setContentsMargins(6, 0, 6, 0)
-                btn_open = QPushButton("Abrir")
-                btn_open.setProperty("variant", "tableBtn")
-                btn_open.setFixedHeight(26)
-                btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_open.clicked.connect(lambda _c, inf_dict=r: self._abrir_informe_en_workspace(inf_dict))
-                al.addWidget(btn_open)
-                self.tbl_bandeja.setCellWidget(i, 6, act_wrap)
+                if es_sin:
+                    btn_act = QPushButton("Realizar Informe")
+                    btn_act.setProperty("variant", "primary")
+                    btn_act.setFixedHeight(26)
+                    btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_act.clicked.connect(lambda _c, f_os=fol_os: self.cargar_desde_os(f_os))
+                else:
+                    btn_act = QPushButton("Abrir")
+                    btn_act.setProperty("variant", "tableBtn")
+                    btn_act.setFixedHeight(26)
+                    btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_act.clicked.connect(lambda _c, inf_dict=r: self._abrir_informe_en_workspace(inf_dict))
+                al.addWidget(btn_act)
+                self.tbl_bandeja.setCellWidget(i, 7, act_wrap)
         finally:
             self.tbl_bandeja.blockSignals(False)
             self.tbl_bandeja.setUpdatesEnabled(True)
@@ -1342,7 +1499,14 @@ class InformesAjusteTab(QWidget):
         it = self.tbl_bandeja.item(row, 0)
         if not it:
             return
-        inf_id = it.data(Qt.ItemDataRole.UserRole)
+        meta = it.data(Qt.ItemDataRole.UserRole)
+        if isinstance(meta, dict):
+            if meta.get("es_sin") and meta.get("folio_os"):
+                self.cargar_desde_os(str(meta["folio_os"]))
+                return
+            inf_id = meta.get("id")
+        else:
+            inf_id = meta
         found = next((x for x in self._informes if x.get("id") == inf_id), None)
         if found:
             self._abrir_informe_en_workspace(found)
@@ -1899,8 +2063,8 @@ class InformesAjusteTab(QWidget):
             "cliente_nombre": self.ed_cliente.text().strip(),
             "cliente_direccion": self.ed_direccion.text().strip(),
             "folio_os": self.ed_folio_os.text().strip(),
-            "fecha_servicio": self.ed_fecha.text().strip() or date.today().isoformat(),
-            "fecha_proximo_servicio": self.ed_prox_servicio.text().strip(),
+            "fecha_servicio": parsear_fecha_iso(self.ed_fecha.text().strip()) or date.today().isoformat(),
+            "fecha_proximo_servicio": parsear_fecha_iso(self.ed_prox_servicio.text().strip()) or "",
             "marca": self.ed_marca.text().strip(),
             "modelo": self.ed_modelo.text().strip(),
             "numero_serie": self.ed_serie.text().strip(),
@@ -1928,13 +2092,11 @@ class InformesAjusteTab(QWidget):
         })
         return payload
 
-    def _schedule_preview_refresh(self, delay_ms: Optional[int] = None) -> None:
+    def _schedule_preview_refresh(self, *_args: Any, delay_ms: Optional[int] = None) -> None:
         if self._updating_ui:
             return
-        if delay_ms is not None:
-            self._preview_timer.start(int(delay_ms))
-        else:
-            self._preview_timer.start(600)
+        eff_delay = parsear_int_seguro(delay_ms, 600)
+        self._preview_timer.start(max(50, eff_delay if eff_delay is not None else 600))
 
     def _trigger_preview_now(self) -> None:
         if not self._current_data and not self.ed_folio_os.text().strip():

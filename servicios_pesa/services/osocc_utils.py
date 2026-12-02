@@ -2,7 +2,7 @@
 osocc_utils.py — Helpers canónicos para el formato multi-celda OSOCC (1..50 celdas en 1 folio/PDF).
 
 Mantiene 100% de retrocompatibilidad con registros unitarios previos (N = 1 sin lista ``celdas``).
-Comparte la definición exacta de los 12 parámetros eléctricos con Flutter (`osocc_helper.dart`).
+Comparte la definición exacta de los 11 parámetros eléctricos con Flutter (`osocc_helper.dart`).
 """
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ OSOCC_PARAMETROS_ELECTRICOS: list[dict[str, str]] = [
     {"num": "9", "key_py": "exc_ambos_sig_pos", "key_dart": "exc_neg_pos_sig_pos", "label": "Resistencia Exc-+ / Sig+", "unidad": "Ohms"},
     {"num": "10", "key_py": "exc_ambos_sig_neg", "key_dart": "exc_neg_pos_sig_neg", "label": "Resistencia Exc-+ / Sig-", "unidad": "Ohms"},
     {"num": "11", "key_py": "senal_salida_mv", "key_dart": "senal_salida_mv", "label": "Señal de Salida (Milivoltaje)", "unidad": "mV"},
-    {"num": "12", "key_py": "aislamiento_mohm", "key_dart": "resistencia_aislamiento", "label": "Resistencia de Aislamiento", "unidad": "MOhm"},
 ]
 
 

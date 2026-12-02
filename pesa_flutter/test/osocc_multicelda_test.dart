@@ -1,13 +1,63 @@
 import 'dart:typed_data';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
+import 'package:signature/signature.dart';
 import 'package:pesa_tablet/services/pdf_service.dart';
 import 'package:pesa_tablet/utils/osocc_helper.dart';
 import 'package:pesa_tablet/utils/re_validator.dart';
+import 'package:pesa_tablet/utils/signature_png_exporter.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('OSOCC Multi-Celda (1..50)', () {
+    test('11 parámetros eléctricos oficiales sin Resistencia de Aislamiento / MOhm', () {
+      expect(kOsoccParametrosElectricos.length, 11);
+      for (final p in kOsoccParametrosElectricos) {
+        expect(p['key_dart'], isNot('resistencia_aislamiento'));
+        expect(p['unidad'], isNot('MOhm'));
+        expect((p['label'] ?? '').toLowerCase(), isNot(contains('aislamiento')));
+      }
+    });
+
+    test('exportSignatureToCleanPng y sanitizeSignaturePngBytes generan PNG blanco/negro sin barras rojas', () async {
+      final ctrl = SignatureController(
+        points: [
+          Point(const Offset(10, 20), PointType.tap, 1.0),
+          Point(const Offset(60, 40), PointType.move, 1.0),
+          Point(const Offset(140, 25), PointType.move, 1.0),
+          Point(const Offset(210, 55), PointType.move, 1.0),
+        ],
+      );
+      final Uint8List? pngBytes = await exportSignatureToCleanPng(ctrl);
+      expect(pngBytes, isNotNull);
+      expect(esPngValido(pngBytes), isTrue);
+
+      final img.Image? decoded = img.decodePng(pngBytes!);
+      expect(decoded, isNotNull);
+      bool hasWhite = false;
+      bool hasBlack = false;
+      int redArtifactPixels = 0;
+      for (int y = 0; y < decoded!.height; y++) {
+        for (int x = 0; x < decoded.width; x++) {
+          final p = decoded.getPixel(x, y);
+          final r = p.r.toInt();
+          final g = p.g.toInt();
+          final b = p.b.toInt();
+          if (r > 240 && g > 240 && b > 240) hasWhite = true;
+          if (r < 30 && g < 30 && b < 30) hasBlack = true;
+          if (r > 170 && g < 60 && b < 70) redArtifactPixels++;
+        }
+      }
+      expect(hasWhite, isTrue);
+      expect(hasBlack, isTrue);
+      expect(redArtifactPixels, 0);
+
+      final sanitized = sanitizeSignaturePngBytes(pngBytes);
+      expect(sanitized, isNotNull);
+      expect(esPngValido(sanitized), isTrue);
+    });
     test('Retrocompatibilidad N=1 y normalización N=6 / N=10 + clamp 1..50', () {
       expect(clampCantidadCeldasOsocc(null), 1);
       expect(clampCantidadCeldasOsocc(0), 1);

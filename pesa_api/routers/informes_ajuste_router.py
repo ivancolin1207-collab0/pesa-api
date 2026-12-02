@@ -34,6 +34,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     ESTADO_APROBADO,
     ESTADO_BORRADOR,
     ESTADO_PENDIENTE_REVISION,
+    ESTADO_SIN_INFORME,
     _hidrata_row_informe,
     _json_dumps_safe,
     _recalcular_y_normalizar_payload,
@@ -41,8 +42,10 @@ from services.informe_ajuste_service import (  # noqa: E402
     asegurar_tablas_informes_async,
     construir_borrador_desde_os,
     construir_cuerpo_correo_informe_html,
+    filtrar_y_unificar_bandeja,
     generar_siguiente_numero_informe_async,
     normalizar_estado_informe,
+    parsear_fecha_iso,
 )
 from informe_ajuste_pdf import generar_pdf_informe_ajuste  # noqa: E402
 
@@ -535,6 +538,110 @@ async def listar_informes_ajuste(
     return [_hidrata_row_informe(dict(r)) for r in rows]
 
 
+@router.get("/informes-ajuste/bandeja", summary="Bandeja unificada de Informes y OS de Ajuste pendientes por técnico")
+async def listar_bandeja_informes_ajuste(
+    filtro: str = Query("", description="Buscar por informe, OS, cliente, técnico o serie"),
+    estado: str = Query("", description="SIN_INFORME | BORRADOR | PENDIENTE_REVISION | APROBADO | TODOS"),
+    tecnico: str = Query("", description="Filtro por nombre de técnico (Admin/Recepción/Logística)"),
+    incluir_entrenamiento: bool = Query(False),
+    limit: int = Query(300, ge=1, le=500),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    await asegurar_tablas_informes_async(db)
+    rol_u = str(current_user.get("rol") or current_user.get("role") or "")
+    uid_tec = current_user.get("id_tecnico")
+    u_nombre = str(current_user.get("nombre_completo") or current_user.get("nombre") or current_user.get("username") or "")
+    if not uid_tec and current_user.get("id"):
+        try:
+            u_row = await db.fetchrow(
+                "SELECT id_tecnico, COALESCE(nombre_completo, '') AS nom FROM cat_tecnicos WHERE id = $1 OR usuario_id = $1 LIMIT 1",
+                int(current_user["id"]),
+            )
+        except Exception:
+            u_row = None
+        if u_row:
+            uid_tec = u_row.get("id_tecnico") or uid_tec
+            if not u_nombre:
+                u_nombre = str(u_row.get("nom") or "")
+
+    ent_inf = "" if incluir_entrenamiento else "WHERE COALESCE(es_entrenamiento, FALSE) = FALSE AND numero_informe NOT LIKE 'ENT-%'"
+    rows_inf = await db.fetch(
+        f"""
+        SELECT id, numero_informe, os_id, folio_os, cliente_nombre, cliente_direccion,
+               fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
+               ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
+               clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
+               mediciones_json, repetibilidad_json, excentricidad_json,
+               COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
+               COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+               COALESCE(forma_excentricidad, '') AS forma_excentricidad,
+               COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+               observaciones, dictamen, max_error_inicial, max_error_final,
+               tecnico_id, tecnico_nombre,
+               reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
+               (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
+               estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
+               correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+        FROM informes_servicio
+        {ent_inf}
+        ORDER BY id DESC
+        LIMIT $1
+        """,
+        limit,
+    )
+    informes_list = [_hidrata_row_informe(dict(r)) for r in rows_inf]
+
+    ent_os = "" if incluir_entrenamiento else "AND COALESCE(os.es_entrenamiento, FALSE) = FALSE AND os.folio_os NOT LIKE 'ENT-%'"
+    rows_os = await db.fetch(
+        f"""
+        SELECT os.id AS os_id, os.folio_os, os.fecha AS fecha_servicio,
+               os.id_cliente AS cliente_id,
+               COALESCE(c.razon_social, os.cliente, '') AS cliente_nombre,
+               os.id_tecnico AS tecnico_id,
+               COALESCE(t.nombre_completo, os.tecnico, '') AS tecnico_nombre,
+               COALESCE(ts.nombre, os.tipo_servicio, 'Ajuste') AS tipo_servicio,
+               COALESCE(os.marca, '') AS marca,
+               COALESCE(os.modelo, '') AS modelo,
+               COALESCE(os.ns, os.indicador_sn, os.indicador_serie, '') AS numero_serie,
+               COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento
+        FROM ordenes_servicio os
+        LEFT JOIN cat_clientes c ON c.id = os.id_cliente
+        LEFT JOIN cat_tecnicos t ON t.id = os.id_tecnico
+        LEFT JOIN cat_tipo_servicio ts ON ts.id = os.id_tipo_servicio
+        LEFT JOIN informes_servicio inf ON UPPER(TRIM(inf.folio_os)) = UPPER(TRIM(os.folio_os))
+        WHERE inf.id IS NULL
+          AND os.folio_os IS NOT NULL
+          AND LOWER(COALESCE(os.estado, '')) NOT IN ('cancelada', 'cancelado', 'anulada')
+          {ent_os}
+          AND (
+              LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%ajuste%'
+              OR LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%calib%'
+          )
+          AND (
+              UPPER(COALESCE(os.estado, '')) IN ('FIRMADA', 'CERRADA', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'FINALIZADA', 'ESCANEADA')
+              OR COALESCE(os.pdf_generado, FALSE) = TRUE
+              OR COALESCE(os.has_pdf, FALSE) = TRUE
+          )
+        ORDER BY os.id DESC
+        LIMIT $1
+        """,
+        limit,
+    )
+    os_pendientes = [dict(r) for r in rows_os]
+    return filtrar_y_unificar_bandeja(
+        informes_list,
+        os_pendientes,
+        rol=rol_u,
+        user_tecnico_id=uid_tec,
+        user_nombre=u_nombre,
+        filtro_texto=filtro,
+        tecnico_filtro=tecnico,
+        estado_filtro=estado,
+        incluir_entrenamiento=incluir_entrenamiento,
+    )
+
+
 @router.get("/informes-ajuste/{informe_id}", summary="Obtener detalle completo de un Informe de Ajuste")
 async def obtener_informe_ajuste(
     informe_id: int,
@@ -578,14 +685,12 @@ async def crear_informe_ajuste(
     pdf_bytes = generar_pdf_informe_ajuste(norm)
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
-    f_serv = date.fromisoformat(norm["fecha_servicio"][:10]) if norm.get("fecha_servicio") else date.today()
-    f_emis = date.fromisoformat(norm["fecha_emision"][:10]) if norm.get("fecha_emision") else date.today()
-    f_prox = None
-    if norm.get("fecha_proximo_servicio"):
-        try:
-            f_prox = date.fromisoformat(str(norm["fecha_proximo_servicio"])[:10])
-        except Exception:
-            f_prox = None
+    f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio"))
+    f_emis_iso = parsear_fecha_iso(norm.get("fecha_emision"))
+    f_prox_iso = parsear_fecha_iso(norm.get("fecha_proximo_servicio"))
+    f_serv = date.fromisoformat(f_serv_iso) if f_serv_iso else date.today()
+    f_emis = date.fromisoformat(f_emis_iso) if f_emis_iso else date.today()
+    f_prox = date.fromisoformat(f_prox_iso) if f_prox_iso else None
 
     row = await db.fetchrow(
         """
@@ -664,13 +769,10 @@ async def actualizar_informe_ajuste(
     pdf_bytes = generar_pdf_informe_ajuste(norm)
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
-    f_serv = date.fromisoformat(str(norm["fecha_servicio"])[:10]) if norm.get("fecha_servicio") else date.today()
-    f_prox = None
-    if norm.get("fecha_proximo_servicio"):
-        try:
-            f_prox = date.fromisoformat(str(norm["fecha_proximo_servicio"])[:10])
-        except Exception:
-            f_prox = None
+    f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio"))
+    f_prox_iso = parsear_fecha_iso(norm.get("fecha_proximo_servicio"))
+    f_serv = date.fromisoformat(f_serv_iso) if f_serv_iso else date.today()
+    f_prox = date.fromisoformat(f_prox_iso) if f_prox_iso else None
     await db.execute(
         """
         UPDATE informes_servicio

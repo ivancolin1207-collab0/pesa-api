@@ -3,7 +3,7 @@ import 'dart:convert';
 const int kMinCeldasOsocc = 1;
 const int kMaxCeldasOsocc = 50;
 
-/// Los 12 parámetros eléctricos canónicos para OSOCC (idénticos a Python osocc_utils.py).
+/// Los 11 parámetros eléctricos canónicos para OSOCC (idénticos a Python osocc_utils.py).
 const List<Map<String, String>> kOsoccParametrosElectricos = [
   {'num': '1', 'key_py': 'exc_pos_exc_neg', 'key_dart': 'exc_pos_exc_neg', 'label': 'Excitación Exc+ / Exc-', 'unidad': 'Ohms'},
   {'num': '2', 'key_py': 'sig_pos_sig_neg', 'key_dart': 'sig_pos_sig_neg', 'label': 'Resistencia Sig+ / Sig-', 'unidad': 'Ohms'},
@@ -16,7 +16,6 @@ const List<Map<String, String>> kOsoccParametrosElectricos = [
   {'num': '9', 'key_py': 'exc_ambos_sig_pos', 'key_dart': 'exc_neg_pos_sig_pos', 'label': 'Resistencia Exc-+ / Sig+', 'unidad': 'Ohms'},
   {'num': '10', 'key_py': 'exc_ambos_sig_neg', 'key_dart': 'exc_neg_pos_sig_neg', 'label': 'Resistencia Exc-+ / Sig-', 'unidad': 'Ohms'},
   {'num': '11', 'key_py': 'senal_salida_mv', 'key_dart': 'senal_salida_mv', 'label': 'Señal de Salida (Milivoltaje)', 'unidad': 'mV'},
-  {'num': '12', 'key_py': 'aislamiento_mohm', 'key_dart': 'resistencia_aislamiento', 'label': 'Resistencia de Aislamiento', 'unidad': 'MOhm'},
 ];
 
 int clampCantidadCeldasOsocc(dynamic raw) {

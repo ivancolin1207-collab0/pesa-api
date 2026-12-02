@@ -1,7 +1,7 @@
 name: pesa_tablet
 description: "Servicios PESA â€” App de campo para tecnico en tablet Android. Offline-first con sincronizacion automatica."
 publish_to: 'none'
-version: 4.3.4+167
+version: 4.3.5+168
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -30,6 +30,7 @@ dependencies:
 
   # --- Firma digital ---
   signature: ^5.4.0                  # Canvas de firma digital tactil
+  image: ^4.2.0                      # Rasterizacion CPU PNG blanco/negro sin artefactos GPU
 
   # --- UI ---
   cupertino_icons: ^1.0.8

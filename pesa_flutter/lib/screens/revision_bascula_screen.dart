@@ -31,6 +31,7 @@ import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
 class RevisionBasculaScreen extends StatefulWidget {
@@ -617,7 +618,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       if (_usarFirmaPre && _firmaTecPre != null) {
         firmaTecB64 = base64Encode(_firmaTecPre!);
       } else if (_sigTecnicoCtrl.isNotEmpty) {
-        final png = await _sigTecnicoCtrl.toPngBytes();
+        final png = await exportSignatureToCleanPng(_sigTecnicoCtrl);
         if (png != null && png.isNotEmpty) firmaTecB64 = base64Encode(png);
       }
       final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
@@ -688,7 +689,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     try {
       final folio = (widget.orden['folio_os'] ?? widget.orden['folio'] ?? 'RE-LOCAL').toString().trim();
       final Uint8List? sigTecBytes =
-          (_usarFirmaPre && _firmaTecPre != null) ? _firmaTecPre : await _sigTecnicoCtrl.toPngBytes();
+          (_usarFirmaPre && _firmaTecPre != null) ? sanitizeSignaturePngBytes(_firmaTecPre) : await exportSignatureToCleanPng(_sigTecnicoCtrl);
       final String? firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final payloadPreview = _construirPayloadRevision(
@@ -797,9 +798,9 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         ordenMutable: _datosCombinados,
       );
 
-      final sigCliBytes = await _sigClienteCtrl.toPngBytes();
+      final sigCliBytes = await exportSignatureToCleanPng(_sigClienteCtrl);
       final Uint8List? sigTecBytes =
-          (_usarFirmaPre && _firmaTecPre != null) ? _firmaTecPre : await _sigTecnicoCtrl.toPngBytes();
+          (_usarFirmaPre && _firmaTecPre != null) ? sanitizeSignaturePngBytes(_firmaTecPre) : await exportSignatureToCleanPng(_sigTecnicoCtrl);
 
       final String? firmaCliB64 = sigCliBytes != null ? base64Encode(sigCliBytes) : null;
       final String? firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;

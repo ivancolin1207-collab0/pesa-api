@@ -21,6 +21,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/signature_png_exporter.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
 class LevantamientoProyectoScreen extends StatefulWidget {
@@ -223,7 +224,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
       final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       String? fTecB64;
       if (_ctrlFirmaTec.isNotEmpty) {
-        final b = await _ctrlFirmaTec.toPngBytes();
+        final b = await exportSignatureToCleanPng(_ctrlFirmaTec);
         if (b != null) fTecB64 = base64Encode(b);
       } else {
         final username = (widget.orden['tecnico_username'] ?? widget.orden['tecnico'] ?? '').toString();
@@ -312,7 +313,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
 
       String? fTecB64;
       if (_ctrlFirmaTec.isNotEmpty) {
-        final b = await _ctrlFirmaTec.toPngBytes();
+        final b = await exportSignatureToCleanPng(_ctrlFirmaTec);
         if (b != null) fTecB64 = base64Encode(b);
       } else {
         final username = (widget.orden['tecnico_username'] ?? widget.orden['tecnico'] ?? '').toString();
@@ -324,7 +325,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
 
       String? fCliB64;
       if (_ctrlFirmaCli.isNotEmpty) {
-        final b = await _ctrlFirmaCli.toPngBytes();
+        final b = await exportSignatureToCleanPng(_ctrlFirmaCli);
         if (b != null) fCliB64 = base64Encode(b);
       }
 
