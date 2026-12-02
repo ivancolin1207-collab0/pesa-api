@@ -4870,5 +4870,376 @@ class TestV438InformesDisenoLecturasDEmpresaYEmt(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
+    """Pruebas unitarias e integración v4.3.9: Poka-Yoke pesas patrón, KPI Calidad PDF en Sidebar Admin y EMT con d."""
+
+    def test_01_emt_equivalente_respeta_decimales_de_d(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from nom010_engine import resumen_tramos_emt
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        tramos = resumen_tramos_emt("III", 0.5, 2500, "kg")
+        self.assertEqual([t["emt_texto"] for t in tramos], ["±0.5 kg", "±1.0 kg", "±1.5 kg"])
+        self.assertEqual([t["emt_equivalente"] for t in tramos], ["±0.5 kg", "±1.0 kg", "±1.5 kg"])
+
+        pdf_bytes = generar_pdf_informe_ajuste(
+            {
+                "numero_informe": "P2935",
+                "folio_os": "OS-26-895",
+                "cliente_nombre": "Additivos Mexicanos S.A. de C.V.",
+                "capacidad_maxima": 2500,
+                "division_e": 0.5,
+                "unidad_medida": "kg",
+                "clase_exactitud": "III",
+                "patrones_utilizados": [SEED_PATRONES_OFICIALES[0]],
+                "mediciones": [
+                    {"punto": 1, "carga_conocida": 500, "indicacion_inicial": 499.0, "indicacion_final": 500.0},
+                ],
+            }
+        )
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            self.assertEqual(len(doc), 2)
+            txt_p1 = doc[0].get_text("text")
+        finally:
+            doc.close()
+        self.assertIn("±0.5 kg", txt_p1)
+        self.assertIn("±1.0 kg", txt_p1)
+        self.assertIn("±1.5 kg", txt_p1)
+        self.assertNotIn("±1 kg", txt_p1)
+
+    def test_02_backend_rechaza_400_sin_patrones_y_acepta_con_patron(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from pydantic import BaseModel
+        from fastapi import HTTPException
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.informes_ajuste_router import (
+            InformeAjusteBody,
+            actualizar_informe_ajuste,
+            crear_informe_ajuste,
+            ejecutar_enviar_a_revision_informe,
+            ejecutar_revisar_y_firmar_informe,
+        )
+        from services.informe_ajuste_service import (
+            ERROR_PATRONES_OBLIGATORIOS,
+            ESTADO_BORRADOR,
+            ESTADO_PENDIENTE_REVISION,
+            SEED_PATRONES_OFICIALES,
+        )
+
+        class _FakeInfPatDB:
+            def __init__(self) -> None:
+                self.row = None
+                self.user_revisor = {
+                    "id": 7,
+                    "nombre_completo": "Jessica Colin",
+                    "rol": "Logística",
+                    "puesto": "Logística",
+                    "firma_b64": "ZmFrZQ==",
+                }
+
+            async def fetch(self, sql, *args):
+                return []
+
+            async def fetchval(self, sql, *args):
+                return None
+
+            async def fetchrow(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "insert into informes_servicio" in sl:
+                    self.row = {
+                        "id": 202,
+                        "numero_informe": args[0],
+                        "os_id": args[1],
+                        "folio_os": args[2],
+                        "equipo_id": args[3],
+                        "cliente_id": args[4],
+                        "cliente_nombre": args[5],
+                        "cliente_direccion": args[6],
+                        "fecha_servicio": args[7],
+                        "fecha_emision": args[8],
+                        "fecha_proximo_servicio": args[9],
+                        "marca": args[10],
+                        "modelo": args[11],
+                        "numero_serie": args[12],
+                        "id_instrumento": args[13],
+                        "ubicacion": args[14],
+                        "tipo_instrumento": args[15],
+                        "capacidad_maxima": args[16],
+                        "division_e": args[17],
+                        "unidad_medida": args[18],
+                        "clase_exactitud": args[19],
+                        "tramos_emt_json": args[20],
+                        "patrones_json": args[21],
+                        "metodo_ajuste": args[22],
+                        "norma_aplicable": args[23],
+                        "trazabilidad_nota": args[24],
+                        "mediciones_json": args[25],
+                        "repetibilidad_json": args[26],
+                        "excentricidad_json": args[27],
+                        "aplica_excentricidad": args[28],
+                        "observaciones": args[29],
+                        "dictamen": args[30],
+                        "max_error_inicial": args[31],
+                        "max_error_final": args[32],
+                        "tecnico_id": args[33],
+                        "tecnico_nombre": args[34],
+                        "firma_tecnico_b64": args[35],
+                        "estado": args[36],
+                        "nota_correccion": "",
+                        "es_entrenamiento": args[37],
+                        "reviso_usuario_id": None,
+                        "reviso_nombre": None,
+                        "reviso_puesto": None,
+                        "reviso_firma_b64": None,
+                        "reviso_fecha": None,
+                        "pdf_base64": args[40],
+                    }
+                    return {"id": 202}
+                if "from cat_tecnicos" in sl:
+                    return dict(self.user_revisor)
+                if "from informes_servicio where id = $1" in sl:
+                    return dict(self.row) if self.row else None
+                return None
+
+            async def execute(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "update informes_servicio set cliente_nombre" in sl and self.row:
+                    self.row["patrones_json"] = args[15]
+                    self.row["estado"] = args[30]
+                elif "set estado = $1, pdf_base64 = $2" in sl and self.row:
+                    self.row["estado"] = args[0]
+                    self.row["pdf_base64"] = args[1]
+                elif "set reviso_usuario_id = $1" in sl and self.row:
+                    self.row["estado"] = args[5]
+                return "OK"
+
+        async def _run() -> None:
+            db = _FakeInfPatDB()
+            usr = {"id": 9, "rol": "Técnico", "username": "alan"}
+            usr_rev = {"id": 7, "rol": "Logística", "username": "jessica"}
+
+            # 1) POST a PENDIENTE_REVISION con patrones_ids=[] -> HTTP 400
+            with self.assertRaises(HTTPException) as cm_post:
+                await crear_informe_ajuste(
+                    InformeAjusteBody(
+                        folio_os="OS-26-895",
+                        cliente_nombre="Additivos Mexicanos",
+                        capacidad_maxima=2500,
+                        division_e=0.5,
+                        patrones_ids=[],
+                        patrones_utilizados=[],
+                        enviar_a_revision=True,
+                    ),
+                    db=db,
+                    current_user=usr,
+                )
+            self.assertEqual(cm_post.exception.status_code, 400)
+            self.assertEqual(cm_post.exception.detail, ERROR_PATRONES_OBLIGATORIOS)
+
+            # 2) POST BORRADOR con 0 patrones -> permitido
+            borr = await crear_informe_ajuste(
+                InformeAjusteBody(
+                    folio_os="OS-26-895",
+                    cliente_nombre="Additivos Mexicanos",
+                    capacidad_maxima=2500,
+                    division_e=0.5,
+                    patrones_ids=[],
+                    patrones_utilizados=[],
+                    enviar_a_revision=False,
+                ),
+                db=db,
+                current_user=usr,
+            )
+            self.assertEqual(borr["estado"], ESTADO_BORRADOR)
+
+            # 3) PATCH/PUT a PENDIENTE_REVISION y /enviar-revision y /revisar-firmar sin patrones -> HTTP 400
+            with self.assertRaises(HTTPException) as cm_patch:
+                await actualizar_informe_ajuste(
+                    202,
+                    InformeAjusteBody(
+                        folio_os="OS-26-895",
+                        cliente_nombre="Additivos Mexicanos",
+                        patrones_ids=[],
+                        enviar_a_revision=True,
+                    ),
+                    db=db,
+                    current_user=usr,
+                )
+            self.assertEqual(cm_patch.exception.status_code, 400)
+
+            with self.assertRaises(HTTPException) as cm_rev:
+                await ejecutar_enviar_a_revision_informe(202, db=db, current_user=usr)
+            self.assertEqual(cm_rev.exception.status_code, 400)
+
+            with self.assertRaises(HTTPException) as cm_apr:
+                await ejecutar_revisar_y_firmar_informe(202, db=db, current_user=usr_rev)
+            self.assertEqual(cm_apr.exception.status_code, 400)
+
+            # 4) Con >= 1 patrón (patrones_ids o patrones_utilizados) -> HTTP 200 (ok)
+            enviado = await actualizar_informe_ajuste(
+                202,
+                InformeAjusteBody(
+                    folio_os="OS-26-895",
+                    cliente_nombre="Additivos Mexicanos",
+                    capacidad_maxima=2500,
+                    division_e=0.5,
+                    patrones_ids=[1],
+                    patrones_utilizados=[SEED_PATRONES_OFICIALES[0]],
+                    enviar_a_revision=True,
+                ),
+                db=db,
+                current_user=usr,
+            )
+            self.assertEqual(enviado["estado"], ESTADO_PENDIENTE_REVISION)
+
+            # También aceptar POST directo con patrones_ids=[1] sin snapshot explícito
+            creado_id = await crear_informe_ajuste(
+                InformeAjusteBody(
+                    folio_os="OS-26-896",
+                    cliente_nombre="Additivos Mexicanos",
+                    capacidad_maxima=2500,
+                    division_e=0.5,
+                    patrones_ids=[1],
+                    enviar_a_revision=True,
+                ),
+                db=db,
+                current_user=usr,
+            )
+            self.assertEqual(creado_id["estado"], ESTADO_PENDIENTE_REVISION)
+
+        asyncio.run(_run())
+
+    def test_03_informes_tab_offscreen_pokayoke_patrones(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                    inf = InformesAjusteTab()
+                inf._patrones_cat = [dict(p) for p in SEED_PATRONES_OFICIALES[:3]]
+                inf._cargar_en_formulario(
+                    {
+                        "folio_os": "OS-26-895",
+                        "cliente_nombre": "Additivos Mexicanos S.A. de C.V.",
+                        "estado": "BORRADOR",
+                        "capacidad_maxima": 2500,
+                        "division_e": 0.5,
+                        "unidad_medida": "kg",
+                        "clase_exactitud": "III",
+                        "patrones_utilizados": [],
+                    },
+                    is_new=True,
+                )
+                self.assertEqual(inf.tbl_emt.item(1, 2).text(), "±1.0 kg")
+                self.assertEqual(inf.editor_tabs.currentIndex(), 0)
+                self.assertEqual(len(inf._patrones_seleccionados), 0)
+
+                warn_calls = []
+                saved_calls = []
+                with patch.object(QMessageBox, "warning", side_effect=lambda _p, t, m: warn_calls.append((t, m))), \
+                     patch.object(inf._repo, "guardar_informe", side_effect=lambda *a, **kw: saved_calls.append((a, kw)) or {
+                         "numero_informe": "P2999",
+                         "folio_os": "OS-26-895",
+                         "cliente_nombre": "Additivos Mexicanos S.A. de C.V.",
+                         "capacidad_maxima": 2500,
+                         "division_e": 0.5,
+                         "unidad_medida": "kg",
+                         "clase_exactitud": "III",
+                         "estado": "BORRADOR",
+                     }):
+                    res = inf._guardar_informe(enviar_a_revision=True)
+                    self.assertIsNone(res)
+                    self.assertEqual(len(saved_calls), 0)
+                    self.assertEqual(len(warn_calls), 1)
+                    self.assertEqual(warn_calls[0][0], "Falta seleccionar lote de pesas patrón")
+                    self.assertEqual(inf.editor_tabs.currentIndex(), 1)
+                    self.assertIn("#C8102E", inf.scroll_patrones.styleSheet())
+
+                    # Guardar Borrador con 0 patrones SÍ se permite
+                    res_borr = inf._guardar_informe(enviar_a_revision=False)
+                    self.assertIsNotNone(res_borr)
+                    self.assertEqual(len(saved_calls), 1)
+
+                    # Marcar 1 patrón quita resaltado y permite enviar a revisión
+                    inf._patron_rows[0].chk.setChecked(True)
+                    self.assertEqual(inf.scroll_patrones.styleSheet(), "")
+                    res_ok = inf._guardar_informe(enviar_a_revision=True)
+                    self.assertIsNotNone(res_ok)
+                    self.assertEqual(len(saved_calls), 2)
+                inf.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+    def test_04_mainwindow_offscreen_sidebar_kpi_calidad_admin_vs_tecnico(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication
+        from auth.session_context import session
+        from ui.main_window import MainWindow
+        from ui.theme import theme_manager
+        from ui.widgets.kpi_calidad_tab import KpiCalidadTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+
+                # Admin: "KPI Calidad PDF" visible y abre KpiCalidadTab
+                session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
+                with patch.object(KpiCalidadTab, "recargar_todo", lambda _s: None):
+                    mw = MainWindow()
+                    mw.resize(1366, 840)
+                    mw.show()
+                    _app.processEvents()
+                    self.assertIn("kpi_calidad", mw._nav_buttons)
+                    btn_kpi = mw._nav_buttons["kpi_calidad"]
+                    self.assertTrue(btn_kpi.isVisible())
+                    self.assertEqual(btn_kpi._lbl_text.text(), "KPI Calidad PDF")
+                    mw._navigate("kpi_calidad")
+                    _app.processEvents()
+                    self.assertIn("kpi_calidad", mw._pages)
+                    self.assertIsInstance(mw._pages["kpi_calidad"], KpiCalidadTab)
+
+                    # Roles no admin -> oculto y acceso denegado
+                    for rol_no_adm, id_tec in (("Técnico", 9), ("Recepción", None), ("Logística", None)):
+                        session.set(user_id=id_tec or 5, username="user_test", nombre_completo="Usuario", roles=[rol_no_adm], id_tecnico=id_tec)
+                        mw.aplicar_permisos_rol()
+                        _app.processEvents()
+                        self.assertFalse(btn_kpi.isVisible(), f"kpi_calidad no debe ser visible para {rol_no_adm}")
+                    mw.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

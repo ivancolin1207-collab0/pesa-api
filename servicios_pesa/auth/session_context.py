@@ -194,7 +194,7 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "control_recepcion", "kpi_calidad", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [

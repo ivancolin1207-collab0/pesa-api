@@ -1643,6 +1643,39 @@ class InformesAjusteTab(QWidget):
     def _filtrar_lista_patrones(self, _txt: str = "") -> None:
         self._aplicar_filtro_patrones()
 
+    def _set_patrones_error_highlight(self, active: bool) -> None:
+        """Resalta con borde corporativo #C8102E el selector de pesas patrón cuando falta seleccionar lote."""
+        if hasattr(self, "scroll_patrones"):
+            self.scroll_patrones.setStyleSheet(
+                "QScrollArea#patrones_scroll { border: 2px solid #C8102E; border-radius: 8px; }"
+                if active
+                else ""
+            )
+        if hasattr(self, "ed_buscar_patron"):
+            self.ed_buscar_patron.setStyleSheet(
+                "QLineEdit { border: 1.5px solid #C8102E; }"
+                if active
+                else ""
+            )
+
+    def _verificar_patrones_obligatorios(self) -> bool:
+        """Poka-Yoke obligatorio: exige >= 1 juego/lote de pesas patrón antes de enviar o aprobar."""
+        if len(self._patrones_seleccionados) > 0:
+            self._set_patrones_error_highlight(False)
+            return True
+        if hasattr(self, "editor_tabs"):
+            self.editor_tabs.setCurrentIndex(1)
+        self._set_patrones_error_highlight(True)
+        if hasattr(self, "ed_buscar_patron"):
+            self.ed_buscar_patron.setFocus()
+        QMessageBox.warning(
+            self,
+            "Falta seleccionar lote de pesas patrón",
+            "No puedes enviar el informe a revisión sin seleccionar al menos un juego o lote de pesas patrón utilizado.\n\n"
+            "Selecciona el lote correspondiente en la pestaña '2. Patrones y Trazabilidad'.",
+        )
+        return False
+
     def _on_patron_toggled(self, patron_key: str, checked: bool) -> None:
         if self._updating_ui:
             return
@@ -1650,6 +1683,8 @@ class InformesAjusteTab(QWidget):
             self._patrones_seleccionados.add(patron_key)
         else:
             self._patrones_seleccionados.discard(patron_key)
+        if len(self._patrones_seleccionados) > 0:
+            self._set_patrones_error_highlight(False)
         self._actualizar_contador_patrones()
         self._schedule_preview_refresh(delay_ms=300)
 
@@ -1795,6 +1830,7 @@ class InformesAjusteTab(QWidget):
             self._updating_ui = False
 
         self._recalcular_nom010_en_vivo(schedule_preview=False)
+        self._set_patrones_error_highlight(False)
         self._sync_action_buttons_by_state_and_role()
 
     def _aplicar_chip_prox_servicio(self, months: int) -> None:
@@ -2393,6 +2429,8 @@ class InformesAjusteTab(QWidget):
 
     def _guardar_informe(self, enviar_a_revision: bool = False) -> Optional[Dict[str, Any]]:
         if enviar_a_revision:
+            if not self._verificar_patrones_obligatorios():
+                return None
             invalidos = self._validar_todas_lecturas_d()
             if invalidos > 0:
                 d_raw = self._division_e_raw()
@@ -2462,6 +2500,8 @@ class InformesAjusteTab(QWidget):
                 "Acceso restringido",
                 "Solo Administrador, Recepción o Logística pueden aprobar y estampar su firma en el PDF.",
             )
+            return
+        if not self._verificar_patrones_obligatorios():
             return
         if not self._current_id:
             saved = self._guardar_informe(enviar_a_revision=True)

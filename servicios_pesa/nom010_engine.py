@@ -462,6 +462,7 @@ def resumen_tramos_emt(
         mult_dec = Decimal(str(mult))
         emt_div_dec = mult_dec * div_dec
         emt_carga_dec = mult_dec * e_carga_dec
+        emt_eq_txt = f"±{formatear_lectura_d(emt_div_dec, div_dec, sep_miles=True)} {u_div}"
 
         if c_max is not None:
             rango_carga = f"{_fmt_dec(c_min)} a {_fmt_dec(c_max)} {u_cap}"
@@ -479,7 +480,8 @@ def resumen_tramos_emt(
             "emt_valor": float(emt_div_dec),
             "emt_unidad": u_div,
             "emt_en_carga": float(emt_carga_dec),
-            "emt_texto": f"±{_fmt_dec(emt_div_dec)} {u_div}",
+            "emt_texto": emt_eq_txt,
+            "emt_equivalente": emt_eq_txt,
         })
         if lim_tramo is None:
             break

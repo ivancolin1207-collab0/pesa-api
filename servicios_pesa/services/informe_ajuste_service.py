@@ -1419,6 +1419,13 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     pats = data.get("patrones_utilizados")
     if isinstance(pats, str):
         pats = _json_loads_safe(pats, [])
+    if not pats:
+        pats = data.get("patrones_snapshot")
+        if isinstance(pats, str):
+            pats = _json_loads_safe(pats, [])
+    pat_ids = data.get("patrones_ids")
+    if isinstance(pat_ids, str):
+        pat_ids = _json_loads_safe(pat_ids, [])
 
     data["capacidad_maxima"] = nom["capacidad_maxima"]
     data["division_e"] = nom["division_e"]
@@ -1426,6 +1433,8 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     data["clase_exactitud"] = nom["clase"]
     data["tramos_emt"] = nom["tramos"]
     data["patrones_utilizados"] = pats or []
+    if pat_ids is not None:
+        data["patrones_ids"] = [pid for pid in pat_ids if pid is not None]
     data["mediciones"] = eval_res["puntos"]
     data["repetibilidad"] = _evaluar_subpruebas_nom010(rep or [], nom["clase"], nom["division_e"], unidad)
     data["excentricidad"] = _evaluar_subpruebas_nom010(exc or [], nom["clase"], nom["division_e"], unidad)
@@ -1463,6 +1472,33 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             data["dictamen"] = "PENDIENTE DE EVALUACIÓN"
     data["estado"] = normalizar_estado_informe(data.get("estado"))
     return data
+
+
+ERROR_PATRONES_OBLIGATORIOS = (
+    "Debes seleccionar al menos un lote de pesas patrón antes de enviar el informe a revisión."
+)
+
+
+def tiene_patrones_seleccionados(payload: Dict[str, Any]) -> bool:
+    """Retorna True si el payload contiene al menos 1 juego/lote de pesas patrón."""
+    if not isinstance(payload, dict):
+        return False
+    for key in ("patrones_utilizados", "patrones_snapshot", "patrones_ids"):
+        raw = payload.get(key)
+        if isinstance(raw, str):
+            raw = _json_loads_safe(raw, [])
+        if isinstance(raw, (list, tuple, set)):
+            items = [x for x in raw if x not in (None, "", {})]
+            if items:
+                return True
+    return False
+
+
+def validar_patrones_para_estado(payload: Dict[str, Any], estado_dest: str) -> None:
+    """Exige al menos 1 juego/lote de pesas patrón al pasar a PENDIENTE_REVISION o APROBADO."""
+    if normalizar_estado_informe(estado_dest) in (ESTADO_PENDIENTE_REVISION, ESTADO_APROBADO):
+        if not tiene_patrones_seleccionados(payload):
+            raise ValueError(ERROR_PATRONES_OBLIGATORIOS)
 
 
 def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -2116,7 +2152,8 @@ class InformeAjusteDesktopRepo:
                 f_emis_iso = parsear_fecha_iso(norm.get("fecha_emision")) or date.today().isoformat()
                 if not informe_id:
                     num = norm.get("numero_informe") or generar_siguiente_numero_informe_sync(cur, es_entrenamiento=es_ent)
-                    estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_a_revision else ESTADO_BORRADOR
+                    estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_a_revision else normalizar_estado_informe(payload.get("estado") or ESTADO_BORRADOR)
+                    validar_patrones_para_estado(norm, estado_inicial)
                     norm["numero_informe"] = num
                     norm["estado"] = estado_inicial
                     pdf_bytes = generar_pdf_informe_ajuste(norm)
@@ -2187,6 +2224,7 @@ class InformeAjusteDesktopRepo:
                 estado_dest = ESTADO_PENDIENTE_REVISION if enviar_a_revision else normalizar_estado_informe(actual.get("estado"))
                 merged = dict(actual, **norm)
                 merged["estado"] = estado_dest
+                validar_patrones_para_estado(merged, estado_dest)
                 pdf_bytes = generar_pdf_informe_ajuste(merged)
                 pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
                 cur.execute(
@@ -2241,6 +2279,7 @@ class InformeAjusteDesktopRepo:
             raise ValueError("Informe no encontrado.")
         if normalizar_estado_informe(inf.get("estado")) == ESTADO_APROBADO:
             raise ValueError("El informe ya está APROBADO.")
+        validar_patrones_para_estado(inf, ESTADO_PENDIENTE_REVISION)
         inf["estado"] = ESTADO_PENDIENTE_REVISION
         pdf_bytes = generar_pdf_informe_ajuste(inf)
         pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
@@ -2326,6 +2365,7 @@ class InformeAjusteDesktopRepo:
                 inf = self.obtener_informe(informe_id)
                 if not inf:
                     raise ValueError("Informe no encontrado.")
+                validar_patrones_para_estado(inf, ESTADO_APROBADO)
 
                 now_dt = datetime.now()
                 inf["reviso_usuario_id"] = u[0]

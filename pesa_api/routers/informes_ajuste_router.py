@@ -31,6 +31,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     DEFAULT_METODO_AJUSTE,
     DEFAULT_NORMA_APLICABLE,
     DEFAULT_TRAZABILIDAD,
+    ERROR_PATRONES_OBLIGATORIOS,
     ESTADO_APROBADO,
     ESTADO_BORRADOR,
     ESTADO_PENDIENTE_REVISION,
@@ -46,6 +47,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     generar_siguiente_numero_informe_async,
     normalizar_estado_informe,
     parsear_fecha_iso,
+    validar_patrones_para_estado,
 )
 from informe_ajuste_pdf import generar_pdf_informe_ajuste  # noqa: E402
 
@@ -87,6 +89,8 @@ class InformeAjusteBody(BaseModel):
     unidad_medida: Optional[str] = "kg"
     clase_exactitud: Optional[str] = None
     patrones_utilizados: Optional[List[Dict[str, Any]]] = None
+    patrones_snapshot: Optional[List[Dict[str, Any]]] = None
+    patrones_ids: Optional[List[int]] = None
     metodo_ajuste: Optional[str] = DEFAULT_METODO_AJUSTE
     norma_aplicable: Optional[str] = DEFAULT_NORMA_APLICABLE
     trazabilidad_nota: Optional[str] = DEFAULT_TRAZABILIDAD
@@ -105,6 +109,7 @@ class InformeAjusteBody(BaseModel):
     es_entrenamiento: bool = False
     correo_destino: Optional[str] = ""
     enviar_a_revision: bool = False
+    estado: Optional[str] = None
 
 
 class DevolverCorreccionBody(BaseModel):
@@ -675,7 +680,12 @@ async def crear_informe_ajuste(
     es_ent = bool(payload.get("es_entrenamiento")) or str(payload.get("folio_os") or "").upper().startswith("ENT-")
     payload["es_entrenamiento"] = es_ent
     enviar_rev = bool(payload.pop("enviar_a_revision", False))
-    estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_rev else ESTADO_BORRADOR
+    estado_req = payload.pop("estado", None)
+    estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_rev else normalizar_estado_informe(estado_req or ESTADO_BORRADOR)
+    try:
+        validar_patrones_para_estado(payload, estado_inicial)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     payload["estado"] = estado_inicial
     norm = _recalcular_y_normalizar_payload(payload)
     norm["estado"] = estado_inicial
@@ -745,6 +755,7 @@ async def crear_informe_ajuste(
     return out
 
 
+@router.patch("/informes-ajuste/{informe_id}", summary="Actualizar parcialmente Informe de Ajuste y recalcular EMT/PDF")
 @router.put("/informes-ajuste/{informe_id}", summary="Editar Informe de Ajuste y recalcular EMT/PDF")
 async def actualizar_informe_ajuste(
     informe_id: int,
@@ -761,9 +772,26 @@ async def actualizar_informe_ajuste(
         )
     upd_dict = body.model_dump(exclude_unset=True)
     enviar_rev = bool(upd_dict.pop("enviar_a_revision", False))
-    estado_dest = ESTADO_PENDIENTE_REVISION if enviar_rev else normalizar_estado_informe(actual.get("estado"))
+    estado_req = upd_dict.pop("estado", None)
+    estado_dest = (
+        ESTADO_PENDIENTE_REVISION
+        if enviar_rev
+        else normalizar_estado_informe(estado_req or actual.get("estado"))
+    )
     merged = dict(actual, **upd_dict)
+    if (
+        "patrones_ids" in upd_dict
+        and not upd_dict.get("patrones_ids")
+        and not upd_dict.get("patrones_utilizados")
+        and not upd_dict.get("patrones_snapshot")
+    ):
+        merged["patrones_utilizados"] = []
+        merged["patrones_snapshot"] = []
     merged["estado"] = estado_dest
+    try:
+        validar_patrones_para_estado(merged, estado_dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     norm = _recalcular_y_normalizar_payload(merged)
     norm["estado"] = estado_dest
     pdf_bytes = generar_pdf_informe_ajuste(norm)
@@ -821,6 +849,10 @@ async def ejecutar_enviar_a_revision_informe(informe_id: int, db, current_user: 
     inf = await _fetch_informe_full(db, informe_id)
     if normalizar_estado_informe(inf.get("estado")) == ESTADO_APROBADO:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="El informe ya está APROBADO.")
+    try:
+        validar_patrones_para_estado(inf, ESTADO_PENDIENTE_REVISION)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     inf["estado"] = ESTADO_PENDIENTE_REVISION
     pdf_bytes = generar_pdf_informe_ajuste(inf)
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
@@ -917,6 +949,10 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
         )
 
     inf = await _fetch_informe_full(db, informe_id)
+    try:
+        validar_patrones_para_estado(inf, ESTADO_APROBADO)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     now_dt = datetime.now()
     inf["reviso_usuario_id"] = u_row["id"]
     inf["reviso_nombre"] = u_row["nombre_completo"]
