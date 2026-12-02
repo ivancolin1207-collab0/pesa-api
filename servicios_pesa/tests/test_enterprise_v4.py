@@ -2571,8 +2571,10 @@ class TestV430InformesAjusteNOM010YFirmas(unittest.TestCase):
         self.assertIn("NOM-010-SCFI-1994", txt_p1)
         self.assertIn("CCA.26.01762", txt_p1)
         self.assertIn("Jessica Colin", txt_p1)
+        self.assertIn("Pesaje Sistemas y Automatización", txt_p1)
         self.assertIn("1 de 2", txt_p1)
-        self.assertIn("CUMPLE", txt_p2)
+        self.assertIn("Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", txt_p2)
+        self.assertNotIn("CUMPLE", txt_p2)
         self.assertIn("2 de 2", txt_p2)
 
         # Modo Entrenamiento: marca de agua obligatoria
@@ -3717,15 +3719,15 @@ class TestV434InformePdfHoja1YHoja2Completa(unittest.TestCase):
         self.assertIn("50.1 a 200 kg", txt_p1)
         self.assertIn("200.1 a 400 kg", txt_p1)
         self.assertEqual(txt_p1.count("Pendiente de firma"), 1)
-        self.assertIn("Control de Calidad - Básculas PESA", txt_p1)
+        self.assertIn("Control de Calidad - Pesaje Sistemas y Automatización", txt_p1)
 
-        # Hoja 2 completa: Repetibilidad + No Aplica Tolva + Linealidad + Dictamen completo
+        # Hoja 2 completa: Repetibilidad + No Aplica Tolva + Linealidad + Referencia Normativa
         self.assertIn("REPETIBILIDAD", txt_p2.upper())
         self.assertIn("Diferencia máx. entre lecturas", txt_p2)
         self.assertIn("NO APLICA PRUEBA DE EXCENTRICIDAD", txt_p2.upper())
         self.assertIn("Tolva", txt_p2)
         self.assertIn("LINEALIDAD", txt_p2.upper())
-        self.assertIn("NOM-010-SCFI-1994", txt_p2)
+        self.assertIn("Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", txt_p2)
         self.assertNotIn("NOM-0...", txt_p2)
 
         qimgs = render_pdf_pages_to_qimages(pdf_bytes, scale=1.2)
@@ -3795,7 +3797,8 @@ class TestV434InformePdfHoja1YHoja2Completa(unittest.TestCase):
         self.assertIn("Jessica Colin", p1_txt)
         self.assertIn("REPETIBILIDAD", p2_txt)
         self.assertIn("EXCENTRICIDAD", p2_txt)
-        self.assertIn("Err. máx. final: 0.1 kg | Cumple", p2_txt)
+        self.assertIn("Error máx. final: 0.1 kg", p2_txt)
+        self.assertNotIn("Cumple", p2_txt)
         self.assertIn("Posiciones evaluadas", p2_txt)
         self.assertIn("LINEALIDAD", p2_txt)
 
@@ -4666,6 +4669,203 @@ class TestV437InformesBandejaOsoccKpiCalidad(unittest.TestCase):
                 self.assertEqual(kpi.tbl_tecnicos.rowCount(), 1)
                 inf.close()
                 kpi.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+
+class TestV438InformesDisenoLecturasDEmpresaYEmt(unittest.TestCase):
+    """Pruebas unitarias e integración v4.3.8: diseño bandeja, Decimal(d), razón social y EMT NOM-010."""
+
+    def test_01_helpers_division_d_decimal(self) -> None:
+        from nom010_engine import decimales_de_d, es_multiplo_de_d, formatear_lectura_d
+
+        self.assertEqual(decimales_de_d(0.2), 1)
+        self.assertEqual(decimales_de_d(0.5), 1)
+        self.assertEqual(decimales_de_d(0.01), 2)
+        self.assertEqual(decimales_de_d(0.005), 3)
+        self.assertEqual(decimales_de_d(1), 0)
+        self.assertEqual(decimales_de_d(5), 0)
+
+        # d = 0.2
+        self.assertEqual(formatear_lectura_d(60, 0.2), "60.0")
+        self.assertEqual(formatear_lectura_d(60.2, 0.2), "60.2")
+        self.assertEqual(formatear_lectura_d(0, 0.2), "0.0")
+        self.assertEqual(formatear_lectura_d(95, 0.2), "95.0")
+        self.assertEqual(formatear_lectura_d(5, 0.2, "kg"), "5.0 kg")
+        self.assertTrue(es_multiplo_de_d(60.2, 0.2))
+        self.assertTrue(es_multiplo_de_d(60, 0.2))
+        self.assertFalse(es_multiplo_de_d(60.1, 0.2))
+        self.assertFalse(es_multiplo_de_d("60.3", "0.2"))
+
+        # d = 0.5
+        self.assertEqual(formatear_lectura_d(250, 0.5), "250.0")
+        self.assertEqual(formatear_lectura_d(250.5, 0.5), "250.5")
+        self.assertEqual(formatear_lectura_d(0, 0.5), "0.0")
+        self.assertTrue(es_multiplo_de_d(250.5, 0.5))
+        self.assertFalse(es_multiplo_de_d(250.3, 0.5))
+
+        # d = 0.01
+        self.assertEqual(formatear_lectura_d(30, 0.01), "30.00")
+        self.assertEqual(formatear_lectura_d(0.02, 0.01), "0.02")
+        self.assertTrue(es_multiplo_de_d("", 0.2))
+
+    def test_02_pdf_os_26_846_2_paginas_formato_d_empresa_y_sin_cumplimiento(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        datos_846 = {
+            "numero_informe": "P2935",
+            "folio_os": "OS-26-846",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Rancho Largo, San José Iturbide, Guanajuato",
+            "fecha_servicio": "2026-11-23",
+            "marca": "Rice Lake",
+            "modelo": "880 2A",
+            "numero_serie": "1981900131",
+            "id_instrumento": "Aditivos Menores",
+            "ubicacion": "Mezclas",
+            "tipo_instrumento": "Báscula tolva",
+            "capacidad_maxima": 100,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": False,
+            "motivo_no_excentricidad": "tolva",
+            "estado": "APROBADO",
+            "patrones_utilizados": SEED_PATRONES_OFICIALES[:2],
+            "repetibilidad": [
+                {"punto": 1, "carga_conocida": 60, "indicacion_inicial": 56.8, "indicacion_final": 60},
+                {"punto": 2, "carga_conocida": 60, "indicacion_inicial": 56.8, "indicacion_final": 60},
+                {"punto": 3, "carga_conocida": 60, "indicacion_inicial": 56.8, "indicacion_final": 60},
+            ],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 20, "indicacion_inicial": 17.2, "indicacion_final": 20},
+                {"punto": 2, "carga_conocida": 40, "indicacion_inicial": 37.2, "indicacion_final": 40},
+                {"punto": 3, "carga_conocida": 60, "indicacion_inicial": 56.8, "indicacion_final": 60},
+                {"punto": 4, "carga_conocida": 80, "indicacion_inicial": 75.6, "indicacion_final": 80},
+                {"punto": 5, "carga_conocida": 100, "indicacion_inicial": 95, "indicacion_final": 100},
+            ],
+            "tecnico_nombre": "Néstor Arias",
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Control de Calidad",
+        }
+        pdf_bytes = generar_pdf_informe_ajuste(datos_846)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            self.assertEqual(len(doc), 2)
+            txt_p1 = doc[0].get_text("text")
+            txt_p2 = doc[1].get_text("text")
+            txt_all = f"{txt_p1}\n{txt_p2}"
+        finally:
+            doc.close()
+
+        # Razón social actualizada y bloque normativo requerido
+        self.assertIn("PESAJE SISTEMAS Y AUTOMATIZACIÓN", txt_p1)
+        self.assertIn("PESAJE SISTEMAS Y AUTOMATIZACIÓN", txt_p2)
+        self.assertIn("Pesaje Sistemas y Automatización", txt_all)
+        self.assertIn("Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", txt_p2)
+
+        # Formato exacto según d = 0.2 kg
+        for expected in ("60.0", "20.0", "40.0", "80.0", "100.0", "95.0", "0.0", "5.0 kg", "0.0 kg"):
+            self.assertIn(expected, txt_p2)
+
+        # Prohibidos eliminados por completo
+        for forbidden in (
+            "BÁSCULAS PESA S.A. DE C.V.",
+            "Básculas PESA S.A. de C.V.",
+            "DICTAMEN METROLÓGICO",
+            "Cumplimiento",
+            "CUMPLE",
+        ):
+            self.assertNotIn(forbidden, txt_all)
+
+    def test_03_pyqt6_offscreen_bandeja_y_validacion_d(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication, QPushButton
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                    inf = InformesAjusteTab()
+                inf._informes = [
+                    {
+                        "id": None,
+                        "folio_os": "OS-26-895",
+                        "numero_informe": "",
+                        "estado": "SIN_INFORME",
+                        "cliente_nombre": "Additivos Mexicanos S.A. de C.V.",
+                        "marca": "Rice Lake",
+                        "modelo": "IQ Plus 355 2A",
+                        "numero_serie": "168018J",
+                        "tecnico_nombre": "Alan Terrazas",
+                        "fecha_servicio": "2026-11-30",
+                    }
+                ]
+                inf.resize(1280, 720)
+                inf.show()
+                inf._render_bandeja()
+                _app.processEvents()
+                self.assertGreaterEqual(inf.tbl_bandeja.rowHeight(0), 44)
+                self.assertGreaterEqual(inf.tbl_bandeja.columnWidth(6), 155)
+                self.assertGreaterEqual(inf.tbl_bandeja.columnWidth(7), 150)
+                act_cell = inf.tbl_bandeja.cellWidget(0, 7)
+                btns = act_cell.findChildren(QPushButton)
+                self.assertEqual(len(btns), 1)
+                self.assertEqual(btns[0].property("variant"), "tableBtn")
+                self.assertEqual(btns[0].height(), 30)
+
+                # Tablas de Pruebas sin columna Cumple
+                self.assertEqual(inf.tbl_mediciones.columnCount(), 7)
+                self.assertEqual(inf.tbl_repetibilidad.columnCount(), 6)
+                self.assertEqual(inf.tbl_excentricidad.columnCount(), 6)
+                self.assertFalse(hasattr(inf, "lbl_dictamen"))
+
+                # Validación en vivo según división d = 0.2
+                inf._cargar_en_formulario(
+                    {
+                        "folio_os": "OS-26-846",
+                        "cliente_nombre": "Plastics Technology",
+                        "estado": "BORRADOR",
+                        "capacidad_maxima": 100,
+                        "division_e": 0.2,
+                        "unidad_medida": "kg",
+                        "mediciones": [
+                            {"punto": 1, "carga_conocida": 60, "indicacion_inicial": 56.8, "indicacion_final": 60},
+                        ],
+                    },
+                    is_new=True,
+                )
+                self.assertEqual(inf.tbl_mediciones.item(0, 4).text(), "60.0")
+                self.assertTrue(inf.btn_enviar_revision.isEnabled())
+
+                # Ingresar lectura inválida 60.1 -> marca rojo y bloquea envío a revisión
+                inf.tbl_mediciones.item(0, 4).setText("60.1")
+                self.assertTrue(bool(inf.tbl_mediciones.item(0, 4).data(Qt.ItemDataRole.UserRole + 10)))
+                self.assertIn("0.2", inf.tbl_mediciones.item(0, 4).toolTip())
+                self.assertFalse(inf.frm_alerta_division_d.isHidden())
+                self.assertFalse(inf.btn_enviar_revision.isEnabled())
+
+                # Corregir a 60.2 -> limpia error y habilita envío
+                inf.tbl_mediciones.item(0, 4).setText("60.2")
+                self.assertFalse(bool(inf.tbl_mediciones.item(0, 4).data(Qt.ItemDataRole.UserRole + 10)))
+                self.assertTrue(inf.frm_alerta_division_d.isHidden())
+                self.assertTrue(inf.btn_enviar_revision.isEnabled())
+
+                # Cambiar a d = 0.5 e ingresar 250.3 -> marca rojo y bloquea envío
+                inf.ed_div_e.setText("0.5")
+                inf.tbl_mediciones.item(0, 4).setText("250.3")
+                self.assertTrue(bool(inf.tbl_mediciones.item(0, 4).data(Qt.ItemDataRole.UserRole + 10)))
+                self.assertFalse(inf.btn_enviar_revision.isEnabled())
+                inf.close()
         finally:
             theme_manager.apply(prev_theme, persist=False)
 

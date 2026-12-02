@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -179,6 +179,87 @@ def _fmt_num(val: float) -> str:
     if d is None:
         return "0"
     return _fmt_dec(d.quantize(Decimal("0.000001")).normalize(), sep_miles=False)
+
+
+def _to_decimal_flexible(val: Any) -> Optional[Decimal]:
+    """Convierte número o cadena tipo '60.2 kg' a Decimal; retorna None si no es numérico."""
+    d = _to_decimal(val)
+    if d is not None:
+        return d
+    if isinstance(val, str):
+        s = val.strip().replace(",", "")
+        m = re.match(r"^([-+]?\d+(?:\.\d+)?)\s*(?:[a-zA-Z/°]+)?$", s)
+        if m:
+            return _to_decimal(m.group(1))
+    return None
+
+
+def decimales_de_d(d: Any) -> int:
+    """Calcula la cantidad exacta de decimales significativos de la división `d`."""
+    dec = _to_decimal_flexible(d)
+    if dec is None or dec <= 0:
+        return 0
+    norm = dec.normalize()
+    exp = norm.as_tuple().exponent
+    if not isinstance(exp, int):
+        return 0
+    return max(0, -exp)
+
+
+def formatear_lectura_d(
+    valor: Any,
+    d: Any,
+    unidad: str = "",
+    sep_miles: bool = False,
+) -> str:
+    """Formatea `valor` conservando siempre los decimales exactos de `d` (con ceros finales)."""
+    if valor is None:
+        return ""
+    if isinstance(valor, str) and valor.strip() in ("", "-", "—", "/"):
+        return ""
+    v_dec = _to_decimal_flexible(valor)
+    if v_dec is None:
+        return str(valor).strip()
+
+    n_dec = decimales_de_d(d)
+    step = Decimal(1).scaleb(-n_dec) if n_dec > 0 else Decimal(1)
+    q = v_dec.quantize(step, rounding=ROUND_HALF_UP)
+    if q == 0:
+        q = Decimal(0).quantize(step)
+
+    raw = format(q, "f")
+    neg = raw.startswith("-")
+    raw_abs = raw[1:] if neg else raw
+    if "." in raw_abs:
+        ent, dec = raw_abs.split(".", 1)
+    else:
+        ent, dec = raw_abs, ""
+
+    if sep_miles and len(ent) >= 4:
+        ent_fmt = f"{int(ent):,}".replace(",", " ")
+    else:
+        ent_fmt = ent or "0"
+    if neg:
+        ent_fmt = f"-{ent_fmt}"
+
+    txt = f"{ent_fmt}.{dec}" if n_dec > 0 else ent_fmt
+    u_clean = str(unidad or "").strip()
+    return f"{txt} {u_clean}" if u_clean else txt
+
+
+def es_multiplo_de_d(valor: Any, d: Any) -> bool:
+    """Verifica con Decimal si `abs(Decimal(valor)) % Decimal(d) == 0` (permite vacío)."""
+    if valor is None:
+        return True
+    if isinstance(valor, str) and valor.strip() in ("", "-", "—", "/"):
+        return True
+    v_dec = _to_decimal_flexible(valor)
+    if v_dec is None:
+        return False
+    d_dec = _to_decimal_flexible(d)
+    if d_dec is None or d_dec <= 0:
+        return True
+    return (abs(v_dec) % d_dec) == Decimal("0")
 
 
 def clasificar_instrumento_nom010(

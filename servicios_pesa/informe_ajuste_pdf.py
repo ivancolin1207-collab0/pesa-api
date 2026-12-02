@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Generador de Informe de Servicio (Ajuste Metrológico) de 2 páginas en ReportLab.
 
-Genera el documento PDF corporativo de Básculas PESA S.A. de C.V. con fondo blanco
+Genera el documento PDF corporativo de Pesaje Sistemas y Automatización con fondo blanco
 puro (#FFFFFF), tipografía Helvetica, acento PESA Red (#C8102E) y dos hojas
 estructuradas con encabezado limpio, numeración "Pág. 1 de 2" / "Pág. 2 de 2" y
 marca de agua en Modo Entrenamiento o Pendiente de Aprobación.
@@ -25,7 +25,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
 
-from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010
+from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010, formatear_lectura_d
 
 # Colores corporativos estrictamente claros (blindado contra Dark Mode)
 PESA_RED = colors.HexColor("#C8102E")
@@ -138,6 +138,14 @@ def _fmt_num(val: Any, unit: str = "", sep_miles: bool = True) -> str:
         txt = _clean_pdf_txt(val)
     u_clean = _clean_pdf_txt(unit, "")
     return f"{txt} {u_clean}".strip() if u_clean else txt
+
+
+def _fmt_d(val: Any, div_e: Any, unit: str = "", sep_miles: bool = True) -> str:
+    """Formatea lecturas y errores preservando exactamente los decimales de `d`."""
+    if val is None or val == "":
+        return "-"
+    txt = formatear_lectura_d(val, div_e, unidad=_clean_pdf_txt(unit, ""), sep_miles=sep_miles)
+    return _clean_pdf_txt(txt, "-") if txt else "-"
 
 
 def _fmt_fecha(val: Any) -> str:
@@ -253,8 +261,8 @@ def _draw_header(c: canvas.Canvas, w: float, h: float, margin: float, data: Dict
 
     title_x = margin + 45 * mm
     c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 12.2)
-    c.drawString(title_x, top_y - 3.5 * mm, "BÁSCULAS PESA S.A. DE C.V.")
+    c.setFont("Helvetica-Bold", 10.8)
+    c.drawString(title_x, top_y - 3.5 * mm, "PESAJE SISTEMAS Y AUTOMATIZACIÓN")
     c.setFillColor(PESA_RED)
     c.setFont("Helvetica-Bold", 9.4)
     c.drawString(title_x, top_y - 9.0 * mm, "INFORME DE SERVICIO - AJUSTE METROLÓGICO")
@@ -300,7 +308,7 @@ def _draw_footer(c: canvas.Canvas, w: float, margin: float, page_num: int, total
     c.drawString(
         margin,
         fy,
-        "Básculas PESA S.A. de C.V. - Servicio Técnico y Metrología | Informe de Ajuste conforme a NOM-010-SCFI-1994",
+        "Pesaje Sistemas y Automatización - Servicio Técnico y Metrología | Informe de Ajuste conforme a NOM-010-SCFI-1994",
     )
     c.setFont("Helvetica-Bold", 7.8)
     c.setFillColor(TEXT_DARK)
@@ -1091,9 +1099,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     if esta_aprobado:
         puesto_txt = _clean_pdf_txt(datos.get("reviso_puesto") or "Control de Calidad")
         rev_fecha = _fmt_fecha(datos.get("reviso_fecha")) if datos.get("reviso_fecha") else ""
-        sub_rev = f"{puesto_txt} - Básculas PESA" + (f" | {rev_fecha}" if rev_fecha else "")
+        sub_rev = f"{puesto_txt} - Pesaje Sistemas y Automatización" + (f" | {rev_fecha}" if rev_fecha else "")
     else:
-        sub_rev = "Control de Calidad - Básculas PESA"
+        sub_rev = "Control de Calidad - Pesaje Sistemas y Automatización"
     c.drawCentredString(right_cx, line_y - sub_drop, sub_rev)
 
     if es_ent:
@@ -1165,26 +1173,22 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         y -= 3.6 * mm
 
     rep_cols = [
-        0.09 * usable_w, 0.13 * usable_w, 0.13 * usable_w, 0.12 * usable_w,
-        0.13 * usable_w, 0.12 * usable_w, 0.14 * usable_w, 0.14 * usable_w,
+        0.10 * usable_w, 0.14 * usable_w, 0.16 * usable_w, 0.14 * usable_w,
+        0.16 * usable_w, 0.14 * usable_w, 0.16 * usable_w,
     ]
-    rep_headers = ["Lectura", f"Carga ({unidad_med})", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio", "Cumplimiento"]
+    rep_headers = ["Lectura", f"Carga ({unidad_med})", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio"]
     if rep_pts:
         rep_tbl_rows: List[List[Tuple[str, Any, str]]] = []
         for idx_r, pt in enumerate(rep_pts[:6], start=1):
-            cum = pt.get("cumple")
-            c_txt = "CUMPLE" if cum is True else ("NO CUMPLE" if cum is False else "-")
-            c_col = GREEN_OK if cum is True else (RED_FAIL if cum is False else TEXT_DARK)
-            emt_t = f"±{_fmt_num(pt.get('emt_valor'), unidad_med)}" if pt.get("emt_valor") is not None else "-"
+            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             rep_tbl_rows.append([
                 (str(pt.get("punto") or idx_r), TEXT_DARK, "Helvetica"),
                 (_fmt_num(pt.get("carga_conocida"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("indicacion_inicial"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("error_inicial")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("indicacion_final"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("error_final")), TEXT_DARK, "Helvetica-Bold"),
+                (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
                 (emt_t, TEXT_DARK, "Helvetica"),
-                (c_txt, c_col, "Helvetica-Bold"),
             ])
         y = _draw_table_block(c, margin, y, rep_cols, rep_headers, rep_tbl_rows, hdr_h=hdr_rh, row_h=dyn_rh, cell_font_size=cell_fs)
     else:
@@ -1200,12 +1204,10 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.setStrokeColor(BORDER_GRAY)
     c.setLineWidth(0.45)
     c.rect(margin, y - sum_bar_h, usable_w, sum_bar_h, stroke=1, fill=1)
-    rep_cum_txt = "Cumple" if rep_stats["cumple"] is True else ("No cumple" if rep_stats["cumple"] is False else "Sin evaluar")
     rep_res_str = (
-        f"Error máx. inicial: {_fmt_num(rep_stats['max_err_inicial'], unidad_med)}  |  "
-        f"Error máx. final: {_fmt_num(rep_stats['max_err_final'], unidad_med)}  |  "
-        f"Diferencia máx. entre lecturas (repetibilidad): {_fmt_num(rep_stats['max_diff'], unidad_med)}  |  "
-        f"Estado: {rep_cum_txt}"
+        f"Error máx. inicial: {_fmt_d(rep_stats['max_err_inicial'], div_e, unidad_med)}  |  "
+        f"Error máx. final: {_fmt_d(rep_stats['max_err_final'], div_e, unidad_med)}  |  "
+        f"Diferencia máx. entre lecturas (repetibilidad): {_fmt_d(rep_stats['max_diff'], div_e, unidad_med)}"
     )
     c.setFillColor(TEXT_DARK)
     c.setFont("Helvetica-Bold", 6.6)
@@ -1223,26 +1225,22 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         right_x = margin + left_w + gap_exc
 
         exc_cols = [
-            0.13 * left_w, 0.12 * left_w, 0.13 * left_w, 0.11 * left_w,
-            0.13 * left_w, 0.11 * left_w, 0.14 * left_w, 0.13 * left_w,
+            0.16 * left_w, 0.13 * left_w, 0.15 * left_w, 0.13 * left_w,
+            0.15 * left_w, 0.13 * left_w, 0.15 * left_w,
         ]
-        exc_headers = ["Posición", f"Carga", "Ind. Ini", "Err. Ini", "Ind. Fin", "Err. Fin", "EMT", "Cumpl."]
+        exc_headers = ["Posición", "Carga", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio"]
         if exc_pts:
             exc_tbl_rows: List[List[Tuple[str, Any, str]]] = []
             for idx_e, pt in enumerate(exc_pts[:8], start=1):
-                cum = pt.get("cumple")
-                c_txt = "CUMPLE" if cum is True else ("NO CUMPLE" if cum is False else "-")
-                c_col = GREEN_OK if cum is True else (RED_FAIL if cum is False else TEXT_DARK)
-                emt_t = f"±{_fmt_num(pt.get('emt_valor'))}" if pt.get("emt_valor") is not None else "-"
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e)}" if pt.get("emt_valor") is not None else "-"
                 exc_tbl_rows.append([
                     (_clean_pdf_txt(pt.get("posicion") or pt.get("punto") or idx_e), TEXT_DARK, "Helvetica"),
                     (_fmt_num(pt.get("carga_conocida"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_num(pt.get("indicacion_inicial"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_num(pt.get("error_inicial")), TEXT_DARK, "Helvetica"),
-                    (_fmt_num(pt.get("indicacion_final"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_num(pt.get("error_final")), TEXT_DARK, "Helvetica-Bold"),
+                    (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
+                    (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
+                    (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
+                    (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
                     (emt_t, TEXT_DARK, "Helvetica"),
-                    (c_txt, c_col, "Helvetica-Bold"),
                 ])
             end_left_y = _draw_table_block(
                 c, margin, y, exc_cols, exc_headers, exc_tbl_rows,
@@ -1260,14 +1258,13 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         c.setStrokeColor(BORDER_GRAY)
         c.setLineWidth(0.45)
         c.rect(margin, end_left_y - sum_bar_h, left_w, sum_bar_h, stroke=1, fill=1)
-        exc_cum_txt = "Cumple" if exc_stats["cumple"] is True else ("No cumple" if exc_stats["cumple"] is False else "Sin evaluar")
         c.setFillColor(TEXT_DARK)
         c.setFont("Helvetica-Bold", 6.4)
         c.drawString(
             margin + 1.8 * mm,
             end_left_y - sum_bar_h + 1.4 * mm,
-            f"Err. máx. inicial: {_fmt_num(exc_stats['max_err_inicial'], unidad_med)} | "
-            f"Err. máx. final: {_fmt_num(exc_stats['max_err_final'], unidad_med)} | {exc_cum_txt}",
+            f"Error máx. inicial: {_fmt_d(exc_stats['max_err_inicial'], div_e, unidad_med)}  |  "
+            f"Error máx. final: {_fmt_d(exc_stats['max_err_final'], div_e, unidad_med)}",
         )
         end_left_y -= sum_bar_h
 
@@ -1329,78 +1326,61 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     if usa_sust:
         y = _draw_section_bar(c, margin, y, usable_w, "8. LINEALIDAD - CARGAS DE SUSTITUCIÓN")
         sust_cols = [
-            0.06 * usable_w, 0.11 * usable_w, 0.11 * usable_w, 0.13 * usable_w,
-            0.12 * usable_w, 0.11 * usable_w, 0.10 * usable_w, 0.13 * usable_w, 0.13 * usable_w,
+            0.07 * usable_w, 0.12 * usable_w, 0.12 * usable_w, 0.14 * usable_w,
+            0.14 * usable_w, 0.13 * usable_w, 0.12 * usable_w, 0.16 * usable_w,
         ]
-        sust_headers = ["N", "Pesas", "Agua", "Agua+Pesas", "Indicación", "Regreso", "Error", "EMT Serv.", "Cumpl."]
+        sust_headers = ["N", "Pesas", "Agua", "Agua+Pesas", "Indicación", "Regreso", "Error", "EMT Servicio"]
         lin_src = puntos[:18] if puntos else [{}]
         sust_rows: List[List[Tuple[str, Any, str]]] = []
         for idx_s, pt in enumerate(lin_src, start=1):
-            cum = pt.get("cumple")
-            c_txt = "CUMPLE" if cum is True else ("NO CUMPLE" if cum is False else "-")
-            c_col = GREEN_OK if cum is True else (RED_FAIL if cum is False else TEXT_DARK)
-            emt_t = f"±{_fmt_num(pt.get('emt_valor'), unidad_med)}" if pt.get("emt_valor") is not None else "-"
+            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             sust_rows.append([
                 (str(pt.get("punto") or idx_s), TEXT_DARK, "Helvetica"),
                 (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
                 (_fmt_num(pt.get("agua")), TEXT_DARK, "Helvetica"),
                 (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("indicacion_final")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("regreso")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("error_final")), TEXT_DARK, "Helvetica-Bold"),
+                (_fmt_d(pt.get("indicacion_final"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("regreso"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
                 (emt_t, TEXT_DARK, "Helvetica"),
-                (c_txt, c_col, "Helvetica-Bold"),
             ])
         y = _draw_table_block(c, margin, y, sust_cols, sust_headers, sust_rows, hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=6.1, cell_font_size=max(6.2, cell_fs - 0.2))
     else:
-        y = _draw_section_bar(c, margin, y, usable_w, "8. LINEALIDAD (ANTES VS. DESPUÉS) Y CUMPLIMIENTO EMT")
+        y = _draw_section_bar(c, margin, y, usable_w, "8. LINEALIDAD (ANTES VS. DESPUÉS)")
         lin_cols = [
-            0.07 * usable_w, 0.13 * usable_w, 0.14 * usable_w, 0.12 * usable_w,
-            0.14 * usable_w, 0.12 * usable_w, 0.15 * usable_w, 0.13 * usable_w,
+            0.08 * usable_w, 0.14 * usable_w, 0.16 * usable_w, 0.14 * usable_w,
+            0.16 * usable_w, 0.14 * usable_w, 0.18 * usable_w,
         ]
-        lin_headers = ["Punto", f"Carga ({unidad_med})", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio", "Cumplimiento"]
+        lin_headers = ["Punto", f"Carga ({unidad_med})", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio"]
         lin_src = puntos[:18] if puntos else [{
             "punto": 1, "carga_conocida": 0, "indicacion_inicial": None, "error_inicial": None,
-            "indicacion_final": None, "error_final": None, "emt_valor": 0, "cumple": None,
+            "indicacion_final": None, "error_final": None, "emt_valor": 0,
         }]
         lin_rows: List[List[Tuple[str, Any, str]]] = []
         for idx_pt, pt in enumerate(lin_src, start=1):
-            cum = pt.get("cumple")
-            c_txt = "CUMPLE" if cum is True else ("NO CUMPLE" if cum is False else "-")
-            c_col = GREEN_OK if cum is True else (RED_FAIL if cum is False else TEXT_DARK)
-            emt_t = f"±{_fmt_num(pt.get('emt_valor'), unidad_med)}" if pt.get("emt_valor") is not None else "-"
+            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             lin_rows.append([
                 (str(pt.get("punto") or idx_pt), TEXT_DARK, "Helvetica"),
                 (_fmt_num(pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("indicacion_inicial")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("error_inicial")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("indicacion_final")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("error_final")), TEXT_DARK, "Helvetica-Bold"),
+                (_fmt_d(pt.get("indicacion_inicial"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("indicacion_final"), div_e), TEXT_DARK, "Helvetica"),
+                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
                 (emt_t, TEXT_DARK, "Helvetica"),
-                (c_txt, c_col, "Helvetica-Bold"),
             ])
         y = _draw_table_block(c, margin, y, lin_cols, lin_headers, lin_rows, hdr_h=hdr_rh, row_h=dyn_rh, cell_font_size=cell_fs)
 
-    # Barra resumen global (sin truncar dictamen gracias a Paragraph envuelto)
+    # Barra resumen global (referencia normativa sin dictamen ni truncamientos)
     y -= 1.8 * mm
-    dictamen = _clean_pdf_txt(datos.get("dictamen") or "", "")
-    if not dictamen:
-        if eval_res["todos_cumplen"] is True:
-            dictamen = "CUMPLE CON EMT EN SERVICIO (NOM-010-SCFI-1994)"
-        elif eval_res["todos_cumplen"] is False:
-            dictamen = "NO CUMPLE CON EMT EN SERVICIO"
-        else:
-            dictamen = "PENDIENTE DE EVALUACIÓN"
-
     y = _draw_kv_grid_wrapped(
         c,
         margin,
         y,
         usable_w,
         [[
-            ("Error Máx. Inicial (Antes)", _fmt_num(eval_res["max_error_inicial"], unidad_med), 0.24),
-            ("Error Máx. Final (Después)", _fmt_num(eval_res["max_error_final"], unidad_med), 0.24),
-            ("Dictamen Metrológico", dictamen, 0.52),
+            ("Error Máx. Inicial (Antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med), 0.24),
+            ("Error Máx. Final (Después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med), 0.24),
+            ("Referencia Normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", 0.52),
         ]],
         min_row_h=7.4 * mm,
     )

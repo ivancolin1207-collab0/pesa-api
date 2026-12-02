@@ -14,10 +14,11 @@ import logging
 import os
 import tempfile
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QPixmap
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -48,7 +49,13 @@ from PyQt6.QtWidgets import (
 
 from auth.session_context import session
 from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
-from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010
+from nom010_engine import (
+    clasificar_instrumento_nom010,
+    decimales_de_d,
+    es_multiplo_de_d,
+    evaluar_mediciones_nom010,
+    formatear_lectura_d,
+)
 from services.informe_ajuste_service import (
     DEFAULT_METODO_AJUSTE,
     DEFAULT_NORMA_APLICABLE,
@@ -96,9 +103,11 @@ def _safe_float_cell(item: Optional[QTableWidgetItem]) -> Optional[float]:
         return None
 
 
-def _fmt_cell(val: Any) -> str:
+def _fmt_cell(val: Any, div_e: Any = None) -> str:
     if val is None or val == "":
         return ""
+    if div_e is not None:
+        return formatear_lectura_d(val, div_e)
     try:
         f = float(val)
         return str(int(round(f))) if abs(f - round(f)) < 1e-9 else f"{f:.4f}".rstrip("0").rstrip(".")
@@ -499,6 +508,7 @@ class InformesAjusteTab(QWidget):
         self._list_seq: int = 0
         self._preload_seq: int = 0
         self._preview_seq: int = 0
+        self._lecturas_d_invalidas_count: int = 0
 
         self._bridge = _SignalsBridge(self)
         self._bridge.list_done.connect(self._on_list_done)
@@ -566,7 +576,7 @@ class InformesAjusteTab(QWidget):
         hdr.addWidget(self.btn_refresh)
 
         self.btn_desde_os = QPushButton("+ Nuevo desde OS de Ajuste")
-        self.btn_desde_os.setProperty("variant", "secondary")
+        self.btn_desde_os.setProperty("variant", "primary")
         self.btn_desde_os.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_desde_os.clicked.connect(self._abrir_selector_os)
         hdr.addWidget(self.btn_desde_os)
@@ -642,17 +652,23 @@ class InformesAjusteTab(QWidget):
         self.tbl_bandeja.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_bandeja.verticalHeader().setVisible(False)
         self.tbl_bandeja.setShowGrid(False)
-        self.tbl_bandeja.verticalHeader().setDefaultSectionSize(44)
+        self.tbl_bandeja.verticalHeader().setMinimumSectionSize(44)
+        self.tbl_bandeja.verticalHeader().setDefaultSectionSize(46)
         bh = self.tbl_bandeja.horizontalHeader()
-        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(0, 95)
+        bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(1, 105)
         bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        bh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(4, 135)
+        bh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(5, 98)
+        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.tbl_bandeja.setColumnWidth(6, 165)
         bh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(7, 146)
+        self.tbl_bandeja.setColumnWidth(7, 156)
         self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
         tl.addWidget(self.tbl_bandeja, 1)
 
@@ -1038,6 +1054,17 @@ class InformesAjusteTab(QWidget):
         top.addWidget(self.btn_del_fila)
         lay.addLayout(top)
 
+        self.frm_alerta_division_d = QFrame()
+        self.frm_alerta_division_d.setProperty("subCard", True)
+        alerta_d_l = QHBoxLayout(self.frm_alerta_division_d)
+        alerta_d_l.setContentsMargins(10, 6, 10, 6)
+        self.lbl_alerta_division_d = QLabel("")
+        self.lbl_alerta_division_d.setProperty("role", "errorText")
+        self.lbl_alerta_division_d.setWordWrap(True)
+        alerta_d_l.addWidget(self.lbl_alerta_division_d, 1)
+        self.frm_alerta_division_d.setVisible(False)
+        lay.addWidget(self.frm_alerta_division_d)
+
         self.pruebas_stack = QStackedWidget()
 
         # 0: Linealidad / Exactitud (con opción de Cargas de Sustitución)
@@ -1053,10 +1080,10 @@ class InformesAjusteTab(QWidget):
         lin_hdr.addStretch()
         lin_l.addLayout(lin_hdr)
 
-        self.tbl_mediciones = QTableWidget(0, 8)
+        self.tbl_mediciones = QTableWidget(0, 7)
         self.tbl_mediciones.setHorizontalHeaderLabels([
             "Punto", "Carga", "Ind. Inicial", "Err. Inicial",
-            "Ind. Final", "Err. Final", "EMT (±)", "Cumple",
+            "Ind. Final", "Err. Final", "EMT (±)",
         ])
         self.tbl_mediciones.verticalHeader().setVisible(False)
         self.tbl_mediciones.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -1065,10 +1092,10 @@ class InformesAjusteTab(QWidget):
         self.pruebas_stack.addWidget(lin_w)
 
         # 1: Repetibilidad
-        self.tbl_repetibilidad = QTableWidget(0, 7)
+        self.tbl_repetibilidad = QTableWidget(0, 6)
         self.tbl_repetibilidad.setHorizontalHeaderLabels([
             "Rep.", "Carga", "Ind. Inicial", "Err. Inicial",
-            "Ind. Final", "Err. Final", "Cumple",
+            "Ind. Final", "Err. Final",
         ])
         self.tbl_repetibilidad.verticalHeader().setVisible(False)
         self.tbl_repetibilidad.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -1131,10 +1158,10 @@ class InformesAjusteTab(QWidget):
         self.frm_no_aplica_exc.setVisible(False)
         exc_l.addWidget(self.frm_no_aplica_exc)
 
-        self.tbl_excentricidad = QTableWidget(0, 7)
+        self.tbl_excentricidad = QTableWidget(0, 6)
         self.tbl_excentricidad.setHorizontalHeaderLabels([
             "Posición", "Carga", "Ind. Inicial", "Err. Inicial",
-            "Ind. Final", "Err. Final", "Cumple",
+            "Ind. Final", "Err. Final",
         ])
         self.tbl_excentricidad.verticalHeader().setVisible(False)
         self.tbl_excentricidad.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -1144,9 +1171,9 @@ class InformesAjusteTab(QWidget):
 
         lay.addWidget(self.pruebas_stack, 1)
 
-        self.lbl_dictamen = QLabel("Dictamen: PENDIENTE DE EVALUACIÓN")
-        self.lbl_dictamen.setProperty("role", "subSectionTitle")
-        lay.addWidget(self.lbl_dictamen)
+        self.lbl_emt_ref = QLabel("Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994")
+        self.lbl_emt_ref.setProperty("role", "muted")
+        lay.addWidget(self.lbl_emt_ref)
 
         lb_obs = QLabel("Observaciones Técnicas y Conclusiones")
         lb_obs.setProperty("role", "fieldLabel")
@@ -1249,6 +1276,7 @@ class InformesAjusteTab(QWidget):
         if hasattr(self, "_informes") and self._stack.currentWidget() == self._page_bandeja:
             self._render_bandeja()
         elif hasattr(self, "_current_data") and self._current_data:
+            self._validar_todas_lecturas_d()
             self._sync_action_buttons_by_state_and_role()
 
     def _session_rol_efectivo(self) -> str:
@@ -1429,6 +1457,7 @@ class InformesAjusteTab(QWidget):
         try:
             self.tbl_bandeja.setRowCount(len(vis))
             for i, r in enumerate(vis):
+                self.tbl_bandeja.setRowHeight(i, 46)
                 est_norm = normalizar_estado_informe(r.get("estado"))
                 es_sin = est_norm == ESTADO_SIN_INFORME
                 num_inf = "Pendiente" if es_sin else str(r.get("numero_informe") or "")
@@ -1473,18 +1502,21 @@ class InformesAjusteTab(QWidget):
                 act_wrap.setObjectName("inf_act_cell")
                 act_wrap.setStyleSheet("QWidget#inf_act_cell { background: transparent; border: none; }")
                 al = QHBoxLayout(act_wrap)
-                al.setContentsMargins(6, 0, 6, 0)
+                al.setContentsMargins(8, 0, 8, 0)
+                al.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 if es_sin:
-                    btn_act = QPushButton("Realizar Informe")
-                    btn_act.setProperty("variant", "primary")
-                    btn_act.setFixedHeight(26)
-                    btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
+                    lbl_act = "Realizar Informe"
+                elif est_norm == ESTADO_PENDIENTE_REVISION and es_revisor:
+                    lbl_act = "Revisar"
+                else:
+                    lbl_act = "Abrir Informe"
+                btn_act = QPushButton(lbl_act)
+                btn_act.setProperty("variant", "tableBtn")
+                btn_act.setFixedHeight(30)
+                btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
+                if es_sin:
                     btn_act.clicked.connect(lambda _c, f_os=fol_os: self.cargar_desde_os(f_os))
                 else:
-                    btn_act = QPushButton("Abrir")
-                    btn_act.setProperty("variant", "tableBtn")
-                    btn_act.setFixedHeight(26)
-                    btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
                     btn_act.clicked.connect(lambda _c, inf_dict=r: self._abrir_informe_en_workspace(inf_dict))
                 al.addWidget(btn_act)
                 self.tbl_bandeja.setCellWidget(i, 7, act_wrap)
@@ -1804,6 +1836,7 @@ class InformesAjusteTab(QWidget):
         self.btn_guardar_borrador.setVisible(est in (ESTADO_BORRADOR, ESTADO_PENDIENTE_REVISION))
         self.btn_guardar_borrador.setText("Guardar Cambios" if est == ESTADO_PENDIENTE_REVISION else "Guardar Borrador")
         self.btn_enviar_revision.setVisible(est == ESTADO_BORRADOR)
+        self.btn_enviar_revision.setEnabled(est == ESTADO_BORRADOR and self._lecturas_d_invalidas_count == 0)
 
         self.btn_devolver_correccion.setVisible(est == ESTADO_PENDIENTE_REVISION and es_revisor and bool(self._current_id))
         self.btn_revisar_firmar.setVisible(est == ESTADO_PENDIENTE_REVISION and es_revisor)
@@ -1815,13 +1848,144 @@ class InformesAjusteTab(QWidget):
         self.btn_reabrir_admin.setVisible(est == ESTADO_APROBADO and es_admin_user and bool(self._current_id))
 
     # =========================================================================
-    # Cálculo en vivo NOM-010 & tablas de mediciones
+    # Cálculo en vivo NOM-010, formato/validación por división d y tablas
     # =========================================================================
+    def _division_e_raw(self) -> str:
+        s = self.ed_div_e.text().strip().replace(",", "")
+        try:
+            if s and Decimal(s) > 0:
+                return s
+        except Exception:
+            pass
+        return "1"
+
+    def _division_e_float(self) -> float:
+        return _safe_float_cell_txt(self._division_e_raw()) or 1.0
+
+    def _ejemplos_multiplos_d(self, raw_txt: str, d_raw: str) -> str:
+        try:
+            v = Decimal(str(raw_txt).strip().replace(",", ""))
+            d_dec = Decimal(str(d_raw).strip().replace(",", ""))
+            if d_dec <= 0:
+                return "0"
+            q1 = (v // d_dec) * d_dec
+            q2 = q1 + d_dec
+            return f"{formatear_lectura_d(q1, d_raw)}, {formatear_lectura_d(q2, d_raw)}"
+        except Exception:
+            n_dec = decimales_de_d(d_raw)
+            d_dec = Decimal(str(d_raw or "1"))
+            return f"{formatear_lectura_d(0, d_raw)}, {formatear_lectura_d(d_dec, d_raw)}"
+
+    def _estilizar_celda_lectura(
+        self,
+        item: Optional[QTableWidgetItem],
+        raw_txt: str,
+        d_raw: str,
+        unidad: str,
+    ) -> bool:
+        if item is None:
+            return True
+        clean = str(raw_txt or "").strip()
+        if not clean or clean in ("—", "-", "/"):
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            item.setData(Qt.ItemDataRole.BackgroundRole, None)
+            f = item.font()
+            f.setBold(False)
+            item.setFont(f)
+            item.setToolTip("")
+            item.setData(Qt.ItemDataRole.UserRole + 10, False)
+            return True
+
+        if es_multiplo_de_d(clean, d_raw):
+            fmt = formatear_lectura_d(clean, d_raw)
+            if fmt and item.text() != fmt:
+                item.setText(fmt)
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            item.setData(Qt.ItemDataRole.BackgroundRole, None)
+            f = item.font()
+            f.setBold(False)
+            item.setFont(f)
+            item.setToolTip("")
+            item.setData(Qt.ItemDataRole.UserRole + 10, False)
+            return True
+
+        is_dark = PALETTE.get("canvas") == "#121214"
+        fg = QColor("#FF453A" if is_dark else "#C8102E")
+        bg = QColor(255, 69, 58, 42) if is_dark else QColor(200, 16, 46, 26)
+        item.setForeground(QBrush(fg))
+        item.setBackground(QBrush(bg))
+        f = item.font()
+        f.setBold(True)
+        item.setFont(f)
+        ej = self._ejemplos_multiplos_d(clean, d_raw)
+        item.setToolTip(
+            f"Lectura inválida para d = {d_raw} {unidad}: debe ser múltiplo de {d_raw} (ej. {ej})"
+        )
+        item.setData(Qt.ItemDataRole.UserRole + 10, True)
+        return False
+
+    def _validar_todas_lecturas_d(self) -> int:
+        d_raw = self._division_e_raw()
+        unidad = self.cmb_unidad.currentText()
+        invalid_cnt = 0
+        tablas = [self.tbl_mediciones, self.tbl_repetibilidad]
+        if hasattr(self, "chk_aplica_exc") and self.chk_aplica_exc.isChecked():
+            tablas.append(self.tbl_excentricidad)
+        else:
+            # Limpiar marcas en tabla oculta si Excentricidad no aplica
+            prev_u = self._updating_ui
+            self._updating_ui = True
+            self.tbl_excentricidad.blockSignals(True)
+            try:
+                for r in range(self.tbl_excentricidad.rowCount()):
+                    for c_i in (2, 4):
+                        it = self.tbl_excentricidad.item(r, c_i)
+                        if it is not None:
+                            self._estilizar_celda_lectura(it, "", d_raw, unidad)
+            finally:
+                self.tbl_excentricidad.blockSignals(False)
+                self._updating_ui = prev_u
+
+        prev_u = self._updating_ui
+        self._updating_ui = True
+        try:
+            for tbl in tablas:
+                tbl.blockSignals(True)
+                try:
+                    for r in range(tbl.rowCount()):
+                        for c_i in (2, 4):
+                            it = tbl.item(r, c_i)
+                            if it is None:
+                                continue
+                            if not self._estilizar_celda_lectura(it, it.text(), d_raw, unidad):
+                                invalid_cnt += 1
+                finally:
+                    tbl.blockSignals(False)
+        finally:
+            self._updating_ui = prev_u
+
+        self._lecturas_d_invalidas_count = invalid_cnt
+        if hasattr(self, "frm_alerta_division_d") and hasattr(self, "lbl_alerta_division_d"):
+            if invalid_cnt > 0:
+                self.lbl_alerta_division_d.setText(
+                    f"Hay {invalid_cnt} lectura(s) marcadas en rojo que no son múltiplo de d = {d_raw} {unidad}. "
+                    "Corrígelas antes de enviar a revisión (puedes guardar borrador)."
+                )
+                self.frm_alerta_division_d.setVisible(True)
+            else:
+                self.lbl_alerta_division_d.setText("")
+                self.frm_alerta_division_d.setVisible(False)
+        est = normalizar_estado_informe(self._current_data.get("estado"))
+        if hasattr(self, "btn_enviar_revision"):
+            self.btn_enviar_revision.setEnabled(est == ESTADO_BORRADOR and invalid_cnt == 0)
+        return invalid_cnt
+
     def _recalcular_nom010_en_vivo(self, schedule_preview: bool = True) -> None:
         if self._updating_ui:
             return
         cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
-        div_e = _safe_float_cell_txt(self.ed_div_e.text()) or 1.0
+        d_raw = self._division_e_raw()
+        div_e = _safe_float_cell_txt(d_raw) or 1.0
         unidad = self.cmb_unidad.currentText()
         cls_forzada = self.cmb_clase.currentData()
 
@@ -1848,62 +2012,82 @@ class InformesAjusteTab(QWidget):
                 it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.tbl_emt.setItem(i, c_i, it)
 
-        # Recalcular tabla Exactitud en vivo
-        self._recalcular_exactitud_en_tabla(nom["clase"], div_e, unidad)
+        # Recalcular tablas Linealidad, Repetibilidad y Excentricidad en vivo según división d
+        self._recalcular_exactitud_en_tabla(nom["clase"], div_e, unidad, d_raw=d_raw)
+        rep_rows = self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep")
+        self._poblar_tabla_subprueba(self.tbl_repetibilidad, rep_rows, "rep", d_raw=d_raw)
+        exc_rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
+        self._poblar_tabla_subprueba(self.tbl_excentricidad, exc_rows, "exc", d_raw=d_raw)
+        self._validar_todas_lecturas_d()
         if schedule_preview and self._stack.currentWidget() == self._page_workspace:
             self._schedule_preview_refresh()
 
-    def _poblar_tabla_exactitud(self, puntos: List[Dict[str, Any]]) -> None:
+    def _poblar_tabla_exactitud(self, puntos: List[Dict[str, Any]], d_raw: Optional[str] = None) -> None:
+        eff_d = d_raw or self._division_e_raw()
         self._updating_ui = True
+        self.tbl_mediciones.blockSignals(True)
         try:
             self.tbl_mediciones.setRowCount(len(puntos))
             for i, pt in enumerate(puntos):
-                self._set_row_medicion(i, pt)
+                self._set_row_medicion(i, pt, d_raw=eff_d)
         finally:
+            self.tbl_mediciones.blockSignals(False)
             self._updating_ui = False
 
-    def _set_row_medicion(self, row: int, pt: Dict[str, Any]) -> None:
+    def _fmt_lectura_celda_o_raw(self, raw_val: Any, num_val: Any, d_raw: str) -> str:
+        raw_s = str(raw_val).strip() if raw_val is not None else ""
+        if raw_s and not es_multiplo_de_d(raw_s, d_raw):
+            return raw_s
+        if raw_s:
+            return formatear_lectura_d(raw_s, d_raw)
+        if num_val is not None and num_val != "":
+            if not es_multiplo_de_d(num_val, d_raw):
+                return _fmt_cell(num_val)
+            return formatear_lectura_d(num_val, d_raw)
+        return ""
+
+    def _set_row_medicion(self, row: int, pt: Dict[str, Any], d_raw: Optional[str] = None) -> None:
+        eff_d = d_raw or self._division_e_raw()
+        ind_i_txt = self._fmt_lectura_celda_o_raw(pt.get("raw_ind_inicial"), pt.get("indicacion_inicial"), eff_d)
+        ind_f_txt = self._fmt_lectura_celda_o_raw(pt.get("raw_ind_final"), pt.get("indicacion_final"), eff_d)
+        err_i_txt = formatear_lectura_d(pt.get("error_inicial"), eff_d) if pt.get("error_inicial") is not None else ""
+        err_f_txt = formatear_lectura_d(pt.get("error_final"), eff_d) if pt.get("error_final") is not None else ""
+        emt_txt = f"±{formatear_lectura_d(pt.get('emt_valor'), eff_d)}" if pt.get("emt_valor") is not None else "—"
         vals = [
             str(pt.get("punto") or row + 1),
             _fmt_cell(pt.get("carga_conocida")),
-            _fmt_cell(pt.get("indicacion_inicial")),
-            _fmt_cell(pt.get("error_inicial")),
-            _fmt_cell(pt.get("indicacion_final")),
-            _fmt_cell(pt.get("error_final")),
-            f"±{_fmt_cell(pt.get('emt_valor'))}" if pt.get("emt_valor") is not None else "—",
-            "CUMPLE" if pt.get("cumple") is True else ("NO CUMPLE" if pt.get("cumple") is False else "—"),
+            ind_i_txt,
+            err_i_txt,
+            ind_f_txt,
+            err_f_txt,
+            emt_txt,
         ]
         for c_i, v in enumerate(vals):
             it = QTableWidgetItem(v)
             it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if c_i in (3, 5, 6, 7):
+            if c_i in (3, 5, 6):
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            if c_i == 7:
-                if pt.get("cumple") is True:
-                    it.setForeground(QColor(PALETTE.get("dot_green", "#34C759")))
-                elif pt.get("cumple") is False:
-                    it.setForeground(QColor(PALETTE.get("dot_red", "#C8102E")))
             self.tbl_mediciones.setItem(row, c_i, it)
 
-    def _recalcular_exactitud_en_tabla(self, clase: str, div_e: float, unidad: str) -> None:
+    def _recalcular_exactitud_en_tabla(
+        self, clase: str, div_e: float, unidad: str, d_raw: Optional[str] = None
+    ) -> None:
+        eff_d = d_raw or self._division_e_raw()
         self._updating_ui = True
+        self.tbl_mediciones.blockSignals(True)
         try:
             pts = self._leer_tabla_exactitud()
             ev = evaluar_mediciones_nom010(clase, div_e, pts, unidad_carga=unidad, unidad_division=unidad)
-            for i, pt in enumerate(ev["puntos"]):
-                self._set_row_medicion(i, pt)
-            if ev["todos_cumplen"] is True:
-                dictamen = "CUMPLE CON EMT EN SERVICIO (NOM-010-SCFI-1994)"
-                col = PALETTE.get("dot_green", "#34C759")
-            elif ev["todos_cumplen"] is False:
-                dictamen = "NO CUMPLE CON EMT EN SERVICIO"
-                col = PALETTE.get("dot_red", "#C8102E")
-            else:
-                dictamen = "PENDIENTE DE EVALUACIÓN"
-                col = PALETTE.get("text_secondary", "#6E6E73")
-            self.lbl_dictamen.setText(f"Dictamen: {dictamen}")
-            self.lbl_dictamen.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 13px; background: transparent;")
+            self.tbl_mediciones.setRowCount(len(ev["puntos"]))
+            for i, (orig, pt) in enumerate(zip(pts, ev["puntos"])):
+                merged = dict(pt)
+                if orig.get("raw_ind_inicial") is not None:
+                    merged["raw_ind_inicial"] = orig["raw_ind_inicial"]
+                if orig.get("raw_ind_final") is not None:
+                    merged["raw_ind_final"] = orig["raw_ind_final"]
+                self._set_row_medicion(i, merged, d_raw=eff_d)
         finally:
+            self.tbl_mediciones.blockSignals(False)
             self._updating_ui = False
 
     def _on_exactitud_cell_changed(self, item: QTableWidgetItem) -> None:
@@ -1918,54 +2102,70 @@ class InformesAjusteTab(QWidget):
             c_it = self.tbl_mediciones.item(r, 1)
             ii_it = self.tbl_mediciones.item(r, 2)
             if_it = self.tbl_mediciones.item(r, 4)
+            raw_ii = ii_it.text().strip() if ii_it else ""
+            raw_if = if_it.text().strip() if if_it else ""
             carga = _safe_float_cell(c_it)
-            if carga is None and _safe_float_cell(ii_it) is None and _safe_float_cell(if_it) is None:
+            if carga is None and _safe_float_cell(ii_it) is None and _safe_float_cell(if_it) is None and not raw_ii and not raw_if:
                 continue
             pts.append({
                 "punto": (p_it.text().strip() if p_it else "") or (r + 1),
                 "carga_conocida": carga if carga is not None else 0.0,
                 "indicacion_inicial": _safe_float_cell(ii_it),
                 "indicacion_final": _safe_float_cell(if_it),
+                "raw_ind_inicial": raw_ii,
+                "raw_ind_final": raw_if,
             })
         return pts
 
-    def _poblar_tabla_subprueba(self, tbl: QTableWidget, rows: List[Dict[str, Any]], kind: str) -> None:
+    def _poblar_tabla_subprueba(
+        self, tbl: QTableWidget, rows: List[Dict[str, Any]], kind: str, d_raw: Optional[str] = None
+    ) -> None:
+        eff_d = d_raw or self._division_e_raw()
         self._updating_ui = True
+        tbl.blockSignals(True)
         try:
             tbl.setRowCount(len(rows))
             for i, r in enumerate(rows):
                 lbl_0 = str(r.get("posicion") or r.get("punto") or (i + 1)) if kind == "exc" else str(r.get("punto") or (i + 1))
+                ind_i_txt = self._fmt_lectura_celda_o_raw(r.get("raw_ind_inicial"), r.get("indicacion_inicial"), eff_d)
+                ind_f_txt = self._fmt_lectura_celda_o_raw(r.get("raw_ind_final"), r.get("indicacion_final"), eff_d)
+                err_i_txt = formatear_lectura_d(r.get("error_inicial"), eff_d) if r.get("error_inicial") is not None else ""
+                err_f_txt = formatear_lectura_d(r.get("error_final"), eff_d) if r.get("error_final") is not None else ""
                 vals = [
                     lbl_0,
                     _fmt_cell(r.get("carga_conocida")),
-                    _fmt_cell(r.get("indicacion_inicial")),
-                    _fmt_cell(r.get("error_inicial")),
-                    _fmt_cell(r.get("indicacion_final")),
-                    _fmt_cell(r.get("error_final")),
-                    "CUMPLE" if r.get("cumple") is True else ("NO CUMPLE" if r.get("cumple") is False else "—"),
+                    ind_i_txt,
+                    err_i_txt,
+                    ind_f_txt,
+                    err_f_txt,
                 ]
                 for c_i, v in enumerate(vals):
                     it = QTableWidgetItem(v)
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if c_i in (3, 5, 6):
+                    if c_i in (3, 5):
                         it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     tbl.setItem(i, c_i, it)
         finally:
+            tbl.blockSignals(False)
             self._updating_ui = False
 
     def _leer_tabla_subprueba(self, tbl: QTableWidget, kind: str) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
-        div_e = _safe_float_cell_txt(self.ed_div_e.text()) or 1.0
+        div_e = self._division_e_float()
         unidad = self.cmb_unidad.currentText()
         cls = clasificar_instrumento_nom010(cap, div_e, unidad, unidad, self.cmb_clase.currentData())["clase"]
         raw_pts: List[Dict[str, Any]] = []
         for r in range(tbl.rowCount()):
             lbl = (tbl.item(r, 0).text().strip() if tbl.item(r, 0) else "") or str(r + 1)
+            ii_it = tbl.item(r, 2)
+            if_it = tbl.item(r, 4)
+            raw_ii = ii_it.text().strip() if ii_it else ""
+            raw_if = if_it.text().strip() if if_it else ""
             carga = _safe_float_cell(tbl.item(r, 1))
-            ind_i = _safe_float_cell(tbl.item(r, 2))
-            ind_f = _safe_float_cell(tbl.item(r, 4))
-            if carga is None and ind_i is None and ind_f is None:
+            ind_i = _safe_float_cell(ii_it)
+            ind_f = _safe_float_cell(if_it)
+            if carga is None and ind_i is None and ind_f is None and not raw_ii and not raw_if:
                 continue
             raw_pts.append({
                 "punto": lbl,
@@ -1973,6 +2173,8 @@ class InformesAjusteTab(QWidget):
                 "carga_conocida": carga if carga is not None else (ind_f or 0.0),
                 "indicacion_inicial": ind_i,
                 "indicacion_final": ind_f,
+                "raw_ind_inicial": raw_ii,
+                "raw_ind_final": raw_if,
             })
         if not raw_pts:
             return out
@@ -1980,21 +2182,29 @@ class InformesAjusteTab(QWidget):
         for orig, calc in zip(raw_pts, ev["puntos"]):
             m = dict(calc)
             m["posicion"] = orig["posicion"]
+            if orig.get("raw_ind_inicial") is not None:
+                m["raw_ind_inicial"] = orig["raw_ind_inicial"]
+            if orig.get("raw_ind_final") is not None:
+                m["raw_ind_final"] = orig["raw_ind_final"]
             out.append(m)
         return out
 
     def _on_rep_cell_changed(self, item: QTableWidgetItem) -> None:
         if self._updating_ui or item.column() not in (0, 1, 2, 4):
             return
+        d_raw = self._division_e_raw()
         rows = self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep")
-        self._poblar_tabla_subprueba(self.tbl_repetibilidad, rows, "rep")
+        self._poblar_tabla_subprueba(self.tbl_repetibilidad, rows, "rep", d_raw=d_raw)
+        self._validar_todas_lecturas_d()
         self._schedule_preview_refresh()
 
     def _on_exc_cell_changed(self, item: QTableWidgetItem) -> None:
         if self._updating_ui or item.column() not in (0, 1, 2, 4):
             return
+        d_raw = self._division_e_raw()
         rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
-        self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc")
+        self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc", d_raw=d_raw)
+        self._validar_todas_lecturas_d()
         self._schedule_preview_refresh()
 
     def _switch_prueba_subtab(self, idx: int) -> None:
@@ -2003,6 +2213,7 @@ class InformesAjusteTab(QWidget):
     def _on_aplica_exc_toggled(self, state: int) -> None:
         aplica = state == Qt.CheckState.Checked.value
         self._sync_exc_visibility(aplica)
+        self._validar_todas_lecturas_d()
         if not self._updating_ui:
             self._schedule_preview_refresh()
 
@@ -2013,32 +2224,51 @@ class InformesAjusteTab(QWidget):
 
     def _agregar_fila_prueba(self) -> None:
         idx = self.pruebas_stack.currentIndex()
+        d_raw = self._division_e_raw()
+        zero_fmt = formatear_lectura_d(0, d_raw) or "0"
         if idx == 0:
             self._updating_ui = True
-            r = self.tbl_mediciones.rowCount()
-            self.tbl_mediciones.insertRow(r)
-            self._set_row_medicion(r, {"punto": r + 1, "carga_conocida": 0, "indicacion_inicial": 0, "indicacion_final": 0})
-            self._updating_ui = False
+            self.tbl_mediciones.blockSignals(True)
+            try:
+                r = self.tbl_mediciones.rowCount()
+                self.tbl_mediciones.insertRow(r)
+                self._set_row_medicion(r, {"punto": r + 1, "carga_conocida": 0, "indicacion_inicial": 0, "indicacion_final": 0}, d_raw=d_raw)
+            finally:
+                self.tbl_mediciones.blockSignals(False)
+                self._updating_ui = False
         elif idx == 1:
             self._updating_ui = True
-            r = self.tbl_repetibilidad.rowCount()
-            self.tbl_repetibilidad.insertRow(r)
-            for c_i, val in enumerate((str(r + 1), "0", "0", "0", "0", "0", "—")):
-                it = QTableWidgetItem(val)
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tbl_repetibilidad.setItem(r, c_i, it)
-            self._updating_ui = False
+            self.tbl_repetibilidad.blockSignals(True)
+            try:
+                r = self.tbl_repetibilidad.rowCount()
+                self.tbl_repetibilidad.insertRow(r)
+                for c_i, val in enumerate((str(r + 1), "0", zero_fmt, zero_fmt, zero_fmt, zero_fmt)):
+                    it = QTableWidgetItem(val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if c_i in (3, 5):
+                        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.tbl_repetibilidad.setItem(r, c_i, it)
+            finally:
+                self.tbl_repetibilidad.blockSignals(False)
+                self._updating_ui = False
         else:
             if not self.chk_aplica_exc.isChecked():
                 self.chk_aplica_exc.setChecked(True)
             self._updating_ui = True
-            r = self.tbl_excentricidad.rowCount()
-            self.tbl_excentricidad.insertRow(r)
-            for c_i, val in enumerate((f"Punto {r + 1}", "0", "0", "0", "0", "0", "—")):
-                it = QTableWidgetItem(val)
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tbl_excentricidad.setItem(r, c_i, it)
-            self._updating_ui = False
+            self.tbl_excentricidad.blockSignals(True)
+            try:
+                r = self.tbl_excentricidad.rowCount()
+                self.tbl_excentricidad.insertRow(r)
+                for c_i, val in enumerate((f"Punto {r + 1}", "0", zero_fmt, zero_fmt, zero_fmt, zero_fmt)):
+                    it = QTableWidgetItem(val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if c_i in (3, 5):
+                        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.tbl_excentricidad.setItem(r, c_i, it)
+            finally:
+                self.tbl_excentricidad.blockSignals(False)
+                self._updating_ui = False
+        self._validar_todas_lecturas_d()
         self._schedule_preview_refresh()
 
     def _quitar_fila_prueba(self) -> None:
@@ -2162,6 +2392,19 @@ class InformesAjusteTab(QWidget):
         self._render_preview_pixmaps()
 
     def _guardar_informe(self, enviar_a_revision: bool = False) -> Optional[Dict[str, Any]]:
+        if enviar_a_revision:
+            invalidos = self._validar_todas_lecturas_d()
+            if invalidos > 0:
+                d_raw = self._division_e_raw()
+                unidad = self.cmb_unidad.currentText()
+                QMessageBox.warning(
+                    self,
+                    "Lecturas fuera de división d",
+                    f"No se puede enviar a revisión porque hay {invalidos} lectura(s) que no son múltiplo "
+                    f"de la división d = {d_raw} {unidad}.\n\n"
+                    "Las celdas inválidas están marcadas en rojo; corrígelas o usa 'Guardar Borrador'.",
+                )
+                return None
         payload = self._recolectar_payload()
         if not payload["cliente_nombre"] or not payload["folio_os"]:
             QMessageBox.warning(self, "Campos requeridos", "Selecciona o captura primero Cliente y Folio OS.")

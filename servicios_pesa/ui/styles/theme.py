@@ -984,6 +984,30 @@ QPushButton[variant="overflow"]:hover {{
     border-color: {border_hover};
 }}
 
+/* Botón secundario compacto para celdas de tabla y acciones secundarias */
+QPushButton[variant="tableBtn"] {{
+    background-color: {"#242426" if is_dark else "#FFFFFF"};
+    color: {"#F5F5F7" if is_dark else "#1D1D1F"};
+    border: 1px solid {"#38383A" if is_dark else "#D2D2D7"};
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 16px;
+}}
+QPushButton[variant="tableBtn"]:hover {{
+    background-color: {"#2C2C2E" if is_dark else "#F2F2F7"};
+    border-color: {"#636366" if is_dark else "#1D1D1F"};
+}}
+QPushButton[variant="tableBtn"]:pressed {{
+    background-color: {"#323236" if is_dark else "#E5E5EA"};
+}}
+QPushButton[variant="tableBtn"]:disabled {{
+    background-color: {disabled_bg};
+    color: {text_muted};
+    border-color: {border};
+}}
+
 /* Botón Éxito */
 QPushButton[class="success"], QPushButton[variant="success"] {{
     background-color: {success_btn_bg};
