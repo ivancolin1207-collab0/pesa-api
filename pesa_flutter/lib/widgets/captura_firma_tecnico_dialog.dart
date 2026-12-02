@@ -9,6 +9,7 @@ import '../services/api_service.dart';
 import '../services/firma_tecnico_service.dart';
 import '../services/sync_service.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/signature_png_exporter.dart';
 import 'signature_shield.dart';
 
 class CapturFirmaTecnicoDialog extends StatefulWidget {
@@ -128,8 +129,8 @@ class _CapturFirmaTecnicoDialogState extends State<CapturFirmaTecnicoDialog> {
     });
 
     try {
-      Uint8List? pngBytes = await _ctrl.toPngBytes(width: 560, height: 220);
-      pngBytes ??= await _ctrl.toPngBytes();
+      Uint8List? pngBytes = await exportSignatureToCleanPng(_ctrl, width: 560, height: 220);
+      pngBytes ??= await exportSignatureToCleanPng(_ctrl);
       if (pngBytes == null || pngBytes.lengthInBytes < 64) {
         throw Exception('No se pudo exportar el lienzo de firma como PNG.');
       }
