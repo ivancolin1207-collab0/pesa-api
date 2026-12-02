@@ -35,11 +35,15 @@ jobs:
 
       - name: Install dependencies and build release APK
         run: |
+          set -o pipefail
           if [ -f "$FLUTTER_ROOT/packages/flutter_tools/gradle/build.gradle.kts" ]; then
             sed -i 's/getOrElse("9\.[0-9]\+\.[0-9]\+")/getOrElse("8.11.1")/g' "$FLUTTER_ROOT/packages/flutter_tools/gradle/build.gradle.kts"
           fi
-          flutter pub get
-          flutter build apk --release --no-tree-shake-icons --android-skip-build-dependency-validation
+          flutter pub get || (sleep 5 && flutter pub get)
+          if ! flutter build apk --release --no-tree-shake-icons --android-skip-build-dependency-validation 2>&1 | tee /tmp/apk_build.log; then
+            echo "::error::$(tail -n 20 /tmp/apk_build.log | tr '\r\n' ' ')"
+            exit 1
+          fi
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.4+167.apk
 
       - name: Upload APK Artifact
