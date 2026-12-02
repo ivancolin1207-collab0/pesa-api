@@ -32,8 +32,6 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -110,6 +108,112 @@ def _estado_badge_meta(estado: str) -> tuple[str, str]:
     if est == ESTADO_PENDIENTE_REVISION:
         return ("En Revisión", PALETTE.get("brand", "#C8102E"))
     return ("Borrador", PALETTE.get("dot_neutral", "#8E8E93"))
+
+
+def _patron_key(p: Dict[str, Any]) -> str:
+    """Retorna la clave estable de un juego de pesas patrón (certificado o id)."""
+    cert = str(p.get("numero_certificado") or p.get("certificado") or "").strip()
+    if cert:
+        return cert
+    pid = p.get("id")
+    return f"id:{pid}" if pid is not None else ""
+
+
+def _repolish_widget(w: QWidget) -> None:
+    st = w.style()
+    if st is not None:
+        st.unpolish(w)
+        st.polish(w)
+    w.update()
+
+
+class _PatronCheckRow(QFrame):
+    """Fila interactiva completa para selección múltiple de pesas patrón."""
+
+    toggled_patron = pyqtSignal(str, bool)
+
+    def __init__(self, patron: Dict[str, Any], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.patron_data: Dict[str, Any] = dict(patron)
+        self.patron_key: str = _patron_key(patron)
+
+        cert = str(patron.get("numero_certificado") or patron.get("certificado") or "Sin certificado").strip()
+        ident = str(patron.get("identificador") or "").strip()
+        desc = str(patron.get("descripcion") or "").strip()
+        piezas = str(patron.get("piezas") or patron.get("numero_piezas") or "").strip()
+        clase = str(patron.get("clase_exactitud") or "").strip()
+        material = str(patron.get("material") or "").strip()
+
+        self.search_blob: str = " ".join(
+            s.lower() for s in (cert, ident, desc, piezas, clase, material) if s
+        )
+
+        self.setProperty("patronRow", True)
+        self.setProperty("selected", False)
+        self.setProperty("disabledRow", False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(10)
+
+        self.chk = QCheckBox()
+        self.chk.setFixedSize(20, 20)
+        self.chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk.toggled.connect(self._on_chk_toggled)
+        lay.addWidget(self.chk, 0, Qt.AlignmentFlag.AlignTop)
+
+        txt_col = QVBoxLayout()
+        txt_col.setContentsMargins(0, 0, 0, 0)
+        txt_col.setSpacing(2)
+
+        head_txt = f"{cert}  ·  {ident}" if ident else cert
+        self.lbl_head = QLabel(head_txt)
+        self.lbl_head.setStyleSheet("font-weight: 700; font-size: 12.5px; background: transparent; border: none;")
+        self.lbl_head.setWordWrap(True)
+        self.lbl_head.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        txt_col.addWidget(self.lbl_head)
+
+        meta_parts = [x for x in (desc, piezas, f"{clase} {material}".strip()) if x]
+        self.lbl_meta = QLabel("  ·  ".join(meta_parts) if meta_parts else "Pesa patrón de referencia")
+        self.lbl_meta.setProperty("role", "muted")
+        self.lbl_meta.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+        self.lbl_meta.setWordWrap(True)
+        self.lbl_meta.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        txt_col.addWidget(self.lbl_meta)
+
+        lay.addLayout(txt_col, 1)
+
+    def _on_chk_toggled(self, checked: bool) -> None:
+        self.setProperty("selected", bool(checked))
+        _repolish_widget(self)
+        self.toggled_patron.emit(self.patron_key, bool(checked))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.chk.isEnabled():
+            self.chk.toggle()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def set_checked_silent(self, checked: bool) -> None:
+        self.chk.blockSignals(True)
+        try:
+            self.chk.setChecked(bool(checked))
+        finally:
+            self.chk.blockSignals(False)
+        self.setProperty("selected", bool(checked))
+        _repolish_widget(self)
+
+    def set_editable(self, editable: bool) -> None:
+        self.chk.setEnabled(bool(editable))
+        self.setProperty("disabledRow", not editable)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if editable else Qt.CursorShape.ArrowCursor)
+        _repolish_widget(self)
+
+    def matches_filter(self, query: str) -> bool:
+        q = str(query or "").strip().lower()
+        return True if not q else (q in self.search_blob)
 
 
 class _SignalsBridge(QObject):
@@ -345,6 +449,10 @@ class InformesAjusteTab(QWidget):
         self._repo = InformeAjusteDesktopRepo()
         self._informes: List[Dict[str, Any]] = []
         self._patrones_cat: List[Dict[str, Any]] = []
+        self._patrones_seleccionados: set[str] = set()
+        self._patrones_extra_by_key: Dict[str, Dict[str, Any]] = {}
+        self._patron_rows: List[_PatronCheckRow] = []
+        self._patrones_editable: bool = True
         self._current_id: Optional[int] = None
         self._current_data: Dict[str, Any] = {}
         self._last_pdf_bytes: Optional[bytes] = None
@@ -766,6 +874,7 @@ class InformesAjusteTab(QWidget):
         lay.setSpacing(8)
 
         top = QHBoxLayout()
+        top.setSpacing(6)
         self.ed_buscar_patron = QLineEdit()
         self.ed_buscar_patron.setPlaceholderText("Filtrar pesas patrón por certificado, identificador o descripción...")
         self.ed_buscar_patron.textChanged.connect(self._filtrar_lista_patrones)
@@ -774,12 +883,45 @@ class InformesAjusteTab(QWidget):
         self.lbl_patrones_count = QLabel("0 patrones seleccionados")
         self.lbl_patrones_count.setProperty("role", "chip")
         top.addWidget(self.lbl_patrones_count)
+
+        self.btn_limpiar_patrones = QPushButton("Limpiar")
+        self.btn_limpiar_patrones.setProperty("variant", "tableBtn")
+        self.btn_limpiar_patrones.setFixedHeight(28)
+        self.btn_limpiar_patrones.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_limpiar_patrones.setToolTip("Deseleccionar todos los patrones")
+        self.btn_limpiar_patrones.clicked.connect(self._limpiar_patrones_seleccionados)
+        self.btn_limpiar_patrones.setVisible(False)
+        top.addWidget(self.btn_limpiar_patrones)
         lay.addLayout(top)
 
-        self.lst_patrones = QListWidget()
-        self.lst_patrones.setMinimumHeight(240)
-        self.lst_patrones.itemChanged.connect(self._on_patron_toggled)
-        lay.addWidget(self.lst_patrones, 1)
+        self.lbl_patrones_seleccionados = QLabel("")
+        self.lbl_patrones_seleccionados.setProperty("role", "muted")
+        self.lbl_patrones_seleccionados.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+        self.lbl_patrones_seleccionados.setWordWrap(True)
+        self.lbl_patrones_seleccionados.setVisible(False)
+        lay.addWidget(self.lbl_patrones_seleccionados)
+
+        self.scroll_patrones = QScrollArea()
+        self.scroll_patrones.setObjectName("patrones_scroll")
+        self.scroll_patrones.setWidgetResizable(True)
+        self.scroll_patrones.setMinimumHeight(240)
+        self.scroll_patrones.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._patrones_container = QWidget()
+        self._patrones_container.setObjectName("patrones_scroll_content")
+        self._patrones_lay = QVBoxLayout(self._patrones_container)
+        self._patrones_lay.setContentsMargins(6, 6, 6, 6)
+        self._patrones_lay.setSpacing(6)
+
+        self.lbl_patrones_empty = QLabel("Sin pesas patrón que coincidan con el filtro.")
+        self.lbl_patrones_empty.setProperty("role", "muted")
+        self.lbl_patrones_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_patrones_empty.setVisible(False)
+        self._patrones_lay.addWidget(self.lbl_patrones_empty)
+        self._patrones_lay.addStretch(1)
+
+        self.scroll_patrones.setWidget(self._patrones_container)
+        lay.addWidget(self.scroll_patrones, 1)
 
         form = QGridLayout()
         form.setHorizontalSpacing(10)
@@ -1248,61 +1390,122 @@ class InformesAjusteTab(QWidget):
     # =========================================================================
     # Carga de formulario, Patrones, NOM-010 y Sub-pruebas
     # =========================================================================
+    def _catalogo_patrones_combinado(self) -> List[Dict[str, Any]]:
+        """Retorna el catálogo oficial más patrones históricos seleccionados que ya no estén activos."""
+        combined: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for p in self._patrones_cat:
+            k = _patron_key(p)
+            if not k or k in seen_keys:
+                continue
+            seen_keys.add(k)
+            combined.append(dict(p))
+        for k in sorted(self._patrones_seleccionados):
+            if k not in seen_keys and k in self._patrones_extra_by_key:
+                seen_keys.add(k)
+                combined.append(dict(self._patrones_extra_by_key[k]))
+        return combined
+
     def _poblar_checklist_patrones(self) -> None:
-        prev_sel = self._patrones_seleccionados_certs()
-        filtro = self.ed_buscar_patron.text().strip().lower() if hasattr(self, "ed_buscar_patron") else ""
+        """Reconstruye las filas interactivas preservando intacta la selección múltiple."""
+        if not hasattr(self, "_patrones_lay"):
+            return
+        prev_updating = self._updating_ui
         self._updating_ui = True
         try:
-            self.lst_patrones.clear()
-            for p in self._patrones_cat:
-                cert = str(p.get("numero_certificado") or "")
-                ident = str(p.get("identificador") or "")
-                desc = str(p.get("descripcion") or "")
-                if filtro and not any(filtro in s.lower() for s in (cert, ident, desc)):
-                    continue
-                txt = f"{cert}  —  {ident}  ·  {desc}"
-                it = QListWidgetItem(txt)
-                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Checked if cert in prev_sel else Qt.CheckState.Unchecked)
-                it.setData(Qt.ItemDataRole.UserRole, p)
-                self.lst_patrones.addItem(it)
+            for row in self._patron_rows:
+                row.setParent(None)
+                row.deleteLater()
+            self._patron_rows.clear()
+
+            for p in self._catalogo_patrones_combinado():
+                row = _PatronCheckRow(p, self._patrones_container)
+                row.set_checked_silent(row.patron_key in self._patrones_seleccionados)
+                row.set_editable(self._patrones_editable)
+                row.toggled_patron.connect(self._on_patron_toggled)
+                insert_idx = max(0, self._patrones_lay.count() - 2)
+                self._patrones_lay.insertWidget(insert_idx, row)
+                self._patron_rows.append(row)
+
+            self._aplicar_filtro_patrones()
             self._actualizar_contador_patrones()
         finally:
-            self._updating_ui = False
+            self._updating_ui = prev_updating
+
+    def _aplicar_filtro_patrones(self) -> None:
+        """Filtra visualmente por visibilidad sin perder ningún patrón previamente seleccionado."""
+        filtro = self.ed_buscar_patron.text().strip().lower() if hasattr(self, "ed_buscar_patron") else ""
+        visibles = 0
+        for row in self._patron_rows:
+            vis = row.matches_filter(filtro)
+            row.setVisible(vis)
+            if vis:
+                visibles += 1
+        if hasattr(self, "lbl_patrones_empty"):
+            self.lbl_patrones_empty.setVisible(bool(self._patron_rows) and visibles == 0)
 
     def _filtrar_lista_patrones(self, _txt: str = "") -> None:
-        self._poblar_checklist_patrones()
+        self._aplicar_filtro_patrones()
 
-    def _on_patron_toggled(self, _item: QListWidgetItem) -> None:
+    def _on_patron_toggled(self, patron_key: str, checked: bool) -> None:
         if self._updating_ui:
             return
+        if checked and patron_key:
+            self._patrones_seleccionados.add(patron_key)
+        else:
+            self._patrones_seleccionados.discard(patron_key)
         self._actualizar_contador_patrones()
-        self._schedule_preview_refresh()
+        self._schedule_preview_refresh(delay_ms=300)
+
+    def _limpiar_patrones_seleccionados(self) -> None:
+        if not self._patrones_editable:
+            return
+        self._patrones_seleccionados.clear()
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            for row in self._patron_rows:
+                row.set_checked_silent(False)
+        finally:
+            self._updating_ui = prev_updating
+        self._actualizar_contador_patrones()
+        self._schedule_preview_refresh(delay_ms=300)
 
     def _actualizar_contador_patrones(self) -> None:
-        cnt = len(self._patrones_seleccionados_objs())
+        objs = self._patrones_seleccionados_objs()
+        cnt = len(objs)
         if hasattr(self, "lbl_patrones_count"):
             self.lbl_patrones_count.setText(f"{cnt} {'patrón seleccionado' if cnt == 1 else 'patrones seleccionados'}")
+        if hasattr(self, "btn_limpiar_patrones"):
+            self.btn_limpiar_patrones.setVisible(cnt > 0 and self._patrones_editable)
+        if hasattr(self, "lbl_patrones_seleccionados"):
+            certs_lbl = [
+                str(p.get("numero_certificado") or p.get("certificado") or "").strip()
+                for p in objs
+            ]
+            certs_lbl = [c for c in certs_lbl if c]
+            if certs_lbl:
+                self.lbl_patrones_seleccionados.setText(f"Seleccionados: {', '.join(certs_lbl)}")
+                self.lbl_patrones_seleccionados.setVisible(True)
+            else:
+                self.lbl_patrones_seleccionados.setText("")
+                self.lbl_patrones_seleccionados.setVisible(False)
 
-    def _patrones_seleccionados_certs(self) -> set:
-        out = set()
-        if not hasattr(self, "lst_patrones"):
-            return out
-        for i in range(self.lst_patrones.count()):
-            it = self.lst_patrones.item(i)
-            if it.checkState() == Qt.CheckState.Checked:
-                p = it.data(Qt.ItemDataRole.UserRole) or {}
-                out.add(str(p.get("numero_certificado") or ""))
-        return out
+    def _patrones_seleccionados_certs(self) -> set[str]:
+        return set(self._patrones_seleccionados)
 
     def _patrones_seleccionados_objs(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
-        if not hasattr(self, "lst_patrones"):
-            return out
-        for i in range(self.lst_patrones.count()):
-            it = self.lst_patrones.item(i)
-            if it.checkState() == Qt.CheckState.Checked:
-                out.append(dict(it.data(Qt.ItemDataRole.UserRole) or {}))
+        seen: set[str] = set()
+        for p in self._patrones_cat:
+            k = _patron_key(p)
+            if k and k in self._patrones_seleccionados and k not in seen:
+                seen.add(k)
+                out.append(dict(p))
+        for k in sorted(self._patrones_seleccionados):
+            if k not in seen and k in self._patrones_extra_by_key:
+                seen.add(k)
+                out.append(dict(self._patrones_extra_by_key[k]))
         return out
 
     def _cargar_en_formulario(self, d: Dict[str, Any], is_new: bool = False) -> None:
@@ -1355,14 +1558,29 @@ class InformesAjusteTab(QWidget):
             self.ed_trazabilidad.setText(str(d.get("trazabilidad_nota") or DEFAULT_TRAZABILIDAD))
             self.ed_observaciones.setPlainText(str(d.get("observaciones") or ""))
 
-            # Marcar patrones
-            certs_sel = {str(p.get("numero_certificado") or "") for p in (d.get("patrones_utilizados") or [])}
+            # Marcar múltiples patrones restaurando estado fuente de verdad
+            self._patrones_seleccionados.clear()
+            self._patrones_extra_by_key.clear()
+            raw_pats = d.get("patrones_utilizados") or d.get("patrones_snapshot") or []
+            cat_keys = {_patron_key(p) for p in self._patrones_cat}
+            for p in raw_pats:
+                if not isinstance(p, dict):
+                    continue
+                k = _patron_key(p)
+                if k:
+                    self._patrones_seleccionados.add(k)
+                    if k not in cat_keys:
+                        self._patrones_extra_by_key[k] = dict(p)
+            raw_ids = {int(pid) for pid in (d.get("patrones_ids") or []) if pid is not None}
+            if raw_ids:
+                for p in self._patrones_cat:
+                    pid = p.get("id")
+                    if pid is not None and int(pid) in raw_ids:
+                        k = _patron_key(p)
+                        if k:
+                            self._patrones_seleccionados.add(k)
             self.ed_buscar_patron.clear()
-            for i in range(self.lst_patrones.count()):
-                it = self.lst_patrones.item(i)
-                p = it.data(Qt.ItemDataRole.UserRole) or {}
-                it.setCheckState(Qt.CheckState.Checked if str(p.get("numero_certificado") or "") in certs_sel else Qt.CheckState.Unchecked)
-            self._actualizar_contador_patrones()
+            self._poblar_checklist_patrones()
 
             self.chk_sustitucion.setChecked(bool(d.get("aplica_cargas_sustitucion", False)))
             self._poblar_tabla_exactitud(d.get("mediciones") or [])
@@ -1403,7 +1621,10 @@ class InformesAjusteTab(QWidget):
             ed.setReadOnly(not editable)
         self.cmb_unidad.setEnabled(editable)
         self.cmb_clase.setEnabled(editable)
-        self.lst_patrones.setEnabled(editable)
+        self._patrones_editable = editable
+        for row in self._patron_rows:
+            row.set_editable(editable)
+        self._actualizar_contador_patrones()
         self.chk_aplica_exc.setEnabled(editable)
         self.cmb_forma_exc.setEnabled(editable)
         self.cmb_motivo_no_exc.setEnabled(editable)
@@ -1690,7 +1911,9 @@ class InformesAjusteTab(QWidget):
             "division_e": _safe_float_cell_txt(self.ed_div_e.text()) or 1.0,
             "unidad_medida": self.cmb_unidad.currentText(),
             "clase_exactitud": self.cmb_clase.currentData(),
-            "patrones_utilizados": self._patrones_seleccionados_objs(),
+            "patrones_utilizados": (pats_sel := self._patrones_seleccionados_objs()),
+            "patrones_ids": [int(p["id"]) for p in pats_sel if p.get("id") is not None],
+            "patrones_snapshot": [dict(p) for p in pats_sel],
             "metodo_ajuste": self.ed_metodo.text().strip() or DEFAULT_METODO_AJUSTE,
             "norma_aplicable": self.ed_norma.text().strip() or DEFAULT_NORMA_APLICABLE,
             "trazabilidad_nota": self.ed_trazabilidad.text().strip() or DEFAULT_TRAZABILIDAD,
@@ -1705,10 +1928,13 @@ class InformesAjusteTab(QWidget):
         })
         return payload
 
-    def _schedule_preview_refresh(self) -> None:
+    def _schedule_preview_refresh(self, delay_ms: Optional[int] = None) -> None:
         if self._updating_ui:
             return
-        self._preview_timer.start()
+        if delay_ms is not None:
+            self._preview_timer.start(int(delay_ms))
+        else:
+            self._preview_timer.start(600)
 
     def _trigger_preview_now(self) -> None:
         if not self._current_data and not self.ed_folio_os.text().strip():

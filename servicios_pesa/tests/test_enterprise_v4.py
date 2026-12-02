@@ -4134,5 +4134,196 @@ class TestV435OsoccMultiCelda(unittest.TestCase):
         self.assertIsNone(ent_res)
 
 
+class TestV436InformesMultiPatrones(unittest.TestCase):
+    """Pruebas v4.3.6: selección múltiple de pesas patrón, filtro no destructivo y PDF 2 páginas."""
+
+    def test_01_seleccion_multiple_con_filtro_reapertura_y_limpiar_light_dark(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtCore import Qt, QPoint
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+        from ui.styles.theme import generate_stylesheet
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        catalogo = [
+            dict(p, id=idx + 1) for idx, p in enumerate(SEED_PATRONES_OFICIALES)
+        ]
+
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                qss = generate_stylesheet(mode)
+                self.assertIn("QFrame[patronRow=\"true\"][selected=\"true\"]", qss)
+                self.assertIn("QCheckBox::indicator", qss)
+                self.assertIn("check_white.svg", qss)
+
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _self: None):
+                    inf = InformesAjusteTab()
+                inf.resize(1280, 820)
+                inf._patrones_cat = [dict(p) for p in catalogo]
+                inf._poblar_checklist_patrones()
+                inf.editor_tabs.setCurrentIndex(1)
+                inf._stack.setCurrentWidget(inf._page_workspace)
+                inf.show()
+                _app.processEvents()
+
+                self.assertEqual(len(inf._patron_rows), len(SEED_PATRONES_OFICIALES))
+                self.assertEqual(inf.lbl_patrones_count.text(), "0 patrones seleccionados")
+                self.assertFalse(inf.btn_limpiar_patrones.isVisible())
+                self.assertFalse(inf.lbl_patrones_seleccionados.isVisible())
+
+                # 1) Seleccionar 1er patrón haciendo clic en el checkbox
+                row1 = next(r for r in inf._patron_rows if r.patron_key == "CCA.26.01762")
+                QTest.mouseClick(row1.chk, Qt.MouseButton.LeftButton)
+                _app.processEvents()
+                self.assertTrue(row1.chk.isChecked())
+                self.assertEqual(inf.lbl_patrones_count.text(), "1 patrón seleccionado")
+                self.assertEqual(inf._preview_timer.interval(), 300)
+
+                # 2) Filtrar por "F1" sin perder CCA.26.01762 y seleccionar 2o patrón haciendo clic en el cuerpo de la fila
+                inf.ed_buscar_patron.setText("F1")
+                _app.processEvents()
+                self.assertFalse(row1.isVisible())
+                self.assertIn("CCA.26.01762", inf._patrones_seleccionados_certs())
+
+                row2 = next(r for r in inf._patron_rows if r.patron_key == "CCA.26.00109")
+                self.assertTrue(row2.isVisible())
+                QTest.mouseClick(
+                    row2,
+                    Qt.MouseButton.LeftButton,
+                    pos=QPoint(max(40, row2.width() // 2), max(10, row2.height() // 2)),
+                )
+                _app.processEvents()
+                self.assertTrue(row2.chk.isChecked())
+                self.assertEqual(inf.lbl_patrones_count.text(), "2 patrones seleccionados")
+                self.assertTrue(inf.lbl_patrones_seleccionados.isVisible())
+                self.assertIn("CCA.26.01762", inf.lbl_patrones_seleccionados.text())
+                self.assertIn("CCA.26.00109", inf.lbl_patrones_seleccionados.text())
+
+                # 3) Limpiar filtro -> 1ro y 2o siguen marcados; marcar 3er patrón (CCA.26.01960)
+                inf.ed_buscar_patron.clear()
+                _app.processEvents()
+                self.assertTrue(row1.isVisible())
+                self.assertTrue(row1.chk.isChecked())
+                self.assertTrue(row2.chk.isChecked())
+
+                row3 = next(r for r in inf._patron_rows if r.patron_key == "CCA.26.01960")
+                QTest.mouseClick(row3.chk, Qt.MouseButton.LeftButton)
+                _app.processEvents()
+
+                self.assertEqual(inf.lbl_patrones_count.text(), "3 patrones seleccionados")
+                self.assertTrue(inf.btn_limpiar_patrones.isVisible())
+                payload = inf._recolectar_payload()
+                certs_payload = [p["numero_certificado"] for p in payload["patrones_utilizados"]]
+                self.assertEqual(certs_payload, ["CCA.26.01762", "CCA.26.01960", "CCA.26.00109"])
+                self.assertEqual(len(payload["patrones_ids"]), 3)
+                self.assertEqual(len(payload["patrones_snapshot"]), 3)
+
+                # 4) Persistencia al reabrir informe (incluso si _on_list_done llega después)
+                reopen_data = dict(payload, id=901, numero_informe="INF-AJ-26-901", folio_os="OS-26-901", cliente_nombre="Cliente Prueba")
+                inf._cargar_en_formulario(reopen_data, is_new=False)
+                _app.processEvents()
+                self.assertEqual(len(inf._patrones_seleccionados_objs()), 3)
+                inf._on_list_done(inf._list_seq, [], [dict(p) for p in catalogo])
+                _app.processEvents()
+                self.assertEqual(inf.lbl_patrones_count.text(), "3 patrones seleccionados")
+                self.assertEqual(
+                    {p["numero_certificado"] for p in inf._patrones_seleccionados_objs()},
+                    {"CCA.26.01762", "CCA.26.00109", "CCA.26.01960"},
+                )
+
+                # 5) Botón Limpiar deselecciona todos
+                inf.btn_limpiar_patrones.click()
+                _app.processEvents()
+                self.assertEqual(inf.lbl_patrones_count.text(), "0 patrones seleccionados")
+                self.assertFalse(inf.btn_limpiar_patrones.isVisible())
+                self.assertFalse(inf.lbl_patrones_seleccionados.isVisible())
+                self.assertEqual(inf._patrones_seleccionados_objs(), [])
+                inf.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+    def test_02_pdf_multi_patrones_estrictamente_2_paginas_pymupdf(self) -> None:
+        import fitz  # PyMuPDF (motor nativo empaquetado en Servicios_PESA)
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        by_cert = {p["numero_certificado"]: dict(p) for p in SEED_PATRONES_OFICIALES}
+        tres_patrones = [
+            by_cert["CCA.26.01762"],
+            by_cert["CCA.26.00109"],
+            by_cert["CCA.26.01960"],
+        ]
+
+        base_datos = {
+            "numero_informe": "INF-AJ-26-436",
+            "folio_os": "OS-26-436",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Parque Industrial Opción Los Nogales, San José Iturbide, Gto.",
+            "fecha_servicio": "2026-12-01",
+            "marca": "Mettler Toledo",
+            "modelo": "IND570",
+            "numero_serie": "MT-2026-436",
+            "id_instrumento": "BASC-04",
+            "ubicacion": "Tolva Mezcladora",
+            "tipo_instrumento": "Tolva",
+            "capacidad_maxima": 4000,
+            "division_e": 1,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": False,
+            "motivo_no_excentricidad": "tolva",
+            "tecnico_nombre": "Néstor Arias",
+            "estado": "PENDIENTE_REVISION",
+            "patrones_utilizados": tres_patrones,
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 0, "indicacion_inicial": 0, "indicacion_final": 0},
+                {"punto": 2, "carga_conocida": 500, "indicacion_inicial": 501, "indicacion_final": 500},
+                {"punto": 3, "carga_conocida": 2000, "indicacion_inicial": 2002, "indicacion_final": 2000},
+                {"punto": 4, "carga_conocida": 4000, "indicacion_inicial": 4004, "indicacion_final": 4000},
+            ],
+            "repetibilidad": [
+                {"punto": 1, "carga_conocida": 2000, "indicacion_inicial": 2002, "indicacion_final": 2000},
+                {"punto": 2, "carga_conocida": 2000, "indicacion_inicial": 2001, "indicacion_final": 2000},
+                {"punto": 3, "carga_conocida": 2000, "indicacion_inicial": 2002, "indicacion_final": 2000},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_3_path = str(Path(tmpdir) / "informe_3_patrones.pdf")
+            pdf_3_bytes = generar_pdf_informe_ajuste(base_datos, output_path=pdf_3_path)
+            doc3 = fitz.open(pdf_3_path)
+            try:
+                self.assertEqual(len(doc3), 2)
+                txt_p1 = doc3[0].get_text("text")
+                for cert in ("CCA.26.01762", "CCA.26.00109", "CCA.26.01960"):
+                    self.assertIn(cert, txt_p1)
+                self.assertIn("5. FIRMAS DE RESPONSABILIDAD", txt_p1)
+                self.assertIn("BSC 201 a BSC 250", txt_p1)
+                self.assertNotIn("...", txt_p1)
+            finally:
+                doc3.close()
+
+            qimgs = render_pdf_pages_to_qimages(pdf_3_bytes, scale=1.3)
+            self.assertEqual(len(qimgs), 2)
+
+            # Stress-test: 6 patrones y los 11 patrones oficiales -> sigue siendo estrictamente 2 páginas
+            for subset in (SEED_PATRONES_OFICIALES[:6], list(SEED_PATRONES_OFICIALES)):
+                d_sub = dict(base_datos, patrones_utilizados=[dict(p) for p in subset])
+                pdf_bytes = generar_pdf_informe_ajuste(d_sub)
+                doc_s = fitz.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    self.assertEqual(len(doc_s), 2)
+                    txt_s = doc_s[0].get_text("text")
+                    for p in subset:
+                        self.assertIn(p["numero_certificado"], txt_s)
+                    self.assertIn("5. FIRMAS DE RESPONSABILIDAD", txt_s)
+                finally:
+                    doc_s.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

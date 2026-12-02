@@ -239,6 +239,10 @@ def generate_stylesheet(modo: str = "light") -> str:
     chip_bg = "#2C2C2E" if is_dark else "#F5F5F7"
     chip_border = "#3A3A3C" if is_dark else "#D2D2D7"
     chip_hover_bg = "#3A3A3E" if is_dark else "#E5E5EA"
+    cb_border = "#48484A" if is_dark else "#C7C7CC"
+    cb_disabled_border = "#38383A" if is_dark else "#E5E5EA"
+    patron_row_sel_bg = "#262629" if is_dark else "#F2F2F7"
+    patron_row_sel_border = brand_active
 
     return f"""
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1246,11 +1250,11 @@ QFrame[frameShape="4"], QFrame[frameShape="5"] {{
     color: {border}; border: none; background: {border};
 }}
 
-/* ─── CheckBox con icono check SVG nítido ─────────────────────────────────── */
+/* ─── CheckBox y selectores de filas con icono check SVG nítido ────────────── */
 QCheckBox {{ color: {text_primary}; spacing: 8px; background: transparent; border: none; }}
 QCheckBox::indicator {{
-    width: 17px; height: 17px;
-    border: 1.5px solid {border_strong};
+    width: 18px; height: 18px;
+    border: 1.5px solid {cb_border};
     border-radius: 5px;
     background: {c["bg_input"]};
 }}
@@ -1259,7 +1263,59 @@ QCheckBox::indicator:checked {{
     border-color: {brand};
     image: url("{check_white_svg}");
 }}
-QCheckBox::indicator:hover {{ border-color: {border_hover}; }}
+QCheckBox::indicator:hover:!checked {{ border-color: {text_primary}; }}
+QCheckBox::indicator:disabled {{
+    background: {disabled_bg};
+    border-color: {cb_disabled_border};
+}}
+QCheckBox::indicator:checked:disabled {{
+    background: {border_hover};
+    border-color: {border_hover};
+    image: url("{check_white_svg}");
+}}
+
+QListWidget::indicator, QAbstractItemView::indicator {{
+    width: 18px; height: 18px;
+    border: 1.5px solid {cb_border};
+    border-radius: 5px;
+    background: {c["bg_input"]};
+}}
+QListWidget::indicator:checked, QAbstractItemView::indicator:checked {{
+    background: {brand};
+    border-color: {brand};
+    image: url("{check_white_svg}");
+}}
+QListWidget::indicator:hover:!checked, QAbstractItemView::indicator:hover:!checked {{
+    border-color: {text_primary};
+}}
+
+/* ─── Lista interactiva de Pesas Patrón (Informes de Ajuste) ───────────────── */
+QScrollArea#patrones_scroll {{
+    background: {canvas};
+    border: 1px solid {border};
+    border-radius: 10px;
+}}
+QWidget#patrones_scroll_content {{
+    background: transparent;
+    border: none;
+}}
+QFrame[patronRow="true"] {{
+    background: {surface};
+    border: 1px solid {border};
+    border-radius: 8px;
+}}
+QFrame[patronRow="true"]:hover {{
+    background: {hover};
+    border-color: {cb_border};
+}}
+QFrame[patronRow="true"][selected="true"] {{
+    background: {patron_row_sel_bg};
+    border: 1.5px solid {patron_row_sel_border};
+}}
+QFrame[patronRow="true"][disabledRow="true"] {{
+    background: {card_disabled_bg};
+    border-color: {card_disabled_border};
+}}
 
 /* ─── RadioButton ─────────────────────────────────────────────────────────── */
 QRadioButton {{ color: {text_primary}; spacing: 8px; background: transparent; border: none; }}

@@ -877,12 +877,12 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     y = _draw_table_block(c, margin, y, emt_cols, emt_headers, emt_rows_tbl, hdr_h=5.2 * mm, row_h=5.2 * mm)
     y -= 3.0 * mm
 
-    # Sección 4: Patrones de Referencia y Trazabilidad
+    # Sección 4: Patrones de Referencia y Trazabilidad (multi-patrón con wrapping real y densidad adaptativa)
     y = _draw_section_bar(c, margin, y, usable_w, "4. PATRONES DE REFERENCIA UTILIZADOS Y TRAZABILIDAD")
-    patrones = datos.get("patrones_utilizados") or []
-    pat_cols = [0.15 * usable_w, 0.16 * usable_w, 0.34 * usable_w, 0.10 * usable_w, 0.25 * usable_w]
+    patrones = datos.get("patrones_utilizados") or datos.get("patrones_snapshot") or []
+    pat_cols = [0.15 * usable_w, 0.16 * usable_w, 0.35 * usable_w, 0.09 * usable_w, 0.25 * usable_w]
     pat_headers = ["No. Certificado", "Identificador", "Descripción / Capacidad", "Piezas", "Clase / Material"]
-    pat_src = patrones[:6] if patrones else [{
+    pat_src = list(patrones) if patrones else [{
         "numero_certificado": "Sin patrón asignado",
         "identificador": "-",
         "descripcion": "Seleccione al menos un juego de pesas patrón",
@@ -890,8 +890,87 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         "clase_exactitud": "M1 / F1",
         "material": "",
     }]
-    hdr_h_p = 5.2 * mm
-    pat_rh = 5.2 * mm
+    trazabilidad = _clean_pdf_txt(
+        datos.get("trazabilidad_nota")
+        or "Trazabilidad metrológica garantizada mediante certificados de calibración vigentes con referencia al CENAM conforme a NOM-EM-020-SE-2020."
+    )
+
+    # Perfiles: (font_size, leading, hdr_h_mm, v_pad_mm, traz_fs, traz_lead, sig_gap_above_mm, sig_img_h_mm, sig_sub_drop_mm, min_sig_top_mm)
+    pat_profiles = [
+        (6.8, 8.2, 5.2, 1.8, 6.9, 8.2, 20.0, 16.0, 7.5, 52.0),
+        (6.4, 7.6, 4.8, 1.3, 6.6, 7.8, 17.5, 14.0, 7.2, 49.0),
+        (5.9, 7.0, 4.4, 1.0, 6.3, 7.4, 15.0, 12.0, 6.8, 46.0),
+        (5.3, 6.3, 4.0, 0.7, 5.9, 6.9, 13.0, 10.5, 6.5, 43.5),
+    ]
+
+    chosen_layout = None
+    for prof in pat_profiles:
+        p_fs, p_lead, hdr_h_mm, v_pad_mm, tr_fs, tr_lead, s_gap_mm, s_img_mm, s_drop_mm, min_sig_mm = prof
+        hdr_h_p = hdr_h_mm * mm
+        v_pad = v_pad_mm * mm
+        measured_rows: List[Tuple[float, List[Paragraph]]] = []
+        tot_rows_h = 0.0
+        for pt in pat_src:
+            clase_mat = f"{pt.get('clase_exactitud', '')} {pt.get('material', '')}".strip()
+            vals = [
+                _clean_pdf_txt(pt.get("numero_certificado") or pt.get("certificado")),
+                _clean_pdf_txt(pt.get("identificador")),
+                _clean_pdf_txt(pt.get("descripcion")),
+                _clean_pdf_txt(pt.get("piezas") or pt.get("numero_piezas")),
+                _clean_pdf_txt(clase_mat),
+            ]
+            row_pars: List[Paragraph] = []
+            max_ph = 0.0
+            for col_i, (cw, vtxt) in enumerate(zip(pat_cols, vals)):
+                st_cell = ParagraphStyle(
+                    name=f"_pat_c_{col_i}_{p_fs}",
+                    fontName="Helvetica-Bold" if col_i == 0 else "Helvetica",
+                    fontSize=p_fs,
+                    leading=p_lead,
+                    textColor=TEXT_DARK,
+                    alignment=TA_LEFT if col_i == 2 else TA_CENTER,
+                )
+                par = Paragraph(_xml_escape(vtxt).replace("\n", "<br/>"), st_cell)
+                _, ph = par.wrapOn(c, max(8.0, cw - 2.4 * mm), 100 * mm)
+                if ph > max_ph:
+                    max_ph = ph
+                row_pars.append(par)
+            row_h = max(p_lead + v_pad, max_ph + v_pad)
+            tot_rows_h += row_h
+            measured_rows.append((row_h, row_pars))
+
+        st_traz = ParagraphStyle(
+            name=f"_traz_p_{tr_fs}",
+            fontName="Helvetica",
+            fontSize=tr_fs,
+            leading=tr_lead,
+            textColor=TEXT_MUTED,
+            alignment=TA_LEFT,
+        )
+        par_traz = Paragraph(_xml_escape(trazabilidad).replace("\n", "<br/>"), st_traz)
+        _, traz_ph = par_traz.wrapOn(c, max(16.0, usable_w - 2.0 * mm), 40 * mm)
+        total_needed = hdr_h_p + tot_rows_h + 1.5 * mm + traz_ph + 2.5 * mm
+        chosen_layout = (
+            prof, hdr_h_p, measured_rows, par_traz, traz_ph,
+            s_gap_mm, s_img_mm, s_drop_mm, min_sig_mm,
+        )
+        if y - total_needed >= min_sig_mm * mm:
+            break
+
+    assert chosen_layout is not None
+    (
+        (p_fs, _p_lead, hdr_h_mm, _v_pad_mm, _tr_fs, _tr_lead, s_gap_mm, s_img_mm, s_drop_mm, _min_sig_mm),
+        hdr_h_p,
+        measured_rows,
+        par_traz,
+        traz_ph,
+        s_gap_mm,
+        s_img_mm,
+        s_drop_mm,
+        _min_sig_mm,
+    ) = chosen_layout
+
+    hdr_fs = max(5.6, min(6.9, p_fs + 0.1))
     cx = margin
     for cw, htxt in zip(pat_cols, pat_headers):
         c.setFillColor(BG_SUBTLE)
@@ -899,66 +978,40 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         c.setLineWidth(0.5)
         c.rect(cx, y - hdr_h_p, cw, hdr_h_p, stroke=1, fill=1)
         c.setFillColor(TEXT_DARK)
-        c.setFont("Helvetica-Bold", 6.9)
-        c.drawCentredString(cx + cw / 2.0, y - hdr_h_p + 1.7 * mm, htxt)
+        c.setFont("Helvetica-Bold", hdr_fs)
+        c.drawCentredString(cx + cw / 2.0, y - hdr_h_p + (hdr_h_p - hdr_fs) * 0.42, htxt)
         cx += cw
     y -= hdr_h_p
 
-    for idx_p, pt in enumerate(pat_src):
+    for idx_p, (row_h, row_pars) in enumerate(measured_rows):
         fill_c = BG_SUBTLE if idx_p % 2 == 1 else colors.white
-        clase_mat = f"{pt.get('clase_exactitud', '')} {pt.get('material', '')}".strip()
-        vals = [
-            _clean_pdf_txt(pt.get("numero_certificado") or pt.get("certificado")),
-            _clean_pdf_txt(pt.get("identificador")),
-            _clean_pdf_txt(pt.get("descripcion")),
-            _clean_pdf_txt(pt.get("piezas") or pt.get("numero_piezas")),
-            _clean_pdf_txt(clase_mat),
-        ]
         cx = margin
-        for col_i, (cw, vtxt) in enumerate(zip(pat_cols, vals)):
+        for cw, par in zip(pat_cols, row_pars):
             c.setFillColor(fill_c)
             c.setStrokeColor(BORDER_GRAY)
             c.setLineWidth(0.45)
-            c.rect(cx, y - pat_rh, cw, pat_rh, stroke=1, fill=1)
-            c.setFillColor(TEXT_DARK)
-            c.setFont("Helvetica-Bold" if col_i == 0 else "Helvetica", 6.7)
-            txt = vtxt
-            while c.stringWidth(txt, "Helvetica", 6.7) > cw - 3 * mm and len(txt) > 3:
-                txt = txt[:-4] + "..."
-            if col_i == 2:
-                c.drawString(cx + 1.5 * mm, y - pat_rh + 1.5 * mm, txt)
-            else:
-                c.drawCentredString(cx + cw / 2.0, y - pat_rh + 1.5 * mm, txt)
+            c.rect(cx, y - row_h, cw, row_h, stroke=1, fill=1)
+            _, ph = par.wrapOn(c, max(8.0, cw - 2.4 * mm), 100 * mm)
+            dy = (y - row_h) + max(0.0, (row_h - ph) / 2.0)
+            par.drawOn(c, cx + 1.2 * mm, dy)
             cx += cw
-        y -= pat_rh
+        y -= row_h
 
-    trazabilidad = _clean_pdf_txt(
-        datos.get("trazabilidad_nota")
-        or "Trazabilidad metrológica garantizada mediante certificados de calibración vigentes con referencia al CENAM conforme a NOM-EM-020-SE-2020."
-    )
-    c.setFillColor(TEXT_MUTED)
-    _draw_paragraph_box(
-        c,
-        trazabilidad,
-        margin + 1 * mm,
-        y - 8.2 * mm,
-        usable_w - 2 * mm,
-        7.5 * mm,
-        font_name="Helvetica",
-        font_size=6.9,
-        leading=8.2,
-        color=TEXT_MUTED,
-        valign="top",
-    )
-    y -= 9.5 * mm
+    y -= 1.5 * mm
+    par_traz.drawOn(c, margin + 1.0 * mm, y - traz_ph)
+    y -= (traz_ph + 2.5 * mm)
 
     # Sección 5: Firmas abiertas minimalistas (SIN contornos ni textos duplicados)
-    sig_top = min(y, 56 * mm)
-    sig_top = _draw_section_bar(c, margin, sig_top, usable_w, "5. FIRMAS DE RESPONSABILIDAD")
+    sig_top = min(y - 1.0 * mm, 55.0 * mm)
+    sig_bar_bottom = _draw_section_bar(c, margin, sig_top, usable_w, "5. FIRMAS DE RESPONSABILIDAD")
     col_gap = 16 * mm
     col_w = (usable_w - col_gap) / 2.0
     line_len = min(65 * mm, col_w - 10 * mm)
-    line_y = sig_top - 20.5 * mm
+    sub_drop = s_drop_mm * mm
+    min_line_y = 18.0 * mm + sub_drop
+    eff_sig_gap = max(8.5 * mm, min(s_gap_mm * mm, sig_bar_bottom - min_line_y))
+    line_y = sig_bar_bottom - eff_sig_gap
+    sig_img_h = min(s_img_mm * mm, max(6.5 * mm, eff_sig_gap - 2.2 * mm))
 
     # Columna izquierda: Técnico
     left_cx = margin + col_w / 2.0
@@ -968,9 +1021,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             c.drawImage(
                 tec_img,
                 left_cx - 24 * mm,
-                line_y + 1.5 * mm,
+                line_y + 1.2 * mm,
                 width=48 * mm,
-                height=16.5 * mm,
+                height=sig_img_h,
                 preserveAspectRatio=True,
                 mask="auto",
             )
@@ -981,10 +1034,10 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.line(left_cx - line_len / 2.0, line_y, left_cx + line_len / 2.0, line_y)
     c.setFillColor(TEXT_DARK)
     c.setFont("Helvetica-Bold", 8.4)
-    c.drawCentredString(left_cx, line_y - 4.0 * mm, _clean_pdf_txt(datos.get("tecnico_nombre") or "Técnico Responsable"))
+    c.drawCentredString(left_cx, line_y - 3.8 * mm, _clean_pdf_txt(datos.get("tecnico_nombre") or "Técnico Responsable"))
     c.setFillColor(TEXT_MUTED)
     c.setFont("Helvetica", 7.0)
-    c.drawCentredString(left_cx, line_y - 7.5 * mm, "Elaboró - Técnico de Servicio")
+    c.drawCentredString(left_cx, line_y - sub_drop, "Elaboró - Técnico de Servicio")
 
     # Columna derecha: Revisó y Autorizó
     right_cx = margin + col_w + col_gap + col_w / 2.0
@@ -994,9 +1047,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             c.drawImage(
                 rev_img,
                 right_cx - 24 * mm,
-                line_y + 1.5 * mm,
+                line_y + 1.2 * mm,
                 width=48 * mm,
-                height=16.5 * mm,
+                height=sig_img_h,
                 preserveAspectRatio=True,
                 mask="auto",
             )
@@ -1005,7 +1058,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     elif not esta_aprobado:
         c.setFillColor(TEXT_LIGHT_HINT)
         c.setFont("Helvetica-Oblique", 8.0)
-        c.drawCentredString(right_cx, line_y + 6.5 * mm, "Pendiente de firma")
+        c.drawCentredString(right_cx, line_y + max(3.5 * mm, sig_img_h * 0.4), "Pendiente de firma")
 
     c.setStrokeColor(TEXT_DARK)
     c.setLineWidth(0.7)
@@ -1013,7 +1066,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.setFillColor(TEXT_DARK)
     c.setFont("Helvetica-Bold", 8.4)
     rev_nom = _clean_pdf_txt(datos.get("reviso_nombre") or "Control de Calidad") if esta_aprobado else "Revisó y Autorizó"
-    c.drawCentredString(right_cx, line_y - 4.0 * mm, rev_nom)
+    c.drawCentredString(right_cx, line_y - 3.8 * mm, rev_nom)
     c.setFillColor(TEXT_MUTED)
     c.setFont("Helvetica", 7.0)
     if esta_aprobado:
@@ -1022,7 +1075,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         sub_rev = f"{puesto_txt} - Básculas PESA" + (f" | {rev_fecha}" if rev_fecha else "")
     else:
         sub_rev = "Control de Calidad - Básculas PESA"
-    c.drawCentredString(right_cx, line_y - 7.5 * mm, sub_rev)
+    c.drawCentredString(right_cx, line_y - sub_drop, sub_rev)
 
     if es_ent:
         _draw_training_watermark(c, w, h)
