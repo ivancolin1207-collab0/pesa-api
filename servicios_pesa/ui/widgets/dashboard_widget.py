@@ -1981,7 +1981,9 @@ class DashboardWidget(QWidget):
         self._ent_count: int = 0
         self._filters_loaded = False
 
-        # ── Caché en memoria para navegación instantánea entre pestañas ──────
+        # ── Caché SWR en memoria para navegación instantánea (0 ms) entre pestañas ──
+        from services.ui_perf import SwrCache
+        self._swr = SwrCache(ttl_seconds=20.0)
         self._data_cache: dict = {}
         self._cache_valid: bool = False
 
@@ -2127,6 +2129,7 @@ class DashboardWidget(QWidget):
 
         self._data_cache['rows'] = rows
         self._cache_valid = True
+        self._swr.mark_fresh()
         self._current_page = 1
         self._fill_table_rows(rows)
 
@@ -3184,8 +3187,22 @@ class DashboardWidget(QWidget):
         """Lanza carga asíncrona forzando actualización desde BD central."""
         if force:
             self._cache_valid = False
+            self._swr.invalidate()
             self._data_cache.clear()
         self._async_refresh(load_filters=False, force=force)
+
+    def on_tab_activated(self) -> None:
+        """Navegación instantánea (0 ms) con refresco silencioso si pasaron > 20 s."""
+        if not self._cache_valid:
+            self._async_refresh(load_filters=not self._filters_loaded, force=True)
+        elif self._swr.is_stale():
+            self._async_refresh(load_filters=False, force=True)
+
+    def clear_cache(self) -> None:
+        self._cache_valid = False
+        self._swr.invalidate(drop_data=True)
+        self._data_cache.clear()
+        self._all_loaded_rows = []
 
     def _async_refresh(self, load_filters: bool = False, force: bool = False) -> None:
         """
@@ -3258,22 +3275,13 @@ class DashboardWidget(QWidget):
 
     # ── Slots de resultados (ejecutan en hilo PRINCIPAL) ──────────────────────
 
-    # Override showEvent: al volver a la pestaña Dashboard se sirve del caché
+    # Override showEvent: al volver a la pestaña Dashboard se sirve instantáneamente del caché
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if not self._cache_valid:
-            self._async_refresh(load_filters=True)
-        else:
-            # Restaurar desde caché instantáneamente (sin consulta a la BD)
-            kpis = self._data_cache.get('kpis')
-            rows = self._data_cache.get('rows')
-            if kpis:
-                self._card_total.set_value(str(kpis[0]))
-                self._card_proceso.set_value(str(kpis[1]))
-                self._card_cerrados.set_value(str(kpis[2]))
-                self._card_fisicos.set_value(str(kpis[3]))
-            if rows:
-                self._fill_table_rows(rows)
+            self._async_refresh(load_filters=not self._filters_loaded)
+        elif self._swr.is_stale():
+            self._async_refresh(load_filters=False, force=True)
 
     @pyqtSlot(int, int, int, int)
     def _on_kpis_ready(self, total: int, proceso: int, terminadas: int, fisicos: int) -> None:
@@ -8367,3 +8375,17 @@ class DashboardWidget(QWidget):
     def get_active_table(self):
         """Retorna la tabla activa (compatibilidad con MainWindow)."""
         return self._table if hasattr(self, "_table") else None
+
+    def closeEvent(self, event) -> None:
+        try:
+            if hasattr(self, "_auto_sync_timer") and self._auto_sync_timer is not None:
+                self._auto_sync_timer.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_loader", None) is not None and self._loader.isRunning():
+                self._loader.requestInterruption()
+                self._loader.wait(2500)
+        except Exception:
+            pass
+        super().closeEvent(event)

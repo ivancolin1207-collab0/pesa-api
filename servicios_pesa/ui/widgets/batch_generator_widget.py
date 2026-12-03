@@ -1684,6 +1684,8 @@ class BatchGeneratorWidget(QWidget):
         self._suc_map: dict[int, list] = {}
         self._correos_map: dict[str, list[str]] = {}
         self._catalog_loader: Optional[_CatalogLoader] = None
+        from services.ui_perf import SwrCache
+        self._swr = SwrCache(ttl_seconds=20.0)
 
         self._build_ui()
         theme_manager.subscribe(self.apply_theme)
@@ -2772,6 +2774,7 @@ class BatchGeneratorWidget(QWidget):
 
     @pyqtSlot(list)
     def _on_clientes_loaded(self, clientes: list) -> None:
+        self._swr.mark_fresh()
         seen = set()
         unique = []
         for cid, nom in clientes:
@@ -2914,8 +2917,16 @@ class BatchGeneratorWidget(QWidget):
             if idx >= 0:
                 self.cmb_puntos_apoyo.setCurrentIndex(idx)
 
+    def on_tab_activated(self) -> None:
+        if self._swr.is_stale():
+            self._launch_catalog_loader()
+
+    def clear_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+
     def recargar_catalogos(self) -> None:
         """Fuerza la recarga de catálogos desde PostgreSQL (técnicos, tipos de instrumento, clientes, etc.)."""
+        self._swr.invalidate()
         self._launch_catalog_loader()
 
     def _load_catalogs(self) -> None:

@@ -2507,6 +2507,121 @@ class ApiService {
     }
     return null;
   }
+
+  // ── Notificaciones y Medidor de Calidad del Técnico (v4.3.8) ─────────────
+
+  Future<Map<String, dynamic>?> fetchMiCalidadResumen() async {
+    for (final path in [
+      '/api/tecnico/mi-calidad/resumen',
+      '/api/v1/tecnico/mi-calidad/resumen',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) break;
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> fetchMiCalidadObservaciones({
+    String filtro = 'TODAS',
+    bool soloNoLeidas = false,
+    int page = 1,
+    int limit = 50,
+  }) async {
+    final q = Uri(queryParameters: {
+      'filtro': filtro,
+      'solo_no_leidas': soloNoLeidas ? 'true' : 'false',
+      'page': '$page',
+      'limit': '$limit',
+    }).query;
+    for (final path in [
+      '/api/tecnico/mi-calidad/observaciones?$q',
+      '/api/v1/tecnico/mi-calidad/observaciones?$q',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 25));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) break;
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> marcarMiCalidadEnterado(int auditoriaId) async {
+    for (final path in [
+      '/api/tecnico/mi-calidad/observaciones/$auditoriaId/enterado',
+      '/api/v1/tecnico/mi-calidad/observaciones/$auditoriaId/enterado',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) {
+        throw Exception('HTTP ${resp.statusCode}');
+      }
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> marcarTodasMiCalidadLeidas() async {
+    for (final path in [
+      '/api/tecnico/mi-calidad/marcar-todas-leidas',
+      '/api/v1/tecnico/mi-calidad/marcar-todas-leidas',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _postWithRetry(uri, '{}', timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) return decoded;
+      }
+      if (resp.statusCode != 404) break;
+    }
+    return null;
+  }
+
+  Future<Uint8List?> descargarPdfMiCalidad(String origen, String folio) async {
+    final orig = Uri.encodeComponent(origen.trim().toUpperCase());
+    final fol = Uri.encodeComponent(folio.trim());
+    for (final path in [
+      '/api/tecnico/mi-calidad/pdf/$orig/$fol',
+      '/api/v1/tecnico/mi-calidad/pdf/$orig/$fol',
+    ]) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 30));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 30));
+      }
+      if (resp.statusCode == 200 && resp.bodyBytes.length > 4) {
+        return resp.bodyBytes;
+      }
+    }
+    return null;
+  }
 }
 
 

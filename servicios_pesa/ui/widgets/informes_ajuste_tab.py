@@ -489,8 +489,14 @@ class _PdfPreviewWorker(QRunnable):
 
     def run(self) -> None:
         try:
+            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
             pdf_bytes = generar_pdf_informe_ajuste(self._payload)
-            imgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
+            folio = str(self._payload.get("numero_informe") or self._payload.get("folio_os") or "BORRADOR")
+            key = GLOBAL_PDF_RENDER_CACHE.build_key(folio, pdf_bytes, self._scale)
+            imgs = GLOBAL_PDF_RENDER_CACHE.get(key)
+            if imgs is None:
+                imgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
+                GLOBAL_PDF_RENDER_CACHE.put(key, imgs)
             try:
                 self._bridge.preview_done.emit(self._seq, pdf_bytes, imgs)
             except RuntimeError:
@@ -633,6 +639,8 @@ class InformesAjusteTab(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        from services.ui_perf import SwrCache
+        self._swr = SwrCache(ttl_seconds=20.0)
         self._repo = InformeAjusteDesktopRepo()
         self._informes: List[Dict[str, Any]] = []
         self._patrones_cat: List[Dict[str, Any]] = []
@@ -1521,7 +1529,16 @@ class InformesAjusteTab(QWidget):
     # =========================================================================
     # Bandeja (Vista 0) — Carga asíncrona y paginación <= 35 filas
     # =========================================================================
+    def on_tab_activated(self) -> None:
+        if self._swr.is_stale():
+            self.recargar_todo()
+
+    def clear_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+        self._informes = []
+
     def recargar_todo(self) -> None:
+        self._swr.invalidate()
         self._list_seq += 1
         if hasattr(self, "lbl_bandeja_status"):
             self.lbl_bandeja_status.setText("Actualizando...")
@@ -1546,6 +1563,7 @@ class InformesAjusteTab(QWidget):
             return
         self._patrones_cat = patrones or []
         self._informes = informes or []
+        self._swr.mark_fresh()
         if isinstance(cfg_cons, dict) and hasattr(self, "btn_consecutivo"):
             sig = str(cfg_cons.get("siguiente_folio") or "").strip()
             if sig:

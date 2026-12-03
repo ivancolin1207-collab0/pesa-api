@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """
 servicios_pesa/services/http_client.py
-Pool persistente de conexiones HTTP/HTTPS hacia Render para evitar handshakes
-TLS repetitivos en descargas de PDF, pings y consultas de sincronizacion.
+Pool persistente de conexiones HTTP/HTTPS Keep-Alive hacia Render para evitar
+handshakes TLS repetitivos en peticiones API, descargas de PDF y sync.
 """
 from __future__ import annotations
 
 import json
 import threading
+import urllib.error
+import urllib.request
 from typing import Any, Optional
 
 try:
@@ -26,16 +28,25 @@ except ImportError:
     urllib3 = None  # type: ignore[assignment]
     _HAS_URLLIB3 = False
 
-import urllib.request
-import urllib.error
+DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (6.0, 25.0)
 
 _lock = threading.Lock()
 _session = None
 _pool_manager = None
 
 
+def _normalize_timeout(timeout: Any) -> tuple[float, float] | float:
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    try:
+        t = float(timeout)
+        return (min(6.0, max(1.0, t)), t)
+    except Exception:
+        return DEFAULT_HTTP_TIMEOUT
+
+
 def get_http_session():
-    """Retorna una instancia singleton de requests.Session con connection pool."""
+    """Retorna una instancia singleton de `requests.Session` con Keep-Alive y pool 16/16."""
     global _session
     if not _HAS_REQUESTS:
         return None
@@ -43,10 +54,14 @@ def get_http_session():
         with _lock:
             if _session is None:
                 s = requests.Session()
-                adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
                 s.mount("https://", adapter)
                 s.mount("http://", adapter)
-                s.headers.update({"User-Agent": "PesaDesktop/1.0"})
+                s.headers.update({
+                    "User-Agent": "PesaDesktop/2.0",
+                    "Accept-Encoding": "gzip, deflate",
+                    "Connection": "keep-alive",
+                })
                 _session = s
     return _session
 
@@ -58,8 +73,56 @@ def _get_urllib3_pool():
     if _pool_manager is None:
         with _lock:
             if _pool_manager is None:
-                _pool_manager = urllib3.PoolManager(num_pools=8, maxsize=10)
+                _pool_manager = urllib3.PoolManager(num_pools=16, maxsize=16)
     return _pool_manager
+
+
+def _resolve_api_url(path_or_url: str, base_url: Optional[str] = None) -> str:
+    raw = str(path_or_url or "").strip()
+    if raw.startswith(("http://", "https://")):
+        return raw
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        try:
+            import config as _cfg
+            base = str(getattr(_cfg, "API_BASE_URL", "") or "").strip().rstrip("/")
+        except Exception:
+            base = ""
+    if not base:
+        base = "https://pesa-api-za9i.onrender.com"
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    return f"{base}{raw}"
+
+
+class _CompatHttpClient:
+    """Wrapper ligero sobre `get_http_session()` para llamadas directas a rutas relativas."""
+
+    def request(self, method: str, path_or_url: str, **kwargs):
+        session = get_http_session()
+        if session is None:
+            raise RuntimeError("requests no está disponible.")
+        url = _resolve_api_url(path_or_url, kwargs.pop("base_url", None))
+        kwargs["timeout"] = _normalize_timeout(kwargs.get("timeout", DEFAULT_HTTP_TIMEOUT))
+        return session.request(method.upper(), url, **kwargs)
+
+    def get(self, path_or_url: str, **kwargs):
+        return self.request("GET", path_or_url, **kwargs)
+
+    def post(self, path_or_url: str, **kwargs):
+        return self.request("POST", path_or_url, **kwargs)
+
+    def put(self, path_or_url: str, **kwargs):
+        return self.request("PUT", path_or_url, **kwargs)
+
+    def patch(self, path_or_url: str, **kwargs):
+        return self.request("PATCH", path_or_url, **kwargs)
+
+    def delete(self, path_or_url: str, **kwargs):
+        return self.request("DELETE", path_or_url, **kwargs)
+
+
+http_client = _CompatHttpClient()
 
 
 def http_request(
@@ -69,20 +132,24 @@ def http_request(
     headers: Optional[dict[str, str]] = None,
     data: Optional[bytes] = None,
     json_body: Any = None,
-    timeout: float = 12.0,
+    timeout: Any = DEFAULT_HTTP_TIMEOUT,
 ) -> tuple[int, dict[str, str], bytes]:
     """
-    Ejecuta una peticion HTTP reutilizando conexiones TCP/TLS cuando es posible.
+    Ejecuta una petición HTTP reutilizando conexiones TCP/TLS Keep-Alive.
     Retorna `(status_code, lower_headers_dict, body_bytes)`.
-    Lanza `urllib.error.HTTPError` cuando status >= 400 para mantener compatibilidad.
+    Lanza `urllib.error.HTTPError` cuando status >= 400.
     """
-    req_headers = {"User-Agent": "PesaDesktop/1.0"}
+    req_headers = {
+        "User-Agent": "PesaDesktop/2.0",
+        "Accept-Encoding": "gzip, deflate",
+    }
     if headers:
         req_headers.update(headers)
 
+    eff_timeout = _normalize_timeout(timeout)
     session = get_http_session()
     if session is not None:
-        kwargs: dict[str, Any] = {"headers": req_headers, "timeout": timeout}
+        kwargs: dict[str, Any] = {"headers": req_headers, "timeout": eff_timeout}
         if json_body is not None:
             kwargs["json"] = json_body
         elif data is not None:
@@ -100,12 +167,13 @@ def http_request(
         if json_body is not None:
             body_bytes = json.dumps(json_body).encode("utf-8")
             req_headers.setdefault("Content-Type", "application/json")
+        read_tmo = eff_timeout[1] if isinstance(eff_timeout, tuple) else float(eff_timeout)
         resp = pool.request(
             method.upper(),
             url,
             body=body_bytes,
             headers=req_headers,
-            timeout=timeout,
+            timeout=read_tmo,
         )
         hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
         if resp.status >= 400:
@@ -116,7 +184,8 @@ def http_request(
     if json_body is not None:
         body_bytes = json.dumps(json_body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
+    read_tmo = eff_timeout[1] if isinstance(eff_timeout, tuple) else float(eff_timeout)
     req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method.upper())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=read_tmo) as resp:
         hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
         return int(resp.status), hdrs, resp.read()

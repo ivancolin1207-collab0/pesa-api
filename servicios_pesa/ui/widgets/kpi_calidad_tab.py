@@ -134,8 +134,13 @@ class _KpiPdfWorker(QRunnable):
 
     def run(self) -> None:
         try:
+            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
             pdf_bytes = self._repo.obtener_pdf_bytes(self._origen, self._folio)
-            qimgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
+            key = GLOBAL_PDF_RENDER_CACHE.build_key(self._folio, pdf_bytes, self._scale)
+            qimgs = GLOBAL_PDF_RENDER_CACHE.get(key)
+            if qimgs is None:
+                qimgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
+                GLOBAL_PDF_RENDER_CACHE.put(key, qimgs)
             try:
                 self._bridge.pdf_done.emit(self._seq, self._folio, pdf_bytes, qimgs)
             except RuntimeError:
@@ -152,6 +157,8 @@ class KpiCalidadTab(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None, repo: Optional[KpiCalidadDesktopRepo] = None) -> None:
         super().__init__(parent)
+        from services.ui_perf import SwrCache
+        self._swr = SwrCache(ttl_seconds=20.0)
         self._repo = repo or KpiCalidadDesktopRepo()
         self._periodo = "mes"
         self._current_page = 1
@@ -464,6 +471,12 @@ class KpiCalidadTab(QWidget):
         self.lbl_audit_previa.setWordWrap(True)
         ev_l.addWidget(self.lbl_audit_previa)
 
+        self.lbl_lectura_tecnico = QLabel("")
+        self.lbl_lectura_tecnico.setObjectName("kpi_lectura_tecnico")
+        self.lbl_lectura_tecnico.setWordWrap(True)
+        self.lbl_lectura_tecnico.setVisible(False)
+        ev_l.addWidget(self.lbl_lectura_tecnico)
+
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
         self.btn_marcar_bien = QPushButton("✓ PDF Bien")
@@ -570,10 +583,20 @@ class KpiCalidadTab(QWidget):
             self._current_page += 1
             self.recargar_todo()
 
+    def on_tab_activated(self) -> None:
+        if self._swr.is_stale():
+            self.recargar_todo()
+
+    def clear_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+        self._docs = []
+        self._por_tecnico = []
+
     def recargar_todo(self) -> None:
         if getattr(session, "is_authenticated", False) and not session.has_role("admin"):
             self.lbl_status.setText("Acceso restringido: solo Administrador.")
             return
+        self._swr.invalidate()
         self._load_seq += 1
         self.lbl_status.setText("Actualizando...")
         desde, hasta = resolver_rango_periodo(self._periodo)
@@ -636,6 +659,7 @@ class KpiCalidadTab(QWidget):
         self.btn_prev.setEnabled(self._current_page > 1)
         self.btn_next.setEnabled(self._current_page < self._total_pages)
         self._render_docs_table()
+        self._swr.mark_fresh()
         self.lbl_status.setText("Actualizado")
 
     def _on_data_err(self, seq: int, msg: str) -> None:
@@ -778,6 +802,21 @@ class KpiCalidadTab(QWidget):
             _KpiPdfWorker(self._pdf_seq, self._repo, self._bridge, origen, folio, max(1.2, self._preview_scale))
         )
 
+    @staticmethod
+    def _formatear_fecha_lectura(raw: Any) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        clean = s.replace("T", " ")[:16]
+        try:
+            parts = clean[:10].split("-")
+            if len(parts) == 3:
+                hm = clean[11:16]
+                return f"{parts[2]}/{parts[1]}/{parts[0]}" + (f" {hm}" if hm else "")
+        except Exception:
+            pass
+        return clean
+
     def _sync_banner_auditoria_previa(self, d: Dict[str, Any]) -> None:
         est = normalizar_estatus_auditoria(d.get("estatus_auditoria"))
         por = str(d.get("auditado_por") or "").strip()
@@ -785,14 +824,29 @@ class KpiCalidadTab(QWidget):
         obs = str(d.get("observaciones_falla") or "").strip()
         if est == ESTATUS_BIEN:
             self.lbl_audit_previa.setText(f"Auditado como BIEN por {por or 'Admin'} ({f_at or '—'}).")
+            self.lbl_lectura_tecnico.setVisible(False)
         elif est == ESTATUS_CON_FALLAS:
             self.lbl_audit_previa.setText(
                 f"Marcado CON FALLAS por {por or 'Admin'} ({f_at or '—'}): {obs}"
             )
             self.ed_obs_falla.setPlainText(obs)
+            leido = bool(d.get("leido_tecnico"))
+            if leido:
+                f_lec = self._formatear_fecha_lectura(d.get("leido_tecnico_at"))
+                txt_lec = f"Visto por técnico (Enterado · {f_lec})" if f_lec else "Visto por técnico (Enterado)"
+                col_lec = PALETTE.get("dot_green", "#34C759")
+            else:
+                txt_lec = "Pendiente de lectura por el técnico"
+                col_lec = PALETTE.get("text_secondary", "#6E6E73")
+            self.lbl_lectura_tecnico.setText(txt_lec)
+            self.lbl_lectura_tecnico.setStyleSheet(
+                f"color: {col_lec}; font-size: 11.5px; font-weight: 600; background: transparent; border: none;"
+            )
+            self.lbl_lectura_tecnico.setVisible(True)
         else:
             self.lbl_audit_previa.setText("Pendiente de auditoría visual.")
             self.ed_obs_falla.clear()
+            self.lbl_lectura_tecnico.setVisible(False)
 
     def _clear_pdf_pages(self) -> None:
         for i in reversed(range(self._pdf_pages_lay.count())):
@@ -912,6 +966,8 @@ class KpiCalidadTab(QWidget):
             d["observaciones_falla"] = res.get("observaciones_falla", obs)
             d["auditado_por"] = res.get("auditado_por", admin_nom)
             d["auditado_at"] = res.get("auditado_at", "")
+            d["leido_tecnico"] = False
+            d["leido_tecnico_at"] = None
             self.frm_falla_obs.setVisible(False)
             self._sync_banner_auditoria_previa(d)
             show_toast(

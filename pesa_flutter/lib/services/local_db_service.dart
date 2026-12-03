@@ -768,6 +768,30 @@ class LocalDbService {
           updated_at   TEXT NOT NULL
         )
       ''');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS mi_calidad_observaciones (
+          id                  INTEGER PRIMARY KEY,
+          origen              TEXT NOT NULL,
+          folio               TEXT NOT NULL,
+          tipo_documento      TEXT NOT NULL,
+          cliente_nombre      TEXT,
+          fecha_documento     TEXT,
+          estatus_auditoria   TEXT NOT NULL,
+          observaciones_falla TEXT,
+          auditado_por        TEXT,
+          auditado_at         TEXT,
+          leido_tecnico       INTEGER NOT NULL DEFAULT 0,
+          leido_tecnico_at    TEXT,
+          pending_enterado    INTEGER NOT NULL DEFAULT 0
+        )
+      ''');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS mi_calidad_resumen_cache (
+          cache_key           TEXT PRIMARY KEY,
+          resumen_json        TEXT NOT NULL,
+          updated_at          TEXT NOT NULL
+        )
+      ''');
 
       // Poblar historial_instrumentos inicialmente desde ordenes_servicio si está vacío
       final cntHist = Sqflite.firstIntValue(
@@ -6013,6 +6037,184 @@ class LocalDbService {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  // ── Caché offline Mi Calidad y Observaciones (v4.3.8) ─────────────────────
+
+  Future<void> guardarMiCalidadResumen(Map<String, dynamic> resumen) async {
+    try {
+      final db = await _ensureInit();
+      await db.insert(
+        'mi_calidad_resumen_cache',
+        {
+          'cache_key': 'tecnico_actual',
+          'resumen_json': jsonEncode(resumen),
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (e) {
+      debugPrint('[LocalDB] guardarMiCalidadResumen error: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>?> obtenerMiCalidadResumen() async {
+    try {
+      final db = await _ensureInit();
+      final rows = await db.query(
+        'mi_calidad_resumen_cache',
+        where: 'cache_key = ?',
+        whereArgs: ['tecnico_actual'],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final raw = '${rows.first['resumen_json'] ?? ''}'.trim();
+      if (raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (e) {
+      debugPrint('[LocalDB] obtenerMiCalidadResumen error: $e');
+      return null;
+    }
+  }
+
+  Future<void> guardarMiCalidadObservaciones(List<Map<String, dynamic>> items) async {
+    try {
+      final db = await _ensureInit();
+      final pendingRows = await db.query(
+        'mi_calidad_observaciones',
+        where: 'pending_enterado = 1',
+      );
+      final pendingMap = <int, Map<String, dynamic>>{};
+      for (final pRow in pendingRows) {
+        final pid = int.tryParse('${pRow['id'] ?? 0}') ?? 0;
+        if (pid > 0) pendingMap[pid] = pRow;
+      }
+
+      await db.transaction((txn) async {
+        await txn.delete('mi_calidad_observaciones');
+        for (final item in items) {
+          final id = int.tryParse('${item['id'] ?? 0}') ?? 0;
+          final pend = pendingMap[id];
+          final leido = pend != null ? 1 : ((int.tryParse('${item['leido_tecnico'] ?? 0}') ?? 0) != 0 ? 1 : 0);
+          final leidoAt = pend != null
+              ? '${pend['leido_tecnico_at'] ?? ''}'
+              : '${item['leido_tecnico_at'] ?? ''}';
+          await txn.insert(
+            'mi_calidad_observaciones',
+            {
+              'id': id,
+              'origen': '${item['origen'] ?? 'ORDEN'}',
+              'folio': '${item['folio'] ?? ''}',
+              'tipo_documento': '${item['tipo_documento'] ?? 'OS'}',
+              'cliente_nombre': '${item['cliente_nombre'] ?? ''}',
+              'fecha_documento': '${item['fecha_documento'] ?? ''}',
+              'estatus_auditoria': '${item['estatus_auditoria'] ?? 'BIEN'}',
+              'observaciones_falla': '${item['observaciones_falla'] ?? ''}',
+              'auditado_por': '${item['auditado_por'] ?? ''}',
+              'auditado_at': '${item['auditado_at'] ?? ''}',
+              'leido_tecnico': leido,
+              'leido_tecnico_at': leidoAt,
+              'pending_enterado': pend != null ? 1 : 0,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      });
+    } catch (e) {
+      debugPrint('[LocalDB] guardarMiCalidadObservaciones error: $e');
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> obtenerMiCalidadObservaciones() async {
+    try {
+      final db = await _ensureInit();
+      return await db.query(
+        'mi_calidad_observaciones',
+        orderBy: 'auditado_at DESC, id DESC',
+      );
+    } catch (e) {
+      debugPrint('[LocalDB] obtenerMiCalidadObservaciones error: $e');
+      return const [];
+    }
+  }
+
+  Future<void> marcarObservacionEnteradoLocal(
+    int id, {
+    required bool pendingSync,
+    String? leidoAt,
+  }) async {
+    try {
+      final db = await _ensureInit();
+      await db.update(
+        'mi_calidad_observaciones',
+        {
+          'leido_tecnico': 1,
+          'leido_tecnico_at': leidoAt ?? DateTime.now().toIso8601String(),
+          'pending_enterado': pendingSync ? 1 : 0,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    } catch (e) {
+      debugPrint('[LocalDB] marcarObservacionEnteradoLocal error: $e');
+    }
+  }
+
+  Future<void> marcarTodasObservacionesLeidasLocal(String leidoAt, {required bool pendingSync}) async {
+    try {
+      final db = await _ensureInit();
+      await db.update(
+        'mi_calidad_observaciones',
+        {
+          'leido_tecnico': 1,
+          'leido_tecnico_at': leidoAt,
+          'pending_enterado': pendingSync ? 1 : 0,
+        },
+        where: 'leido_tecnico = 0',
+      );
+    } catch (e) {
+      debugPrint('[LocalDB] marcarTodasObservacionesLeidasLocal error: $e');
+    }
+  }
+
+  Future<List<int>> obtenerEnteradosPendientes() async {
+    try {
+      final db = await _ensureInit();
+      final rows = await db.query(
+        'mi_calidad_observaciones',
+        columns: ['id'],
+        where: 'pending_enterado = 1',
+      );
+      return rows
+          .map((r) => int.tryParse('${r['id'] ?? 0}') ?? 0)
+          .where((id) => id > 0)
+          .toList();
+    } catch (e) {
+      debugPrint('[LocalDB] obtenerEnteradosPendientes error: $e');
+      return const [];
+    }
+  }
+
+  Future<void> confirmarEnteradoSincronizado(int id, {String? leidoAt}) async {
+    try {
+      final db = await _ensureInit();
+      final values = <String, dynamic>{
+        'leido_tecnico': 1,
+        'pending_enterado': 0,
+      };
+      if (leidoAt != null && leidoAt.isNotEmpty) {
+        values['leido_tecnico_at'] = leidoAt;
+      }
+      await db.update(
+        'mi_calidad_observaciones',
+        values,
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    } catch (e) {
+      debugPrint('[LocalDB] confirmarEnteradoSincronizado error: $e');
+    }
   }
 
   // ── UUID v4 simple ────────────────────────────────────────────────────────

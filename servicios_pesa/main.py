@@ -424,22 +424,46 @@ def main() -> int:
         except Exception as exc:
             logger.warning("Error aplicando QSS (se usará estilo por defecto): %s", exc)
 
-    # ── Conexión a BD (nunca bloquea) ─────────────────────────────────────────
+    # ── Arranque rápido: restaurar sesión persistente (DPAPI) si existe ───────
+    # La BD PostgreSQL y /api/auth/me se validan de forma diferida y asíncrona
+    # dentro de MainWindow (QThreadPool) para cero lag al abrir el .exe.
+    restored_session = None
+    authenticated = False
     try:
-        _connect_db_safe(logger)
+        from auth.session_store import load_session
+        saved = load_session()
+        if saved and isinstance(saved.get("usuario"), dict):
+            usr = saved["usuario"]
+            roles = usr.get("roles")
+            if not roles:
+                rol_s = usr.get("rol") or usr.get("role") or "Técnico"
+                roles = [rol_s]
+            from auth.session_context import session as _global_session
+            _global_session.set(
+                user_id         = usr.get("id") or usr.get("id_tecnico") or 0,
+                username        = usr.get("username") or usr.get("usuario") or "",
+                nombre_completo = usr.get("nombre_completo") or usr.get("nombre") or usr.get("username") or "",
+                roles           = roles,
+                id_tecnico      = usr.get("id_tecnico") or usr.get("id"),
+                jwt_token       = str(saved.get("token") or "").strip() or None,
+                refresh_token   = str(saved.get("refresh_token") or "").strip() or None,
+            )
+            if _global_session.is_authenticated and _global_session.username:
+                restored_session = saved
+                authenticated = True
+                logger.info("Sesión persistente DPAPI restaurada: %s", _global_session.username)
     except Exception as exc:
-        logger.error("Error inesperado en _connect_db_safe: %s", exc)
-        # Continuar en modo offline
+        logger.warning("No se pudo restaurar sesión persistente: %s", exc)
 
-    # ── Login ──────────────────────────────────────────────────────────────────
-    # ② Referencia fuerte en el objeto `app` para evitar recolección GC
-    authenticated = _show_login_safe(app, logger)
+    # ── Login (solo si no hay sesión persistida válida) ────────────────────────
+    if not authenticated:
+        authenticated = _show_login_safe(app, logger)
 
     if not authenticated:
         logger.info("Login cancelado por el usuario. Cerrando.")
         return 0
 
-    logger.info("Login exitoso. Cargando ventana principal…")
+    logger.info("Sesión lista. Cargando ventana principal…")
 
     # ── MainWindow ─────────────────────────────────────────────────────────────
     # ③ Solo DESPUÉS del login activamos el quit automático
@@ -447,7 +471,7 @@ def main() -> int:
 
     try:
         from ui.main_window import MainWindow
-        window = MainWindow()
+        window = MainWindow(restored_session=restored_session)
         window.show()
         window.activateWindow()
         window.raise_()

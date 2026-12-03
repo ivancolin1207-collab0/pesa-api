@@ -24,7 +24,7 @@ from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, control_recepcion,
-    informes_ajuste_router, kpi_calidad_router,
+    informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -162,6 +162,8 @@ async def lifespan(app: FastAPI):
                 await asegurar_tablas_equipos_async(conn)
                 from services.informe_ajuste_service import asegurar_tablas_informes_async
                 await asegurar_tablas_informes_async(conn)
+                from services.kpi_calidad_service import asegurar_tabla_auditoria_kpi_async
+                await asegurar_tabla_auditoria_kpi_async(conn)
             except Exception as _eq_err:
                 logger.warning("⚠️  DDL equipos_cliente en lifespan omitido: %s", _eq_err)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")
@@ -234,6 +236,8 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 # ─── Routers ─────────────────────────────────────────────────────────────────
 
 app.include_router(auth.router,             prefix="/auth",             tags=["Autenticación"])
+app.include_router(auth.router,             prefix="/api/auth",         tags=["Autenticación API"])
+app.include_router(auth.router,             prefix="/api/v1/auth",      tags=["Autenticación V1"])
 app.include_router(os_router.router,        prefix="/api/v1/os",        tags=["Órdenes de Servicio"])
 app.include_router(sync.router,             prefix="/api/v1/sync",      tags=["Sincronización Offline"])
 app.include_router(sync.router,             prefix="/api/sync",         tags=["Sincronización Offline Legacy"])
@@ -261,6 +265,9 @@ app.include_router(informes_ajuste_router.router, prefix="/api",              ta
 # ── KPI Calidad PDF (exclusivo ADMIN — v4.3.7) ────────────────────────
 app.include_router(kpi_calidad_router.router, prefix="/api/admin/kpi-calidad",    tags=["KPI Calidad PDF"])
 app.include_router(kpi_calidad_router.router, prefix="/api/v1/admin/kpi-calidad", tags=["KPI Calidad PDF V1"])
+# ── Notificaciones y Medidor de Calidad del Técnico (v4.3.8) ──────────
+app.include_router(tecnico_calidad_router.router, prefix="/api/tecnico/mi-calidad",    tags=["Mi Calidad Técnico"])
+app.include_router(tecnico_calidad_router.router, prefix="/api/v1/tecnico/mi-calidad", tags=["Mi Calidad Técnico V1"])
 
 # ── Archivos Estáticos (PDFs y adjuntos) ──────────────────────────────────────
 import os

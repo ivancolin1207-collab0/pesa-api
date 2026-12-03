@@ -1,6 +1,6 @@
 import hashlib
 import hmac
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -8,11 +8,14 @@ from pydantic import BaseModel
 
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
+    DESKTOP_TOKEN_EXPIRE_DAYS,
+    SLIDING_RENEW_THRESHOLD_DAYS,
     verify_password,
     create_access_token,
     create_refresh_token,
     decode_token,
     get_current_user,
+    oauth2_scheme,
 )
 
 import logging
@@ -42,8 +45,14 @@ class UserProfile(BaseModel):
     id: int
     username: str
     nombre_completo: str
+    nombre: Optional[str] = None
     role: str
+    rol: Optional[str] = None
     id_tecnico: Optional[int] = None
+    tiene_firma: bool = False
+    access_token: Optional[str] = None
+    renewed: bool = False
+    expires_at: Optional[str] = None
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -262,15 +271,71 @@ async def refresh_token_endpoint(
 @router.get(
     "/me",
     response_model=UserProfile,
-    summary="Obtener perfil del usuario autenticado",
+    summary="Obtener perfil del usuario autenticado y renovar sesión deslizante",
 )
-async def get_me(current_user=Depends(get_current_user)):
+@router.get(
+    "/verificar-sesion",
+    response_model=UserProfile,
+    summary="Alias de verificación silenciosa de sesión persistente",
+)
+async def get_me(
+    token: str = Depends(oauth2_scheme),
+    current_user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    uid = int(current_user["id"])
+    tiene_firma = False
+    try:
+        frow = await db.fetchrow(
+            "SELECT COALESCE(to_jsonb(t)->>'firma_digital', '') AS firma_digital FROM cat_tecnicos t WHERE t.id = $1",
+            uid,
+        )
+        if frow:
+            tiene_firma = bool(str(frow.get("firma_digital") or "").strip())
+    except Exception:
+        tiene_firma = False
+
+    new_token: Optional[str] = None
+    renewed = False
+    expires_at_iso: Optional[str] = None
+    payload = decode_token(token) if token else None
+    if payload and payload.get("exp") is not None:
+        try:
+            exp_dt = datetime.fromtimestamp(float(payload["exp"]), tz=timezone.utc)
+            expires_at_iso = exp_dt.isoformat()
+            remaining = exp_dt - datetime.now(timezone.utc)
+            if remaining < timedelta(days=int(SLIDING_RENEW_THRESHOLD_DAYS)):
+                renew_days = max(30, int(DESKTOP_TOKEN_EXPIRE_DAYS))
+                new_token = create_access_token(
+                    {
+                        "sub": str(uid),
+                        "id": uid,
+                        "role": current_user.get("role", "tecnico"),
+                        "id_tecnico": current_user.get("id_tecnico") or uid,
+                        "username": current_user.get("username", ""),
+                        "nombre": current_user.get("nombre_completo", ""),
+                    },
+                    expires_delta=timedelta(days=renew_days),
+                )
+                renewed = True
+                expires_at_iso = (datetime.now(timezone.utc) + timedelta(days=renew_days)).isoformat()
+        except Exception:
+            pass
+
+    nombre_full = current_user.get("nombre_completo", "")
+    role_val = current_user.get("role", "tecnico")
     return UserProfile(
-        id=current_user["id"],
+        id=uid,
         username=current_user.get("username", ""),
-        nombre_completo=current_user.get("nombre_completo", ""),
-        role=current_user.get("role", "tecnico"),
+        nombre_completo=nombre_full,
+        nombre=nombre_full,
+        role=role_val,
+        rol=role_val,
         id_tecnico=current_user.get("id_tecnico"),
+        tiene_firma=tiene_firma,
+        access_token=new_token,
+        renewed=renewed,
+        expires_at=expires_at_iso,
     )
 
 @router.post(

@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from PyQt6.QtCore    import Qt, QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QPointF, QRectF
+from PyQt6.QtCore    import QObject, QRunnable, Qt, QThreadPool, QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QPointF, QRectF, pyqtSignal
 from PyQt6.QtGui     import QFont, QColor, QPainter, QPen, QPainterPath
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
@@ -468,6 +468,51 @@ class ConnectionIndicator(QWidget):
             self._lbl.setText("Verificando…")
 
 
+class _MainBgSignals(QObject):
+    conn_checked = pyqtSignal(object)
+    session_checked = pyqtSignal(str, object)
+
+
+class _ConnCheckWorker(QRunnable):
+    def __init__(self, bridge: _MainBgSignals, initialize_pool: bool = False) -> None:
+        super().__init__()
+        self._bridge = bridge
+        self._init_pool = initialize_pool
+
+    def run(self) -> None:
+        ok = False
+        try:
+            from database.connection import db_pool
+            if self._init_pool:
+                db_pool.initialize()
+            ok = bool(db_pool.test_connection())
+        except Exception:
+            ok = False
+        try:
+            self._bridge.conn_checked.emit(ok)
+        except RuntimeError:
+            pass
+
+
+class _VerifySessionWorker(QRunnable):
+    def __init__(self, bridge: _MainBgSignals, token: str, api_url: str = "") -> None:
+        super().__init__()
+        self._bridge = bridge
+        self._token = token
+        self._api_url = api_url
+
+    def run(self) -> None:
+        try:
+            from services.api_client import api_client
+            status_str, payload = api_client.verify_session(self._token, api_url=self._api_url or None)
+        except Exception:
+            status_str, payload = ("network_error", None)
+        try:
+            self._bridge.session_checked.emit(status_str, payload)
+        except RuntimeError:
+            pass
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # MainWindow — Ventana principal Apple-style con RBAC
 # ══════════════════════════════════════════════════════════════════════════════
@@ -480,13 +525,20 @@ class MainWindow(QMainWindow):
     - Monitor de conexión BD cada 30s
     """
 
-    def __init__(self) -> None:
+    def __init__(self, restored_session: Optional[dict] = None) -> None:
         super().__init__()
         self._pages:       dict[str, QWidget] = {}
         self._nav_buttons: dict[str, SidebarNavButton] = {}
         self._current_key: str = ""
         self._page_meta:   dict[str, tuple[str, str, str]] = {}  # key → (icon, label, tooltip)
         self._sidebar_collapsed: bool = False
+        self._restored_session = restored_session
+        self._db_initialized = False
+        self._conn_busy = False
+        self._closing = False
+        self._bg_signals = _MainBgSignals(self)
+        self._bg_signals.conn_checked.connect(self._on_conn_bg_done)
+        self._bg_signals.session_checked.connect(self._on_session_verify_done)
 
         self._setup_window()
         self._setup_ui()
@@ -500,10 +552,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Aplicar permisos de rol en el sidebar y precalentar catálogos en segundo plano
+        # Aplicar permisos de rol en el sidebar y precalentar catálogos/sesión en segundo plano
         QTimer.singleShot(0, self.aplicar_permisos_rol)
         QTimer.singleShot(20, self._warmup_catalogs_async)
-        QTimer.singleShot(80, lambda: self._navigate("dashboard"))
+        QTimer.singleShot(60, lambda: self._navigate("dashboard"))
+        if restored_session and str(restored_session.get("token") or "").strip():
+            QTimer.singleShot(150, self._verify_restored_session_bg)
 
     def _warmup_catalogs_async(self) -> None:
         try:
@@ -1058,8 +1112,13 @@ class MainWindow(QMainWindow):
             self._stack.setCurrentWidget(page)
             self._current_key = key
 
-            # Si se navega a Generar Formatos, recargar catálogos dinámicamente desde BD
-            if key == "lote" and hasattr(page, "recargar_catalogos"):
+            # SWR no bloqueante: mostrar caché al instante y refrescar en bg solo si venció TTL (20s)
+            if hasattr(page, "on_tab_activated"):
+                try:
+                    page.on_tab_activated()
+                except Exception as e_act:
+                    logger.warning("Error en on_tab_activated(%s): %s", key, e_act)
+            elif key == "lote" and hasattr(page, "recargar_catalogos"):
                 try:
                     page.recargar_catalogos()
                 except Exception as e_rec:
@@ -1381,29 +1440,133 @@ class MainWindow(QMainWindow):
                                 "  • El servidor PostgreSQL esté iniciado\n"
                                 "  • Las credenciales en .env sean correctas")
 
-    # ── Monitor de conexión ────────────────────────────────────────────────────
+    # ── Monitor de conexión (100% en QThreadPool, 0 I/O en hilo UI) ───────────
 
     def _start_conn_monitor(self) -> None:
         self._conn_timer = QTimer(self)
         self._conn_timer.timeout.connect(self._check_connection_bg)
         self._conn_timer.start(30_000)
-        QTimer.singleShot(1200, self._check_connection_bg)
+        QTimer.singleShot(800, self._check_connection_bg)
 
     def _check_connection_bg(self) -> None:
+        if getattr(self, "_closing", False) or self._conn_busy:
+            return
+        self._conn_busy = True
+        init_pool = not self._db_initialized
+        self._db_initialized = True
+        QThreadPool.globalInstance().start(_ConnCheckWorker(self._bg_signals, initialize_pool=init_pool))
+
+    def _on_conn_bg_done(self, ok: object) -> None:
+        self._conn_busy = False
+        self._sync_conn_widgets(bool(ok))
+
+    def _verify_restored_session_bg(self) -> None:
+        saved = self._restored_session
+        if not saved:
+            return
+        tok = str(saved.get("token") or "").strip()
+        if not tok:
+            return
+        api_url = str(saved.get("api_url") or "").strip()
+        QThreadPool.globalInstance().start(_VerifySessionWorker(self._bg_signals, tok, api_url))
+
+    def _on_session_verify_done(self, status_str: str, payload: object) -> None:
+        if status_str == "ok" and isinstance(payload, dict):
+            try:
+                from auth.session_store import save_session
+                import config as _cfg
+                if _HAS_SESSION and _session and _session.is_authenticated:
+                    new_tok = str(payload.get("access_token") or "").strip()
+                    if payload.get("renewed") and new_tok:
+                        _session.update_tokens(new_tok)
+                    eff_tok = _session.jwt_token or new_tok or str((self._restored_session or {}).get("token") or "")
+                    roles_upd = [payload.get("rol") or payload.get("role") or _session.role]
+                    save_session(
+                        token=eff_tok,
+                        refresh_token=str(_session.refresh_token or ""),
+                        api_url=getattr(_cfg, "API_BASE_URL", ""),
+                        usuario={
+                            "id": payload.get("id") or _session.user_id,
+                            "username": payload.get("username") or _session.username,
+                            "nombre": payload.get("nombre_completo") or _session.nombre_completo,
+                            "nombre_completo": payload.get("nombre_completo") or _session.nombre_completo,
+                            "rol": roles_upd[0],
+                            "roles": roles_upd,
+                            "id_tecnico": payload.get("id_tecnico") or _session.id_tecnico,
+                        },
+                    )
+            except Exception as exc:
+                logger.debug("Actualización silenciosa session.dat: %s", exc)
+            return
+
+        if status_str == "unauthorized":
+            logger.warning("Token persistido rechazado con HTTP 401/403; solicitando nuevo login.")
+            self._expirar_sesion_a_login()
+
+    def _limpiar_caches_memoria(self) -> None:
         try:
-            from database.connection import db_pool
-            ok = db_pool.test_connection()
-            self._sync_conn_widgets(ok)
+            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+            GLOBAL_PDF_RENDER_CACHE.clear()
         except Exception:
-            self._sync_conn_widgets(False)
+            pass
+        for page in list(self._pages.values()):
+            if hasattr(page, "clear_cache"):
+                try:
+                    page.clear_cache()
+                except Exception:
+                    pass
+
+    def _expirar_sesion_a_login(self) -> None:
+        try:
+            from auth.session_store import clear_session
+            clear_session()
+        except Exception:
+            pass
+        self._limpiar_caches_memoria()
+        try:
+            if _HAS_SESSION and _session:
+                _session.logout()
+        except Exception:
+            pass
+        try:
+            from ui.theme import show_toast
+            show_toast(self, "Tu sesión expiró, inicia sesión nuevamente", level="warning")
+        except Exception:
+            pass
+        self._abrir_login_reingreso()
+
+    def _abrir_login_reingreso(self) -> None:
+        self.hide()
+        try:
+            from ui.dialogs.login_dialog import LoginDialog
+            from PyQt6.QtWidgets import QDialog
+
+            app = QApplication.instance()
+            app.setQuitOnLastWindowClosed(False)
+
+            dlg = LoginDialog()
+            app._login_dlg = dlg
+
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.aplicar_permisos_rol()
+                if "dashboard" in self._pages:
+                    dash = self._pages["dashboard"]
+                    if hasattr(dash, "refresh"):
+                        dash.refresh()
+                self._navigate("dashboard")
+                app.setQuitOnLastWindowClosed(True)
+                self.show()
+            else:
+                QApplication.quit()
+        except Exception as exc:
+            logger.exception("Error al mostrar login después de cerrar sesión: %s", exc)
+            QApplication.quit()
 
     # ── Cerrar Sesión ─────────────────────────────────────────────────────────
 
     def _on_cerrar_sesion(self) -> None:
         """
-        Muestra confirmación, limpia la sesión y regresa a la pantalla de login.
-        Si el usuario vuelve a autenticarse, la ventana principal se muestra de nuevo.
-        Si cancela en el login, la app termina.
+        Muestra confirmación, elimina `session.dat`, limpia cachés en memoria y regresa al login.
         """
         resp = QMessageBox.question(
             self,
@@ -1415,49 +1578,45 @@ class MainWindow(QMainWindow):
         if resp != QMessageBox.StandardButton.Yes:
             return
 
-        # 1. Destruir sesión
+        # 1. Eliminar sesión persistida en DPAPI y cachés SWR/LRU
+        try:
+            from auth.session_store import clear_session
+            clear_session()
+        except Exception as exc:
+            logger.warning("Error al eliminar session.dat: %s", exc)
+        self._limpiar_caches_memoria()
+
+        # 2. Destruir contexto en memoria
         try:
             if _HAS_SESSION and _session:
-                _session.logout()   # Método correcto (no clear())
+                _session.logout()
         except Exception as exc:
             logger.warning("Error al limpiar sesión: %s", exc)
 
-        # 2. Ocultar ventana principal
-        self.hide()
-
         # 3. Mostrar login nuevamente
-        try:
-            from ui.dialogs.login_dialog import LoginDialog
-            from PyQt6.QtWidgets import QDialog
-
-            app = QApplication.instance()
-            app.setQuitOnLastWindowClosed(False)
-
-            dlg = LoginDialog()
-            app._login_dlg = dlg   # referencia fuerte — evita GC
-
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                # Re-autenticado: reconstruir sidebar y mostrar ventana
-                self.aplicar_permisos_rol()
-                # Refrescar el dashboard para actualizar saludo y KPIs con la nueva sesión
-                if "dashboard" in self._pages:
-                    dash = self._pages["dashboard"]
-                    if hasattr(dash, "refresh"):
-                        dash.refresh()
-                # Navegar al dashboard al reingresar
-                self._navigate("dashboard")
-                self.show()
-            else:
-                # El usuario cerró el login → salir
-                QApplication.quit()
-
-        except Exception as exc:
-            logger.exception("Error al mostrar login después de cerrar sesión: %s", exc)
-            QApplication.quit()
+        self._abrir_login_reingreso()
 
     # ── Cierre ────────────────────────────────────────────────────────────────
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        try:
+            if hasattr(self, "_conn_timer") and self._conn_timer is not None:
+                self._conn_timer.stop()
+        except Exception:
+            pass
+        try:
+            for page in list(self._pages.values()):
+                try:
+                    page.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            QThreadPool.globalInstance().waitForDone(2000)
+        except Exception:
+            pass
         try:
             from ui.theme import theme_manager
             theme_manager.unsubscribe(self.apply_theme)

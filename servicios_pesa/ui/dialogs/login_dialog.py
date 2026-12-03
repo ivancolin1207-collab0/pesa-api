@@ -18,13 +18,13 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore    import Qt, QTimer, QSize, QPoint, pyqtSignal
+from PyQt6.QtCore    import QObject, QRunnable, Qt, QThreadPool, QTimer, QSize, QPoint, pyqtSignal
 from PyQt6.QtGui     import (
     QAction, QColor, QLinearGradient, QPainter, QBrush,
     QPen, QFont, QPixmap, QPainterPath,
 )
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout,
+    QCheckBox, QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QFrame,
     QProgressBar, QSizePolicy, QWidget,
 )
@@ -79,6 +79,42 @@ class _BackgroundWidget(QWidget):
         painter.fillRect(self.rect(), QColor(_P["canvas"]))
 
 
+class _LoginConnSignals(QObject):
+    done = pyqtSignal(bool, str)
+
+
+class _LoginConnWorker(QRunnable):
+    def __init__(self, bridge: _LoginConnSignals) -> None:
+        super().__init__()
+        self._bridge = bridge
+
+    def run(self) -> None:
+        ok = False
+        msg = "Sin conexión — modo API/offline"
+        if _HAS_DB and db_pool is not None:
+            try:
+                db_pool.initialize()
+                conn = db_pool.get_connection()
+                db_pool.release_connection(conn)
+                ok = True
+                msg = "BD Conectada — PostgreSQL"
+            except Exception as exc:
+                logger.debug("BD check login async: %s", exc)
+        if not ok:
+            try:
+                from services.api_client import api_client
+                r = api_client.get("/health", timeout=(4.0, 6.0), token="")
+                if r.status_code == 200:
+                    ok = True
+                    msg = "API Conectada — Render Cloud"
+            except Exception:
+                pass
+        try:
+            self._bridge.done.emit(ok, msg)
+        except RuntimeError:
+            pass
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 class LoginDialog(QDialog):
     """
@@ -99,11 +135,13 @@ class LoginDialog(QDialog):
             self._lock_timer = QTimer(self)
             self._lock_timer.setSingleShot(True)
             self._lock_timer.timeout.connect(self._unlock)
+            self._conn_bridge = _LoginConnSignals(self)
+            self._conn_bridge.done.connect(self._on_db_check_done)
 
             self._build_ui()
             self._apply_styles()
 
-            QTimer.singleShot(200, self._check_db_connection)
+            QTimer.singleShot(80, self._check_db_connection)
 
         except Exception as exc:
             logger.exception("Error al inicializar LoginDialog: %s", exc)
@@ -167,6 +205,14 @@ class LoginDialog(QDialog):
         lay.addSpacing(5)
         self.txt_pass = self._build_password_field()
         lay.addWidget(self.txt_pass)
+        lay.addSpacing(10)
+
+        # ── 4b. Mantener sesión iniciada (DPAPI) ──────────────────────────────
+        self.chk_remember = QCheckBox("Mantener sesión iniciada")
+        self.chk_remember.setObjectName("chk_remember")
+        self.chk_remember.setChecked(True)
+        self.chk_remember.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay.addWidget(self.chk_remember)
         lay.addSpacing(4)
 
         # ── 5. Estado / error ──────────────────────────────────────────────────
@@ -462,6 +508,26 @@ class LoginDialog(QDialog):
                 padding: 2px 4px;
             }}
 
+            QCheckBox#chk_remember {{
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                font-size: 12px;
+                font-weight: 500;
+                color: {txt_sec};
+                background: transparent;
+                spacing: 8px;
+            }}
+            QCheckBox#chk_remember::indicator {{
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border: 1px solid {brd_strong};
+                background-color: {field_bg};
+            }}
+            QCheckBox#chk_remember::indicator:checked {{
+                background-color: {_RED};
+                border-color: {_RED};
+            }}
+
             QProgressBar#login_progress {{
                 border: none;
                 border-radius: 1px;
@@ -676,12 +742,40 @@ class LoginDialog(QDialog):
                                 return None  # Login bloqueado
 
                         user_dict.pop("firma_digital", None)   # No exponer el blob
+                        # Obtener JWT de Render silenciosamente para sesión persistente 30+ días
+                        try:
+                            from services.api_client import api_client
+                            tok_res = api_client.login(username, password, timeout=(3.5, 8.0))
+                            if isinstance(tok_res, dict) and tok_res.get("access_token"):
+                                user_dict["jwt_token"] = tok_res.get("access_token")
+                                user_dict["refresh_token"] = tok_res.get("refresh_token")
+                        except Exception:
+                            pass
                         return user_dict
                 finally:
                     if conn:
                         db_pool.release_connection(conn)
             except Exception as exc:
                 logger.error("Error de BD en autenticación: %s", exc)
+
+        # ── Fallback vía API HTTP Keep-Alive (Render) para laptops sin .env ───
+        try:
+            from services.api_client import api_client
+            api_res = api_client.login(username, password, timeout=(5.0, 15.0))
+            if isinstance(api_res, dict) and api_res.get("access_token"):
+                rol_api = api_res.get("rol") or api_res.get("role") or "Técnico"
+                return {
+                    "id": api_res.get("id") or api_res.get("id_tecnico") or 0,
+                    "username": api_res.get("usuario") or username.strip(),
+                    "nombre_completo": api_res.get("nombre") or username.strip(),
+                    "rol": rol_api,
+                    "roles": [rol_api],
+                    "id_tecnico": api_res.get("id_tecnico") or api_res.get("id"),
+                    "jwt_token": api_res.get("access_token"),
+                    "refresh_token": api_res.get("refresh_token"),
+                }
+        except Exception as exc_api:
+            logger.debug("Fallback login API no disponible: %s", exc_api)
 
         # ── Modo Demo (sin BD) ────────────────────────────────────────────────
         _DEMO = {
@@ -702,22 +796,51 @@ class LoginDialog(QDialog):
         return None
 
     def _on_success(self, user_data: dict) -> None:
+        roles = user_data.get("roles")
+        if not roles:
+            rol_str = user_data.get("rol", "Técnico")
+            roles = [rol_str] if rol_str else ["Técnico"]
+
+        jwt_tok = str(user_data.get("jwt_token") or "").strip() or None
+        ref_tok = str(user_data.get("refresh_token") or "").strip() or None
+
         try:
             if _HAS_SESSION and _global_session is not None:
-                roles = user_data.get("roles")
-                if not roles:
-                    rol_str = user_data.get("rol", "Técnico")
-                    roles = [rol_str] if rol_str else ["Técnico"]
-
                 _global_session.set(
                     user_id         = user_data.get("id", 0),
                     username        = user_data.get("username", ""),
                     nombre_completo = user_data.get("nombre_completo", ""),
                     roles           = roles,
                     id_tecnico      = user_data.get("id_tecnico"),
+                    jwt_token       = jwt_tok,
+                    refresh_token   = ref_tok,
                 )
         except Exception as exc:
             logger.error("Error configurando sesión: %s", exc)
+
+        try:
+            from auth.session_store import clear_session, save_session
+            import config as _cfg
+            remember = bool(getattr(self, "chk_remember", None) and self.chk_remember.isChecked())
+            if remember:
+                save_session(
+                    token=jwt_tok or "",
+                    refresh_token=ref_tok or "",
+                    api_url=getattr(_cfg, "API_BASE_URL", ""),
+                    usuario={
+                        "id": user_data.get("id", 0),
+                        "username": user_data.get("username", ""),
+                        "nombre": user_data.get("nombre_completo", ""),
+                        "nombre_completo": user_data.get("nombre_completo", ""),
+                        "rol": user_data.get("rol", roles[0] if roles else "Técnico"),
+                        "roles": roles,
+                        "id_tecnico": user_data.get("id_tecnico"),
+                    },
+                )
+            else:
+                clear_session()
+        except Exception as exc_store:
+            logger.warning("No se pudo persistir sesión DPAPI: %s", exc_store)
 
         logger.info(
             "Login exitoso — usuario=%s roles=%s",
@@ -757,36 +880,23 @@ class LoginDialog(QDialog):
         self.txt_pass.setText("")
         self._show_status("Puedes intentar de nuevo.", color=_SUCCESS)
 
-    # ── Conexión a BD ─────────────────────────────────────────────────────────
+    # ── Conexión a BD (no bloqueante) ─────────────────────────────────────────
 
     def _check_db_connection(self) -> None:
-        try:
-            if not _HAS_DB or db_pool is None:
-                self._set_conn(
-                    "●", f"color:{_DANGER};font-size:7px;background:transparent;",
-                    "Sin BD — modo offline",
-                    f"color:{_LGRAY};font-size:9px;font-family:'Segoe UI';background:transparent;"
-                )
-                return
-            conn = db_pool.get_connection()
-            db_pool.release_connection(conn)
+        QThreadPool.globalInstance().start(_LoginConnWorker(self._conn_bridge))
+
+    def _on_db_check_done(self, ok: bool, msg: str) -> None:
+        if ok:
             self._set_conn(
                 "●", f"color:{_SUCCESS};font-size:7px;background:transparent;",
-                "BD Conectada — PostgreSQL",
-                f"color:{_SUCCESS};font-size:9px;font-family:'Segoe UI';font-weight:600;background:transparent;"
+                msg,
+                f"color:{_SUCCESS};font-size:9px;font-family:'Segoe UI';font-weight:600;background:transparent;",
             )
-        except Exception as exc:
-            # Mensaje seguro ante bytes ANSI/cp1252 de psycopg2 en Windows
-            try:
-                exc_str = str(exc)
-            except UnicodeDecodeError:
-                raw = getattr(exc, "args", None)
-                exc_str = raw[0].decode("cp1252", errors="replace") if raw else repr(exc)
-            logger.warning("Sin conexión a BD en login: %s", exc_str)
+        else:
             self._set_conn(
                 "●", f"color:{_DANGER};font-size:7px;background:transparent;",
-                "Sin conexión — modo offline",
-                f"color:{_LGRAY};font-size:9px;font-family:'Segoe UI';background:transparent;"
+                msg,
+                f"color:{_LGRAY};font-size:9px;font-family:'Segoe UI';background:transparent;",
             )
 
     def _set_conn(self, dot: str, dot_css: str, text: str, text_css: str) -> None:

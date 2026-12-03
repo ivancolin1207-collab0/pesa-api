@@ -12,6 +12,7 @@ import 'services/sync_service.dart';
 import 'services/local_db_service.dart';
 import 'services/config_service.dart';
 import 'services/api_service.dart';
+import 'services/mi_calidad_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/os_list_screen.dart';
 import 'screens/captura_screen.dart';
@@ -26,6 +27,7 @@ import 'screens/mi_firma_screen.dart';
 import 'screens/recabar_firmas_screen.dart';
 import 'screens/informes_ajuste_screen.dart';
 import 'screens/basculas_celdas_screen.dart';
+import 'screens/mi_calidad_screen.dart';
 import 'screens/pdf_viewer_screen.dart';
 import 'screens/remision_captura_screen.dart';
 import 'screens/revision_bascula_screen.dart';
@@ -92,6 +94,7 @@ class PesaTabletApp extends StatelessWidget {
       providers: [
         ChangeNotifierProvider(create: (_) => AuthService()),
         ChangeNotifierProvider(create: (_) => SyncService()),
+        ChangeNotifierProvider(create: (_) => MiCalidadService()),
       ],
       child: ValueListenableBuilder<ThemeMode>(
         valueListenable: ThemeController.instance,
@@ -231,6 +234,10 @@ final _router = GoRouter(
     GoRoute(
       path: '/basculas-celdas',
       builder: (ctx, state) => const BasculasCeldasScreen(),
+    ),
+    GoRoute(
+      path: '/mi-calidad',
+      builder: (ctx, state) => const MiCalidadScreen(),
     ),
     GoRoute(
       path: '/nuevo-doc',

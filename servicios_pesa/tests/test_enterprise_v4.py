@@ -6362,5 +6362,432 @@ class TestV443ConsecutivoAtomicoYBandejaInformes(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV444SesionDPAPIPerformanceYNotificacionesTecnico(unittest.TestCase):
+    """Pruebas integrales v4.4.4: sesión DPAPI, Keep-Alive + /api/auth/me, notificaciones técnico y UI offscreen."""
+
+    def test_01_session_store_dpapi_roundtrip_y_clear(self) -> None:
+        from auth.session_store import clear_session, load_session, save_session
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            spath = Path(tmpd) / "session.dat"
+            secret_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload_secreto_123.sig"
+            usr = {
+                "id": 7,
+                "username": "alan.terrazas",
+                "nombre_completo": "Alan Terrazas",
+                "rol": "Técnico",
+                "roles": ["Técnico"],
+                "id_tecnico": 7,
+            }
+            saved_p = save_session(
+                token=secret_tok,
+                refresh_token="ref_xyz_999",
+                usuario=usr,
+                api_url="https://pesa-api-za9i.onrender.com",
+                path=spath,
+            )
+            self.assertTrue(saved_p.is_file())
+            raw_cipher = saved_p.read_bytes()
+            self.assertNotIn(secret_tok.encode("ascii"), raw_cipher, "El token NO debe guardarse en texto plano")
+
+            loaded = load_session(path=spath)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["token"], secret_tok)
+            self.assertEqual(loaded["refresh_token"], "ref_xyz_999")
+            self.assertEqual(loaded["usuario"]["username"], "alan.terrazas")
+            self.assertEqual(loaded["usuario"]["id_tecnico"], 7)
+
+            self.assertTrue(clear_session(path=spath))
+            self.assertFalse(spath.exists())
+            self.assertIsNone(load_session(path=spath))
+
+    def test_02_api_client_keepalive_y_sliding_session_me(self) -> None:
+        from services.api_client import ApiClient
+        from services.http_client import get_http_session
+
+        s1 = get_http_session()
+        s2 = get_http_session()
+        self.assertIsNotNone(s1)
+        self.assertIs(s1, s2, "api_client debe compartir el mismo requests.Session Keep-Alive")
+        adapter = s1.get_adapter("https://pesa-api-za9i.onrender.com")
+        self.assertGreaterEqual(getattr(adapter, "_pool_maxsize", 0), 16)
+        self.assertIn("gzip", str(s1.headers.get("Accept-Encoding", "")).lower())
+
+        client = ApiClient()
+        self.assertIs(client.session, s1)
+
+        # Verificar /api/auth/me + sliding renewal (< 7 días restantes)
+        import asyncio
+        import base64
+        import hashlib as _hashlib
+        import hmac as _hmac
+        import importlib
+        import json
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from pydantic import BaseModel
+
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        class _JWTError(Exception):
+            pass
+
+        def _encode_stub(payload, key, algorithm="HS256"):
+            body = base64.urlsafe_b64encode(
+                json.dumps(
+                    payload,
+                    default=lambda x: x.timestamp() if hasattr(x, "timestamp") else str(x),
+                ).encode()
+            ).decode()
+            sig = _hmac.new(str(key).encode(), body.encode(), _hashlib.sha256).hexdigest()
+            return f"{body}.{sig}"
+
+        def _decode_stub(tok, key, algorithms=None):
+            try:
+                body, sig = str(tok).split(".", 1)
+                exp_sig = _hmac.new(str(key).encode(), body.encode(), _hashlib.sha256).hexdigest()
+                if not _hmac.compare_digest(sig, exp_sig):
+                    raise _JWTError("bad sig")
+                return json.loads(base64.urlsafe_b64decode(body.encode()).decode())
+            except Exception as exc:
+                raise _JWTError(str(exc))
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=_JWTError, jwt=SimpleNamespace(encode=_encode_stub, decode=_decode_stub))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        auth_mod = importlib.import_module("pesa_api.routers.auth")
+        sec_mod = importlib.import_module("pesa_api.core.security")
+
+        short_tok = sec_mod.create_access_token(
+            {"sub": "7", "id": 7, "role": "tecnico", "username": "alan.terrazas", "nombre": "Alan Terrazas"},
+            expires_delta=timedelta(days=2),
+        )
+        long_tok = sec_mod.create_access_token(
+            {"sub": "7", "id": 7, "role": "tecnico", "username": "alan.terrazas", "nombre": "Alan Terrazas"},
+            expires_delta=timedelta(days=25),
+        )
+
+        class _FakeAuthDB:
+            async def fetchrow(self, _q, uid):
+                return {"firma_digital": "data:image/png;base64,AAA"} if int(uid) == 7 else None
+
+        usr = {"id": 7, "username": "alan.terrazas", "nombre_completo": "Alan Terrazas", "role": "tecnico", "id_tecnico": 7}
+        prof_short = asyncio.run(auth_mod.get_me(token=short_tok, current_user=usr, db=_FakeAuthDB()))
+        self.assertTrue(prof_short.tiene_firma)
+        self.assertTrue(prof_short.renewed, "Token con <7 días restantes debe renovarse automáticamente")
+        self.assertIsNotNone(prof_short.access_token)
+
+        prof_long = asyncio.run(auth_mod.get_me(token=long_tok, current_user=usr, db=_FakeAuthDB()))
+        self.assertFalse(prof_long.renewed, "Token con >7 días restantes no necesita renovarse")
+        self.assertIsNone(prof_long.access_token)
+
+        # verify_session ante 401 vs error de red
+        with patch.object(client, "get", return_value=SimpleNamespace(status_code=401)):
+            st401, _ = client.verify_session("expired.tok")
+            self.assertEqual(st401, "unauthorized")
+        with patch.object(client, "get", side_effect=ConnectionError("sin red")):
+            stnet, _ = client.verify_session("valid.tok")
+            self.assertEqual(stnet, "network_error")
+
+    def test_03_flujo_completo_kpi_notificaciones_aislamiento_403_y_enterado(self) -> None:
+        import asyncio
+        import base64
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from pydantic import BaseModel
+
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.kpi_calidad_router import EvaluarPdfKpiBody, get_documentos_kpi_calidad, post_evaluar_pdf_kpi
+        tec_router = importlib.import_module("pesa_api.routers.tecnico_calidad_router")
+
+        class _FakeKpiNotifDB:
+            def __init__(self) -> None:
+                self.rows: list[dict[str, Any]] = []
+                self.next_id = 1
+                self.ordenes = [
+                    {
+                        "id": 10,
+                        "folio_os": "OS-26-995",
+                        "tipo_documento": "OS",
+                        "id_tecnico": 11,
+                        "tecnico_nombre": "Alan Terrazas",
+                        "cliente_nombre": "Cliente Calidad S.A.",
+                        "fecha_documento": "2026-12-03",
+                        "es_entrenamiento": False,
+                    }
+                ]
+
+            async def execute(self, sql: str, *args) -> None:
+                sl = sql.lower()
+                if "insert into auditoria_pdf_kpi" in sl:
+                    orig, fol, tipo, tid, tnom, cnom, fdoc, est, obs, por, at_dt = args
+                    existing = next((r for r in self.rows if r["origen"] == orig and r["folio"] == fol), None)
+                    if existing:
+                        existing.update({
+                            "tipo_documento": tipo,
+                            "tecnico_id": tid if tid is not None else existing["tecnico_id"],
+                            "tecnico_nombre": tnom or existing["tecnico_nombre"],
+                            "cliente_nombre": cnom or existing["cliente_nombre"],
+                            "fecha_documento": fdoc or existing["fecha_documento"],
+                            "estatus_auditoria": est,
+                            "observaciones_falla": obs,
+                            "auditado_por": por,
+                            "auditado_at": at_dt,
+                            "leido_tecnico": False,
+                            "leido_tecnico_at": None,
+                        })
+                    else:
+                        self.rows.append({
+                            "id": self.next_id,
+                            "origen": orig,
+                            "folio": fol,
+                            "tipo_documento": tipo,
+                            "tecnico_id": tid,
+                            "tecnico_nombre": tnom,
+                            "cliente_nombre": cnom,
+                            "fecha_documento": fdoc,
+                            "estatus_auditoria": est,
+                            "observaciones_falla": obs,
+                            "auditado_por": por,
+                            "auditado_at": at_dt,
+                            "leido_tecnico": False,
+                            "leido_tecnico_at": None,
+                        })
+                        self.next_id += 1
+                elif "update auditoria_pdf_kpi" in sl and "leido_tecnico = true" in sl:
+                    aid, now_dt = int(args[0]), args[1]
+                    for r in self.rows:
+                        if r["id"] == aid:
+                            r["leido_tecnico"] = True
+                            if not r.get("leido_tecnico_at"):
+                                r["leido_tecnico_at"] = now_dt
+
+            async def fetchrow(self, sql: str, *args):
+                sl = sql.lower()
+                if "from auditoria_pdf_kpi" in sl and "where id = $1" in sl:
+                    aid = int(args[0])
+                    return next((dict(r) for r in self.rows if r["id"] == aid), None)
+                if "from ordenes_servicio" in sl:
+                    fol = str(args[0]).strip().upper()
+                    o = next((x for x in self.ordenes if x["folio_os"].upper() == fol), None)
+                    return dict(o, b64=base64.b64encode(b"%PDF-1.4\n%%EOF").decode(), pdf_path="") if o else None
+                return None
+
+            async def fetch(self, sql: str, *args):
+                sl = sql.lower()
+                if "with universo as" in sl:
+                    out = []
+                    for o in self.ordenes:
+                        aud = next((r for r in self.rows if r["origen"] == "ORDEN" and r["folio"] == o["folio_os"]), None)
+                        out.append({
+                            "origen": "ORDEN",
+                            "folio": o["folio_os"],
+                            "tipo_documento": o["tipo_documento"],
+                            "tecnico_id": o["id_tecnico"],
+                            "tecnico_nombre": o["tecnico_nombre"],
+                            "cliente_nombre": o["cliente_nombre"],
+                            "fecha_documento": o["fecha_documento"],
+                            "es_entrenamiento": False,
+                            "estatus_auditoria": aud["estatus_auditoria"] if aud else "PENDIENTE",
+                            "observaciones_falla": aud["observaciones_falla"] if aud else "",
+                            "auditado_por": aud["auditado_por"] if aud else "",
+                            "auditado_at": aud["auditado_at"] if aud else None,
+                            "leido_tecnico": aud["leido_tecnico"] if aud else False,
+                            "leido_tecnico_at": aud["leido_tecnico_at"] if aud else None,
+                            "sort_id": o["id"],
+                        })
+                    return out
+                if "from auditoria_pdf_kpi" in sl:
+                    return [dict(r) for r in self.rows if r["estatus_auditoria"] in ("BIEN", "CON_FALLAS")]
+                return []
+
+        fake_db = _FakeKpiNotifDB()
+        admin_u = {"id": 1, "username": "admin", "nombre_completo": "Iván Colín", "role": "admin"}
+        tec_a = {"id": 11, "id_tecnico": 11, "username": "alan.terrazas", "nombre_completo": "Alan Terrazas", "role": "tecnico"}
+        tec_b = {"id": 22, "id_tecnico": 22, "username": "fernando.arias", "nombre_completo": "Fernando Arias", "role": "tecnico"}
+
+        # 1. Admin evalúa PDF de Técnico A como CON_FALLAS
+        eval_res = asyncio.run(post_evaluar_pdf_kpi(
+            EvaluarPdfKpiBody(
+                origen="ORDEN",
+                folio="OS-26-995",
+                tipo_documento="OS",
+                tecnico_id=11,
+                tecnico_nombre="Alan Terrazas",
+                cliente_nombre="Cliente Calidad S.A.",
+                fecha_documento="2026-12-03",
+                estatus_auditoria="CON_FALLAS",
+                observaciones_falla="Faltó modelo de celda en sección 2",
+            ),
+            db=fake_db,
+            current_user=admin_u,
+        ))
+        self.assertTrue(eval_res["ok"])
+        self.assertFalse(eval_res["leido_tecnico"])
+
+        # 2. Técnico A consulta /resumen y /observaciones
+        res_a = asyncio.run(tec_router.get_mi_calidad_resumen(db=fake_db, current_user=tec_a))
+        self.assertEqual(res_a["con_fallas"], 1)
+        self.assertEqual(res_a["no_leidas_fallas"], 1)
+        obs_a = asyncio.run(tec_router.get_mi_calidad_observaciones(filtro="CON_FALLAS", solo_no_leidas=True, page=1, limit=30, db=fake_db, current_user=tec_a))
+        self.assertEqual(obs_a["total"], 1)
+        self.assertEqual(obs_a["items"][0]["observaciones_falla"], "Faltó modelo de celda en sección 2")
+        aud_id = obs_a["items"][0]["id"]
+
+        # 3. Técnico B NO ve observaciones de Técnico A y recibe HTTP 403 al intentar /enterado
+        obs_b = asyncio.run(tec_router.get_mi_calidad_observaciones(filtro="TODAS", solo_no_leidas=False, page=1, limit=30, db=fake_db, current_user=tec_b))
+        self.assertEqual(obs_b["total"], 0)
+        with self.assertRaises(Exception) as ctx_403:
+            asyncio.run(tec_router.post_marcar_enterado(aud_id, db=fake_db, current_user=tec_b))
+        self.assertEqual(getattr(ctx_403.exception, "status_code", 0), 403)
+
+        # 4. Técnico A pulsa Enterado -> leido_tecnico == True, no_leidas_fallas == 0, y Admin lo ve en documentos
+        ent_res = asyncio.run(tec_router.post_marcar_enterado(aud_id, db=fake_db, current_user=tec_a))
+        self.assertTrue(ent_res["leido_tecnico"])
+        self.assertEqual(ent_res["no_leidas_fallas"], 0)
+
+        docs_admin = asyncio.run(get_documentos_kpi_calidad(
+            desde="", hasta="", tecnico="", tipo="", estatus_auditoria="", q="", page=1, limit=35,
+            db=fake_db, current_user=admin_u,
+        ))
+        self.assertEqual(len(docs_admin["items"]), 1)
+        self.assertTrue(docs_admin["items"][0]["leido_tecnico"])
+        self.assertIsNotNone(docs_admin["items"][0]["leido_tecnico_at"])
+
+    def test_04_pyqt6_offscreen_autologin_swr_lru_y_kpi_leido(self) -> None:
+        import os
+        from unittest.mock import patch
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtGui import QImage
+        _app = QApplication.instance() or QApplication([])
+
+        from auth.session_context import session
+        from services.ui_perf import PdfRenderLruCache, SwrCache
+        from ui.main_window import MainWindow
+        from ui.theme import theme_manager
+        from ui.widgets.dashboard_widget import DashboardWidget
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+        from ui.widgets.kpi_calidad_tab import KpiCalidadTab
+
+        # Validar SwrCache (20s) y PdfRenderLruCache (max 15)
+        swr = SwrCache(ttl_seconds=20.0)
+        self.assertTrue(swr.is_stale())
+        swr.mark_fresh()
+        self.assertFalse(swr.is_stale())
+        swr.invalidate()
+        self.assertTrue(swr.is_stale())
+
+        lru = PdfRenderLruCache(max_items=2)
+        k1 = lru.build_key("OS-1", b"%PDF-1", 1.45)
+        k2 = lru.build_key("OS-2", b"%PDF-2", 1.45)
+        k3 = lru.build_key("OS-3", b"%PDF-3", 1.45)
+        img = QImage(10, 10, QImage.Format.Format_ARGB32)
+        lru.put(k1, [img])
+        lru.put(k2, [img])
+        self.assertIsNotNone(lru.get(k1))  # k1 ahora más reciente
+        lru.put(k3, [img])                 # desaloja k2
+        self.assertIsNotNone(lru.get(k1))
+        self.assertIsNone(lru.get(k2))
+
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for modo in ("light", "dark"):
+                theme_manager.apply(modo, persist=False)
+                session.set(
+                    user_id=1,
+                    username="ivancolin1207",
+                    nombre_completo="Iván Colín",
+                    roles=["Administrador"],
+                    jwt_token="tok_simulado",
+                )
+                restored = {"token": "tok_simulado", "usuario": {"username": "ivancolin1207"}}
+                with patch.object(MainWindow, "_check_connection_bg", lambda _s: None), \
+                     patch.object(MainWindow, "_verify_restored_session_bg", lambda _s: None), \
+                     patch.object(MainWindow, "_warmup_catalogs_async", lambda _s: None), \
+                     patch.object(DashboardWidget, "_async_refresh", lambda _s, **_k: None):
+                    mw = MainWindow(restored_session=restored)
+                    mw.aplicar_permisos_rol()
+                    mw.show()
+                    _app.processEvents()
+                    self.assertTrue(mw._nav_buttons["kpi_calidad"].isVisible())
+
+                    dash = DashboardWidget()
+                    dash._on_rows_ready([])
+                    self.assertFalse(dash._swr.is_stale())
+                    dash.close()
+
+                    with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                        inf_tab = InformesAjusteTab()
+                    inf_tab.clear_cache()
+                    self.assertTrue(inf_tab._swr.is_stale())
+                    inf_tab.close()
+
+                    with patch.object(KpiCalidadTab, "recargar_todo", lambda _s: None):
+                        kpi_tab = KpiCalidadTab()
+                    kpi_tab.show()
+                    kpi_tab._sync_banner_auditoria_previa({
+                        "estatus_auditoria": "CON_FALLAS",
+                        "auditado_por": "Admin",
+                        "auditado_at": "2026-12-03T12:00:00",
+                        "observaciones_falla": "Falta firma",
+                        "leido_tecnico": False,
+                    })
+                    _app.processEvents()
+                    self.assertTrue(kpi_tab.lbl_lectura_tecnico.isVisible())
+                    self.assertIn("Pendiente de lectura", kpi_tab.lbl_lectura_tecnico.text())
+
+                    kpi_tab._sync_banner_auditoria_previa({
+                        "estatus_auditoria": "CON_FALLAS",
+                        "auditado_por": "Admin",
+                        "auditado_at": "2026-12-03T12:00:00",
+                        "observaciones_falla": "Falta firma",
+                        "leido_tecnico": True,
+                        "leido_tecnico_at": "2026-12-03T16:15:00",
+                    })
+                    _app.processEvents()
+                    self.assertTrue(kpi_tab.lbl_lectura_tecnico.isVisible())
+                    self.assertIn("Visto por técnico (Enterado · 03/12/2026 16:15)", kpi_tab.lbl_lectura_tecnico.text())
+                    kpi_tab.close()
+                    with patch.object(mw, "closeEvent", lambda ev: ev.accept()):
+                        mw.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

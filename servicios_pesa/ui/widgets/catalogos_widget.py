@@ -18,10 +18,36 @@ from PyQt6.QtWidgets import (
     QMessageBox, QAbstractItemView, QComboBox, QApplication,
     QGroupBox, QCheckBox, QScrollArea, QFrame, QSizePolicy,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor
 
 logger = logging.getLogger(__name__)
+
+
+class _CatLoadSignals(QObject):
+    done = pyqtSignal(int, list)
+    err = pyqtSignal(int, str)
+
+
+class _CatLoadWorker(QRunnable):
+    def __init__(self, seq: int, fn, bridge: _CatLoadSignals) -> None:
+        super().__init__()
+        self._seq = seq
+        self._fn = fn
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            rows = self._fn() or []
+            try:
+                self._bridge.done.emit(self._seq, list(rows))
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
 
 # \u2500\u2500 Paleta de badges por rol (Apple Minimalist monocromática) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
 _ROL_BADGE = {
@@ -374,11 +400,17 @@ class _CatalogTab(QWidget):
     TITLE: str = "Catálogo"
     COLUMNS: list[str] = ["ID", "Nombre"]
 
-    def __init__(self, repo, parent=None):
+    def __init__(self, repo, parent=None, *, auto_load: bool = True):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._repo = repo
+        self._load_seq = 0
+        self._loaded_once = False
+        self._cat_bridge = _CatLoadSignals(self)
+        self._cat_bridge.done.connect(self._on_rows_async)
+        self._cat_bridge.err.connect(lambda seq, msg: logger.error("Error al cargar catálogo: %s", msg) if seq == self._load_seq else None)
         self._setup_ui()
-        self._load()
+        if auto_load:
+            QTimer.singleShot(0, self._load)
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -426,27 +458,38 @@ class _CatalogTab(QWidget):
 
         self._rows: list[dict] = []
 
+    def ensure_loaded(self) -> None:
+        if not self._loaded_once:
+            self._load()
+
     def _load(self) -> None:
-        try:
-            self._rows = self._repo.get_all()
-        except Exception as exc:
-            logger.error("Error al cargar catálogo: %s", exc)
-            self._rows = []
+        self._load_seq += 1
+        QThreadPool.globalInstance().start(_CatLoadWorker(self._load_seq, self._repo.get_all, self._cat_bridge))
+
+    def _on_rows_async(self, seq: int, rows: list) -> None:
+        if seq != self._load_seq:
+            return
+        self._rows = rows or []
+        self._loaded_once = True
         self._populate()
 
     def _populate(self) -> None:
-        self._table.setRowCount(0)
-        for row_data in self._rows:
-            i = self._table.rowCount()
-            self._table.insertRow(i)
-            self._table.setRowHeight(i, 34)
-            for col_idx, col_val in enumerate(self._get_row_values(row_data)):
-                item = QTableWidgetItem(str(col_val) if col_val else "")
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if col_idx == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, row_data.get("id"))
-                    item.setForeground(Qt.GlobalColor.gray)
-                self._table.setItem(i, col_idx, item)
+        self._table.setUpdatesEnabled(False)
+        self._table.blockSignals(True)
+        try:
+            self._table.setRowCount(len(self._rows))
+            for i, row_data in enumerate(self._rows):
+                self._table.setRowHeight(i, 34)
+                for col_idx, col_val in enumerate(self._get_row_values(row_data)):
+                    item = QTableWidgetItem(str(col_val) if col_val else "")
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    if col_idx == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, row_data.get("id"))
+                        item.setForeground(Qt.GlobalColor.gray)
+                    self._table.setItem(i, col_idx, item)
+        finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
 
     def _get_row_values(self, row_data: dict) -> list:
         return [row_data.get("id"), row_data.get("nombre")]
@@ -934,8 +977,12 @@ class ClientesSucursalesTab(QWidget):
         self._clientes:  list[dict] = []
         self._sucursales: list[dict] = []
         self._equipos:   list[dict] = []
+        self._cl_seq = 0
+        self._cl_bridge = _CatLoadSignals(self)
+        self._cl_bridge.done.connect(self._on_clientes_loaded_async)
+        self._cl_bridge.err.connect(lambda seq, msg: logger.error("Error cargando clientes: %s", msg) if seq == self._cl_seq else None)
         self._setup_ui()
-        self._load_clientes()
+        QTimer.singleShot(0, self._load_clientes)
 
     # ── Setup UI ───────────────────────────────────────────────────────────────
     def _setup_ui(self) -> None:
@@ -1133,23 +1180,29 @@ class ClientesSucursalesTab(QWidget):
 
     # ── Carga de datos ─────────────────────────────────────────────────────────
     def _load_clientes(self) -> None:
+        self._cl_seq += 1
+        QThreadPool.globalInstance().start(_CatLoadWorker(self._cl_seq, self._cliente_repo.get_all, self._cl_bridge))
+
+    def _on_clientes_loaded_async(self, seq: int, rows: list) -> None:
+        if seq != self._cl_seq:
+            return
+        self._clientes = rows or []
+        self._tbl_clientes.setUpdatesEnabled(False)
+        self._tbl_clientes.blockSignals(True)
         try:
-            self._clientes = self._cliente_repo.get_all()
-        except Exception as exc:
-            logger.error("Error cargando clientes: %s", exc)
-            self._clientes = []
-        self._tbl_clientes.setRowCount(0)
-        for r in self._clientes:
-            i = self._tbl_clientes.rowCount()
-            self._tbl_clientes.insertRow(i)
-            self._tbl_clientes.setRowHeight(i, 34)
-            for col, val in enumerate([r.get("id"), r.get("razon_social"), r.get("direccion")]):
-                item = QTableWidgetItem(str(val) if val else "")
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if col == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, r.get("id"))
-                    item.setForeground(QColor("#86868B"))
-                self._tbl_clientes.setItem(i, col, item)
+            self._tbl_clientes.setRowCount(len(self._clientes))
+            for i, r in enumerate(self._clientes):
+                self._tbl_clientes.setRowHeight(i, 34)
+                for col, val in enumerate([r.get("id"), r.get("razon_social"), r.get("direccion")]):
+                    item = QTableWidgetItem(str(val) if val else "")
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    if col == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, r.get("id"))
+                        item.setForeground(QColor("#86868B"))
+                    self._tbl_clientes.setItem(i, col, item)
+        finally:
+            self._tbl_clientes.blockSignals(False)
+            self._tbl_clientes.setUpdatesEnabled(True)
         # Limpiar paneles inferiores
         self._tbl_sucursales.setRowCount(0)
         self._tbl_equipos.setRowCount(0)
@@ -1725,31 +1778,34 @@ class TecnicosTab(_CatalogTab):
 
     def _populate(self) -> None:
         """Override: pinta el badge de rol con color distinto por rol."""
-        self._table.setRowCount(0)
-        for row_data in self._rows:
-            i = self._table.rowCount()
-            self._table.insertRow(i)
-            self._table.setRowHeight(i, 36)
-            for col_idx, val in enumerate(self._get_row_values(row_data)):
-                item = QTableWidgetItem(str(val) if val else "")
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if col_idx == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, row_data.get("id"))
-                    from ui.theme import PALETTE as _P
-                    item.setForeground(QColor(_P["text_secondary"]))
-                elif col_idx == 2:   # columna Rol — badge
-                    from ui.theme import PALETTE as _P
-                    rol_str = str(val) if val else "Técnico"
-                    primer_rol = rol_str.split(",")[0].strip() if rol_str else "Técnico"
-                    is_admin_role = primer_rol.lower().startswith("admin")
-                    fg_hex = _P["brand_accent"] if is_admin_role else _P["text_primary"]
-                    bg_hex = _P["surface_muted"]
-                    item.setForeground(QColor(fg_hex))
-                    item.setBackground(QColor(bg_hex))
-                    f = item.font()
-                    f.setBold(True)
-                    item.setFont(f)
-                self._table.setItem(i, col_idx, item)
+        from ui.theme import PALETTE as _P
+        self._table.setUpdatesEnabled(False)
+        self._table.blockSignals(True)
+        try:
+            self._table.setRowCount(len(self._rows))
+            for i, row_data in enumerate(self._rows):
+                self._table.setRowHeight(i, 36)
+                for col_idx, val in enumerate(self._get_row_values(row_data)):
+                    item = QTableWidgetItem(str(val) if val else "")
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    if col_idx == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, row_data.get("id"))
+                        item.setForeground(QColor(_P["text_secondary"]))
+                    elif col_idx == 2:   # columna Rol — badge
+                        rol_str = str(val) if val else "Técnico"
+                        primer_rol = rol_str.split(",")[0].strip() if rol_str else "Técnico"
+                        is_admin_role = primer_rol.lower().startswith("admin")
+                        fg_hex = _P["brand_accent"] if is_admin_role else _P["text_primary"]
+                        bg_hex = _P["surface_muted"]
+                        item.setForeground(QColor(fg_hex))
+                        item.setBackground(QColor(bg_hex))
+                        f = item.font()
+                        f.setBold(True)
+                        item.setFont(f)
+                    self._table.setItem(i, col_idx, item)
+        finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
 
     def _new_record(self) -> None:
         dlg = _TecnicoEditDialog(is_new=True, parent=self)
@@ -1921,9 +1977,10 @@ class CatalogosWidget(QWidget):
                 )
                 cl_tab.setWidget(cl_inner)
                 tabs.addTab(cl_tab,                                    "Clientes")
-                tabs.addTab(TecnicosTab(tecnico_repo),                 "Técnicos")
-                tabs.addTab(TipoServicioTab(tipo_servicio_repo),       "Tipos de Servicio")
-                tabs.addTab(TipoInstrumentoTab(tipo_instrumento_repo), "Tipos de Instrumento")
+                tabs.addTab(TecnicosTab(tecnico_repo, auto_load=False),                 "Técnicos")
+                tabs.addTab(TipoServicioTab(tipo_servicio_repo, auto_load=False),       "Tipos de Servicio")
+                tabs.addTab(TipoInstrumentoTab(tipo_instrumento_repo, auto_load=False), "Tipos de Instrumento")
+                tabs.currentChanged.connect(lambda idx: getattr(tabs.widget(idx), "ensure_loaded", lambda: None)())
             except Exception as exc:
                 error_lbl = QLabel(f"No se pudieron cargar los catálogos:\n{exc}")
                 error_lbl.setStyleSheet("color:#FF3B30; padding:20px;")

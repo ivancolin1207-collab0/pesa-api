@@ -37,6 +37,8 @@ _SECRET = SECRET_KEY
 _ALGO   = settings.JWT_ALGORITHM
 # Access token: 365 días (525,600 min) para que las tablets de campo nunca caduquen offline
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 365
+DESKTOP_TOKEN_EXPIRE_DAYS = max(30, int(os.environ.get("PESA_DESKTOP_TOKEN_DAYS", "30")))
+SLIDING_RENEW_THRESHOLD_DAYS = 7
 _ACCESS_MINUTES = max(
     int(os.environ.get("PESA_JWT_EXPIRE_MINUTES", ACCESS_TOKEN_EXPIRE_MINUTES)),
     ACCESS_TOKEN_EXPIRE_MINUTES,

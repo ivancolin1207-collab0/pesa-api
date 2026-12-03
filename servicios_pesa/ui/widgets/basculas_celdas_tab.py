@@ -508,6 +508,9 @@ class BasculasCeldasTab(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._es_admin, self._puede_editar, self._rol = _permisos_basculas_celdas()
+        from services.ui_perf import SwrCache
+        self._swr = SwrCache(ttl_seconds=20.0)
+        self._load_seq = 0
         self._page = 0
         self._page_size = 50
         self._total = 0
@@ -687,55 +690,73 @@ class BasculasCeldasTab(QWidget):
             self._page += 1
             self.refresh()
 
+    def on_tab_activated(self) -> None:
+        if self._swr.is_stale():
+            self.refresh()
+
+    def clear_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+        self._rows = []
+
     def refresh(self) -> None:
+        self._swr.invalidate()
+        self._load_seq += 1
+        seq = self._load_seq
         cid = self.cmb_cliente.currentData()
         sid = self.cmb_sucursal.currentData()
         q = self.txt_buscar.text().strip()
         solo = self.chk_solo_revision.isChecked()
         self.lbl_status.setText("Cargando básculas y celdas...")
         w = _ListarWorker(cid, sid, q, solo, self._page_size, self._page * self._page_size)
-        w.signals.finished.connect(self._on_rows_loaded)
-        w.signals.error.connect(lambda err: self.lbl_status.setText(f"Error al cargar: {err}"))
+        w.signals.finished.connect(lambda data, s=seq: self._on_rows_loaded(data) if s == self._load_seq else None)
+        w.signals.error.connect(lambda err, s=seq: self.lbl_status.setText(f"Error al cargar: {err}") if s == self._load_seq else None)
         QThreadPool.globalInstance().start(w)
 
     def _on_rows_loaded(self, data: dict[str, Any]) -> None:
         self._total = int(data.get("total") or 0)
         self._rows = data.get("equipos") or []
-        self.table.setRowCount(len(self._rows))
-        for idx, r in enumerate(self._rows):
-            cl = str(r.get("cliente_nombre") or "—")
-            suc = str(r.get("sucursal_nombre") or "").strip()
-            col0 = f"{cl}\n{suc}" if suc else cl
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(self._rows))
+            for idx, r in enumerate(self._rows):
+                cl = str(r.get("cliente_nombre") or "—")
+                suc = str(r.get("sucursal_nombre") or "").strip()
+                col0 = f"{cl}\n{suc}" if suc else cl
 
-            plat = str(r.get("id_equipo") or r.get("numero_serie") or "Sin ID")
-            ubic = str(r.get("ubicacion") or "").strip()
-            sn = str(r.get("numero_serie") or "").strip()
-            col1 = f"{plat}" + (f" · SN {sn}" if sn and sn != plat else "") + (f"\n{ubic}" if ubic else "")
+                plat = str(r.get("id_equipo") or r.get("numero_serie") or "Sin ID")
+                ubic = str(r.get("ubicacion") or "").strip()
+                sn = str(r.get("numero_serie") or "").strip()
+                col1 = f"{plat}" + (f" · SN {sn}" if sn and sn != plat else "") + (f"\n{ubic}" if ubic else "")
 
-            mk_mod = " ".join(p for p in (r.get("marca"), r.get("modelo")) if p) or "—"
-            cap = str(r.get("capacidad_max") or "—")
-            col2 = f"{mk_mod}\nCap: {cap}"
+                mk_mod = " ".join(p for p in (r.get("marca"), r.get("modelo")) if p) or "—"
+                cap = str(r.get("capacidad_max") or "—")
+                col2 = f"{mk_mod}\nCap: {cap}"
 
-            col3 = formatear_resumen_celdas(r)
-            if r.get("caja_sumas_modelo"):
-                col3 = f"{col3}\nCaja: {r.get('caja_sumas_marca') or ''} {r.get('caja_sumas_modelo')}".strip()
+                col3 = formatear_resumen_celdas(r)
+                if r.get("caja_sumas_modelo"):
+                    col3 = f"{col3}\nCaja: {r.get('caja_sumas_marca') or ''} {r.get('caja_sumas_modelo')}".strip()
 
-            rev_f = str(r.get("ultima_revision_folio") or "").strip()
-            rev_dt = str(r.get("ultima_revision_fecha") or "").strip()
-            rev_tc = str(r.get("ultima_revision_tecnico") or "").strip()
-            col4 = f"{rev_dt} · {rev_f}\n{rev_tc}".strip(" ·\n") if (rev_f or rev_dt) else "Sin revisión RE/OSOCC"
+                rev_f = str(r.get("ultima_revision_folio") or "").strip()
+                rev_dt = str(r.get("ultima_revision_fecha") or "").strip()
+                rev_tc = str(r.get("ultima_revision_tecnico") or "").strip()
+                col4 = f"{rev_dt} · {rev_f}\n{rev_tc}".strip(" ·\n") if (rev_f or rev_dt) else "Sin revisión RE/OSOCC"
 
-            tot_rev = int(r.get("total_revisiones") or 0)
-            tot_srv = int(r.get("total_servicios") or 0)
-            col5 = f"{tot_rev} rev · {tot_srv} serv"
+                tot_rev = int(r.get("total_revisiones") or 0)
+                tot_srv = int(r.get("total_servicios") or 0)
+                col5 = f"{tot_rev} rev · {tot_srv} serv"
 
-            for c_i, txt in enumerate((col0, col1, col2, col3, col4, col5)):
-                it = QTableWidgetItem(txt)
-                it.setData(Qt.ItemDataRole.UserRole, r)
-                if c_i == 5:
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.table.setItem(idx, c_i, it)
-            self.table.setRowHeight(idx, 48)
+                for c_i, txt in enumerate((col0, col1, col2, col3, col4, col5)):
+                    it = QTableWidgetItem(txt)
+                    it.setData(Qt.ItemDataRole.UserRole, r)
+                    if c_i == 5:
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.table.setItem(idx, c_i, it)
+                self.table.setRowHeight(idx, 48)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+        self._swr.mark_fresh()
 
         total_pages = max(1, (self._total + self._page_size - 1) // self._page_size)
         self.lbl_pag.setText(f"Página {self._page + 1} de {total_pages}")

@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../services/auth_service.dart';
 import '../services/api_service.dart';
+import '../services/mi_calidad_service.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
@@ -23,6 +24,7 @@ const _navItemsAll = [
   _NavItem(icon: Icons.dashboard_outlined,        label: 'Dashboard',            shortLabel: 'Órdenes',   route: '/os'),
   _NavItem(icon: Icons.fact_check_outlined,       label: 'Control de Recepción', shortLabel: 'Recepción', route: '/control-recepcion'),
   _NavItem(icon: Icons.assignment_turned_in_outlined, label: 'Informes de Ajuste', shortLabel: 'Ajustes',   route: '/informes-ajuste'),
+  _NavItem(icon: Icons.verified_outlined,             label: 'Mi Calidad',         shortLabel: 'Calidad',   route: '/mi-calidad'),
   _NavItem(icon: Icons.scale_outlined,            label: 'Básculas y Celdas',    shortLabel: 'Básculas',  route: '/basculas-celdas'),
   _NavItem(icon: Icons.add_box_outlined,          label: 'Generar Formatos',     shortLabel: 'Generar',   route: '/nuevo-doc'),
   _NavItem(icon: Icons.history_outlined,          label: 'Buscar / Historial',   shortLabel: 'Historial', route: '/historial'),
@@ -556,6 +558,14 @@ class _NavTile extends StatelessWidget {
     final c = PesaColors.of(context);
     final activeCol = c.brandAccent;
     final inactCol = c.textSecondary;
+    int badgeCount = 0;
+    if (item.route == '/mi-calidad') {
+      try {
+        badgeCount = context.watch<MiCalidadService>().noLeidasFallas;
+      } catch (_) {
+        badgeCount = 0;
+      }
+    }
     final tile = InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: () {
@@ -583,9 +593,26 @@ class _NavTile extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Stack(
+                    clipBehavior: Clip.none,
                     alignment: Alignment.center,
                     children: [
                       Icon(item.icon, size: 22, color: isActive ? activeCol : inactCol),
+                      if (badgeCount > 0)
+                        Positioned(
+                          top: -4,
+                          right: -8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: _red,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              badgeCount > 99 ? '99+' : '$badgeCount',
+                              style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 3),
@@ -627,6 +654,20 @@ class _NavTile extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (badgeCount > 0) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _red,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        badgeCount > 99 ? '99+' : '$badgeCount',
+                        style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ],
                 ],
               ),
       ),

@@ -59,6 +59,9 @@ async def _fetch_universo_kpi_async(db) -> list[dict[str, Any]]:
         item = dict(row)
         if hasattr(item.get("auditado_at"), "isoformat"):
             item["auditado_at"] = item["auditado_at"].isoformat()
+        if hasattr(item.get("leido_tecnico_at"), "isoformat"):
+            item["leido_tecnico_at"] = item["leido_tecnico_at"].isoformat()
+        item["leido_tecnico"] = bool(item.get("leido_tecnico", False))
         item["tipo_documento"] = normalizar_tipo_documento_kpi(item.get("folio"), item.get("tipo_documento"))
         item["estatus_auditoria"] = normalizar_estatus_auditoria(item.get("estatus_auditoria"))
         out.append(item)
@@ -143,9 +146,10 @@ async def post_evaluar_pdf_kpi(
         INSERT INTO auditoria_pdf_kpi (
             origen, folio, tipo_documento, tecnico_id, tecnico_nombre,
             cliente_nombre, fecha_documento, estatus_auditoria,
-            observaciones_falla, auditado_por, auditado_at
+            observaciones_falla, auditado_por, auditado_at,
+            leido_tecnico, leido_tecnico_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, NULL)
         ON CONFLICT (origen, folio) DO UPDATE SET
             tipo_documento = EXCLUDED.tipo_documento,
             tecnico_id = COALESCE(EXCLUDED.tecnico_id, auditoria_pdf_kpi.tecnico_id),
@@ -155,7 +159,9 @@ async def post_evaluar_pdf_kpi(
             estatus_auditoria = EXCLUDED.estatus_auditoria,
             observaciones_falla = EXCLUDED.observaciones_falla,
             auditado_por = EXCLUDED.auditado_por,
-            auditado_at = EXCLUDED.auditado_at
+            auditado_at = EXCLUDED.auditado_at,
+            leido_tecnico = FALSE,
+            leido_tecnico_at = NULL
         """,
         orig_norm,
         fol_clean,
@@ -180,22 +186,18 @@ async def post_evaluar_pdf_kpi(
         "observaciones_falla": obs_norm,
         "auditado_por": admin_nombre,
         "auditado_at": now_dt.isoformat(),
+        "leido_tecnico": False,
+        "leido_tecnico_at": None,
         "resumen": resumen,
     }
 
 
-@router.get("/pdf/{origen}/{folio}", summary="Obtener PDF directo para visor KPI (Admin)")
-async def get_pdf_kpi_calidad(
-    origen: str,
-    folio: str,
-    db=Depends(get_db),
-    current_user: dict = _ADMIN_ONLY,
-):
+async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
+    """Resuelve los bytes de un PDF de ORDEN o INFORME desde BD, disco o regeneración."""
     orig_norm = str(origen or "ORDEN").strip().upper()
     fol_clean = str(folio or "").strip()
-    no_cache = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"}
 
-    if orig_norm == "INFORME" or fol_clean.upper().startswith("INF-"):
+    if orig_norm == "INFORME" or fol_clean.upper().startswith("INF-") or (fol_clean.upper().startswith("P") and fol_clean[1:].isdigit()):
         row = await db.fetchrow(
             "SELECT * FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM($1)) LIMIT 1",
             fol_clean,
@@ -206,10 +208,9 @@ async def get_pdf_kpi_calidad(
         if b64:
             raw = base64.b64decode(b64.split(",", 1)[-1].strip())
             if raw.startswith(b"%PDF"):
-                return Response(content=raw, media_type="application/pdf", headers=no_cache)
+                return raw
         inf = _hidrata_row_informe(dict(row))
-        pdf_bytes = generar_pdf_informe_ajuste(inf)
-        return Response(content=pdf_bytes, media_type="application/pdf", headers=no_cache)
+        return generar_pdf_informe_ajuste(inf)
 
     row = await db.fetchrow(
         """
@@ -226,13 +227,25 @@ async def get_pdf_kpi_calidad(
     if b64:
         raw = base64.b64decode(b64.split(",", 1)[-1].strip())
         if raw.startswith(b"%PDF"):
-            return Response(content=raw, media_type="application/pdf", headers=no_cache)
+            return raw
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     for candidate in (Path(str(row.get("pdf_path") or "")), Path(upload_dir) / f"{row['folio_os']}.pdf"):
         if str(candidate) and candidate.is_file():
             raw = candidate.read_bytes()
             if raw.startswith(b"%PDF"):
-                return Response(content=raw, media_type="application/pdf", headers=no_cache)
+                return raw
 
     raise HTTPException(status_code=404, detail=f"PDF aún no disponible para '{fol_clean}'.")
+
+
+@router.get("/pdf/{origen}/{folio}", summary="Obtener PDF directo para visor KPI (Admin)")
+async def get_pdf_kpi_calidad(
+    origen: str,
+    folio: str,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    no_cache = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"}
+    pdf_bytes = await resolver_pdf_auditoria_async(db, origen, folio)
+    return Response(content=pdf_bytes, media_type="application/pdf", headers=no_cache)

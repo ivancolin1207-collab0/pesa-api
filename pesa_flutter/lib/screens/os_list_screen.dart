@@ -16,6 +16,7 @@ import '../services/auth_service.dart';
 import '../services/firma_tecnico_service.dart';
 import '../services/local_db_service.dart';
 import '../services/metrology_helper.dart';
+import '../services/mi_calidad_service.dart';
 import '../services/pdf_storage_service.dart';
 import '../services/sync_service.dart';
 import '../services/tipo_servicio_rules.dart';
@@ -454,6 +455,12 @@ class _OsListScreenState extends State<OsListScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _comprobarFirmaYDescargar();
+      try {
+        final qSvc = context.read<MiCalidadService>();
+        qSvc.cargarCacheLocal().then((_) {
+          if (mounted) qSvc.sincronizarResumenYObservaciones(incluirLista: false);
+        });
+      } catch (_) {}
     });
   }
 
@@ -524,6 +531,11 @@ class _OsListScreenState extends State<OsListScreen> {
         // Refrescar dashboard incondicionalmente leyendo directo de SQLite
         await context.read<SyncService>().cargarOrdenes();
         await _loadLocal();
+        try {
+          if (mounted) {
+            await context.read<MiCalidadService>().sincronizarResumenYObservaciones(incluirLista: false);
+          }
+        } catch (_) {}
 
         if (!mounted) return;
 
@@ -3711,6 +3723,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 ),
                 const SizedBox(width: 2),
+                const _MiCalidadBellButton(),
                 IconButton(
                   key: const Key('dashboard_theme_toggle_mobile'),
                   constraints: const BoxConstraints(minWidth: 40, minHeight: 44),
@@ -3832,6 +3845,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
               color: _kCarmineRed,
               backgroundColor: c.border,
             ),
+          const _MiCalidadAlertCard(),
 
           // ── 2. KPI SUMMARY (Grid 2x2 Corporativo — cifras en tabular) ───
           Container(
@@ -4998,6 +5012,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
           onToggleRepositorio: onToggleRepositorio,
         ),
         state._buildAdminEntrenamientoBar(context),
+        const _MiCalidadAlertCard(),
         if (state._searchingRemote)
           LinearProgressIndicator(
             minHeight: 2,
@@ -6461,6 +6476,7 @@ class _Header extends StatelessWidget {
           ],
           _SyncChip(sync: sync),
           const SizedBox(width: 4),
+          const _MiCalidadBellButton(),
           IconButton(
             key: const Key('dashboard_theme_toggle_header'),
             visualDensity: VisualDensity.compact,
@@ -6528,6 +6544,124 @@ class _Header extends StatelessWidget {
             );
           }),
         ],
+      ),
+    );
+  }
+}
+
+class _MiCalidadBellButton extends StatelessWidget {
+  const _MiCalidadBellButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PesaColors.of(context);
+    int unread = 0;
+    try {
+      unread = context.watch<MiCalidadService>().noLeidasFallas;
+    } catch (_) {
+      unread = 0;
+    }
+    return IconButton(
+      key: const Key('btn_mi_calidad_bell'),
+      constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      tooltip: unread > 0
+          ? 'Mi Calidad: $unread observación(es) sin leer'
+          : 'Mi Calidad y Observaciones',
+      onPressed: () => context.go('/mi-calidad'),
+      icon: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Icon(
+            unread > 0 ? Icons.notifications_active_outlined : Icons.notifications_outlined,
+            color: unread > 0 ? c.brandAccent : c.textPrimary,
+            size: 21,
+          ),
+          if (unread > 0)
+            Positioned(
+              top: -4,
+              right: -6,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                constraints: const BoxConstraints(minWidth: 16, minHeight: 15),
+                decoration: BoxDecoration(
+                  color: _kCarmineRed,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  unread > 99 ? '99+' : '$unread',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MiCalidadAlertCard extends StatelessWidget {
+  const _MiCalidadAlertCard();
+
+  @override
+  Widget build(BuildContext context) {
+    MiCalidadService? qSvc;
+    try {
+      qSvc = context.watch<MiCalidadService>();
+    } catch (_) {
+      return const SizedBox.shrink();
+    }
+    final unread = qSvc.noLeidasFallas;
+    if (unread <= 0) return const SizedBox.shrink();
+
+    final c = PesaColors.of(context);
+    final pct = qSvc.porcentajeCalidad.toStringAsFixed(1);
+    return InkWell(
+      onTap: () => context.go('/mi-calidad'),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: c.brandAccent),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: const BoxDecoration(color: _kCarmineRed, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '$unread observación${unread == 1 ? '' : 'es'} de revisión sin leer · Mi Calidad $pct%',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Revisar',
+              style: TextStyle(
+                color: c.brandAccent,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

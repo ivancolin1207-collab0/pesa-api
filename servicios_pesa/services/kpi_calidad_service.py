@@ -48,13 +48,25 @@ CREATE TABLE IF NOT EXISTS auditoria_pdf_kpi (
     observaciones_falla TEXT,
     auditado_por TEXT,
     auditado_at TIMESTAMP,
+    leido_tecnico BOOLEAN NOT NULL DEFAULT FALSE,
+    leido_tecnico_at TIMESTAMP,
     UNIQUE (origen, folio)
 );
 """
 
+DDL_AUDITORIA_KPI_MIG_PG = (
+    "ALTER TABLE auditoria_pdf_kpi ADD COLUMN IF NOT EXISTS leido_tecnico BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE auditoria_pdf_kpi ADD COLUMN IF NOT EXISTS leido_tecnico_at TIMESTAMP",
+)
+
 DDL_AUDITORIA_KPI_IDX_PG = """
 CREATE INDEX IF NOT EXISTS idx_auditoria_kpi_estatus
     ON auditoria_pdf_kpi (estatus_auditoria, tecnico_nombre);
+"""
+
+DDL_AUDITORIA_KPI_TEC_IDX_PG = """
+CREATE INDEX IF NOT EXISTS idx_auditoria_kpi_tecnico_leido
+    ON auditoria_pdf_kpi (tecnico_id, estatus_auditoria, leido_tecnico);
 """
 
 DDL_AUDITORIA_KPI_SQLITE = """
@@ -71,30 +83,46 @@ CREATE TABLE IF NOT EXISTS auditoria_pdf_kpi (
     observaciones_falla TEXT,
     auditado_por TEXT,
     auditado_at TEXT,
+    leido_tecnico INTEGER NOT NULL DEFAULT 0,
+    leido_tecnico_at TEXT,
     UNIQUE (origen, folio)
 );
 """
 
 
 def asegurar_tabla_auditoria_kpi_sync(conn) -> None:
-    """Crea la tabla `auditoria_pdf_kpi` de manera idempotente en PostgreSQL o SQLite."""
+    """Crea y migra `auditoria_pdf_kpi` de manera idempotente en PostgreSQL o SQLite."""
     if isinstance(conn, sqlite3.Connection):
         conn.execute(DDL_AUDITORIA_KPI_SQLITE)
+        cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(auditoria_pdf_kpi)").fetchall()}
+        if "leido_tecnico" not in cols:
+            conn.execute("ALTER TABLE auditoria_pdf_kpi ADD COLUMN leido_tecnico INTEGER NOT NULL DEFAULT 0")
+        if "leido_tecnico_at" not in cols:
+            conn.execute("ALTER TABLE auditoria_pdf_kpi ADD COLUMN leido_tecnico_at TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_auditoria_kpi_estatus ON auditoria_pdf_kpi(estatus_auditoria, tecnico_nombre)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auditoria_kpi_tecnico_leido ON auditoria_pdf_kpi(tecnico_id, estatus_auditoria, leido_tecnico)"
         )
         conn.commit()
         return
 
     with conn.cursor() as cur:
         cur.execute(DDL_AUDITORIA_KPI_PG)
+        for mig in DDL_AUDITORIA_KPI_MIG_PG:
+            cur.execute(mig)
         cur.execute(DDL_AUDITORIA_KPI_IDX_PG)
+        cur.execute(DDL_AUDITORIA_KPI_TEC_IDX_PG)
 
 
 async def asegurar_tabla_auditoria_kpi_async(db) -> None:
-    """Crea la tabla `auditoria_pdf_kpi` de manera idempotente vía asyncpg."""
+    """Crea y migra `auditoria_pdf_kpi` de manera idempotente vía asyncpg."""
     await db.execute(DDL_AUDITORIA_KPI_PG)
+    for mig in DDL_AUDITORIA_KPI_MIG_PG:
+        await db.execute(mig)
     await db.execute(DDL_AUDITORIA_KPI_IDX_PG)
+    await db.execute(DDL_AUDITORIA_KPI_TEC_IDX_PG)
 
 
 def ahora_mexico_naive() -> datetime:
@@ -320,6 +348,91 @@ def calcular_resumen_kpi(registros: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def pertenece_auditoria_a_tecnico(
+    row: Dict[str, Any],
+    user_id: Optional[int],
+    user_nombre: str = "",
+) -> bool:
+    """Valida pertenencia estricta de un registro de auditoría al técnico autenticado."""
+    if not isinstance(row, dict):
+        return False
+    raw_tid = row.get("tecnico_id")
+    if raw_tid is not None and str(raw_tid).strip() != "":
+        try:
+            row_tid = int(raw_tid)
+        except (TypeError, ValueError):
+            row_tid = None
+        if row_tid is not None and row_tid > 0:
+            if user_id is not None and int(user_id) > 0:
+                return row_tid == int(user_id)
+            return False
+
+    u_norm = _norm_txt_tec(user_nombre)
+    r_norm = _norm_txt_tec(row.get("tecnico_nombre"))
+    return bool(u_norm and r_norm and u_norm == r_norm)
+
+
+def calcular_resumen_tecnico(registros: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Calcula el medidor personal de calidad y conteos no leídos para un técnico."""
+    auditados_list = [
+        r for r in deduplicar_documentos_kpi(registros or [])
+        if not es_registro_entrenamiento(r.get("folio"), r.get("es_entrenamiento"))
+        and normalizar_estatus_auditoria(r.get("estatus_auditoria")) in ESTATUS_AUDITADOS_VALIDOS
+    ]
+    bien = 0
+    con_fallas = 0
+    no_leidas_fallas = 0
+    no_leidas_total = 0
+
+    for r in auditados_list:
+        est = normalizar_estatus_auditoria(r.get("estatus_auditoria"))
+        leido = bool(r.get("leido_tecnico"))
+        if est == ESTATUS_BIEN:
+            bien += 1
+        elif est == ESTATUS_CON_FALLAS:
+            con_fallas += 1
+            if not leido:
+                no_leidas_fallas += 1
+        if not leido:
+            no_leidas_total += 1
+
+    total_aud = bien + con_fallas
+    pct = round((bien / total_aud) * 100.0, 1) if total_aud > 0 else 0.0
+    return {
+        "total_auditados": total_aud,
+        "bien": bien,
+        "con_fallas": con_fallas,
+        "porcentaje_calidad": pct,
+        "no_leidas_fallas": no_leidas_fallas,
+        "no_leidas_total": no_leidas_total,
+    }
+
+
+def filtrar_observaciones_tecnico(
+    registros: List[Dict[str, Any]],
+    *,
+    filtro: str = "TODAS",
+    solo_no_leidas: bool = False,
+) -> List[Dict[str, Any]]:
+    """Filtra observaciones del técnico por estatus ('CON_FALLAS'|'BIEN'|'TODAS') y estado de lectura."""
+    flt = str(filtro or "TODAS").strip().upper()
+    out: List[Dict[str, Any]] = []
+    for r in deduplicar_documentos_kpi(registros or []):
+        if es_registro_entrenamiento(r.get("folio"), r.get("es_entrenamiento")):
+            continue
+        est = normalizar_estatus_auditoria(r.get("estatus_auditoria"))
+        if est not in ESTATUS_AUDITADOS_VALIDOS:
+            continue
+        if flt == ESTATUS_CON_FALLAS and est != ESTATUS_CON_FALLAS:
+            continue
+        if flt == ESTATUS_BIEN and est != ESTATUS_BIEN:
+            continue
+        if solo_no_leidas and bool(r.get("leido_tecnico")):
+            continue
+        out.append(r)
+    return out
+
+
 def sql_universo_documentos_kpi_pg() -> str:
     """SQL unificado y deduplicado (sin pdf_base64 ni registros de entrenamiento) para PostgreSQL y asyncpg."""
     return """
@@ -401,6 +514,8 @@ def sql_universo_documentos_kpi_pg() -> str:
             COALESCE(a.observaciones_falla, '') AS observaciones_falla,
             COALESCE(a.auditado_por, '') AS auditado_por,
             a.auditado_at,
+            COALESCE(a.leido_tecnico, FALSE) AS leido_tecnico,
+            a.leido_tecnico_at,
             u.sort_id
         FROM universo u
         LEFT JOIN auditoria_pdf_kpi a
@@ -455,6 +570,9 @@ class KpiCalidadDesktopRepo:
                     item = dict(zip(cols, row))
                     if hasattr(item.get("auditado_at"), "isoformat"):
                         item["auditado_at"] = item["auditado_at"].isoformat()
+                    if hasattr(item.get("leido_tecnico_at"), "isoformat"):
+                        item["leido_tecnico_at"] = item["leido_tecnico_at"].isoformat()
+                    item["leido_tecnico"] = bool(item.get("leido_tecnico", False))
                     item["tipo_documento"] = normalizar_tipo_documento_kpi(item.get("folio"), item.get("tipo_documento"))
                     item["estatus_auditoria"] = normalizar_estatus_auditoria(item.get("estatus_auditoria"))
                     out.append(item)
@@ -552,9 +670,10 @@ class KpiCalidadDesktopRepo:
                     INSERT INTO auditoria_pdf_kpi (
                         origen, folio, tipo_documento, tecnico_id, tecnico_nombre,
                         cliente_nombre, fecha_documento, estatus_auditoria,
-                        observaciones_falla, auditado_por, auditado_at
+                        observaciones_falla, auditado_por, auditado_at,
+                        leido_tecnico, leido_tecnico_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NULL)
                     ON CONFLICT (origen, folio) DO UPDATE SET
                         tipo_documento = EXCLUDED.tipo_documento,
                         tecnico_id = COALESCE(EXCLUDED.tecnico_id, auditoria_pdf_kpi.tecnico_id),
@@ -564,7 +683,9 @@ class KpiCalidadDesktopRepo:
                         estatus_auditoria = EXCLUDED.estatus_auditoria,
                         observaciones_falla = EXCLUDED.observaciones_falla,
                         auditado_por = EXCLUDED.auditado_por,
-                        auditado_at = EXCLUDED.auditado_at
+                        auditado_at = EXCLUDED.auditado_at,
+                        leido_tecnico = FALSE,
+                        leido_tecnico_at = NULL
                     """,
                     (
                         orig_norm,
@@ -592,6 +713,8 @@ class KpiCalidadDesktopRepo:
             "observaciones_falla": obs_norm,
             "auditado_por": str(auditado_por or "Administrador").strip(),
             "auditado_at": now_dt.isoformat(),
+            "leido_tecnico": False,
+            "leido_tecnico_at": None,
         }
 
     def obtener_pdf_bytes(self, origen: str, folio: str) -> bytes:
