@@ -227,6 +227,112 @@ class TestPyQtOffscreenV4(unittest.TestCase):
         finally:
             theme_manager.apply(prev_pref, persist=False)
 
+    def test_kpi_global_rbac_sidebar_y_vistas_claro_oscuro(self):
+        from unittest.mock import patch
+        from auth.session_context import session
+        from ui.main_window import MainWindow
+        from ui.theme import theme_manager
+        from ui.widgets.kpi_global_tab import KpiGlobalTab
+
+        prev_pref = getattr(theme_manager, "_preference", "light")
+        try:
+            # 1. Matriz de visibilidad en Sidebar por rol
+            matriz = [
+                ("Administrador", True, True),
+                ("Logística", False, True),
+                ("Recepción", False, True),
+                ("Técnico", False, False),
+            ]
+            with patch.object(MainWindow, "_check_connection_bg", lambda _s: None), \
+                 patch.object(MainWindow, "_verify_restored_session_bg", lambda _s: None), \
+                 patch.object(MainWindow, "_warmup_catalogs_async", lambda _s: None):
+                mw = MainWindow()
+                for rol_lbl, exp_cal, exp_glob in matriz:
+                    session.set(
+                        user_id=99,
+                        username="test_rbac",
+                        nombre_completo="Usuario RBAC",
+                        roles=[rol_lbl],
+                        jwt_token="tok",
+                    )
+                    mw.aplicar_permisos_rol()
+                    _APP.processEvents()
+                    self.assertEqual(mw._nav_buttons["kpi_calidad"].isVisible(), exp_cal, rol_lbl)
+                    self.assertEqual(mw._nav_buttons["kpi_global"].isVisible(), exp_glob, rol_lbl)
+                    if not exp_glob:
+                        self.assertIsNone(mw._create_page("kpi_global"), rol_lbl)
+                _stop_child_threads(mw)
+                mw.close()
+
+            # 2. Instanciar KpiGlobalTab en Claro y Oscuro, RBAC de subpestaña Config y renderizado QPainter
+            sample_cfg = {
+                "areas": [{"id": 1, "nombre": "Servicio", "activa": True}],
+                "personal": [{"id": 1, "area_id": 1, "codigo_empleado": "EMP-1", "nombre_completo": "Alan Guevara", "puesto": "Jefe", "activo": True}],
+                "kpis": [{
+                    "id": 1, "area_id": 1, "codigo": "DOC", "nombre": "Documentación",
+                    "peso_porcentaje": 100.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True,
+                    "criterios": [{"id": 1, "kpi_id": 1, "nombre_criterio": "Ortografía", "puntos_maximos": 10.0, "activo": True}],
+                }],
+                "periodos_disponibles": ["2026-12"],
+                "permisos": {"puede_configurar": False, "puede_eliminar": False},
+            }
+            sample_res = {
+                "promedio_equipo": 90.0,
+                "mejor_desempeno": {"texto": "Alan Guevara (90.00)", "calificacion": 90.0, "lideres": ["Alan Guevara"]},
+                "personal_evaluado": 1,
+                "total_personal_activo": 1,
+                "total_evaluaciones": 1,
+                "distribucion_semaforo": {"verde": 1, "amarillo": 0, "rojo": 0},
+                "faltas_frecuentes": [{"criterio_nombre": "Ortografía", "veces": 1, "descuento_acumulado": 10.0}],
+                "ranking": [{
+                    "posicion": 1, "empleado_id": 1, "codigo_empleado": "EMP-1",
+                    "nombre_completo": "Alan Guevara", "area": "Servicio", "puesto": "Jefe",
+                    "calificacion": 90.0, "semaforo": "VERDE", "total_evaluaciones": 1,
+                    "calidad_pdf_pct": 100.0, "calidad_pdf_auditados": 2,
+                    "desglose_kpis": {"DOC": {"nombre": "Documentación", "peso_porcentaje": 100.0, "n": 1, "promedio": 90.0, "semaforo": "VERDE"}},
+                }],
+            }
+            sample_evals = {
+                "items": [{
+                    "id": 1, "area_id": 1, "empleado_id": 1, "empleado_nombre": "Alan Guevara",
+                    "kpi_id": 1, "kpi_codigo": "DOC", "kpi_nombre": "Documentación",
+                    "fecha_evento": "2026-12-03", "referencia_externa": "OS-26-893",
+                    "puntaje_normalizado": 90.0, "evaluado_por_nombre": "Logística",
+                    "evaluado_por_rol": "LOGISTICA", "comentario": "Faltas: Ortografía", "criterios_ids": [1],
+                }],
+                "page": 1, "total_pages": 1, "total": 1,
+            }
+
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                # Logística no ve tab Configuración
+                session.set(user_id=2, username="logi", nombre_completo="Logística", roles=["Logística"], jwt_token="tok")
+                tab_log = KpiGlobalTab(auto_load=False)
+                tab_log.resize(1280, 800)
+                tab_log.show()
+                tab_log._aplicar_config(sample_cfg)
+                tab_log.aplicar_datos_cargados(sample_res, sample_evals)
+                _APP.processEvents()
+                tab_log.ring_persona.repaint()
+                tab_log.ring_captura.repaint()
+                idx_cfg = tab_log.subtabs.indexOf(tab_log.tab_config_widget)
+                self.assertFalse(tab_log.subtabs.isTabVisible(idx_cfg))
+                tab_log.stop_background_tasks()
+                tab_log.close()
+
+                # Admin sí ve tab Configuración
+                session.set(user_id=1, username="admin", nombre_completo="Admin", roles=["Administrador"], jwt_token="tok")
+                tab_adm = KpiGlobalTab(auto_load=False)
+                tab_adm._aplicar_config(sample_cfg)
+                tab_adm.aplicar_datos_cargados(sample_res, sample_evals)
+                idx_cfg_a = tab_adm.subtabs.indexOf(tab_adm.tab_config_widget)
+                self.assertTrue(tab_adm.subtabs.isTabVisible(idx_cfg_a))
+                tab_adm.stop_background_tasks()
+                tab_adm.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_pref, persist=False)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPyQtOffscreenV4)

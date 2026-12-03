@@ -101,6 +101,19 @@ def puede_revisar_informe(rol_o_user) -> bool:
     return canon in ("admin", "logistica", "recepcion")
 
 
+def puede_acceder_kpi_global(rol_o_user) -> bool:
+    """Únicamente ADMIN, LOGÍSTICA y RECEPCIÓN tienen acceso al módulo KPI Global."""
+    if isinstance(rol_o_user, dict):
+        roles_list = rol_o_user.get("roles")
+        if isinstance(roles_list, (list, tuple, set)):
+            if any(normalize_role(str(r or "")) in ("admin", "logistica", "recepcion") for r in roles_list):
+                return True
+        rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
+    else:
+        rol = str(rol_o_user or "")
+    return normalize_role(rol) in ("admin", "logistica", "recepcion")
+
+
 def puede_gestionar_patrones(rol_o_user) -> bool:
     """Únicamente ADMIN y LOGÍSTICA pueden editar el catálogo de pesas patrón."""
     if isinstance(rol_o_user, dict):
@@ -194,11 +207,11 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "control_recepcion", "kpi_calidad", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "control_recepcion", "kpi_calidad", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
-        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos",
     ],
     "servicio": [
@@ -213,7 +226,7 @@ _ROLE_NAV: dict[str, list[str]] = {
         "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "control_recepcion", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
 }
 

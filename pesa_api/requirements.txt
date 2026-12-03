@@ -30,6 +30,7 @@ requests>=2.31.0
 python-multipart>=0.0.9       # Form data en /auth/login
 pypdf>=5.0.0                  # Extracción de metadatos y texto de PDFs
 reportlab>=4.2.0
+openpyxl>=3.1.0
 Pillow>=10.4.0
 
 # ══════════════════════════════════════════════════════════════

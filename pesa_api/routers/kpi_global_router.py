@@ -1,0 +1,744 @@
+# -*- coding: utf-8 -*-
+"""
+pesa_api/routers/kpi_global_router.py — Endpoints FastAPI para `KPI Global`.
+
+RBAC estricto:
+  - Lectura, evaluación y exportaciones: ADMIN, LOGISTICA y RECEPCION (`HTTP 403` para TECNICO y otros roles).
+  - Configuración (pesos/metas/criterios/áreas), gestión de personal y eliminación permanente:
+    EXCLUSIVO ADMIN (`HTTP 403` para LOGISTICA, RECEPCION y TECNICO).
+"""
+from __future__ import annotations
+
+import logging
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field
+
+from pesa_api.core.database import get_db
+from pesa_api.core.security import es_admin, require_kpi_global, require_roles
+
+_SERVICIOS_DIR = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR)
+
+from kpi_global_pdf import generar_excel_kpi_global, generar_pdf_kpi_global  # noqa: E402
+from services.kpi_global_service import (  # noqa: E402
+    ahora_mexico_naive,
+    asegurar_tablas_kpi_global_async,
+    calcular_puntaje_desde_criterios,
+    calcular_resumen_kpi_global,
+    normalizar_nombre_clave,
+)
+
+router = APIRouter()
+logger = logging.getLogger("pesa_api.kpi_global")
+
+_KPI_GLOBAL_ACCESS = Depends(require_kpi_global)
+_ADMIN_ONLY = Depends(require_roles("admin", "administrador"))
+
+
+class EvaluacionCreateBody(BaseModel):
+    area_id: Optional[int] = None
+    empleado_id: int
+    kpi_id: int
+    fecha_evento: str = ""
+    referencia_externa: Optional[str] = None
+    criterios_ids: List[int] = Field(default_factory=list)
+    puntaje_manual: Optional[float] = None
+    comentario: Optional[str] = None
+
+
+class PersonalUpsertBody(BaseModel):
+    area_id: int = 1
+    codigo_empleado: Optional[str] = None
+    nombre_completo: str
+    puesto: str = ""
+    usuario_id: Optional[int] = None
+    activo: bool = True
+
+
+class KpiUpdateItem(BaseModel):
+    id: int
+    peso_porcentaje: float
+    meta_objetivo: float = 90.0
+    umbral_amarillo: float = 75.0
+    activo: bool = True
+
+
+class CriterioUpsertItem(BaseModel):
+    id: Optional[int] = None
+    kpi_id: int
+    nombre_criterio: str
+    puntos_maximos: float = 10.0
+    activo: bool = True
+
+
+class NuevaAreaBody(BaseModel):
+    nombre: str
+    descripcion: Optional[str] = None
+
+
+class NuevoKpiBody(BaseModel):
+    area_id: int
+    codigo: str
+    nombre: str
+    descripcion: Optional[str] = None
+    tipo_medicion: str = "PORCENTAJE"
+    unidad: str = "%"
+    peso_porcentaje: float = 20.0
+    meta_objetivo: float = 90.0
+    umbral_amarillo: float = 75.0
+
+
+class ConfigUpdateBody(BaseModel):
+    kpis: List[KpiUpdateItem] = Field(default_factory=list)
+    criterios: List[CriterioUpsertItem] = Field(default_factory=list)
+    nueva_area: Optional[NuevaAreaBody] = None
+    nuevo_kpi: Optional[NuevoKpiBody] = None
+
+
+async def _cargar_catalogos_async(db) -> dict[str, Any]:
+    await asegurar_tablas_kpi_global_async(db)
+    areas = [dict(r) for r in await db.fetch("SELECT id, nombre, descripcion, activa FROM kpi_global_areas ORDER BY id")]
+    personal = [
+        dict(r)
+        for r in await db.fetch(
+            "SELECT id, area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo FROM kpi_global_personal ORDER BY nombre_completo"
+        )
+    ]
+    kpis = [
+        dict(r)
+        for r in await db.fetch(
+            """
+            SELECT id, area_id, codigo, nombre, descripcion, tipo_medicion, unidad,
+                   direccion, peso_porcentaje, meta_objetivo, umbral_amarillo, activo
+            FROM kpi_global_kpis
+            ORDER BY id
+            """
+        )
+    ]
+    criterios = [
+        dict(r)
+        for r in await db.fetch(
+            "SELECT id, kpi_id, nombre_criterio, puntos_maximos, es_penalizacion, activo FROM kpi_global_criterios ORDER BY id"
+        )
+    ]
+    crit_by_kpi: dict[int, list[dict[str, Any]]] = {}
+    for c in criterios:
+        crit_by_kpi.setdefault(int(c["kpi_id"]), []).append(c)
+    for k in kpis:
+        k["criterios"] = crit_by_kpi.get(int(k["id"]), [])
+
+    per_rows = await db.fetch("SELECT DISTINCT anio, mes FROM kpi_global_evaluaciones ORDER BY anio DESC, mes DESC")
+    periodos = [f"{int(r['anio']):04d}-{int(r['mes']):02d}" for r in per_rows]
+    now = ahora_mexico_naive()
+    cur_p = f"{now.year:04d}-{now.month:02d}"
+    if cur_p not in periodos:
+        periodos.insert(0, cur_p)
+
+    return {
+        "areas": areas,
+        "personal": personal,
+        "kpis": kpis,
+        "periodos_disponibles": periodos,
+    }
+
+
+async def _cargar_calidad_pdf_ref_async(db) -> dict[str, dict[str, Any]]:
+    try:
+        rows = await db.fetch(
+            """
+            SELECT COALESCE(NULLIF(TRIM(tecnico_nombre), ''), '') AS tec, estatus_auditoria
+            FROM auditoria_pdf_kpi
+            WHERE COALESCE(es_entrenamiento, FALSE) = FALSE
+              AND estatus_auditoria IN ('BIEN', 'CON_FALLAS')
+            """
+        )
+    except Exception:
+        return {}
+    buckets: dict[str, dict[str, int]] = {}
+    for r in rows:
+        key = normalizar_nombre_clave(r["tec"])
+        if not key:
+            continue
+        b = buckets.setdefault(key, {"bien": 0, "total": 0})
+        b["total"] += 1
+        if str(r["estatus_auditoria"]).upper() == "BIEN":
+            b["bien"] += 1
+    return {
+        k: {
+            "auditados": v["total"],
+            "porcentaje_calidad": round((v["bien"] / v["total"]) * 100.0, 1) if v["total"] > 0 else 0.0,
+        }
+        for k, v in buckets.items()
+    }
+
+
+async def _cargar_evaluaciones_filtradas_async(
+    db,
+    *,
+    anio: Optional[int] = None,
+    mes: Optional[int] = None,
+    area_id: Optional[int] = None,
+    empleado_id: Optional[int] = None,
+    kpi_id: Optional[int] = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    sql = """
+        SELECT e.id, e.area_id, a.nombre AS area_nombre, e.empleado_id,
+               p.nombre_completo AS empleado_nombre, e.kpi_id, k.codigo AS kpi_codigo,
+               k.nombre AS kpi_nombre, e.anio, e.mes, e.fecha_evento,
+               e.referencia_externa, e.valor_objetivo, e.valor_real,
+               e.puntaje_normalizado, e.comentario, e.evaluado_por_id,
+               e.evaluado_por_nombre, e.evaluado_por_rol
+        FROM kpi_global_evaluaciones e
+        JOIN kpi_global_areas a ON a.id = e.area_id
+        JOIN kpi_global_personal p ON p.id = e.empleado_id
+        JOIN kpi_global_kpis k ON k.id = e.kpi_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    idx = 1
+    if anio is not None and mes is not None:
+        sql += f" AND e.anio = ${idx} AND e.mes = ${idx + 1}"
+        params.extend([int(anio), int(mes)])
+        idx += 2
+    if area_id is not None:
+        sql += f" AND e.area_id = ${idx}"
+        params.append(int(area_id))
+        idx += 1
+    if empleado_id is not None:
+        sql += f" AND e.empleado_id = ${idx}"
+        params.append(int(empleado_id))
+        idx += 1
+    if kpi_id is not None:
+        sql += f" AND e.kpi_id = ${idx}"
+        params.append(int(kpi_id))
+        idx += 1
+    sql += " ORDER BY e.fecha_evento DESC, e.id DESC"
+
+    evals = [dict(r) for r in await db.fetch(sql, *params)]
+    detalles = [
+        dict(r)
+        for r in await db.fetch(
+            "SELECT id, evaluacion_id, criterio_id, criterio_nombre, puntaje_obtenido FROM kpi_global_evaluacion_detalle"
+        )
+    ]
+    det_by_ev: dict[int, list[int]] = {}
+    for d in detalles:
+        det_by_ev.setdefault(int(d["evaluacion_id"]), []).append(int(d["criterio_id"]))
+    for ev in evals:
+        ev["criterios_ids"] = det_by_ev.get(int(ev["id"]), [])
+    return evals, detalles
+
+
+@router.get("/config", summary="Catálogos, ponderaciones, criterios y permisos de KPI Global")
+async def get_config_kpi_global(
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    data = await _cargar_catalogos_async(db)
+    is_admin_user = es_admin(current_user)
+    data["permisos"] = {
+        "puede_configurar": is_admin_user,
+        "puede_eliminar": is_admin_user,
+        "puede_evaluar": True,
+        "rol": str(current_user.get("role") or ""),
+    }
+    return data
+
+
+@router.get("/resumen", summary="Tablero ejecutivo, ranking y semáforo KPI Global")
+async def get_resumen_kpi_global(
+    anio: Optional[int] = Query(None),
+    mes: Optional[int] = Query(None, ge=1, le=12),
+    area_id: Optional[int] = Query(None),
+    q: str = Query(""),
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    cat = await _cargar_catalogos_async(db)
+    evals, detalles = await _cargar_evaluaciones_filtradas_async(
+        db, anio=anio, mes=mes, area_id=area_id
+    )
+    calidad_pdf_map = await _cargar_calidad_pdf_ref_async(db)
+    resumen = calcular_resumen_kpi_global(
+        evaluaciones=evals,
+        personal=cat["personal"],
+        kpis=cat["kpis"],
+        areas=cat["areas"],
+        detalles_faltas=detalles,
+        calidad_pdf_map=calidad_pdf_map,
+    )
+    if q.strip():
+        qn = normalizar_nombre_clave(q)
+        resumen["ranking"] = [
+            r for r in resumen["ranking"]
+            if qn in normalizar_nombre_clave(r["nombre_completo"])
+            or qn in normalizar_nombre_clave(r["puesto"])
+            or qn in normalizar_nombre_clave(r["area"])
+        ]
+    return resumen
+
+
+@router.get("/evaluaciones", summary="Historial paginado de evaluaciones KPI Global")
+async def get_evaluaciones_kpi_global(
+    anio: Optional[int] = Query(None),
+    mes: Optional[int] = Query(None, ge=1, le=12),
+    area_id: Optional[int] = Query(None),
+    empleado_id: Optional[int] = Query(None),
+    kpi_id: Optional[int] = Query(None),
+    q: str = Query(""),
+    page: int = Query(1, ge=1),
+    limit: int = Query(35, ge=1, le=35),
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    await asegurar_tablas_kpi_global_async(db)
+    evals, _ = await _cargar_evaluaciones_filtradas_async(
+        db,
+        anio=anio,
+        mes=mes,
+        area_id=area_id,
+        empleado_id=empleado_id,
+        kpi_id=kpi_id,
+    )
+    if q.strip():
+        qn = normalizar_nombre_clave(q)
+        evals = [
+            e for e in evals
+            if qn in normalizar_nombre_clave(e.get("empleado_nombre") or "")
+            or qn in normalizar_nombre_clave(e.get("referencia_externa") or "")
+            or qn in normalizar_nombre_clave(e.get("comentario") or "")
+            or qn in normalizar_nombre_clave(e.get("kpi_nombre") or "")
+        ]
+    total = len(evals)
+    total_pages = max(1, (total + limit - 1) // limit)
+    eff_page = max(1, min(page, total_pages))
+    start = (eff_page - 1) * limit
+    return {
+        "items": evals[start : start + limit],
+        "total": total,
+        "page": eff_page,
+        "limit": limit,
+        "total_pages": total_pages,
+    }
+
+
+async def _resolver_datos_evaluacion(db, body: EvaluacionCreateBody) -> dict[str, Any]:
+    await asegurar_tablas_kpi_global_async(db)
+    emp = await db.fetchrow(
+        "SELECT id, area_id, nombre_completo, activo FROM kpi_global_personal WHERE id = $1",
+        int(body.empleado_id),
+    )
+    if not emp:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Colaborador no encontrado.")
+    kpi = await db.fetchrow(
+        "SELECT id, area_id, codigo, nombre FROM kpi_global_kpis WHERE id = $1",
+        int(body.kpi_id),
+    )
+    if not kpi:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="KPI no encontrado.")
+
+    fecha_raw = str(body.fecha_evento or "").strip() or ahora_mexico_naive().date().isoformat()
+    try:
+        fecha_obj = date.fromisoformat(fecha_raw[:10])
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Fecha inválida (usa YYYY-MM-DD).")
+
+    criterios_kpi = [
+        dict(r)
+        for r in await db.fetch(
+            "SELECT id, nombre_criterio, puntos_maximos FROM kpi_global_criterios WHERE kpi_id = $1 AND activo = TRUE",
+            int(kpi["id"]),
+        )
+    ]
+    criterios_by_id = {int(c["id"]): c for c in criterios_kpi}
+
+    selected_rows: list[dict[str, Any]] = []
+    if criterios_kpi and body.puntaje_manual is None:
+        for cid in body.criterios_ids or []:
+            if int(cid) in criterios_by_id:
+                selected_rows.append(criterios_by_id[int(cid)])
+        puntaje, _, resumen_faltas = calcular_puntaje_desde_criterios(selected_rows)
+        extra = str(body.comentario or "").strip()
+        comentario_final = f"{resumen_faltas} | {extra}" if extra else resumen_faltas
+    else:
+        if body.puntaje_manual is not None:
+            puntaje = float(body.puntaje_manual)
+        elif not criterios_kpi:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Este KPI requiere capturar puntaje manual (0–100).",
+            )
+        else:
+            puntaje = 100.0
+        if not (0.0 <= puntaje <= 100.0):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El puntaje debe estar entre 0 y 100.")
+        puntaje = round(puntaje, 2)
+        comentario_final = str(body.comentario or "").strip() or "Evaluación directa"
+
+    return {
+        "area_id": int(body.area_id or kpi["area_id"] or emp["area_id"]),
+        "empleado_id": int(emp["id"]),
+        "kpi_id": int(kpi["id"]),
+        "anio": fecha_obj.year,
+        "mes": fecha_obj.month,
+        "fecha_evento": fecha_obj.isoformat(),
+        "referencia_externa": str(body.referencia_externa or "").strip() or None,
+        "puntaje": puntaje,
+        "comentario": comentario_final,
+        "selected_rows": selected_rows,
+    }
+
+
+@router.post("/evaluaciones", status_code=status.HTTP_201_CREATED, summary="Registrar evaluación KPI Global")
+async def post_evaluacion_kpi_global(
+    body: EvaluacionCreateBody,
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    datos = await _resolver_datos_evaluacion(db, body)
+    actor_id = current_user.get("id")
+    actor_nombre = str(current_user.get("nombre_completo") or current_user.get("username") or "Usuario").strip()
+    actor_rol = str(current_user.get("role") or "").strip().upper()
+    now_dt = ahora_mexico_naive()
+
+    row = await db.fetchrow(
+        """
+        INSERT INTO kpi_global_evaluaciones (
+            area_id, empleado_id, kpi_id, anio, mes, fecha_evento,
+            referencia_externa, valor_objetivo, valor_real, puntaje_normalizado,
+            comentario, evaluado_por_id, evaluado_por_nombre, evaluado_por_rol,
+            created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 100.0, $8, $8, $9, $10, $11, $12, $13, $13)
+        RETURNING id
+        """,
+        datos["area_id"],
+        datos["empleado_id"],
+        datos["kpi_id"],
+        datos["anio"],
+        datos["mes"],
+        datos["fecha_evento"],
+        datos["referencia_externa"],
+        datos["puntaje"],
+        datos["comentario"],
+        actor_id,
+        actor_nombre,
+        actor_rol,
+        now_dt,
+    )
+    eval_id = int(row["id"])
+    for c in datos["selected_rows"]:
+        await db.execute(
+            """
+            INSERT INTO kpi_global_evaluacion_detalle (
+                evaluacion_id, criterio_id, criterio_nombre, puntaje_obtenido
+            )
+            VALUES ($1, $2, $3, $4)
+            """,
+            eval_id,
+            int(c["id"]),
+            str(c["nombre_criterio"]),
+            -abs(float(c["puntos_maximos"])),
+        )
+    return {"ok": True, "id": eval_id, "puntaje_normalizado": datos["puntaje"]}
+
+
+@router.put("/evaluaciones/{eval_id}", summary="Editar evaluación KPI Global")
+async def put_evaluacion_kpi_global(
+    eval_id: int,
+    body: EvaluacionCreateBody,
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    await asegurar_tablas_kpi_global_async(db)
+    existing = await db.fetchrow("SELECT id FROM kpi_global_evaluaciones WHERE id = $1", int(eval_id))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluación no encontrada.")
+
+    datos = await _resolver_datos_evaluacion(db, body)
+    actor_id = current_user.get("id")
+    actor_nombre = str(current_user.get("nombre_completo") or current_user.get("username") or "Usuario").strip()
+    actor_rol = str(current_user.get("role") or "").strip().upper()
+    now_dt = ahora_mexico_naive()
+
+    await db.execute(
+        """
+        UPDATE kpi_global_evaluaciones
+        SET area_id = $1, empleado_id = $2, kpi_id = $3, anio = $4, mes = $5,
+            fecha_evento = $6, referencia_externa = $7, valor_real = $8,
+            puntaje_normalizado = $8, comentario = $9, evaluado_por_id = $10,
+            evaluado_por_nombre = $11, evaluado_por_rol = $12, updated_at = $13
+        WHERE id = $14
+        """,
+        datos["area_id"],
+        datos["empleado_id"],
+        datos["kpi_id"],
+        datos["anio"],
+        datos["mes"],
+        datos["fecha_evento"],
+        datos["referencia_externa"],
+        datos["puntaje"],
+        datos["comentario"],
+        actor_id,
+        actor_nombre,
+        actor_rol,
+        now_dt,
+        int(eval_id),
+    )
+    await db.execute("DELETE FROM kpi_global_evaluacion_detalle WHERE evaluacion_id = $1", int(eval_id))
+    for c in datos["selected_rows"]:
+        await db.execute(
+            """
+            INSERT INTO kpi_global_evaluacion_detalle (
+                evaluacion_id, criterio_id, criterio_nombre, puntaje_obtenido
+            )
+            VALUES ($1, $2, $3, $4)
+            """,
+            int(eval_id),
+            int(c["id"]),
+            str(c["nombre_criterio"]),
+            -abs(float(c["puntos_maximos"])),
+        )
+    return {"ok": True, "id": int(eval_id), "puntaje_normalizado": datos["puntaje"]}
+
+
+@router.delete("/evaluaciones/{eval_id}", summary="Eliminar evaluación KPI Global (Solo Admin)")
+async def delete_evaluacion_kpi_global(
+    eval_id: int,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await asegurar_tablas_kpi_global_async(db)
+    existing = await db.fetchrow("SELECT id FROM kpi_global_evaluaciones WHERE id = $1", int(eval_id))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluación no encontrada.")
+    await db.execute("DELETE FROM kpi_global_evaluaciones WHERE id = $1", int(eval_id))
+    return {"ok": True, "deleted_id": int(eval_id)}
+
+
+@router.put("/config", summary="Actualizar pesos, metas, criterios o agregar áreas/KPIs (Solo Admin)")
+async def put_config_kpi_global(
+    body: ConfigUpdateBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await asegurar_tablas_kpi_global_async(db)
+
+    if body.nueva_area is not None:
+        nom = str(body.nueva_area.nombre or "").strip()
+        if not nom:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El nombre del área es obligatorio.")
+        await db.execute(
+            """
+            INSERT INTO kpi_global_areas (nombre, descripcion, activa)
+            VALUES ($1, $2, TRUE)
+            ON CONFLICT (nombre) DO UPDATE SET descripcion = EXCLUDED.descripcion, activa = TRUE
+            """,
+            nom,
+            str(body.nueva_area.descripcion or "").strip() or None,
+        )
+
+    if body.nuevo_kpi is not None:
+        nk = body.nuevo_kpi
+        cod = str(nk.codigo or "").strip().upper()
+        nom = str(nk.nombre or "").strip()
+        if not cod or not nom:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Código y nombre del KPI son obligatorios.")
+        await db.execute(
+            """
+            INSERT INTO kpi_global_kpis (
+                area_id, codigo, nombre, descripcion, tipo_medicion, unidad,
+                direccion, peso_porcentaje, meta_objetivo, umbral_amarillo, activo
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'MAYOR_MEJOR', $7, $8, $9, TRUE)
+            ON CONFLICT (area_id, codigo) DO UPDATE SET
+                nombre = EXCLUDED.nombre,
+                peso_porcentaje = EXCLUDED.peso_porcentaje,
+                meta_objetivo = EXCLUDED.meta_objetivo,
+                umbral_amarillo = EXCLUDED.umbral_amarillo,
+                activo = TRUE
+            """,
+            int(nk.area_id),
+            cod,
+            nom,
+            str(nk.descripcion or "").strip() or None,
+            str(nk.tipo_medicion or "PORCENTAJE"),
+            str(nk.unidad or "%"),
+            float(nk.peso_porcentaje),
+            float(nk.meta_objetivo),
+            float(nk.umbral_amarillo),
+        )
+
+    for k in body.kpis or []:
+        if k.peso_porcentaje < 0 or k.peso_porcentaje > 100:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Peso porcentual inválido (0-100).")
+        await db.execute(
+            """
+            UPDATE kpi_global_kpis
+            SET peso_porcentaje = $1, meta_objetivo = $2, umbral_amarillo = $3, activo = $4
+            WHERE id = $5
+            """,
+            float(k.peso_porcentaje),
+            float(k.meta_objetivo),
+            float(k.umbral_amarillo),
+            bool(k.activo),
+            int(k.id),
+        )
+
+    for c in body.criterios or []:
+        nom_c = str(c.nombre_criterio or "").strip()
+        if not nom_c:
+            continue
+        if c.id is not None:
+            await db.execute(
+                """
+                UPDATE kpi_global_criterios
+                SET nombre_criterio = $1, puntos_maximos = $2, activo = $3
+                WHERE id = $4
+                """,
+                nom_c,
+                abs(float(c.puntos_maximos)),
+                bool(c.activo),
+                int(c.id),
+            )
+        else:
+            await db.execute(
+                """
+                INSERT INTO kpi_global_criterios (kpi_id, nombre_criterio, puntos_maximos, es_penalizacion, activo)
+                VALUES ($1, $2, $3, TRUE, $4)
+                """,
+                int(c.kpi_id),
+                nom_c,
+                abs(float(c.puntos_maximos)),
+                bool(c.activo),
+            )
+
+    return {"ok": True, "config": await _cargar_catalogos_async(db)}
+
+
+@router.post("/personal", status_code=status.HTTP_201_CREATED, summary="Alta de colaborador en KPI Global (Solo Admin)")
+async def post_personal_kpi_global(
+    body: PersonalUpsertBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await asegurar_tablas_kpi_global_async(db)
+    nom = str(body.nombre_completo or "").strip()
+    if not nom:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nombre completo obligatorio.")
+    import uuid
+    cod = str(body.codigo_empleado or "").strip().upper() or f"EMP-{uuid.uuid4().hex[:8].upper()}"
+    row = await db.fetchrow(
+        """
+        INSERT INTO kpi_global_personal (area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (codigo_empleado) DO UPDATE SET
+            area_id = EXCLUDED.area_id,
+            nombre_completo = EXCLUDED.nombre_completo,
+            puesto = EXCLUDED.puesto,
+            usuario_id = EXCLUDED.usuario_id,
+            activo = EXCLUDED.activo
+        RETURNING id
+        """,
+        int(body.area_id),
+        cod,
+        nom,
+        str(body.puesto or "").strip(),
+        body.usuario_id,
+        bool(body.activo),
+    )
+    return {"ok": True, "id": int(row["id"]), "codigo_empleado": cod}
+
+
+@router.put("/personal/{empleado_id}", summary="Editar colaborador en KPI Global (Solo Admin)")
+async def put_personal_kpi_global(
+    empleado_id: int,
+    body: PersonalUpsertBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await asegurar_tablas_kpi_global_async(db)
+    existing = await db.fetchrow("SELECT id FROM kpi_global_personal WHERE id = $1", int(empleado_id))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Colaborador no encontrado.")
+    nom = str(body.nombre_completo or "").strip()
+    if not nom:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nombre completo obligatorio.")
+    await db.execute(
+        """
+        UPDATE kpi_global_personal
+        SET area_id = $1, nombre_completo = $2, puesto = $3, usuario_id = $4, activo = $5
+        WHERE id = $6
+        """,
+        int(body.area_id),
+        nom,
+        str(body.puesto or "").strip(),
+        body.usuario_id,
+        bool(body.activo),
+        int(empleado_id),
+    )
+    return {"ok": True, "id": int(empleado_id)}
+
+
+@router.get("/exportar/pdf", summary="Exportar reporte ejecutivo PDF KPI Global")
+async def export_pdf_kpi_global(
+    anio: Optional[int] = Query(None),
+    mes: Optional[int] = Query(None, ge=1, le=12),
+    area_id: Optional[int] = Query(None),
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    cat = await _cargar_catalogos_async(db)
+    evals, detalles = await _cargar_evaluaciones_filtradas_async(db, anio=anio, mes=mes, area_id=area_id)
+    calidad_pdf_map = await _cargar_calidad_pdf_ref_async(db)
+    resumen = calcular_resumen_kpi_global(
+        evaluaciones=evals,
+        personal=cat["personal"],
+        kpis=cat["kpis"],
+        areas=cat["areas"],
+        detalles_faltas=detalles,
+        calidad_pdf_map=calidad_pdf_map,
+    )
+    periodo_lbl = f"{int(anio):04d}-{int(mes):02d}" if (anio and mes) else "Todos los periodos"
+    area_lbl = next((a["nombre"] for a in cat["areas"] if int(a["id"]) == int(area_id or 0)), "Todas las áreas")
+    pdf_bytes = generar_pdf_kpi_global(resumen, evals, periodo_lbl, area_lbl)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="KPI_Global_{periodo_lbl}.pdf"'},
+    )
+
+
+@router.get("/exportar/excel", summary="Exportar reporte Excel KPI Global")
+async def export_excel_kpi_global(
+    anio: Optional[int] = Query(None),
+    mes: Optional[int] = Query(None, ge=1, le=12),
+    area_id: Optional[int] = Query(None),
+    db=Depends(get_db),
+    current_user: dict = _KPI_GLOBAL_ACCESS,
+):
+    cat = await _cargar_catalogos_async(db)
+    evals, detalles = await _cargar_evaluaciones_filtradas_async(db, anio=anio, mes=mes, area_id=area_id)
+    calidad_pdf_map = await _cargar_calidad_pdf_ref_async(db)
+    resumen = calcular_resumen_kpi_global(
+        evaluaciones=evals,
+        personal=cat["personal"],
+        kpis=cat["kpis"],
+        areas=cat["areas"],
+        detalles_faltas=detalles,
+        calidad_pdf_map=calidad_pdf_map,
+    )
+    periodo_lbl = f"{int(anio):04d}-{int(mes):02d}" if (anio and mes) else "Todos los periodos"
+    area_lbl = next((a["nombre"] for a in cat["areas"] if int(a["id"]) == int(area_id or 0)), "Todas las áreas")
+    xlsx_bytes = generar_excel_kpi_global(resumen, evals, periodo_lbl, area_lbl)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="KPI_Global_{periodo_lbl}.xlsx"'},
+    )

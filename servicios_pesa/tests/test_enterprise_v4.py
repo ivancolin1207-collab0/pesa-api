@@ -6789,5 +6789,297 @@ class TestV444SesionDPAPIPerformanceYNotificacionesTecnico(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV445KpiGlobalFusionAppKPIsYRBAC(unittest.TestCase):
+    """Pruebas de paridad matemática vs ./AppKPIs/kpis.db, RBAC 4 roles, PDF/Excel y regresión."""
+
+    def test_01_paridad_exacta_calculo_appkpis_sqlite(self) -> None:
+        import sqlite3
+        from services.kpi_global_service import (
+            calcular_calificacion_global,
+            calcular_puntaje_desde_criterios,
+            calcular_resumen_kpi_global,
+            calcular_semaforo,
+            leer_snapshot_appkpis_sqlite,
+        )
+
+        # Fórmulas unitarias
+        p0, d0, r0 = calcular_puntaje_desde_criterios([])
+        self.assertEqual((p0, d0, r0), (100.0, 0.0, "Sin faltas (100%)"))
+
+        p1, d1, r1 = calcular_puntaje_desde_criterios([{"nombre_criterio": "Ortografía", "puntos_maximos": 10.0}])
+        self.assertEqual(p1, 90.0)
+        self.assertEqual(d1, 10.0)
+        self.assertIn("Ortografía", r1)
+
+        p_clamp, d_clamp, _ = calcular_puntaje_desde_criterios([
+            {"nombre_criterio": "F1", "puntos_maximos": 60.0},
+            {"nombre_criterio": "F2", "puntos_maximos": 55.0},
+        ])
+        self.assertEqual(p_clamp, 0.0)
+        self.assertEqual(d_clamp, 115.0)
+
+        # Ponderación solo sobre KPIs evaluados (DOC=25% con 100% debe dar 100%, no 25%)
+        self.assertEqual(calcular_calificacion_global({1: 100.0}, {1: 25.0, 2: 25.0, 3: 30.0, 4: 20.0}), 100.0)
+        self.assertEqual(calcular_semaforo(90.0), "VERDE")
+        self.assertEqual(calcular_semaforo(75.0), "AMARILLO")
+        self.assertEqual(calcular_semaforo(74.99), "ROJO")
+
+        # Paridad exacta contra ./AppKPIs/kpis.db (solo lectura) para 2026-12 y 2026-11
+        db_path = Path(__file__).resolve().parents[2] / "AppKPIs" / "kpis.db"
+        self.assertTrue(db_path.exists(), f"No se encontró respaldo AppKPIs en {db_path}")
+
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            for anio, mes in ((2026, 12), (2026, 11)):
+                sql_appkpis = """
+                WITH promedios_kpi AS (
+                    SELECT r.empleado_id, r.kpi_id, AVG(r.puntaje_normalizado) AS promedio_kpi
+                    FROM registros_kpi r
+                    JOIN periodos_mensuales pm ON pm.id = r.periodo_id
+                    WHERE pm.anio = ? AND pm.mes = ?
+                    GROUP BY r.empleado_id, r.kpi_id
+                )
+                SELECT
+                    e.codigo_empleado,
+                    e.nombre_completo,
+                    ROUND(SUM(p.promedio_kpi * v.peso_porcentaje) / SUM(v.peso_porcentaje), 2) AS calificacion,
+                    CASE
+                        WHEN (SUM(p.promedio_kpi * v.peso_porcentaje) / SUM(v.peso_porcentaje)) >= 90 THEN 'VERDE'
+                        WHEN (SUM(p.promedio_kpi * v.peso_porcentaje) / SUM(v.peso_porcentaje)) >= 75 THEN 'AMARILLO'
+                        ELSE 'ROJO'
+                    END AS semaforo
+                FROM promedios_kpi p
+                JOIN empleados e ON e.id = p.empleado_id
+                JOIN kpi_config_vigencia v ON v.kpi_id = p.kpi_id AND v.vigente_hasta IS NULL
+                WHERE e.activo = 1
+                GROUP BY e.id, e.codigo_empleado, e.nombre_completo
+                ORDER BY calificacion DESC
+                """
+                expected = [dict(r) for r in conn.execute(sql_appkpis, (anio, mes)).fetchall()]
+                snap = leer_snapshot_appkpis_sqlite(db_path, anio=anio, mes=mes)
+                res = calcular_resumen_kpi_global(
+                    evaluaciones=snap["evaluaciones"],
+                    personal=snap["personal"],
+                    kpis=snap["kpis"],
+                    areas=snap["areas"],
+                    detalles_faltas=snap["detalles"],
+                )
+                got = {r["codigo_empleado"]: r for r in res["ranking"]}
+                self.assertEqual(len(got), len(expected))
+                for exp in expected:
+                    cod = exp["codigo_empleado"]
+                    self.assertIn(cod, got)
+                    self.assertAlmostEqual(got[cod]["calificacion"], float(exp["calificacion"]), places=2)
+                    self.assertEqual(got[cod]["semaforo"], exp["semaforo"])
+                exp_prom = round(sum(float(x["calificacion"]) for x in expected) / len(expected), 2)
+                self.assertAlmostEqual(res["promedio_equipo"], exp_prom, places=2)
+        finally:
+            conn.close()
+
+    def test_02_exportadores_reportlab_pdf_y_excel(self) -> None:
+        from kpi_global_pdf import generar_excel_kpi_global, generar_pdf_kpi_global
+        from services.kpi_global_service import calcular_resumen_kpi_global, leer_snapshot_appkpis_sqlite
+
+        db_path = Path(__file__).resolve().parents[2] / "AppKPIs" / "kpis.db"
+        snap = leer_snapshot_appkpis_sqlite(db_path, anio=2026, mes=12)
+        res = calcular_resumen_kpi_global(
+            evaluaciones=snap["evaluaciones"],
+            personal=snap["personal"],
+            kpis=snap["kpis"],
+            areas=snap["areas"],
+            detalles_faltas=snap["detalles"],
+            calidad_pdf_map={"Alan Alexis Guevara Villanueva": {"porcentaje_calidad": 95.0, "auditados": 4}},
+        )
+        pdf_bytes = generar_pdf_kpi_global(res, snap["evaluaciones"], "2026-12", "Servicio")
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+        self.assertGreater(len(pdf_bytes), 2000)
+
+        xlsx_bytes = generar_excel_kpi_global(res, snap["evaluaciones"], "2026-12", "Servicio")
+        self.assertTrue(xlsx_bytes.startswith(b"PK"))
+        self.assertGreater(len(xlsx_bytes), 1500)
+
+    def test_03_rbac_backend_kpi_global_y_regresion_kpi_calidad(self) -> None:
+        import importlib
+        import types
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        if "asyncpg" not in sys.modules:
+            sys.modules["asyncpg"] = types.ModuleType("asyncpg")
+        if "jose" not in sys.modules:
+            jm = types.ModuleType("jose")
+            jm.JWTError = Exception
+            jm.jwt = types.SimpleNamespace(encode=lambda *a, **k: "tok", decode=lambda *a, **k: {})
+            sys.modules["jose"] = jm
+        if "passlib.context" not in sys.modules:
+            pm = types.ModuleType("passlib")
+            pc = types.ModuleType("passlib.context")
+            pc.CryptContext = lambda *a, **k: types.SimpleNamespace(verify=lambda *a: True, hash=lambda x: x)
+            sys.modules["passlib"] = pm
+            sys.modules["passlib.context"] = pc
+        if "pydantic_settings" not in sys.modules:
+            ps = types.ModuleType("pydantic_settings")
+            ps.BaseSettings = object
+            sys.modules["pydantic_settings"] = ps
+
+        from pesa_api.core.database import get_db
+        from pesa_api.core.security import get_current_user
+        from pesa_api.routers import kpi_calidad_router, kpi_global_router
+
+        class _FakeGlobalDb:
+            def __init__(self) -> None:
+                self.areas = [{"id": 1, "nombre": "Servicio", "descripcion": "Soporte", "activa": True}]
+                self.personal = [
+                    {"id": 1, "area_id": 1, "codigo_empleado": "EMP-1", "nombre_completo": "Alan Guevara", "puesto": "Jefe", "usuario_id": None, "activo": True},
+                ]
+                self.kpis = [
+                    {"id": 1, "area_id": 1, "codigo": "DOC", "nombre": "Documentación", "descripcion": "", "tipo_medicion": "PORCENTAJE", "unidad": "%", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 100.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True},
+                ]
+                self.criterios = [
+                    {"id": 1, "kpi_id": 1, "nombre_criterio": "Ortografía", "puntos_maximos": 10.0, "es_penalizacion": True, "activo": True},
+                ]
+                self.evals = [
+                    {
+                        "id": 10, "area_id": 1, "area_nombre": "Servicio", "empleado_id": 1,
+                        "empleado_nombre": "Alan Guevara", "kpi_id": 1, "kpi_codigo": "DOC",
+                        "kpi_nombre": "Documentación", "anio": 2026, "mes": 12,
+                        "fecha_evento": "2026-12-03", "referencia_externa": "OS-26-893",
+                        "valor_objetivo": 100.0, "valor_real": 90.0, "puntaje_normalizado": 90.0,
+                        "comentario": "Faltas: Ortografía", "evaluado_por_id": 1,
+                        "evaluado_por_nombre": "Admin", "evaluado_por_rol": "ADMIN",
+                    }
+                ]
+                self.detalles = [
+                    {"id": 1, "evaluacion_id": 10, "criterio_id": 1, "criterio_nombre": "Ortografía", "puntaje_obtenido": -10.0}
+                ]
+
+            async def execute(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if s.startswith("delete from kpi_global_evaluaciones"):
+                    eid = int(args[0])
+                    self.evals = [e for e in self.evals if e["id"] != eid]
+                    return "DELETE 1"
+                if s.startswith("delete from kpi_global_evaluacion_detalle"):
+                    eid = int(args[0])
+                    self.detalles = [d for d in self.detalles if d["evaluacion_id"] != eid]
+                    return "DELETE 1"
+                if s.startswith("update kpi_global_kpis"):
+                    kid = int(args[4])
+                    for k in self.kpis:
+                        if k["id"] == kid:
+                            k["peso_porcentaje"] = float(args[0])
+                            k["meta_objetivo"] = float(args[1])
+                            k["umbral_amarillo"] = float(args[2])
+                    return "UPDATE 1"
+                return "OK"
+
+            async def fetchval(self, sql: str, *args):
+                if "from kpi_global_areas" in sql.lower():
+                    return len(self.areas)
+                return 0
+
+            async def fetchrow(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "from kpi_global_personal where id" in s:
+                    return next((p for p in self.personal if p["id"] == int(args[0])), None)
+                if "from kpi_global_kpis where id" in s:
+                    return next((k for k in self.kpis if k["id"] == int(args[0])), None)
+                if "insert into kpi_global_evaluaciones" in s:
+                    nid = max([e["id"] for e in self.evals] or [0]) + 1
+                    self.evals.append({
+                        "id": nid, "area_id": args[0], "area_nombre": "Servicio",
+                        "empleado_id": args[1], "empleado_nombre": "Alan Guevara",
+                        "kpi_id": args[2], "kpi_codigo": "DOC", "kpi_nombre": "Documentación",
+                        "anio": args[3], "mes": args[4], "fecha_evento": args[5],
+                        "referencia_externa": args[6], "valor_objetivo": 100.0,
+                        "valor_real": args[7], "puntaje_normalizado": args[7],
+                        "comentario": args[8], "evaluado_por_id": args[9],
+                        "evaluado_por_nombre": args[10], "evaluado_por_rol": args[11],
+                    })
+                    return {"id": nid}
+                if "from kpi_global_evaluaciones where id" in s:
+                    return next((e for e in self.evals if e["id"] == int(args[0])), None)
+                return None
+
+            async def fetch(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "from kpi_global_areas" in s:
+                    return self.areas
+                if "from kpi_global_personal" in s:
+                    return self.personal
+                if "from kpi_global_kpis" in s:
+                    return self.kpis
+                if "from kpi_global_criterios" in s:
+                    return self.criterios
+                if "distinct anio, mes" in s:
+                    return [{"anio": 2026, "mes": 12}]
+                if "from kpi_global_evaluaciones" in s:
+                    return list(self.evals)
+                if "from kpi_global_evaluacion_detalle" in s:
+                    return list(self.detalles)
+                if "from auditoria_pdf_kpi" in s:
+                    return [{"tec": "Alan Guevara", "estatus_auditoria": "BIEN"}]
+                return []
+
+        fake_db = _FakeGlobalDb()
+        active_user = {"id": 1, "username": "admin", "nombre_completo": "Admin", "role": "admin"}
+
+        app = FastAPI()
+        app.include_router(kpi_global_router.router, prefix="/api/kpi-global")
+        app.include_router(kpi_calidad_router.router, prefix="/api/admin/kpi-calidad")
+        app.dependency_overrides[get_db] = lambda: fake_db
+        app.dependency_overrides[get_current_user] = lambda: active_user
+
+        client = TestClient(app)
+
+        # ADMIN, LOGISTICA, RECEPCION -> HTTP 200 en lectura/evaluación/export
+        for rol in ("admin", "logistica", "recepcion"):
+            active_user["role"] = rol
+            self.assertEqual(client.get("/api/kpi-global/config").status_code, 200, rol)
+            r_res = client.get("/api/kpi-global/resumen?anio=2026&mes=12")
+            self.assertEqual(r_res.status_code, 200, rol)
+            self.assertEqual(r_res.json()["ranking"][0]["calidad_pdf_pct"], 100.0)
+            self.assertEqual(client.get("/api/kpi-global/evaluaciones").status_code, 200, rol)
+            r_post = client.post(
+                "/api/kpi-global/evaluaciones",
+                json={"empleado_id": 1, "kpi_id": 1, "fecha_evento": "2026-12-03", "criterios_ids": [1]},
+            )
+            self.assertEqual(r_post.status_code, 201, rol)
+            self.assertEqual(r_post.json()["puntaje_normalizado"], 90.0)
+            self.assertEqual(client.get("/api/kpi-global/exportar/pdf").status_code, 200, rol)
+
+        # TECNICO -> HTTP 403 en TODOS los endpoints de KPI Global
+        active_user["role"] = "tecnico"
+        for method, path, body in (
+            ("GET", "/api/kpi-global/config", None),
+            ("GET", "/api/kpi-global/resumen", None),
+            ("GET", "/api/kpi-global/evaluaciones", None),
+            ("POST", "/api/kpi-global/evaluaciones", {"empleado_id": 1, "kpi_id": 1}),
+            ("PUT", "/api/kpi-global/config", {"kpis": []}),
+            ("DELETE", "/api/kpi-global/evaluaciones/10", None),
+            ("GET", "/api/kpi-global/exportar/pdf", None),
+            ("GET", "/api/kpi-global/exportar/excel", None),
+        ):
+            resp = client.request(method, path, json=body)
+            self.assertEqual(resp.status_code, 403, f"TECNICO debe recibir 403 en {method} {path}")
+
+        # Configuración y eliminación -> HTTP 403 para LOGISTICA y RECEPCION, HTTP 200 para ADMIN
+        for rol in ("logistica", "recepcion"):
+            active_user["role"] = rol
+            self.assertEqual(client.put("/api/kpi-global/config", json={"kpis": [{"id": 1, "peso_porcentaje": 100.0}]}).status_code, 403)
+            self.assertEqual(client.delete("/api/kpi-global/evaluaciones/10").status_code, 403)
+
+        active_user["role"] = "admin"
+        self.assertEqual(client.put("/api/kpi-global/config", json={"kpis": [{"id": 1, "peso_porcentaje": 100.0}]}).status_code, 200)
+        self.assertEqual(client.delete("/api/kpi-global/evaluaciones/10").status_code, 200)
+
+        # Regresión KPI Revisión Formatos: sigue EXCLUSIVO ADMIN (403 para logistica, recepcion, tecnico)
+        for rol in ("logistica", "recepcion", "tecnico"):
+            active_user["role"] = rol
+            self.assertEqual(client.get("/api/admin/kpi-calidad/resumen").status_code, 403, rol)
+            self.assertEqual(client.get("/api/admin/kpi-calidad/documentos").status_code, 403, rol)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

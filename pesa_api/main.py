@@ -25,6 +25,7 @@ from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, control_recepcion,
     informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
+    kpi_global_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -164,6 +165,11 @@ async def lifespan(app: FastAPI):
                 await asegurar_tablas_informes_async(conn)
                 from services.kpi_calidad_service import asegurar_tabla_auditoria_kpi_async
                 await asegurar_tabla_auditoria_kpi_async(conn)
+                try:
+                    from services.kpi_global_service import asegurar_tablas_kpi_global_async
+                    await asegurar_tablas_kpi_global_async(conn)
+                except Exception as _kg_err:
+                    logger.warning("⚠️  DDL kpi_global en lifespan omitido: %s", _kg_err)
             except Exception as _eq_err:
                 logger.warning("⚠️  DDL equipos_cliente en lifespan omitido: %s", _eq_err)
         logger.info("✅ Migración de columnas de sync y catálogo marcas/modelos completada")
@@ -265,6 +271,9 @@ app.include_router(informes_ajuste_router.router, prefix="/api",              ta
 # ── KPI Calidad PDF (exclusivo ADMIN — v4.3.7) ────────────────────────
 app.include_router(kpi_calidad_router.router, prefix="/api/admin/kpi-calidad",    tags=["KPI Calidad PDF"])
 app.include_router(kpi_calidad_router.router, prefix="/api/v1/admin/kpi-calidad", tags=["KPI Calidad PDF V1"])
+# ── KPI Global (exclusivo ADMIN, LOGISTICA y RECEPCION — v4.4.5) ──────
+app.include_router(kpi_global_router.router,  prefix="/api/kpi-global",           tags=["KPI Global"])
+app.include_router(kpi_global_router.router,  prefix="/api/v1/kpi-global",        tags=["KPI Global V1"])
 # ── Notificaciones y Medidor de Calidad del Técnico (v4.3.8) ──────────
 app.include_router(tecnico_calidad_router.router, prefix="/api/tecnico/mi-calidad",    tags=["Mi Calidad Técnico"])
 app.include_router(tecnico_calidad_router.router, prefix="/api/v1/tecnico/mi-calidad", tags=["Mi Calidad Técnico V1"])

@@ -291,6 +291,21 @@ def puede_revisar_informe(rol_o_user: Any) -> bool:
     return es_admin(rol_o_user) or es_logistica(rol_o_user) or es_recepcion(rol_o_user)
 
 
+def puede_acceder_kpi_global(rol_o_user: Any) -> bool:
+    """Únicamente ADMIN, LOGISTICA y RECEPCION tienen acceso al módulo KPI Global."""
+    return es_admin(rol_o_user) or es_logistica(rol_o_user) or es_recepcion(rol_o_user)
+
+
+async def require_kpi_global(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite únicamente ADMIN, LOGISTICA y RECEPCION; 403 para otros roles."""
+    if not puede_acceder_kpi_global(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: KPI Global es exclusivo para Administrador, Logística y Recepción.",
+        )
+    return current_user
+
+
 async def require_revisor_informe(current_user: dict = Depends(get_current_user)) -> dict:
     """Dependencia FastAPI: permite únicamente ADMIN, LOGISTICA y RECEPCION."""
     if not puede_revisar_informe(current_user):

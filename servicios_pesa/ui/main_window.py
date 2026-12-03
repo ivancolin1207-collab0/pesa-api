@@ -67,6 +67,7 @@ _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
     ("kpi_calidad",       "kpi_calidad",       "KPI Revisión Formatos", "Auditoría visual de PDFs y calidad por técnico", ["admin"]),
+    ("kpi_global",        "kpi_global",        "KPI Global",           "Evaluación de desempeño global del personal",      ["admin", "logistica", "recepcion"]),
     ("informes_ajuste",   "informes_ajuste",   "Informes de Ajuste",   "Informes NOM-010-SCFI-1994, revisión y envío PDF", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("basculas_celdas",   "basculas_celdas",   "Básculas y Celdas",    "Expediente de plataformas, celdas y revisiones RE/OSOCC", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
@@ -163,6 +164,11 @@ class VectorNavIcon(QWidget):
             dl(p, 6.5, 13.5, 6.5, 10.2)
             dl(p, 10.0, 13.5, 10.0, 6.8)
             dl(p, 13.5, 13.5, 13.5, 8.6)
+        elif k == "kpi_global":
+            # Anillo de evaluación global + indicador central
+            p.drawEllipse(QRectF(2.8, 2.8, 14.4, 14.4))
+            p.drawArc(QRectF(5.6, 5.6, 8.8, 8.8), int(45 * 16), int(270 * 16))
+            dl(p, 10.0, 10.0, 13.6, 6.4)
         elif k == "catalogos":
             p.drawEllipse(QRectF(3.5, 3.0, 13.0, 4.2))
             dl(p, 3.5, 5.1, 3.5, 14.8)
@@ -1179,6 +1185,21 @@ class MainWindow(QMainWindow):
                     return None
                 from ui.widgets.kpi_calidad_tab import KpiCalidadTab
                 return KpiCalidadTab()
+
+            elif key == "kpi_global":
+                if not (
+                    _HAS_SESSION
+                    and _session
+                    and (
+                        _session.has_role("admin")
+                        or _session.has_role("logistica")
+                        or _session.has_role("recepcion")
+                    )
+                ):
+                    logger.warning("Intento no autorizado de abrir KPI Global.")
+                    return None
+                from ui.widgets.kpi_global_tab import KpiGlobalTab
+                return KpiGlobalTab()
 
             elif key == "nueva_os":
                 _cls = OSFormWidget
