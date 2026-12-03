@@ -28,8 +28,8 @@ def get_app_data_dir() -> Path:
     if sistema == "Darwin":                                      # macOS
         base = Path.home() / "Library" / "Application Support" / "PesaServicios"
     elif sistema == "Windows":
-        appdata = os.environ.get("APPDATA") or str(Path.home())
-        base = Path(appdata) / "PesaServicios"
+        local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+        base = Path(local_app) / "Servicios_PESA"
     else:                                                        # Linux / otros
         base = Path.home() / ".pesaservicios"
 
@@ -66,15 +66,20 @@ def _cargar_env() -> None:
     candidatos: list[Path] = []
     frozen = getattr(sys, "frozen", False)
 
-    # ─ 1. Configuración del usuario ──────────────────────────────────────────
+    # ─ 1. Configuración del usuario (%LOCALAPPDATA%\Servicios_PESA\.env + legacy) ─
     candidatos.append(APP_DATA_DIR / ".env")
+    if platform.system() == "Windows":
+        legacy_app = os.environ.get("APPDATA")
+        if legacy_app:
+            candidatos.append(Path(legacy_app) / "PesaServicios" / ".env")
 
     # ─ 2. Junto al ejecutable instalado ──────────────────────────────────────
     if frozen:
         exe_dir = Path(sys.executable).parent
         candidatos.append(exe_dir / ".env")
+        candidatos.append(exe_dir.parent / ".env")
+        candidatos.append(exe_dir.parent.parent / ".env")
         candidatos.append(exe_dir.parent.parent.parent / ".env")  # junto al .app
-        candidatos.append(exe_dir.parent.parent / ".env")         # dentro del .app
 
     # ─ 3. Directorio de trabajo y código fuente ──────────────────────────────
     candidatos.append(Path(__file__).parent / ".env")
@@ -108,6 +113,7 @@ _cargar_env()
 APP_NAME         = "Servicios PESA"
 APP_VERSION      = "1.0.0"
 APP_ORGANIZATION = "Básculas PESA"
+API_BASE_URL     = os.getenv("PESA_API_URL", "https://pesa-api-za9i.onrender.com").strip().rstrip("/")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

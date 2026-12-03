@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Módulo exclusivo ADMIN: "KPI Calidad PDF" (Auditoría Visual y Scorecard por Técnico).
+"""Módulo exclusivo ADMIN: "KPI Revisión Formatos" (Auditoría Visual y Scorecard por Técnico).
 
 Estética Apple/Linear 100% monocromática (Claro y Oscuro), cero fondos pastel:
   - 4 tarjetas KPI globales: PDFs del Periodo | Pendientes de Auditar | Calidad Global (% Bien) | PDFs con Fallas.
@@ -148,7 +148,7 @@ class _KpiPdfWorker(QRunnable):
 
 
 class KpiCalidadTab(QWidget):
-    """Módulo exclusivo Administrador para auditoría visual de PDFs y KPI de calidad por técnico."""
+    """Módulo exclusivo Administrador para auditoría visual de PDFs y KPI Revisión Formatos por técnico."""
 
     def __init__(self, parent: Optional[QWidget] = None, repo: Optional[KpiCalidadDesktopRepo] = None) -> None:
         super().__init__(parent)
@@ -193,7 +193,7 @@ class KpiCalidadTab(QWidget):
         hdr.setSpacing(10)
         tcol = QVBoxLayout()
         tcol.setSpacing(2)
-        self.lbl_title = QLabel("KPI Calidad PDF")
+        self.lbl_title = QLabel("KPI Revisión Formatos")
         self.lbl_title.setProperty("role", "pageTitle")
         self.lbl_sub = QLabel(
             "Auditoría visual de PDFs emitidos (OS, RE, OSOCC, RMA, OSOB, LP, LV e Informes de Ajuste) — exclusivo Administrador."
@@ -369,7 +369,8 @@ class KpiCalidadTab(QWidget):
         dh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         dh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        dh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        dh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_docs.setColumnWidth(5, 122)
         self.tbl_docs.itemSelectionChanged.connect(self._on_doc_selected)
         lay.addWidget(self.tbl_docs, 1)
 
@@ -570,6 +571,9 @@ class KpiCalidadTab(QWidget):
             self.recargar_todo()
 
     def recargar_todo(self) -> None:
+        if getattr(session, "is_authenticated", False) and not session.has_role("admin"):
+            self.lbl_status.setText("Acceso restringido: solo Administrador.")
+            return
         self._load_seq += 1
         self.lbl_status.setText("Actualizando...")
         desde, hasta = resolver_rango_periodo(self._periodo)

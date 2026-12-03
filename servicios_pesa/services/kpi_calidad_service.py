@@ -170,6 +170,25 @@ def es_registro_entrenamiento(folio: Any, es_ent_flag: Any = False) -> bool:
     return str(folio or "").strip().upper().startswith("ENT-")
 
 
+def deduplicar_documentos_kpi(registros: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplica estrictamente por `(origen, folio)` conservando el primer registro válido."""
+    out: List[Dict[str, Any]] = []
+    vistos: set[Tuple[str, str]] = set()
+    for r in registros or []:
+        if not isinstance(r, dict):
+            continue
+        fol = str(r.get("folio") or "").strip().upper()
+        if not fol:
+            continue
+        orig = str(r.get("origen") or "ORDEN").strip().upper()
+        clave = (orig, fol)
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        out.append(r)
+    return out
+
+
 def filtrar_documentos_kpi(
     registros: List[Dict[str, Any]],
     *,
@@ -189,7 +208,7 @@ def filtrar_documentos_kpi(
     q_low = str(q or "").strip().lower()
 
     out: List[Dict[str, Any]] = []
-    for r in registros or []:
+    for r in deduplicar_documentos_kpi(registros or []):
         if es_registro_entrenamiento(r.get("folio"), r.get("es_entrenamiento")):
             continue
         f_doc = str(r.get("fecha_documento") or "")[:10]
@@ -219,7 +238,10 @@ def filtrar_documentos_kpi(
 
 def calcular_resumen_kpi(registros: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Calcula KPIs globales y Scorecard por técnico a partir de documentos reales (no entrenamiento)."""
-    reales = [r for r in (registros or []) if not es_registro_entrenamiento(r.get("folio"), r.get("es_entrenamiento"))]
+    reales = [
+        r for r in deduplicar_documentos_kpi(registros or [])
+        if not es_registro_entrenamiento(r.get("folio"), r.get("es_entrenamiento"))
+    ]
 
     total_pdfs = len(reales)
     pendientes = 0
@@ -299,12 +321,13 @@ def calcular_resumen_kpi(registros: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def sql_universo_documentos_kpi_pg() -> str:
-    """SQL unificado (sin pdf_base64 ni registros de entrenamiento) para PostgreSQL y asyncpg."""
+    """SQL unificado y deduplicado (sin pdf_base64 ni registros de entrenamiento) para PostgreSQL y asyncpg."""
     return """
     WITH universo AS (
         SELECT
             'ORDEN'::text AS origen,
-            os.folio_os AS folio,
+            UPPER(TRIM(os.folio_os)) AS folio_key,
+            TRIM(os.folio_os) AS folio,
             UPPER(COALESCE(
                 NULLIF(TRIM(os.tipo_documento), ''),
                 CASE
@@ -324,8 +347,16 @@ def sql_universo_documentos_kpi_pg() -> str:
             COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
             os.id AS sort_id
         FROM ordenes_servicio os
-        LEFT JOIN cat_tecnicos t ON t.id = os.id_tecnico
-        LEFT JOIN cat_clientes c ON c.id = os.id_cliente
+        LEFT JOIN (
+            SELECT DISTINCT ON (id) id, nombre_completo
+            FROM cat_tecnicos
+            ORDER BY id
+        ) t ON t.id = os.id_tecnico
+        LEFT JOIN (
+            SELECT DISTINCT ON (id) id, razon_social
+            FROM cat_clientes
+            ORDER BY id
+        ) c ON c.id = os.id_cliente
         WHERE os.folio_os IS NOT NULL
           AND TRIM(os.folio_os) <> ''
           AND COALESCE(os.es_entrenamiento, FALSE) = FALSE
@@ -341,7 +372,8 @@ def sql_universo_documentos_kpi_pg() -> str:
         UNION ALL
         SELECT
             'INFORME'::text AS origen,
-            inf.numero_informe AS folio,
+            UPPER(TRIM(inf.numero_informe)) AS folio_key,
+            TRIM(inf.numero_informe) AS folio,
             'INFORME_AJUSTE'::text AS tipo_documento,
             inf.tecnico_id AS tecnico_id,
             COALESCE(NULLIF(TRIM(inf.tecnico_nombre), ''), 'Sin técnico') AS tecnico_nombre,
@@ -354,25 +386,30 @@ def sql_universo_documentos_kpi_pg() -> str:
           AND TRIM(inf.numero_informe) <> ''
           AND COALESCE(inf.es_entrenamiento, FALSE) = FALSE
           AND UPPER(inf.numero_informe) NOT LIKE 'ENT-%'
+    ),
+    dedup AS (
+        SELECT DISTINCT ON (u.origen, u.folio_key)
+            u.origen,
+            u.folio,
+            u.tipo_documento,
+            u.tecnico_id,
+            u.tecnico_nombre,
+            u.cliente_nombre,
+            u.fecha_documento,
+            u.es_entrenamiento,
+            COALESCE(a.estatus_auditoria, 'PENDIENTE') AS estatus_auditoria,
+            COALESCE(a.observaciones_falla, '') AS observaciones_falla,
+            COALESCE(a.auditado_por, '') AS auditado_por,
+            a.auditado_at,
+            u.sort_id
+        FROM universo u
+        LEFT JOIN auditoria_pdf_kpi a
+          ON a.origen = u.origen AND UPPER(TRIM(a.folio)) = u.folio_key
+        ORDER BY u.origen, u.folio_key, u.sort_id DESC, a.auditado_at DESC NULLS LAST
     )
-    SELECT
-        u.origen,
-        u.folio,
-        u.tipo_documento,
-        u.tecnico_id,
-        u.tecnico_nombre,
-        u.cliente_nombre,
-        u.fecha_documento,
-        u.es_entrenamiento,
-        COALESCE(a.estatus_auditoria, 'PENDIENTE') AS estatus_auditoria,
-        COALESCE(a.observaciones_falla, '') AS observaciones_falla,
-        COALESCE(a.auditado_por, '') AS auditado_por,
-        a.auditado_at,
-        u.sort_id
-    FROM universo u
-    LEFT JOIN auditoria_pdf_kpi a
-      ON a.origen = u.origen AND UPPER(TRIM(a.folio)) = UPPER(TRIM(u.folio))
-    ORDER BY u.fecha_documento DESC, u.sort_id DESC
+    SELECT *
+    FROM dedup
+    ORDER BY fecha_documento DESC, sort_id DESC
     """
 
 
@@ -421,7 +458,7 @@ class KpiCalidadDesktopRepo:
                     item["tipo_documento"] = normalizar_tipo_documento_kpi(item.get("folio"), item.get("tipo_documento"))
                     item["estatus_auditoria"] = normalizar_estatus_auditoria(item.get("estatus_auditoria"))
                     out.append(item)
-                return out
+                return deduplicar_documentos_kpi(out)
         finally:
             self._put_pg_conn(conn)
 

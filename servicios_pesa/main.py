@@ -49,7 +49,7 @@ def _bootstrap() -> None:
     if _sistema == "Darwin":
         _app_data = Path.home() / "Library" / "Application Support" / "PesaServicios"
     elif _sistema == "Windows":
-        _app_data = Path(os.environ.get("APPDATA") or str(Path.home())) / "PesaServicios"
+        _app_data = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())) / "Servicios_PESA"
     else:
         _app_data = Path.home() / ".pesaservicios"
     _app_data.mkdir(parents=True, exist_ok=True)
@@ -61,9 +61,13 @@ def _bootstrap() -> None:
         from dotenv import load_dotenv as _load_dotenv
 
         _candidatos = [_app_data / ".env"]   # 1. configuración del usuario
+        if _sistema == "Windows" and os.environ.get("APPDATA"):
+            _candidatos.append(Path(os.environ["APPDATA"]) / "PesaServicios" / ".env")
         if _frozen:
             _exe_dir = Path(sys.executable).parent
             _candidatos.append(_exe_dir / ".env")                       # 2. junto al .exe
+            _candidatos.append(_exe_dir.parent / ".env")
+            _candidatos.append(_exe_dir.parent.parent / ".env")
             # macOS: fuera del .app (al lado del bundle en el DMG o en /Applications)
             _candidatos.append(_exe_dir.parent.parent.parent / ".env")
         _candidatos.append(Path(__file__).resolve().parent.parent / ".env")  # 3. dev
@@ -145,7 +149,7 @@ def _setup_logging() -> logging.Logger:
             if _sistema == "Darwin":
                 _log_dir = Path.home() / "Library" / "Application Support" / "PesaServicios" / "logs"
             elif _sistema == "Windows":
-                _log_dir = Path(os.environ.get("APPDATA") or str(Path.home())) / "PesaServicios" / "logs"
+                _log_dir = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())) / "Servicios_PESA" / "logs"
             else:
                 _log_dir = Path.home() / ".pesaservicios" / "logs"
             _log_dir.mkdir(parents=True, exist_ok=True)
@@ -282,9 +286,9 @@ def _connect_db_safe(logger: logging.Logger) -> bool:
             f"Base de datos: {db}\n\n"
             f"Error: {error_str}\n\n"
             f"Verifique:\n"
-            f"  • Servidor PostgreSQL iniciado\n"
-            f"  • Credenciales en .env correctas\n"
-            f"  • Red / VPN activa"
+            f"  • Archivo .env con DATABASE_URL junto a Servicios_PESA.exe o en %LOCALAPPDATA%\\Servicios_PESA\\.env\n"
+            f"  • Conexión a internet hacia Render / PostgreSQL\n"
+            f"  • Permisos de salida TCP puerto 5432"
         )
         msg.setStandardButtons(
             QMessageBox.StandardButton.Retry |

@@ -66,7 +66,7 @@ ConfiguracionWidget = None
 _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
-    ("kpi_calidad",       "kpi_calidad",       "KPI Calidad PDF",      "Auditoría visual de PDFs y calidad por técnico", ["admin"]),
+    ("kpi_calidad",       "kpi_calidad",       "KPI Revisión Formatos", "Auditoría visual de PDFs y calidad por técnico", ["admin"]),
     ("informes_ajuste",   "informes_ajuste",   "Informes de Ajuste",   "Informes NOM-010-SCFI-1994, revisión y envío PDF", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("basculas_celdas",   "basculas_celdas",   "Básculas y Celdas",    "Expediente de plataformas, celdas y revisiones RE/OSOCC", ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
     ("mi_firma",          "mi_firma",          "Mi Firma",             "Gestionar firma registrada en servidor",         ["admin", "logistica", "recepcion", "servicio", "calibrador", "inspector"]),
@@ -1115,6 +1115,9 @@ class MainWindow(QMainWindow):
                 return BasculasCeldasTab()
 
             elif key == "kpi_calidad":
+                if not (_HAS_SESSION and _session and _session.has_role("admin")):
+                    logger.warning("Intento no autorizado de abrir KPI Revisión Formatos.")
+                    return None
                 from ui.widgets.kpi_calidad_tab import KpiCalidadTab
                 return KpiCalidadTab()
 

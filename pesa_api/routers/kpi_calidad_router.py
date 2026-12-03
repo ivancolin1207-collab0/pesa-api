@@ -24,6 +24,7 @@ from services.kpi_calidad_service import (  # noqa: E402
     ahora_mexico_naive,
     asegurar_tabla_auditoria_kpi_async,
     calcular_resumen_kpi,
+    deduplicar_documentos_kpi,
     filtrar_documentos_kpi,
     normalizar_estatus_auditoria,
     normalizar_tipo_documento_kpi,
@@ -61,7 +62,7 @@ async def _fetch_universo_kpi_async(db) -> list[dict[str, Any]]:
         item["tipo_documento"] = normalizar_tipo_documento_kpi(item.get("folio"), item.get("tipo_documento"))
         item["estatus_auditoria"] = normalizar_estatus_auditoria(item.get("estatus_auditoria"))
         out.append(item)
-    return out
+    return deduplicar_documentos_kpi(out)
 
 
 @router.get("/resumen", summary="KPIs globales y scorecard por técnico (Admin)")

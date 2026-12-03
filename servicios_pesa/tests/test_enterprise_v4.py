@@ -5213,7 +5213,7 @@ class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
             for mode in ("light", "dark"):
                 theme_manager.apply(mode, persist=False)
 
-                # Admin: "KPI Calidad PDF" visible y abre KpiCalidadTab
+                # Admin: "KPI Revisión Formatos" visible y abre KpiCalidadTab
                 session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
                 with patch.object(KpiCalidadTab, "recargar_todo", lambda _s: None):
                     mw = MainWindow()
@@ -5223,7 +5223,7 @@ class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
                     self.assertIn("kpi_calidad", mw._nav_buttons)
                     btn_kpi = mw._nav_buttons["kpi_calidad"]
                     self.assertTrue(btn_kpi.isVisible())
-                    self.assertEqual(btn_kpi._lbl_text.text(), "KPI Calidad PDF")
+                    self.assertEqual(btn_kpi._lbl_text.text(), "KPI Revisión Formatos")
                     mw._navigate("kpi_calidad")
                     _app.processEvents()
                     self.assertIn("kpi_calidad", mw._pages)
@@ -5239,6 +5239,156 @@ class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
         finally:
             session.logout()
             theme_manager.apply(prev_theme, persist=False)
+
+
+class TestV440KpiRevisionFormatosDedupYPortabilidad(unittest.TestCase):
+    """Pruebas v4.4.0: título KPI Revisión Formatos, blindaje Admin, 0 duplicados x2, columna >=115px y portabilidad."""
+
+    def test_01_deduplicacion_kpi_sql_y_python_cero_duplicados(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from pydantic import BaseModel
+        from services.kpi_calidad_service import (
+            calcular_resumen_kpi,
+            deduplicar_documentos_kpi,
+            sql_universo_documentos_kpi_pg,
+        )
+
+        sql = sql_universo_documentos_kpi_pg()
+        self.assertIn("SELECT DISTINCT ON (id) id, razon_social", sql)
+        self.assertIn("SELECT DISTINCT ON (id) id, nombre_completo", sql)
+        self.assertIn("SELECT DISTINCT ON (u.origen, u.folio_key)", sql)
+
+        dup_rows = [
+            {"origen": "ORDEN", "folio": "OSOCC-26-002", "tipo_documento": "OSOCC", "tecnico_nombre": "Fernando Arias", "cliente_nombre": "Hoogendoorn", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 675},
+            {"origen": "ORDEN", "folio": "OSOCC-26-002", "tipo_documento": "OSOCC", "tecnico_nombre": "Fernando Arias", "cliente_nombre": "Hoogendoorn", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 675},
+            {"origen": "ORDEN", "folio": "OS-26-893", "tipo_documento": "OS", "tecnico_nombre": "Alan Guevara", "cliente_nombre": "Thor Químicos", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 670},
+            {"origen": "ORDEN", "folio": "OS-26-893", "tipo_documento": "OS", "tecnico_nombre": "Alan Guevara", "cliente_nombre": "Thor Químicos", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 670},
+            {"origen": "ORDEN", "folio": "OS-26-892", "tipo_documento": "OS", "tecnico_nombre": "Alan Guevara", "cliente_nombre": "Thor Químicos", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 669},
+            {"origen": "ORDEN", "folio": "OS-26-892", "tipo_documento": "OS", "tecnico_nombre": "Alan Guevara", "cliente_nombre": "Thor Químicos", "fecha_documento": "2026-12-02", "es_entrenamiento": False, "estatus_auditoria": "PENDIENTE", "sort_id": 669},
+        ]
+        ded = deduplicar_documentos_kpi(dup_rows)
+        self.assertEqual([r["folio"] for r in ded], ["OSOCC-26-002", "OS-26-893", "OS-26-892"])
+        res_py = calcular_resumen_kpi(dup_rows)
+        self.assertEqual(res_py["total_pdfs"], 3)
+        self.assertEqual(res_py["pendientes_auditar"], 3)
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.kpi_calidad_router import get_documentos_kpi_calidad, get_resumen_kpi_calidad
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value="OK")
+        mock_db.fetch = AsyncMock(return_value=dup_rows)
+        usr_adm = {"id": 1, "rol": "admin", "roles": ["admin"], "nombre_completo": "Iván Colín"}
+
+        docs = asyncio.run(get_documentos_kpi_calidad(
+            desde="", hasta="", tecnico="", tipo="", estatus_auditoria="", q="", page=1, limit=35,
+            db=mock_db, current_user=usr_adm,
+        ))
+        self.assertEqual(docs["total"], 3)
+        self.assertEqual(len(docs["items"]), 3)
+        self.assertEqual(docs["resumen"]["total_pdfs"], 3)
+        res_api = asyncio.run(get_resumen_kpi_calidad(desde="", hasta="", tecnico="", tipo="", db=mock_db, current_user=usr_adm))
+        self.assertEqual(res_api["total_pdfs"], 3)
+
+    def test_02_rbac_403_y_titulo_kpi_revision_formatos_y_columna_115(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fastapi import HTTPException
+        from pydantic import BaseModel
+        from PyQt6.QtWidgets import QApplication
+        from auth.session_context import session
+        from ui.main_window import MainWindow
+        from ui.theme import theme_manager
+        from ui.widgets.kpi_calidad_tab import KpiCalidadTab
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.core.security import require_roles
+        from pesa_api.routers import kpi_calidad_router
+
+        kpi_src = Path(kpi_calidad_router.__file__).read_text(encoding="utf-8")
+        self.assertGreaterEqual(kpi_src.count("_ADMIN_ONLY"), 5)  # definición + los 4 endpoints
+
+        guard_admin = require_roles("admin", "administrador")
+        for rol_no_adm in ("TECNICO", "servicio", "RECEPCION", "LOGISTICA"):
+            with self.assertRaises(HTTPException) as cm403:
+                asyncio.run(guard_admin(current_user={"id": 9, "rol": rol_no_adm, "roles": [rol_no_adm]}))
+            self.assertEqual(cm403.exception.status_code, 403)
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
+                with patch.object(KpiCalidadTab, "recargar_todo", lambda _s: None):
+                    mw = MainWindow()
+                    mw.resize(1366, 840)
+                    mw.show()
+                    import time as _time
+                    _time.sleep(0.12)
+                    _app.processEvents()
+                    btn = mw._nav_buttons["kpi_calidad"]
+                    self.assertTrue(btn.isVisible())
+                    self.assertEqual(btn._lbl_text.text(), "KPI Revisión Formatos")
+                    self.assertNotIn("KPI Calidad PDF", btn._lbl_text.text())
+                    mw._navigate("kpi_calidad")
+                    _app.processEvents()
+                    self.assertEqual(mw._lbl_breadcrumb.text(), "KPI Revisión Formatos")
+                    tab = mw._pages["kpi_calidad"]
+                    self.assertEqual(tab.lbl_title.text(), "KPI Revisión Formatos")
+                    self.assertNotIn("KPI Calidad PDF", tab.lbl_title.text())
+                    self.assertGreaterEqual(tab.tbl_docs.columnWidth(5), 115)
+
+                    for rol_no_adm, id_tec in (("Técnico", 9), ("Recepción", None), ("Logística", None)):
+                        session.set(user_id=id_tec or 5, username="no_adm", nombre_completo="User", roles=[rol_no_adm], id_tecnico=id_tec)
+                        mw.aplicar_permisos_rol()
+                        _app.processEvents()
+                        self.assertFalse(btn.isVisible())
+                        self.assertIsNone(mw._create_page("kpi_calidad"))
+                    mw.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+    def test_03_portabilidad_appdata_api_url_y_spec_sin_env(self) -> None:
+        import config as _cfg
+        self.assertEqual(_cfg.API_BASE_URL, "https://pesa-api-za9i.onrender.com")
+        self.assertIn("Servicios_PESA", str(_cfg.APP_DATA_DIR))
+        self.assertIn("Servicios_PESA", str(_cfg.LOG_DIR))
+        spec_txt = (SERVICIOS_DIR / "desktop.spec").read_text(encoding="utf-8")
+        self.assertNotIn("('.env', '.')", spec_txt)
+        self.assertNotIn('(".env", ".")', spec_txt)
 
 
 if __name__ == "__main__":
