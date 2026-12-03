@@ -103,6 +103,16 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# Filtrar bases de datos locales, .env, logs, __pycache__ y archivos AppleDouble ._*
+_EXCLUDED_DATA_EXTS = ('.db', '.sqlite', '.sqlite3', '.log', '.env', '.pyc', '.pyo')
+a.datas = [
+    item for item in a.datas
+    if not (
+        os.path.basename(item[0]).startswith('._')
+        or os.path.basename(item[0]).lower().endswith(_EXCLUDED_DATA_EXTS)
+        or '__pycache__' in item[0].replace('\\', '/').split('/')
+    )
+]
 pyz = PYZ(a.pure)
 
 exe = EXE(
