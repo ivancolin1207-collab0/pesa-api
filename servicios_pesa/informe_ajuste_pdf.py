@@ -281,15 +281,17 @@ def _draw_header(c: canvas.Canvas, w: float, h: float, margin: float, data: Dict
     c.setFillColor(BG_TINT_RED)
     c.roundRect(box_x, box_y, box_w, box_h, 2 * mm, stroke=1, fill=1)
 
-    num_inf = _clean_pdf_txt(data.get("numero_informe") or "P2935")
+    raw_num_inf = str(data.get("numero_informe") or "").strip()
+    es_pendiente_folio = not raw_num_inf
+    num_inf = _clean_pdf_txt(raw_num_inf) if raw_num_inf else "PENDIENTE DE FOLIO"
     folio_os = _clean_pdf_txt(data.get("folio_os") or "-")
     fecha_emision = _fmt_fecha(data.get("fecha_emision") or data.get("fecha_servicio"))
 
     c.setFillColor(PESA_RED)
     c.setFont("Helvetica-Bold", 6.8)
     c.drawCentredString(box_x + box_w / 2.0, box_y + box_h - 3.9 * mm, "NÚMERO DE INFORME")
-    c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 11)
+    c.setFillColor(TEXT_MUTED if es_pendiente_folio else TEXT_DARK)
+    c.setFont("Helvetica-Bold", 8.6 if es_pendiente_folio else 11)
     c.drawCentredString(box_x + box_w / 2.0, box_y + box_h - 8.6 * mm, num_inf)
     c.setFillColor(TEXT_MUTED)
     c.setFont("Helvetica", 6.9)

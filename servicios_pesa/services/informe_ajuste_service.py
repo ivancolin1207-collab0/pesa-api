@@ -19,9 +19,15 @@ import logging
 import os
 import re
 import smtplib
+import sqlite3
 import ssl
+import threading
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
 from decimal import Decimal, ROUND_HALF_UP
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -51,6 +57,38 @@ ESTADO_BORRADOR = "BORRADOR"
 ESTADO_PENDIENTE_REVISION = "PENDIENTE_REVISION"
 ESTADO_APROBADO = "APROBADO"
 ESTADO_SIN_INFORME = "SIN_INFORME"
+
+CLAVE_CONSECUTIVO_PROD = "INFORME_AJUSTE"
+CLAVE_CONSECUTIVO_ENT = "INFORME_AJUSTE_ENT"
+DEFAULT_PREFIJO_PROD = "P"
+DEFAULT_SIGUIENTE_PROD = 2935
+DEFAULT_PREFIJO_ENT = "ENT-P"
+DEFAULT_SIGUIENTE_ENT = 1
+_SQLITE_CONSECUTIVO_LOCK = threading.RLock()
+_PREFIJOS_DOCUMENTO_EXCLUIDOS = (
+    "OSOCC-",
+    "OSOB-",
+    "RE-",
+    "RMA-",
+    "LP-",
+    "LV-",
+    "ENT-OSOCC-",
+    "ENT-OSOB-",
+    "ENT-RE-",
+    "ENT-RMA-",
+    "ENT-LP-",
+    "ENT-LV-",
+)
+
+
+def ahora_mexico_naive() -> datetime:
+    """Retorna fecha/hora actual en America/Mexico_City sin tzinfo para PostgreSQL TIMESTAMP."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Mexico_City")).replace(tzinfo=None)
+        except Exception:
+            pass
+    return datetime.now(timezone(timedelta(hours=-6))).replace(tzinfo=None)
 
 
 def parsear_fecha_iso(valor: Any) -> Optional[str]:
@@ -190,6 +228,70 @@ def puede_gestionar_patrones(rol_o_user: Any) -> bool:
     return _normalizar_rol_texto(rol_o_user) in ("admin", "logistica")
 
 
+def es_admin_informes(rol_o_user: Any) -> bool:
+    """Retorna True estrictamente para rol ADMIN / ADMINISTRADOR."""
+    return _normalizar_rol_texto(rol_o_user) == "admin"
+
+
+def formatear_folio_consecutivo(prefijo: str, numero: int, es_entrenamiento: bool = False) -> str:
+    pref = str(prefijo or (DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD)).strip().upper()
+    num = int(numero)
+    if es_entrenamiento or pref.startswith("ENT-"):
+        return f"{pref}{num:04d}"
+    return f"{pref}{num}"
+
+
+def validar_config_consecutivo(
+    prefijo: Any,
+    siguiente_numero: Any,
+    *,
+    es_entrenamiento: bool = False,
+) -> Tuple[str, int]:
+    """Valida formato estricto de prefijo alfanumérico corto y número inicial >= 1."""
+    raw_pref = str(prefijo or "").strip().upper()
+    if not raw_pref:
+        raw_pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+    if not re.fullmatch(r"[A-Z0-9-]{1,12}", raw_pref):
+        raise ValueError("El prefijo debe ser alfanumérico corto de 1 a 12 caracteres (ej. P o P-26-).")
+    if es_entrenamiento and not raw_pref.startswith("ENT-"):
+        raise ValueError("El consecutivo de entrenamiento debe comenzar con 'ENT-'.")
+    if not es_entrenamiento and raw_pref.startswith("ENT-"):
+        raise ValueError("El prefijo de producción no puede iniciar con 'ENT-'.")
+    try:
+        num = int(siguiente_numero)
+    except (TypeError, ValueError):
+        raise ValueError("El siguiente número consecutivo debe ser un entero positivo.")
+    if num < 1 or num > 9_999_999:
+        raise ValueError("El siguiente número consecutivo debe estar entre 1 y 9 999 999.")
+    return raw_pref, num
+
+
+def es_folio_os_para_informe_ajuste(
+    folio_os: Any,
+    tipo_servicio: Any = None,
+    *,
+    exigir_tipo_ajuste: bool = True,
+) -> bool:
+    """Acepta únicamente folios OS- / ENT-OS- reales cuyo tipo de servicio incluya Ajuste.
+
+    Excluye explícitamente OSOCC, OSOB, RE, RMA, LP y LV.
+    """
+    fol = str(folio_os or "").strip().upper()
+    if not fol:
+        return False
+    if any(fol.startswith(pref) for pref in _PREFIJOS_DOCUMENTO_EXCLUIDOS):
+        return False
+    if not (fol.startswith("OS-") or fol.startswith("ENT-OS-")):
+        return False
+    if exigir_tipo_ajuste and tipo_servicio is not None:
+        ts = str(tipo_servicio).strip().lower()
+        for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u")):
+            ts = ts.replace(a, b)
+        if "ajuste" not in ts:
+            return False
+    return True
+
+
 def filtrar_y_unificar_bandeja(
     informes: List[Dict[str, Any]],
     os_pendientes: List[Dict[str, Any]],
@@ -225,7 +327,9 @@ def filtrar_y_unificar_bandeja(
         row_os = dict(os_r)
         fol_raw = str(row_os.get("folio_os") or "").strip()
         fol_up = fol_raw.upper()
-        if not fol_up or fol_up in folios_con_informe or fol_up in vistos_pend:
+        if not es_folio_os_para_informe_ajuste(fol_raw, row_os.get("tipo_servicio"), exigir_tipo_ajuste=True):
+            continue
+        if fol_up in folios_con_informe or fol_up in vistos_pend:
             continue
         es_ent = bool(row_os.get("es_entrenamiento")) or fol_up.startswith("ENT-")
         if not incluir_entrenamiento and es_ent:
@@ -433,7 +537,8 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     );""",
     """CREATE TABLE IF NOT EXISTS informes_servicio (
         id SERIAL PRIMARY KEY,
-        numero_informe TEXT UNIQUE NOT NULL,
+        numero_informe TEXT UNIQUE,
+        folio_bloqueado BOOLEAN DEFAULT FALSE,
         os_id INTEGER,
         folio_os TEXT NOT NULL,
         equipo_id INTEGER,
@@ -499,6 +604,22 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS forma_excentricidad TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS nota_correccion TEXT;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS folio_bloqueado BOOLEAN DEFAULT FALSE;",
+    "ALTER TABLE informes_servicio ALTER COLUMN numero_informe DROP NOT NULL;",
+    """UPDATE informes_servicio
+       SET folio_bloqueado = TRUE
+       WHERE numero_informe IS NOT NULL
+         AND TRIM(numero_informe) <> ''
+         AND UPPER(COALESCE(estado, '')) <> 'BORRADOR'
+         AND COALESCE(folio_bloqueado, FALSE) = FALSE;""",
+    """CREATE TABLE IF NOT EXISTS consecutivos_config (
+        clave TEXT PRIMARY KEY,
+        prefijo TEXT NOT NULL DEFAULT 'P',
+        siguiente_numero INTEGER NOT NULL,
+        actualizado_por TEXT,
+        actualizado_at TIMESTAMP
+    );""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_informes_servicio_numero_informe ON informes_servicio (numero_informe) WHERE numero_informe IS NOT NULL;",
     "CREATE INDEX IF NOT EXISTS idx_informes_folio_os ON informes_servicio (folio_os);",
     "CREATE INDEX IF NOT EXISTS idx_informes_estado ON informes_servicio (estado);",
     "CREATE INDEX IF NOT EXISTS idx_informes_fecha_desc ON informes_servicio (id DESC);",
@@ -506,6 +627,13 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
 ]
 
 DDL_INFORMES_SQLITE: str = """
+CREATE TABLE IF NOT EXISTS consecutivos_config (
+    clave TEXT PRIMARY KEY,
+    prefijo TEXT NOT NULL DEFAULT 'P',
+    siguiente_numero INTEGER NOT NULL,
+    actualizado_por TEXT,
+    actualizado_at TEXT
+);
 CREATE TABLE IF NOT EXISTS patrones_pesas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     numero_certificado TEXT UNIQUE NOT NULL,
@@ -521,7 +649,8 @@ CREATE TABLE IF NOT EXISTS patrones_pesas (
 );
 CREATE TABLE IF NOT EXISTS informes_servicio (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    numero_informe TEXT UNIQUE NOT NULL,
+    numero_informe TEXT UNIQUE,
+    folio_bloqueado INTEGER DEFAULT 0,
     os_id INTEGER,
     folio_os TEXT NOT NULL,
     equipo_id INTEGER,
@@ -580,8 +709,112 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
 """
 
 
+async def _inicializar_consecutivos_async(conn) -> None:
+    """Inicializa de forma idempotente consecutivos_config sin pisar configuración existente."""
+    try:
+        rows = await conn.fetch(
+            "SELECT numero_informe FROM informes_servicio WHERE numero_informe IS NOT NULL AND TRIM(numero_informe) <> ''"
+        )
+        existentes = [r["numero_informe"] if isinstance(r, dict) else r[0] for r in (rows or [])]
+    except Exception:
+        existentes = []
+    max_prod = 2934
+    max_ent = 0
+    for num in existentes:
+        s = str(num or "").strip().upper()
+        m_ent = re.match(r"^ENT-P(\d+)$", s)
+        if m_ent:
+            max_ent = max(max_ent, int(m_ent.group(1)))
+            continue
+        m_prod = re.match(r"^P(\d+)$", s)
+        if m_prod:
+            max_prod = max(max_prod, int(m_prod.group(1)))
+    sig_prod = max(DEFAULT_SIGUIENTE_PROD, max_prod + 1)
+    sig_ent = max(DEFAULT_SIGUIENTE_ENT, max_ent + 1)
+    now_mx = ahora_mexico_naive()
+    for clave, pref, sig in (
+        (CLAVE_CONSECUTIVO_PROD, DEFAULT_PREFIJO_PROD, sig_prod),
+        (CLAVE_CONSECUTIVO_ENT, DEFAULT_PREFIJO_ENT, sig_ent),
+    ):
+        try:
+            await conn.execute(
+                """
+                INSERT INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+                VALUES ($1, $2, $3, 'Sistema', $4)
+                ON CONFLICT (clave) DO NOTHING
+                """,
+                clave,
+                pref,
+                sig,
+                now_mx,
+            )
+        except Exception as exc:
+            logger.debug("Seed consecutivos async (%s): %s", clave, exc)
+
+
+def _inicializar_consecutivos_sync(conn) -> None:
+    """Inicializa consecutivos_config de forma idempotente en PostgreSQL sync o SQLite."""
+    is_sqlite = isinstance(conn, sqlite3.Connection)
+    if is_sqlite:
+        rows = conn.execute(
+            "SELECT numero_informe FROM informes_servicio WHERE numero_informe IS NOT NULL AND TRIM(numero_informe) <> ''"
+        ).fetchall()
+    else:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT numero_informe FROM informes_servicio WHERE numero_informe IS NOT NULL AND TRIM(numero_informe) <> ''"
+            )
+            rows = cur.fetchall() or []
+    existentes = [r[0] if isinstance(r, (tuple, list)) else r.get("numero_informe") for r in rows]
+    max_prod = 2934
+    max_ent = 0
+    for num in existentes:
+        s = str(num or "").strip().upper()
+        m_ent = re.match(r"^ENT-P(\d+)$", s)
+        if m_ent:
+            max_ent = max(max_ent, int(m_ent.group(1)))
+            continue
+        m_prod = re.match(r"^P(\d+)$", s)
+        if m_prod:
+            max_prod = max(max_prod, int(m_prod.group(1)))
+    sig_prod = max(DEFAULT_SIGUIENTE_PROD, max_prod + 1)
+    sig_ent = max(DEFAULT_SIGUIENTE_ENT, max_ent + 1)
+    now_mx = ahora_mexico_naive()
+
+    for clave, pref, sig in (
+        (CLAVE_CONSECUTIVO_PROD, DEFAULT_PREFIJO_PROD, sig_prod),
+        (CLAVE_CONSECUTIVO_ENT, DEFAULT_PREFIJO_ENT, sig_ent),
+    ):
+        if is_sqlite:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+                VALUES (?, ?, ?, 'Sistema', ?)
+                """,
+                (clave, pref, sig, now_mx.isoformat()),
+            )
+        else:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+                    VALUES (%s, %s, %s, 'Sistema', %s)
+                    ON CONFLICT (clave) DO NOTHING
+                    """,
+                    (clave, pref, sig, now_mx),
+                )
+
+
+def asegurar_tablas_informes_sqlite(conn: sqlite3.Connection) -> None:
+    """Inicializa esquema SQLite idempotente con consecutivos_config e informes_servicio."""
+    with _SQLITE_CONSECUTIVO_LOCK:
+        conn.executescript(DDL_INFORMES_SQLITE)
+        _inicializar_consecutivos_sync(conn)
+        conn.commit()
+
+
 async def asegurar_tablas_informes_async(conn) -> None:
-    """Ejecuta DDL idempotente en PostgreSQL (asyncpg) y realiza seed de los 11 patrones."""
+    """Ejecuta DDL idempotente en PostgreSQL (asyncpg) y realiza seed de patrones y consecutivos."""
     for stmt in DDL_INFORMES_PG_STATEMENTS:
         try:
             await conn.execute(stmt)
@@ -606,9 +839,11 @@ async def asegurar_tablas_informes_async(conn) -> None:
         except Exception as exc:
             logger.debug("Seed patrón async (%s): %s", p["numero_certificado"], exc)
 
+    await _inicializar_consecutivos_async(conn)
+
 
 def asegurar_tablas_y_seed_pg_sync(conn) -> None:
-    """Ejecuta DDL idempotente en PostgreSQL (psycopg2) y seed oficial de los 11 patrones."""
+    """Ejecuta DDL idempotente en PostgreSQL (psycopg2) y seed oficial de patrones y consecutivos."""
     with conn.cursor() as cur:
         for stmt in DDL_INFORMES_PG_STATEMENTS:
             try:
@@ -634,6 +869,10 @@ def asegurar_tablas_y_seed_pg_sync(conn) -> None:
                 )
             except Exception as exc:
                 logger.debug("Seed patrón sync (%s): %s", p["numero_certificado"], exc)
+    try:
+        _inicializar_consecutivos_sync(conn)
+    except Exception as exc:
+        logger.debug("Seed consecutivos sync omitido: %s", exc)
 
 
 def _siguiente_numero_desde_lista(existentes: List[str], es_entrenamiento: bool = False) -> str:
@@ -654,16 +893,348 @@ def _siguiente_numero_desde_lista(existentes: List[str], es_entrenamiento: bool 
 
 
 async def generar_siguiente_numero_informe_async(conn, es_entrenamiento: bool = False) -> str:
-    rows = await conn.fetch("SELECT numero_informe FROM informes_servicio")
+    rows = await conn.fetch("SELECT numero_informe FROM informes_servicio WHERE numero_informe IS NOT NULL")
     existentes = [r["numero_informe"] for r in rows]
     return _siguiente_numero_desde_lista(existentes, es_entrenamiento=es_entrenamiento)
 
 
 def generar_siguiente_numero_informe_sync(cur, es_entrenamiento: bool = False) -> str:
-    cur.execute("SELECT numero_informe FROM informes_servicio")
+    cur.execute("SELECT numero_informe FROM informes_servicio WHERE numero_informe IS NOT NULL")
     rows = cur.fetchall() or []
     existentes = [r[0] if isinstance(r, (tuple, list)) else r.get("numero_informe") for r in rows]
     return _siguiente_numero_desde_lista(existentes, es_entrenamiento=es_entrenamiento)
+
+
+async def reservar_consecutivo_informe_async(conn, es_entrenamiento: bool = False) -> str:
+    """Reserva atómicamente el siguiente folio libre en PostgreSQL (SELECT ... FOR UPDATE)."""
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    def_pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+    def_num = DEFAULT_SIGUIENTE_ENT if es_entrenamiento else DEFAULT_SIGUIENTE_PROD
+
+    row = await conn.fetchrow(
+        "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = $1 FOR UPDATE",
+        clave,
+    )
+    if row is None:
+        await _inicializar_consecutivos_async(conn)
+        row = await conn.fetchrow(
+            "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = $1 FOR UPDATE",
+            clave,
+        )
+
+    if row is not None:
+        pref = str(row["prefijo"] if isinstance(row, dict) else row[0] or def_pref).strip().upper()
+        try:
+            num = int(row["siguiente_numero"] if isinstance(row, dict) else row[1])
+        except Exception:
+            num = def_num
+    else:
+        # Compatibilidad con mocks ligeros que no simulan consecutivos_config
+        return await generar_siguiente_numero_informe_async(conn, es_entrenamiento=es_entrenamiento)
+
+    if num < 1:
+        num = def_num
+    candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+    while await conn.fetchval(
+        "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM($1)) LIMIT 1",
+        candidato,
+    ):
+        num += 1
+        candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+
+    await conn.execute(
+        "UPDATE consecutivos_config SET siguiente_numero = $1 WHERE clave = $2",
+        num + 1,
+        clave,
+    )
+    return candidato
+
+
+def reservar_consecutivo_informe(conn, es_entrenamiento: bool = False) -> str:
+    """Reserva atómicamente el siguiente folio dentro de la transacción activa (PostgreSQL FOR UPDATE o SQLite serializado)."""
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    def_pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+    def_num = DEFAULT_SIGUIENTE_ENT if es_entrenamiento else DEFAULT_SIGUIENTE_PROD
+
+    if isinstance(conn, sqlite3.Connection):
+        with _SQLITE_CONSECUTIVO_LOCK:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = ?",
+                (clave,),
+            ).fetchone()
+            if not row:
+                _inicializar_consecutivos_sync(conn)
+                row = conn.execute(
+                    "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = ?",
+                    (clave,),
+                ).fetchone()
+            pref = str((row[0] if row else def_pref) or def_pref).strip().upper()
+            num = int(row[1]) if row and row[1] is not None else def_num
+            if num < 1:
+                num = def_num
+            candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+            while conn.execute(
+                "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM(?)) LIMIT 1",
+                (candidato,),
+            ).fetchone():
+                num += 1
+                candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+            conn.execute(
+                "UPDATE consecutivos_config SET siguiente_numero = ? WHERE clave = ?",
+                (num + 1, clave),
+            )
+            return candidato
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = %s FOR UPDATE",
+            (clave,),
+        )
+        row = cur.fetchone()
+        if not row:
+            _inicializar_consecutivos_sync(conn)
+            cur.execute(
+                "SELECT prefijo, siguiente_numero FROM consecutivos_config WHERE clave = %s FOR UPDATE",
+                (clave,),
+            )
+            row = cur.fetchone()
+        pref = str((row[0] if row else def_pref) or def_pref).strip().upper()
+        num = int(row[1]) if row and row[1] is not None else def_num
+        if num < 1:
+            num = def_num
+        candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+        while True:
+            cur.execute(
+                "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM(%s)) LIMIT 1",
+                (candidato,),
+            )
+            if not cur.fetchone():
+                break
+            num += 1
+            candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+        cur.execute(
+            "UPDATE consecutivos_config SET siguiente_numero = %s WHERE clave = %s",
+            (num + 1, clave),
+        )
+        return candidato
+
+
+async def obtener_consecutivo_config_async(conn, es_entrenamiento: bool = False) -> Dict[str, Any]:
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    def_pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+    def_num = DEFAULT_SIGUIENTE_ENT if es_entrenamiento else DEFAULT_SIGUIENTE_PROD
+    row = await conn.fetchrow(
+        "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = $1",
+        clave,
+    )
+    if not row:
+        await _inicializar_consecutivos_async(conn)
+        row = await conn.fetchrow(
+            "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = $1",
+            clave,
+        )
+    pref = str((row["prefijo"] if row else def_pref) or def_pref).strip().upper()
+    num = int(row["siguiente_numero"]) if row and row["siguiente_numero"] is not None else def_num
+    upd_por = str((row["actualizado_por"] if row else "") or "")
+    upd_at = row["actualizado_at"] if row else None
+    if hasattr(upd_at, "isoformat"):
+        upd_at = upd_at.isoformat()
+
+    ultimo_row = await conn.fetchrow(
+        f"""
+        SELECT numero_informe
+        FROM informes_servicio
+        WHERE numero_informe IS NOT NULL
+          AND TRIM(numero_informe) <> ''
+          AND COALESCE(es_entrenamiento, FALSE) = $1
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        bool(es_entrenamiento),
+    )
+    ultimo = str(ultimo_row["numero_informe"]) if ultimo_row and ultimo_row.get("numero_informe") else ""
+    return {
+        "clave": clave,
+        "prefijo": pref,
+        "siguiente_numero": num,
+        "siguiente_folio": formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento),
+        "ultimo_folio_emitido": ultimo,
+        "actualizado_por": upd_por,
+        "actualizado_at": upd_at,
+        "es_entrenamiento": bool(es_entrenamiento),
+    }
+
+
+def obtener_consecutivo_config_sync(conn, es_entrenamiento: bool = False) -> Dict[str, Any]:
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    def_pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+    def_num = DEFAULT_SIGUIENTE_ENT if es_entrenamiento else DEFAULT_SIGUIENTE_PROD
+
+    if isinstance(conn, sqlite3.Connection):
+        row = conn.execute(
+            "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = ?",
+            (clave,),
+        ).fetchone()
+        if not row:
+            _inicializar_consecutivos_sync(conn)
+            conn.commit()
+            row = conn.execute(
+                "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = ?",
+                (clave,),
+            ).fetchone()
+        ultimo_row = conn.execute(
+            """
+            SELECT numero_informe FROM informes_servicio
+            WHERE numero_informe IS NOT NULL AND TRIM(numero_informe) <> ''
+              AND COALESCE(es_entrenamiento, 0) = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (1 if es_entrenamiento else 0,),
+        ).fetchone()
+    else:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = %s",
+                (clave,),
+            )
+            row = cur.fetchone()
+            if not row:
+                _inicializar_consecutivos_sync(conn)
+                conn.commit()
+                cur.execute(
+                    "SELECT clave, prefijo, siguiente_numero, actualizado_por, actualizado_at FROM consecutivos_config WHERE clave = %s",
+                    (clave,),
+                )
+                row = cur.fetchone()
+            cur.execute(
+                """
+                SELECT numero_informe FROM informes_servicio
+                WHERE numero_informe IS NOT NULL AND TRIM(numero_informe) <> ''
+                  AND COALESCE(es_entrenamiento, FALSE) = %s
+                ORDER BY id DESC LIMIT 1
+                """,
+                (bool(es_entrenamiento),),
+            )
+            ultimo_row = cur.fetchone()
+
+    pref = str((row[1] if row else def_pref) or def_pref).strip().upper()
+    num = int(row[2]) if row and row[2] is not None else def_num
+    upd_por = str((row[3] if row else "") or "")
+    upd_at = row[4] if row else None
+    if hasattr(upd_at, "isoformat"):
+        upd_at = upd_at.isoformat()
+    ultimo = str(ultimo_row[0]) if ultimo_row and ultimo_row[0] else ""
+    return {
+        "clave": clave,
+        "prefijo": pref,
+        "siguiente_numero": num,
+        "siguiente_folio": formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento),
+        "ultimo_folio_emitido": ultimo,
+        "actualizado_por": upd_por,
+        "actualizado_at": upd_at,
+        "es_entrenamiento": bool(es_entrenamiento),
+    }
+
+
+async def actualizar_consecutivo_config_async(
+    conn,
+    *,
+    prefijo: Any,
+    siguiente_numero: Any,
+    actualizado_por: str,
+    es_entrenamiento: bool = False,
+) -> Dict[str, Any]:
+    pref, num = validar_config_consecutivo(prefijo, siguiente_numero, es_entrenamiento=es_entrenamiento)
+    candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+    existe = await conn.fetchval(
+        "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM($1)) LIMIT 1",
+        candidato,
+    )
+    if existe:
+        raise ValueError(f"El folio {candidato} ya existe o está bloqueado en otro informe.")
+
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    now_mx = ahora_mexico_naive()
+    actor = str(actualizado_por or "Admin").strip() or "Admin"
+    await conn.execute(
+        """
+        INSERT INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (clave) DO UPDATE
+        SET prefijo = EXCLUDED.prefijo,
+            siguiente_numero = EXCLUDED.siguiente_numero,
+            actualizado_por = EXCLUDED.actualizado_por,
+            actualizado_at = EXCLUDED.actualizado_at
+        """,
+        clave,
+        pref,
+        num,
+        actor,
+        now_mx,
+    )
+    return await obtener_consecutivo_config_async(conn, es_entrenamiento=es_entrenamiento)
+
+
+def actualizar_consecutivo_config_sync(
+    conn,
+    *,
+    prefijo: Any,
+    siguiente_numero: Any,
+    actualizado_por: str,
+    es_entrenamiento: bool = False,
+) -> Dict[str, Any]:
+    pref, num = validar_config_consecutivo(prefijo, siguiente_numero, es_entrenamiento=es_entrenamiento)
+    candidato = formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento)
+    clave = CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD
+    now_mx = ahora_mexico_naive()
+    actor = str(actualizado_por or "Admin").strip() or "Admin"
+
+    if isinstance(conn, sqlite3.Connection):
+        with _SQLITE_CONSECUTIVO_LOCK:
+            existe = conn.execute(
+                "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM(?)) LIMIT 1",
+                (candidato,),
+            ).fetchone()
+            if existe:
+                raise ValueError(f"El folio {candidato} ya existe o está bloqueado en otro informe.")
+            conn.execute(
+                """
+                INSERT INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(clave) DO UPDATE SET
+                    prefijo = excluded.prefijo,
+                    siguiente_numero = excluded.siguiente_numero,
+                    actualizado_por = excluded.actualizado_por,
+                    actualizado_at = excluded.actualizado_at
+                """,
+                (clave, pref, num, actor, now_mx.isoformat()),
+            )
+            conn.commit()
+        return obtener_consecutivo_config_sync(conn, es_entrenamiento=es_entrenamiento)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM informes_servicio WHERE UPPER(TRIM(numero_informe)) = UPPER(TRIM(%s)) LIMIT 1",
+            (candidato,),
+        )
+        if cur.fetchone():
+            raise ValueError(f"El folio {candidato} ya existe o está bloqueado en otro informe.")
+        cur.execute(
+            """
+            INSERT INTO consecutivos_config (clave, prefijo, siguiente_numero, actualizado_por, actualizado_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (clave) DO UPDATE
+            SET prefijo = EXCLUDED.prefijo,
+                siguiente_numero = EXCLUDED.siguiente_numero,
+                actualizado_por = EXCLUDED.actualizado_por,
+                actualizado_at = EXCLUDED.actualizado_at
+            """,
+            (clave, pref, num, actor, now_mx),
+        )
+    conn.commit()
+    return obtener_consecutivo_config_sync(conn, es_entrenamiento=es_entrenamiento)
 
 
 def _json_loads_safe(raw: Any, default: Any) -> Any:
@@ -1701,6 +2272,11 @@ def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
     out["nota_correccion"] = str(out.get("nota_correccion") or "")
     out["estado_raw"] = out.get("estado")
     out["estado"] = normalizar_estado_informe(out.get("estado"))
+    num_txt = str(out.get("numero_informe") or "").strip()
+    out["numero_informe"] = num_txt or None
+    out["folio_bloqueado"] = bool(out.get("folio_bloqueado")) or (
+        bool(num_txt) and out["estado"] in (ESTADO_PENDIENTE_REVISION, ESTADO_APROBADO)
+    )
     if out.get("capacidad_maxima") or not out["tramos_emt"]:
         nom = clasificar_instrumento_nom010(
             out.get("capacidad_maxima") or 0,
@@ -1945,11 +2521,14 @@ class InformeAjusteDesktopRepo:
                       AND LOWER(COALESCE(os.estado, '')) <> 'cancelada'
                       {filtro_ent}
                       AND (
-                          LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%ajuste%%'
-                          OR LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%calib%%'
-                          OR os.folio_os LIKE 'OS-%%'
-                          OR os.folio_os LIKE 'ENT-OS-%%'
+                          UPPER(TRIM(os.folio_os)) LIKE 'OS-%%'
+                          OR UPPER(TRIM(os.folio_os)) LIKE 'ENT-OS-%%'
                       )
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOCC-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOB-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOCC-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOB-%%'
+                      AND LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%ajuste%%'
                     ORDER BY os.id DESC
                     LIMIT %s
                     """,
@@ -2164,13 +2743,14 @@ class InformeAjusteDesktopRepo:
                     clauses.append("(numero_informe ILIKE %s OR folio_os ILIKE %s OR cliente_nombre ILIKE %s OR COALESCE(numero_serie,'') ILIKE %s)")
                     params.extend([like, like, like, like])
                 if solo_entrenamiento is True:
-                    clauses.append("(COALESCE(es_entrenamiento, FALSE) = TRUE OR numero_informe LIKE 'ENT-%%')")
+                    clauses.append("(COALESCE(es_entrenamiento, FALSE) = TRUE OR COALESCE(numero_informe, '') LIKE 'ENT-%%')")
                 elif solo_entrenamiento is False:
-                    clauses.append("(COALESCE(es_entrenamiento, FALSE) = FALSE AND numero_informe NOT LIKE 'ENT-%%')")
+                    clauses.append("(COALESCE(es_entrenamiento, FALSE) = FALSE AND COALESCE(numero_informe, '') NOT LIKE 'ENT-%%')")
                 params.append(limit)
                 cur.execute(
                     f"""
-                    SELECT id, numero_informe, os_id, folio_os, cliente_nombre, cliente_direccion,
+                    SELECT id, numero_informe, COALESCE(folio_bloqueado, FALSE) AS folio_bloqueado,
+                           os_id, folio_os, cliente_nombre, cliente_direccion,
                            fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                            ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
                            clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
@@ -2243,9 +2823,14 @@ class InformeAjusteDesktopRepo:
                       AND LOWER(COALESCE(os.estado, '')) NOT IN ('cancelada', 'cancelado', 'anulada')
                       {filtro_ent}
                       AND (
-                          LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%ajuste%%'
-                          OR LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%calib%%'
+                          UPPER(TRIM(os.folio_os)) LIKE 'OS-%%'
+                          OR UPPER(TRIM(os.folio_os)) LIKE 'ENT-OS-%%'
                       )
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOCC-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOB-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOCC-%%'
+                      AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOB-%%'
+                      AND LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%%ajuste%%'
                       AND (
                           UPPER(COALESCE(os.estado, '')) IN ('FIRMADA', 'CERRADA', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'FINALIZADA', 'ESCANEADA')
                           OR COALESCE(os.pdf_generado, FALSE) = TRUE
@@ -2280,7 +2865,8 @@ class InformeAjusteDesktopRepo:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, numero_informe, os_id, folio_os, cliente_nombre, cliente_direccion,
+                    SELECT id, numero_informe, COALESCE(folio_bloqueado, FALSE) AS folio_bloqueado,
+                           os_id, folio_os, cliente_nombre, cliente_direccion,
                            fecha_servicio, fecha_emision, fecha_proximo_servicio, marca, modelo, numero_serie, id_instrumento,
                            ubicacion, tipo_instrumento, capacidad_maxima, division_e, unidad_medida,
                            clase_exactitud, tramos_emt_json, patrones_json, metodo_ajuste, norma_aplicable, trazabilidad_nota,
@@ -2307,6 +2893,57 @@ class InformeAjusteDesktopRepo:
         finally:
             self._put_pg_conn(conn)
 
+    def obtener_consecutivo_config(self, es_entrenamiento: bool = False) -> Dict[str, Any]:
+        conn = self._get_pg_conn()
+        if conn is None:
+            pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
+            num = DEFAULT_SIGUIENTE_ENT if es_entrenamiento else DEFAULT_SIGUIENTE_PROD
+            return {
+                "clave": CLAVE_CONSECUTIVO_ENT if es_entrenamiento else CLAVE_CONSECUTIVO_PROD,
+                "prefijo": pref,
+                "siguiente_numero": num,
+                "siguiente_folio": formatear_folio_consecutivo(pref, num, es_entrenamiento=es_entrenamiento),
+                "ultimo_folio_emitido": "",
+                "actualizado_por": "",
+                "actualizado_at": None,
+                "es_entrenamiento": bool(es_entrenamiento),
+            }
+        try:
+            return obtener_consecutivo_config_sync(conn, es_entrenamiento=es_entrenamiento)
+        finally:
+            self._put_pg_conn(conn)
+
+    def actualizar_consecutivo_config(
+        self,
+        *,
+        prefijo: str,
+        siguiente_numero: int,
+        actualizado_por: str,
+        rol_usuario: str,
+        es_entrenamiento: bool = False,
+    ) -> Dict[str, Any]:
+        if not es_admin_informes(rol_usuario):
+            raise PermissionError("Acceso denegado: solo el rol ADMIN puede modificar el consecutivo.")
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Se requiere conexión a PostgreSQL para actualizar el consecutivo.")
+        try:
+            return actualizar_consecutivo_config_sync(
+                conn,
+                prefijo=prefijo,
+                siguiente_numero=siguiente_numero,
+                actualizado_por=actualizado_por,
+                es_entrenamiento=es_entrenamiento,
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._put_pg_conn(conn)
+
     def guardar_informe(
         self,
         payload: Dict[str, Any],
@@ -2325,17 +2962,23 @@ class InformeAjusteDesktopRepo:
                 f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio")) or date.today().isoformat()
                 f_emis_iso = parsear_fecha_iso(norm.get("fecha_emision")) or date.today().isoformat()
                 if not informe_id:
-                    num = norm.get("numero_informe") or generar_siguiente_numero_informe_sync(cur, es_entrenamiento=es_ent)
                     estado_inicial = ESTADO_PENDIENTE_REVISION if enviar_a_revision else normalizar_estado_informe(payload.get("estado") or ESTADO_BORRADOR)
                     validar_patrones_para_estado(norm, estado_inicial)
+                    if estado_inicial == ESTADO_PENDIENTE_REVISION:
+                        num = reservar_consecutivo_informe(conn, es_entrenamiento=es_ent)
+                        folio_bloq = True
+                    else:
+                        num = None
+                        folio_bloq = False
                     norm["numero_informe"] = num
+                    norm["folio_bloqueado"] = folio_bloq
                     norm["estado"] = estado_inicial
                     pdf_bytes = generar_pdf_informe_ajuste(norm)
                     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
                     cur.execute(
                         """
                         INSERT INTO informes_servicio (
-                            numero_informe, os_id, folio_os, equipo_id, cliente_id, cliente_nombre, cliente_direccion,
+                            numero_informe, folio_bloqueado, os_id, folio_os, equipo_id, cliente_id, cliente_nombre, cliente_direccion,
                             fecha_servicio, fecha_emision, fecha_proximo_servicio,
                             marca, modelo, numero_serie, id_instrumento, ubicacion,
                             tipo_instrumento, capacidad_maxima, division_e, unidad_medida, clase_exactitud,
@@ -2347,7 +2990,7 @@ class InformeAjusteDesktopRepo:
                             motivo_no_excentricidad, forma_excentricidad, aplica_cargas_sustitucion
                         )
                         VALUES (
-                            %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s,
                             %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s,
@@ -2361,7 +3004,7 @@ class InformeAjusteDesktopRepo:
                         RETURNING id
                         """,
                         (
-                            num, norm.get("os_id"), norm.get("folio_os") or "", norm.get("equipo_id"), norm.get("cliente_id"),
+                            num, folio_bloq, norm.get("os_id"), norm.get("folio_os") or "", norm.get("equipo_id"), norm.get("cliente_id"),
                             norm.get("cliente_nombre") or "", norm.get("cliente_direccion") or "",
                             f_serv_iso,
                             f_emis_iso,
@@ -2398,6 +3041,13 @@ class InformeAjusteDesktopRepo:
                 estado_dest = ESTADO_PENDIENTE_REVISION if enviar_a_revision else normalizar_estado_informe(actual.get("estado"))
                 merged = dict(actual, **norm)
                 merged["estado"] = estado_dest
+                num_existente = str(actual.get("numero_informe") or "").strip() or None
+                folio_bloq = bool(actual.get("folio_bloqueado")) or bool(num_existente)
+                if estado_dest == ESTADO_PENDIENTE_REVISION and not num_existente:
+                    num_existente = reservar_consecutivo_informe(conn, es_entrenamiento=es_ent)
+                    folio_bloq = True
+                merged["numero_informe"] = num_existente
+                merged["folio_bloqueado"] = folio_bloq
                 validar_patrones_para_estado(merged, estado_dest)
                 pdf_bytes = generar_pdf_informe_ajuste(merged)
                 pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
@@ -2414,7 +3064,7 @@ class InformeAjusteDesktopRepo:
                         observaciones = %s, dictamen = %s,
                         max_error_inicial = %s, max_error_final = %s,
                         tecnico_nombre = %s, firma_tecnico_b64 = %s, correo_destino = %s,
-                        estado = %s, pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP
+                        estado = %s, numero_informe = %s, folio_bloqueado = %s, pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                     """,
                     (
@@ -2439,11 +3089,17 @@ class InformeAjusteDesktopRepo:
                         merged.get("observaciones") or "",
                         merged.get("dictamen") or "", merged["max_error_inicial"], merged["max_error_final"],
                         merged.get("tecnico_nombre") or "", merged.get("firma_tecnico_b64") or "",
-                        merged.get("correo_destino") or "", estado_dest, pdf_b64, int(informe_id),
+                        merged.get("correo_destino") or "", estado_dest, num_existente, folio_bloq, pdf_b64, int(informe_id),
                     ),
                 )
                 conn.commit()
                 return self.obtener_informe(informe_id) or merged
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             self._put_pg_conn(conn)
 
@@ -2454,20 +3110,32 @@ class InformeAjusteDesktopRepo:
         if normalizar_estado_informe(inf.get("estado")) == ESTADO_APROBADO:
             raise ValueError("El informe ya está APROBADO.")
         validar_patrones_para_estado(inf, ESTADO_PENDIENTE_REVISION)
-        inf["estado"] = ESTADO_PENDIENTE_REVISION
-        pdf_bytes = generar_pdf_informe_ajuste(inf)
-        pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Sin conexión a PostgreSQL.")
         try:
+            es_ent = bool(inf.get("es_entrenamiento")) or str(inf.get("folio_os") or "").upper().startswith("ENT-")
+            num = str(inf.get("numero_informe") or "").strip() or None
+            if not num:
+                num = reservar_consecutivo_informe(conn, es_entrenamiento=es_ent)
+            inf["numero_informe"] = num
+            inf["folio_bloqueado"] = True
+            inf["estado"] = ESTADO_PENDIENTE_REVISION
+            pdf_bytes = generar_pdf_informe_ajuste(inf)
+            pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE informes_servicio SET estado = %s, pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-                    (ESTADO_PENDIENTE_REVISION, pdf_b64, int(informe_id)),
+                    "UPDATE informes_servicio SET estado = %s, numero_informe = %s, folio_bloqueado = TRUE, pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    (ESTADO_PENDIENTE_REVISION, num, pdf_b64, int(informe_id)),
                 )
                 conn.commit()
             return self.obtener_informe(informe_id) or inf
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             self._put_pg_conn(conn)
 
@@ -2487,6 +3155,8 @@ class InformeAjusteDesktopRepo:
         inf["reviso_puesto"] = ""
         inf["reviso_firma_b64"] = ""
         inf["reviso_fecha"] = None
+        if inf.get("numero_informe"):
+            inf["folio_bloqueado"] = True
         pdf_bytes = generar_pdf_informe_ajuste(inf)
         pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
         conn = self._get_pg_conn()
@@ -2498,6 +3168,7 @@ class InformeAjusteDesktopRepo:
                     """
                     UPDATE informes_servicio
                     SET estado = %s, nota_correccion = %s,
+                        folio_bloqueado = CASE WHEN numero_informe IS NOT NULL AND TRIM(numero_informe) <> '' THEN TRUE ELSE COALESCE(folio_bloqueado, FALSE) END,
                         reviso_usuario_id = NULL, reviso_nombre = NULL, reviso_puesto = NULL,
                         reviso_firma_b64 = NULL, reviso_fecha = NULL,
                         pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP
@@ -2507,6 +3178,12 @@ class InformeAjusteDesktopRepo:
                 )
                 conn.commit()
             return self.obtener_informe(informe_id) or inf
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             self._put_pg_conn(conn)
 
@@ -2541,7 +3218,13 @@ class InformeAjusteDesktopRepo:
                     raise ValueError("Informe no encontrado.")
                 validar_patrones_para_estado(inf, ESTADO_APROBADO)
 
+                es_ent = bool(inf.get("es_entrenamiento")) or str(inf.get("folio_os") or "").upper().startswith("ENT-")
+                num = str(inf.get("numero_informe") or "").strip() or None
+                if not num:
+                    num = reservar_consecutivo_informe(conn, es_entrenamiento=es_ent)
                 now_dt = datetime.now()
+                inf["numero_informe"] = num
+                inf["folio_bloqueado"] = True
                 inf["reviso_usuario_id"] = u[0]
                 inf["reviso_nombre"] = u[1]
                 inf["reviso_puesto"] = u[3]
@@ -2557,13 +3240,20 @@ class InformeAjusteDesktopRepo:
                     UPDATE informes_servicio
                     SET reviso_usuario_id = %s, reviso_nombre = %s, reviso_puesto = %s,
                         reviso_firma_b64 = %s, reviso_fecha = %s, estado = %s,
+                        numero_informe = COALESCE(numero_informe, %s), folio_bloqueado = TRUE,
                         nota_correccion = '', pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                     """,
-                    (u[0], u[1], u[3], firma_b64, now_dt, ESTADO_APROBADO, pdf_b64, int(informe_id)),
+                    (u[0], u[1], u[3], firma_b64, now_dt, ESTADO_APROBADO, num, pdf_b64, int(informe_id)),
                 )
                 conn.commit()
                 return self.obtener_informe(informe_id) or inf
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             self._put_pg_conn(conn)
 
@@ -2572,7 +3262,8 @@ class InformeAjusteDesktopRepo:
         if not inf:
             raise ValueError("Informe no encontrado.")
         pdf_bytes = generar_pdf_informe_ajuste(inf)
-        fname = f"Informe_Ajuste_{inf['numero_informe']}_{inf['folio_os']}.pdf".replace(" ", "_")
+        num_lbl = inf.get("numero_informe") or "BORRADOR"
+        fname = f"Informe_Ajuste_{num_lbl}_{inf['folio_os']}.pdf".replace(" ", "_")
         return pdf_bytes, fname
 
     def enviar_informe_por_correo(self, informe_id: int, correo_destino: str, cc_adicional: str = "") -> Dict[str, Any]:

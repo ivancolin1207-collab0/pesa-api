@@ -5808,5 +5808,559 @@ class TestV442LeyendaMaxPrimaObservaciones(unittest.TestCase):
                 doc.close()
 
 
+class TestV443ConsecutivoAtomicoYBandejaInformes(unittest.TestCase):
+    """Pruebas de RBAC Admin, bloqueo atómico concurrente de folios, exclusión OSOCC y Offscreen."""
+
+    def test_01_roles_403_y_anticolision_en_put_consecutivo(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fastapi import HTTPException
+        from pydantic import BaseModel
+
+        if str(WORKSPACE_ROOT) not in sys.path:
+            sys.path.insert(0, str(WORKSPACE_ROOT))
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict, create_pool=AsyncMock(), connect=AsyncMock())),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+            ("python_multipart", SimpleNamespace(__version__="0.0.9")),
+            ("multipart", SimpleNamespace(__version__="0.0.9")),
+        ):
+            sys.modules.setdefault(mod_name, mod_stub)
+
+        from pesa_api.routers.informes_ajuste_router import (
+            ConsecutivoConfigBody,
+            ejecutar_actualizar_consecutivo_admin,
+        )
+
+        class _FakeAsyncConsecDB:
+            def __init__(self) -> None:
+                self.configs = {
+                    "INFORME_AJUSTE": {"clave": "INFORME_AJUSTE", "prefijo": "P", "siguiente_numero": 2935, "actualizado_por": "Sistema", "actualizado_at": None},
+                    "INFORME_AJUSTE_ENT": {"clave": "INFORME_AJUSTE_ENT", "prefijo": "ENT-P", "siguiente_numero": 1, "actualizado_por": "Sistema", "actualizado_at": None},
+                }
+                self.existentes = {"P2935", "P2940"}
+
+            async def fetchval(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "from informes_servicio" in sl and args:
+                    cand = str(args[0]).strip().upper()
+                    return 1 if cand in self.existentes else None
+                return None
+
+            async def fetch(self, sql, *args):
+                return []
+
+            async def fetchrow(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "from consecutivos_config where clave" in sl and args:
+                    return dict(self.configs[args[0]]) if args[0] in self.configs else None
+                if "from informes_servicio" in sl and "order by id desc limit 1" in sl:
+                    return {"numero_informe": "P2940"}
+                return None
+
+            async def execute(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "insert into consecutivos_config" in sl and len(args) >= 5:
+                    clave, pref, num, actor, dt = args[0], args[1], args[2], args[3], args[4]
+                    if "on conflict (clave) do update" in sl or clave not in self.configs:
+                        self.configs[clave] = {
+                            "clave": clave,
+                            "prefijo": pref,
+                            "siguiente_numero": int(num),
+                            "actualizado_por": actor,
+                            "actualizado_at": dt,
+                        }
+                return "OK"
+
+        async def _run() -> None:
+            db = _FakeAsyncConsecDB()
+            for role in ("TECNICO", "RECEPCION", "LOGISTICA"):
+                with self.assertRaises(HTTPException) as cm:
+                    await ejecutar_actualizar_consecutivo_admin(
+                        ConsecutivoConfigBody(prefijo="P", siguiente_numero=3100),
+                        db,
+                        {"id": 9, "role": role, "rol": role, "username": role.lower()},
+                    )
+                self.assertEqual(cm.exception.status_code, 403, f"Rol {role} debe recibir HTTP 403")
+
+            admin_user = {"id": 1, "role": "ADMIN", "rol": "Administrador", "nombre_completo": "Iván Colín", "username": "ivan"}
+            ok_res = await ejecutar_actualizar_consecutivo_admin(
+                ConsecutivoConfigBody(prefijo="P", siguiente_numero=3100),
+                db,
+                admin_user,
+            )
+            self.assertEqual(ok_res["siguiente_folio"], "P3100")
+            self.assertEqual(ok_res["actualizado_por"], "Iván Colín")
+
+            # Colisión con folio ya existente/bloqueado -> HTTP 400
+            with self.assertRaises(HTTPException) as cm_col:
+                await ejecutar_actualizar_consecutivo_admin(
+                    ConsecutivoConfigBody(prefijo="P", siguiente_numero=2935),
+                    db,
+                    admin_user,
+                )
+            self.assertEqual(cm_col.exception.status_code, 400)
+            self.assertIn("P2935", str(cm_col.exception.detail))
+
+        asyncio.run(_run())
+
+    def test_02_bloqueo_atomico_concurrente_devolucion_y_entrenamiento(self) -> None:
+        import sqlite3
+        import tempfile
+        import threading
+        import time
+        from services.informe_ajuste_service import (
+            ESTADO_APROBADO,
+            ESTADO_BORRADOR,
+            ESTADO_PENDIENTE_REVISION,
+            InformeAjusteDesktopRepo,
+            actualizar_consecutivo_config_sync,
+            asegurar_tablas_informes_sqlite,
+            obtener_consecutivo_config_sync,
+            reservar_consecutivo_informe,
+        )
+
+        # A) Concurrencia real en SQLite transaccional
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "consec_concurrente.db"
+            conn_init = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+            asegurar_tablas_informes_sqlite(conn_init)
+            actualizar_consecutivo_config_sync(conn_init, prefijo="P", siguiente_numero=3100, actualizado_por="Iván Colín")
+            conn_init.close()
+
+            barrier = threading.Barrier(2)
+            folios_sqlite: list[str] = []
+            lock_res = threading.Lock()
+
+            def _worker_sqlite() -> None:
+                c = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+                try:
+                    barrier.wait()
+                    f = reservar_consecutivo_informe(c, es_entrenamiento=False)
+                    c.commit()
+                    with lock_res:
+                        folios_sqlite.append(f)
+                finally:
+                    c.close()
+
+            t1 = threading.Thread(target=_worker_sqlite)
+            t2 = threading.Thread(target=_worker_sqlite)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertEqual(set(folios_sqlite), {"P3100", "P3101"})
+
+        # B) Flujo completo en InformeAjusteDesktopRepo con bloqueo de fila FOR UPDATE y pool concurrente
+        class _FakePgCursor:
+            def __init__(self, pool: "_ThreadSafePgPool", conn: "_FakePgConn") -> None:
+                self.pool = pool
+                self.conn = conn
+                self.description = []
+                self._rows = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute(self, sql, params=()):
+                self._rows = self.pool._exec(self.conn, sql, params, self)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class _FakePgConn:
+            def __init__(self, pool: "_ThreadSafePgPool") -> None:
+                self.pool = pool
+                self.autocommit = False
+                self._has_for_update_lock = False
+
+            def cursor(self):
+                return _FakePgCursor(self.pool, self)
+
+            def commit(self):
+                if self._has_for_update_lock:
+                    self._has_for_update_lock = False
+                    self.pool.row_lock.release()
+
+            def rollback(self):
+                if self._has_for_update_lock:
+                    self._has_for_update_lock = False
+                    self.pool.row_lock.release()
+
+        class _ThreadSafePgPool:
+            def __init__(self) -> None:
+                self.row_lock = threading.RLock()
+                self.state_lock = threading.RLock()
+                self.next_id = 1
+                self.informes: dict[int, dict[str, Any]] = {}
+                self.configs = {
+                    "INFORME_AJUSTE": ["INFORME_AJUSTE", "P", 3100, "Admin", None],
+                    "INFORME_AJUSTE_ENT": ["INFORME_AJUSTE_ENT", "ENT-P", 1, "Sistema", None],
+                }
+                self.revisor = (1, "Iván Colín", "Administrador", "Director Técnico", "ZmFrZV9maXJtYQ==")
+
+            def get_connection(self):
+                return _FakePgConn(self)
+
+            def release_connection(self, conn: _FakePgConn):
+                if getattr(conn, "_has_for_update_lock", False):
+                    conn.rollback()
+
+            def _exec(self, conn: _FakePgConn, sql: str, params, cur: _FakePgCursor):
+                sl = " ".join(sql.lower().split())
+                if "for update" in sl and "from consecutivos_config" in sl:
+                    self.row_lock.acquire()
+                    conn._has_for_update_lock = True
+                    # Forzar ventana de carrera para comprobar exclusión mutua real
+                    time.sleep(0.03)
+                    clave = params[0]
+                    cfg = self.configs.get(clave)
+                    return [(cfg[1], cfg[2])] if cfg else []
+
+                with self.state_lock:
+                    if "select prefijo, siguiente_numero from consecutivos_config" in sl:
+                        cfg = self.configs.get(params[0])
+                        return [(cfg[1], cfg[2])] if cfg else []
+                    if "select clave, prefijo, siguiente_numero" in sl and "from consecutivos_config" in sl:
+                        cfg = self.configs.get(params[0])
+                        return [tuple(cfg)] if cfg else []
+                    if "select 1 from informes_servicio where upper(trim(numero_informe))" in sl:
+                        cand = str(params[0]).strip().upper()
+                        hit = any(str(r.get("numero_informe") or "").strip().upper() == cand for r in self.informes.values())
+                        return [(1,)] if hit else []
+                    if "update consecutivos_config set siguiente_numero" in sl:
+                        self.configs[params[1]][2] = int(params[0])
+                        return []
+                    if "insert into consecutivos_config" in sl:
+                        clave, pref, num, actor, dt = params[:5]
+                        self.configs[clave] = [clave, pref, int(num), actor, dt]
+                        return []
+                    if "select numero_informe from informes_servicio" in sl:
+                        if len(params) == 1:
+                            es_ent_q = bool(params[0])
+                            cands = [
+                                (r["id"], r["numero_informe"])
+                                for r in self.informes.values()
+                                if r.get("numero_informe") and bool(r.get("es_entrenamiento")) == es_ent_q
+                            ]
+                            cands.sort(key=lambda x: x[0], reverse=True)
+                            return [(cands[0][1],)] if cands else []
+                        return [(r["numero_informe"],) for r in self.informes.values() if r.get("numero_informe")]
+                    if "insert into informes_servicio" in sl:
+                        num = params[0]
+                        if num is not None:
+                            dup = any(str(r.get("numero_informe") or "").upper() == str(num).upper() for r in self.informes.values())
+                            if dup:
+                                raise RuntimeError(f"UNIQUE violation on numero_informe={num}")
+                        nid = self.next_id
+                        self.next_id += 1
+                        self.informes[nid] = {
+                            "id": nid,
+                            "numero_informe": num,
+                            "folio_bloqueado": bool(params[1]),
+                            "os_id": params[2],
+                            "folio_os": params[3],
+                            "cliente_nombre": params[6],
+                            "cliente_direccion": params[7],
+                            "fecha_servicio": params[8],
+                            "fecha_emision": params[9],
+                            "fecha_proximo_servicio": params[10],
+                            "marca": params[11],
+                            "modelo": params[12],
+                            "numero_serie": params[13],
+                            "id_instrumento": params[14],
+                            "ubicacion": params[15],
+                            "tipo_instrumento": params[16],
+                            "capacidad_maxima": params[17],
+                            "division_e": params[18],
+                            "unidad_medida": params[19],
+                            "clase_exactitud": params[20],
+                            "tramos_emt_json": params[21],
+                            "patrones_json": params[22],
+                            "metodo_ajuste": params[23],
+                            "norma_aplicable": params[24],
+                            "trazabilidad_nota": params[25],
+                            "mediciones_json": params[26],
+                            "repetibilidad_json": params[27],
+                            "excentricidad_json": params[28],
+                            "aplica_excentricidad": params[29],
+                            "observaciones": params[30],
+                            "dictamen": params[31],
+                            "max_error_inicial": params[32],
+                            "max_error_final": params[33],
+                            "tecnico_id": params[34],
+                            "tecnico_nombre": params[35],
+                            "firma_tecnico_b64": params[36],
+                            "estado": params[37],
+                            "nota_correccion": params[38],
+                            "es_entrenamiento": bool(params[39]),
+                            "correo_destino": params[40],
+                            "correo_cc": params[41],
+                            "pdf_base64": params[42],
+                            "motivo_no_excentricidad": params[44],
+                            "forma_excentricidad": params[45],
+                            "aplica_cargas_sustitucion": params[46],
+                            "reviso_usuario_id": None,
+                            "reviso_nombre": None,
+                            "reviso_puesto": None,
+                            "reviso_firma_b64": None,
+                            "reviso_fecha": None,
+                            "correo_enviado": False,
+                            "fecha_envio_correo": None,
+                        }
+                        return [(nid,)]
+                    if "from informes_servicio where id =" in sl:
+                        row = self.informes.get(int(params[0]))
+                        if not row:
+                            cur.description = []
+                            return []
+                        keys = [
+                            "id", "numero_informe", "folio_bloqueado", "os_id", "folio_os", "cliente_nombre", "cliente_direccion",
+                            "fecha_servicio", "fecha_emision", "fecha_proximo_servicio", "marca", "modelo", "numero_serie", "id_instrumento",
+                            "ubicacion", "tipo_instrumento", "capacidad_maxima", "division_e", "unidad_medida",
+                            "clase_exactitud", "tramos_emt_json", "patrones_json", "metodo_ajuste", "norma_aplicable", "trazabilidad_nota",
+                            "mediciones_json", "repetibilidad_json", "excentricidad_json",
+                            "aplica_excentricidad", "motivo_no_excentricidad", "forma_excentricidad", "aplica_cargas_sustitucion",
+                            "observaciones", "dictamen", "max_error_inicial", "max_error_final",
+                            "tecnico_id", "tecnico_nombre", "firma_tecnico_b64",
+                            "reviso_usuario_id", "reviso_nombre", "reviso_puesto", "reviso_firma_b64", "reviso_fecha",
+                            "estado", "nota_correccion", "es_entrenamiento",
+                            "correo_destino", "correo_cc", "correo_enviado", "fecha_envio_correo",
+                        ]
+                        cur.description = [(k,) for k in keys]
+                        return [tuple(row.get(k) for k in keys)]
+                    if "update informes_servicio set estado = %s, numero_informe = %s, folio_bloqueado = true" in sl:
+                        iid = int(params[3])
+                        self.informes[iid]["estado"] = params[0]
+                        self.informes[iid]["numero_informe"] = params[1]
+                        self.informes[iid]["folio_bloqueado"] = True
+                        return []
+                    if "update informes_servicio set estado = %s, nota_correccion = %s" in sl:
+                        iid = int(params[3])
+                        self.informes[iid]["estado"] = params[0]
+                        self.informes[iid]["nota_correccion"] = params[1]
+                        if self.informes[iid].get("numero_informe"):
+                            self.informes[iid]["folio_bloqueado"] = True
+                        return []
+                    if "from cat_tecnicos" in sl:
+                        return [self.revisor]
+                    if "update informes_servicio set reviso_usuario_id" in sl:
+                        iid = int(params[8])
+                        r = self.informes[iid]
+                        r["reviso_usuario_id"] = params[0]
+                        r["reviso_nombre"] = params[1]
+                        r["reviso_puesto"] = params[2]
+                        r["reviso_firma_b64"] = params[3]
+                        r["reviso_fecha"] = params[4]
+                        r["estado"] = params[5]
+                        r["numero_informe"] = r.get("numero_informe") or params[6]
+                        r["pdf_base64"] = params[7]
+                        r["folio_bloqueado"] = True
+                        return []
+                    return []
+
+        pool = _ThreadSafePgPool()
+        repo = InformeAjusteDesktopRepo(pool)
+        repo._schema_ready = True
+
+        # Intentar modificar consecutivo desde repo como NO Admin -> PermissionError
+        with self.assertRaises(PermissionError):
+            repo.actualizar_consecutivo_config(prefijo="P", siguiente_numero=4000, actualizado_por="Tec", rol_usuario="TECNICO")
+
+        base_payload = {
+            "cliente_nombre": "Cliente Concurrencia S.A.",
+            "capacidad_maxima": 1000.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "clase_exactitud": "III",
+            "patrones_utilizados": [{"numero_certificado": "CENAM-001", "identificador": "JUEGO-1", "descripcion": "20 kg"}],
+            "mediciones": [{"punto": 1, "carga_conocida": 1000.0, "indicacion_inicial": 1000.0, "indicacion_final": 1000.0}],
+            "numero_informe": "P9999",  # debe ser ignorado al crear BORRADOR
+        }
+        b_a = repo.guardar_informe(dict(base_payload, folio_os="OS-26-991", tecnico_nombre="Técnico A"), enviar_a_revision=False)
+        b_b = repo.guardar_informe(dict(base_payload, folio_os="OS-26-992", tecnico_nombre="Técnico B"), enviar_a_revision=False)
+        self.assertIsNone(b_a["numero_informe"])
+        self.assertIsNone(b_b["numero_informe"])
+        self.assertFalse(b_a["folio_bloqueado"])
+        self.assertFalse(b_b["folio_bloqueado"])
+
+        # Envío concurrente simultáneo desde 2 hilos paralelos
+        bar = threading.Barrier(2)
+        enviados: list[dict[str, Any]] = []
+        lk = threading.Lock()
+
+        def _send_rev(inf_id: int) -> None:
+            bar.wait()
+            res = repo.enviar_a_revision(inf_id)
+            with lk:
+                enviados.append(res)
+
+        ha = threading.Thread(target=_send_rev, args=(b_a["id"],))
+        hb = threading.Thread(target=_send_rev, args=(b_b["id"],))
+        ha.start()
+        hb.start()
+        ha.join(timeout=15)
+        hb.join(timeout=15)
+
+        folios_res = [e["numero_informe"] for e in enviados]
+        self.assertEqual(set(folios_res), {"P3100", "P3101"})
+        self.assertTrue(all(e["folio_bloqueado"] is True for e in enviados))
+        self.assertTrue(all(e["estado"] == ESTADO_PENDIENTE_REVISION for e in enviados))
+
+        # Siguiente consecutivo quedó exactamente en 3102
+        self.assertEqual(repo.obtener_consecutivo_config(es_entrenamiento=False)["siguiente_folio"], "P3102")
+
+        # Devolver P3100 a corrección y reenviar -> conserva exactamente P3100 y NO mueve P3102
+        inf_p3100 = next(e for e in enviados if e["numero_informe"] == "P3100")
+        dev = repo.devolver_a_correccion(inf_p3100["id"], "Corregir observación de carga.", "ADMIN")
+        self.assertEqual(dev["estado"], ESTADO_BORRADOR)
+        self.assertEqual(dev["numero_informe"], "P3100")
+        self.assertTrue(dev["folio_bloqueado"])
+
+        reenv = repo.enviar_a_revision(inf_p3100["id"])
+        self.assertEqual(reenv["numero_informe"], "P3100")
+        self.assertTrue(reenv["folio_bloqueado"])
+        self.assertEqual(repo.obtener_consecutivo_config(es_entrenamiento=False)["siguiente_folio"], "P3102")
+
+        # Aprobar -> sella permanentemente con P3100
+        aprob = repo.revisar_y_firmar_informe(inf_p3100["id"], 1, "ADMIN")
+        self.assertEqual(aprob["estado"], ESTADO_APROBADO)
+        self.assertEqual(aprob["numero_informe"], "P3100")
+        self.assertTrue(aprob["folio_bloqueado"])
+
+        # Entrenamiento usa secuencia aislada ENT-P0001 y NO altera P3102
+        b_ent = repo.guardar_informe(
+            dict(base_payload, folio_os="ENT-OS-26-001", es_entrenamiento=True, tecnico_nombre="Técnico A"),
+            enviar_a_revision=True,
+        )
+        self.assertEqual(b_ent["numero_informe"], "ENT-P0001")
+        self.assertEqual(repo.obtener_consecutivo_config(es_entrenamiento=False)["siguiente_folio"], "P3102")
+        self.assertEqual(repo.obtener_consecutivo_config(es_entrenamiento=True)["siguiente_folio"], "ENT-P0002")
+
+    def test_03_bandeja_excluye_osocc_osob_re_rma_lp_lv_y_no_ajuste(self) -> None:
+        from services.informe_ajuste_service import (
+            es_folio_os_para_informe_ajuste,
+            filtrar_y_unificar_bandeja,
+        )
+
+        self.assertFalse(es_folio_os_para_informe_ajuste("OSOCC-26-002", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("OSOB-26-005", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("RE-26-100", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("RMA-26-011", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("LP-26-004", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("LV-26-007", "Ajuste"))
+        self.assertFalse(es_folio_os_para_informe_ajuste("OS-26-700", "Inspección"))
+        self.assertTrue(es_folio_os_para_informe_ajuste("OS-26-895", "Ajuste"))
+        self.assertTrue(es_folio_os_para_informe_ajuste("OS-26-896", "Calibración y Ajuste"))
+
+        pend = [
+            {"os_id": 1, "folio_os": "OSOCC-26-002", "tipo_servicio": "Ajuste de celda", "cliente_nombre": "X"},
+            {"os_id": 2, "folio_os": "OSOB-26-001", "tipo_servicio": "Ajuste", "cliente_nombre": "X"},
+            {"os_id": 3, "folio_os": "RE-26-100", "tipo_servicio": "Ajuste", "cliente_nombre": "X"},
+            {"os_id": 4, "folio_os": "RMA-26-050", "tipo_servicio": "Ajuste", "cliente_nombre": "X"},
+            {"os_id": 5, "folio_os": "LP-26-010", "tipo_servicio": "Ajuste", "cliente_nombre": "X"},
+            {"os_id": 6, "folio_os": "LV-26-005", "tipo_servicio": "Ajuste", "cliente_nombre": "X"},
+            {"os_id": 7, "folio_os": "OS-26-700", "tipo_servicio": "Inspección periódica", "cliente_nombre": "X"},
+            {"os_id": 8, "folio_os": "OS-26-895", "tipo_servicio": "Ajuste", "cliente_nombre": "Aditivos Mexicanos"},
+            {"os_id": 9, "folio_os": "OS-26-896", "tipo_servicio": "Calibración y Ajuste", "cliente_nombre": "Thor Químicos"},
+        ]
+        res = filtrar_y_unificar_bandeja([], pend, rol="ADMIN")
+        folios = [it["folio_os"] for it in res["items"]]
+        self.assertEqual(set(folios), {"OS-26-895", "OS-26-896"})
+        self.assertNotIn("OSOCC-26-002", folios)
+
+        router_src = (WORKSPACE_ROOT / "pesa_api" / "routers" / "informes_ajuste_router.py").read_text(encoding="utf-8")
+        self.assertIn("NOT LIKE 'OSOCC-%'", router_src)
+        self.assertIn("LIKE 'OS-%'", router_src)
+
+    def test_04_pdf_pendiente_de_folio_y_pyqt6_offscreen_roles_claro_oscuro(self) -> None:
+        import fitz
+        from PyQt6.QtWidgets import QApplication
+        from unittest.mock import patch
+        from auth.session_context import session
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import ConsecutivoConfigDialog, InformesAjusteTab
+
+        pdf_borr = generar_pdf_informe_ajuste({
+            "numero_informe": None,
+            "estado": "BORRADOR",
+            "folio_os": "OS-26-998",
+            "cliente_nombre": "Cliente Sin Folio S.A.",
+            "capacidad_maxima": 1000.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+        })
+        doc = fitz.open(stream=pdf_borr, filetype="pdf")
+        try:
+            self.assertEqual(len(doc), 2)
+            txt_p1 = doc[0].get_text("text")
+            self.assertIn("PENDIENTE DE FOLIO", txt_p1)
+            self.assertNotIn("P2935", txt_p1)
+        finally:
+            doc.close()
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+
+        class _MockConsecRepo:
+            def __init__(self) -> None:
+                self.cfg = {"clave": "INFORME_AJUSTE", "prefijo": "P", "siguiente_numero": 3100, "siguiente_folio": "P3100", "ultimo_folio_emitido": "P3099", "actualizado_por": "Admin", "actualizado_at": "2026-12-03T15:00:00"}
+            def obtener_consecutivo_config(self, es_entrenamiento=False):
+                return dict(self.cfg)
+            def actualizar_consecutivo_config(self, *, prefijo, siguiente_numero, actualizado_por, rol_usuario, es_entrenamiento=False):
+                self.cfg.update({"prefijo": prefijo, "siguiente_numero": siguiente_numero, "siguiente_folio": f"{prefijo}{siguiente_numero}"})
+                return dict(self.cfg)
+
+        try:
+            for modo in ("light", "dark"):
+                theme_manager.apply(modo, persist=False)
+                session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                    tab = InformesAjusteTab()
+                tab._repo = _MockConsecRepo()
+                tab.show()
+                _app.processEvents()
+                tab._on_list_done(tab._list_seq, [], [], {"siguiente_folio": "P3100"})
+                _app.processEvents()
+                self.assertTrue(tab.btn_consecutivo.isVisible(), f"Admin debe ver btn_consecutivo en modo {modo}")
+                self.assertEqual(tab.btn_consecutivo.text(), "Consecutivo: P3100")
+
+                dlg = ConsecutivoConfigDialog(tab._repo, actualizado_por="Iván Colín", rol_usuario="Administrador", parent=tab)
+                dlg.sp_siguiente.setValue(3105)
+                dlg._update_preview()
+                self.assertIn("P3105", dlg.lbl_preview.text())
+                dlg.close()
+                tab.close()
+
+            for rol_no_admin in ("Técnico", "Recepción", "Logística"):
+                session.set(user_id=5, username=rol_no_admin.lower(), nombre_completo=rol_no_admin, roles=[rol_no_admin])
+                with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                    tab_u = InformesAjusteTab()
+                tab_u._repo = _MockConsecRepo()
+                tab_u.show()
+                _app.processEvents()
+                self.assertFalse(tab_u.btn_consecutivo.isVisible(), f"{rol_no_admin} NO debe ver btn_consecutivo")
+                tab_u.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

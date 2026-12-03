@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QPixmap
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QTabWidget,
@@ -70,6 +71,8 @@ from services.informe_ajuste_service import (
     ESTADO_SIN_INFORME,
     InformeAjusteDesktopRepo,
     coincide_tecnico_usuario,
+    es_admin_informes,
+    formatear_folio_consecutivo,
     normalizar_estado_informe,
     normalizar_nombre_tecnico,
     parsear_fecha_iso,
@@ -236,8 +239,147 @@ class _PatronCheckRow(QFrame):
         return True if not q else (q in self.search_blob)
 
 
+def _make_lock_icon(color_hex: str) -> QIcon:
+    """Dibuja icono monocromático sutil de candado con QPainter (sin emojis)."""
+    pix = QPixmap(14, 14)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 1.3)
+    p.setPen(pen)
+    p.drawArc(4, 2, 6, 6, 0, 180 * 16)
+    p.drawRoundedRect(3, 6, 8, 6, 1.5, 1.5)
+    p.end()
+    return QIcon(pix)
+
+
+class ConsecutivoConfigDialog(QDialog):
+    """Modal compacto Apple/Linear exclusivo para Admin que ajusta el consecutivo siguiente."""
+
+    def __init__(
+        self,
+        repo: InformeAjusteDesktopRepo,
+        *,
+        actualizado_por: str,
+        rol_usuario: str,
+        es_entrenamiento: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._repo = repo
+        self._actualizado_por = actualizado_por
+        self._rol_usuario = rol_usuario
+        self._es_entrenamiento = bool(es_entrenamiento)
+        self.resultado: Optional[Dict[str, Any]] = None
+        self.setWindowTitle("Configurar Consecutivo de Informes")
+        self.resize(440, 290)
+        self._cfg = self._repo.obtener_consecutivo_config(es_entrenamiento=self._es_entrenamiento)
+        self._build_ui()
+        self._apply_theme()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        lbl_tit = QLabel(
+            "Consecutivo de Informes (Entrenamiento)"
+            if self._es_entrenamiento
+            else "Consecutivo Oficial de Informes de Ajuste"
+        )
+        lbl_tit.setProperty("role", "subSectionTitle")
+        lay.addWidget(lbl_tit)
+
+        ultimo = str(self._cfg.get("ultimo_folio_emitido") or "").strip() or "Ninguno emitido aún"
+        upd_por = str(self._cfg.get("actualizado_por") or "Sistema")
+        upd_at = str(self._cfg.get("actualizado_at") or "")[:19].replace("T", " ")
+        self.lbl_meta = QLabel(
+            f"Último folio reservado/emitido: {ultimo}\n"
+            f"Última actualización: {upd_por}" + (f" ({upd_at})" if upd_at else "")
+        )
+        self.lbl_meta.setProperty("role", "muted")
+        self.lbl_meta.setWordWrap(True)
+        lay.addWidget(self.lbl_meta)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+        lbl_p = QLabel("Prefijo")
+        lbl_p.setProperty("role", "fieldLabel")
+        self.ed_prefijo = QLineEdit(str(self._cfg.get("prefijo") or ("ENT-P" if self._es_entrenamiento else "P")))
+        self.ed_prefijo.setMaxLength(12)
+        self.ed_prefijo.textChanged.connect(self._update_preview)
+
+        lbl_n = QLabel("Siguiente Número")
+        lbl_n.setProperty("role", "fieldLabel")
+        self.sp_siguiente = QSpinBox()
+        self.sp_siguiente.setRange(1, 9_999_999)
+        self.sp_siguiente.setValue(int(self._cfg.get("siguiente_numero") or 2935))
+        self.sp_siguiente.valueChanged.connect(self._update_preview)
+
+        form.addWidget(lbl_p, 0, 0)
+        form.addWidget(lbl_n, 0, 1)
+        form.addWidget(self.ed_prefijo, 1, 0)
+        form.addWidget(self.sp_siguiente, 1, 1)
+        lay.addLayout(form)
+
+        self.lbl_preview = QLabel("")
+        self.lbl_preview.setProperty("role", "subSectionTitle")
+        lay.addWidget(self.lbl_preview)
+
+        lbl_nota = QLabel(
+            "Solo se asigna folio al enviar un informe a revisión (bloqueo atómico). "
+            "Los borradores previos permanecen sin folio."
+        )
+        lbl_nota.setProperty("role", "hint")
+        lbl_nota.setWordWrap(True)
+        lay.addWidget(lbl_nota)
+        lay.addStretch()
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        b_cancel = QPushButton("Cancelar")
+        b_cancel.clicked.connect(self.reject)
+        self.btn_guardar = QPushButton("Guardar Consecutivo")
+        self.btn_guardar.setProperty("variant", "primary")
+        self.btn_guardar.clicked.connect(self._guardar)
+        btns.addWidget(b_cancel)
+        btns.addWidget(self.btn_guardar)
+        lay.addLayout(btns)
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        pref = self.ed_prefijo.text().strip().upper() or ("ENT-P" if self._es_entrenamiento else "P")
+        num = int(self.sp_siguiente.value())
+        sig = formatear_folio_consecutivo(pref, num, es_entrenamiento=self._es_entrenamiento)
+        self.lbl_preview.setText(f"Siguiente folio a asignar: {sig}")
+
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QDialog {{ background: {PALETTE['canvas']}; color: {PALETTE['text_primary']}; }}"
+            f"QLabel[role='muted'], QLabel[role='hint'] {{ color: {PALETTE['text_secondary']}; font-size: 11px; }}"
+            f"QLabel[role='fieldLabel'] {{ color: {PALETTE['text_secondary']}; font-size: 11px; font-weight: 600; }}"
+            f"QLabel[role='subSectionTitle'] {{ color: {PALETTE['text_primary']}; font-size: 13px; font-weight: 700; }}"
+            f"QLineEdit, QSpinBox {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 6px 8px; }}"
+        )
+
+    def _guardar(self) -> None:
+        try:
+            self.resultado = self._repo.actualizar_consecutivo_config(
+                prefijo=self.ed_prefijo.text().strip(),
+                siguiente_numero=int(self.sp_siguiente.value()),
+                actualizado_por=self._actualizado_por,
+                rol_usuario=self._rol_usuario,
+                es_entrenamiento=self._es_entrenamiento,
+            )
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Validación de Consecutivo", str(exc))
+
+
 class _SignalsBridge(QObject):
-    list_done = pyqtSignal(int, list, list)
+    list_done = pyqtSignal(int, list, list, dict)
     list_err = pyqtSignal(int, str)
     os_done = pyqtSignal(int, list)
     os_err = pyqtSignal(int, str)
@@ -280,7 +422,11 @@ class _ListWorker(QRunnable):
             )
             infs = bandeja.get("items") or []
             try:
-                self._bridge.list_done.emit(self._seq, infs, pats)
+                cfg_cons = self._repo.obtener_consecutivo_config(es_entrenamiento=self._incluir_entrenamiento)
+            except Exception:
+                cfg_cons = {"siguiente_folio": "P2935"}
+            try:
+                self._bridge.list_done.emit(self._seq, infs, pats, cfg_cons)
             except RuntimeError:
                 pass
         except Exception as exc:
@@ -576,6 +722,13 @@ class InformesAjusteTab(QWidget):
         tcol.addWidget(self.lbl_title)
         tcol.addWidget(self.lbl_sub)
         hdr.addLayout(tcol, 1)
+
+        self.btn_consecutivo = QPushButton("Consecutivo: P2935")
+        self.btn_consecutivo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_consecutivo.setToolTip("Solo Administrador: ajustar el siguiente folio consecutivo")
+        self.btn_consecutivo.clicked.connect(self._abrir_modal_consecutivo)
+        self.btn_consecutivo.setVisible(es_admin_informes(self._session_rol_efectivo()))
+        hdr.addWidget(self.btn_consecutivo)
 
         self.btn_refresh = QPushButton("Actualizar")
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1314,6 +1467,8 @@ class InformesAjusteTab(QWidget):
         for pg in (getattr(self, "lbl_page_1", None), getattr(self, "lbl_page_2", None)):
             if pg is not None:
                 pg.setStyleSheet(f"QLabel#pdf_page_sheet {{ border: 1px solid {sheet_border}; background-color: transparent; }}")
+        if hasattr(self, "btn_consecutivo"):
+            self.btn_consecutivo.setVisible(es_admin_informes(self._session_rol_efectivo()))
         if hasattr(self, "_informes") and self._stack.currentWidget() == self._page_bandeja:
             self._render_bandeja()
         elif hasattr(self, "_current_data") and self._current_data:
@@ -1330,6 +1485,8 @@ class InformesAjusteTab(QWidget):
     def _sync_bandeja_role_defaults(self) -> None:
         rol = self._session_rol_efectivo()
         es_revisor = (not rol) or puede_revisar_informe(rol)
+        if hasattr(self, "btn_consecutivo"):
+            self.btn_consecutivo.setVisible(es_admin_informes(rol))
         if hasattr(self, "cmb_filtro_tecnico"):
             self.cmb_filtro_tecnico.setVisible(es_revisor)
         if hasattr(self, "tbl_bandeja"):
@@ -1340,6 +1497,26 @@ class InformesAjusteTab(QWidget):
             b = self._seg_buttons.get(target)
             if b is not None:
                 b.setChecked(True)
+
+    def _abrir_modal_consecutivo(self) -> None:
+        rol = self._session_rol_efectivo()
+        if not es_admin_informes(rol):
+            QMessageBox.warning(self, "Acceso restringido", "Solo el rol Administrador puede configurar el consecutivo.")
+            return
+        actor = str(getattr(session, "nombre_completo", "") or getattr(session, "username", "") or "Admin")
+        es_ent = self.chk_ent_bandeja.isChecked() if hasattr(self, "chk_ent_bandeja") else False
+        dlg = ConsecutivoConfigDialog(
+            self._repo,
+            actualizado_por=actor,
+            rol_usuario=rol,
+            es_entrenamiento=es_ent,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and isinstance(dlg.resultado, dict):
+            sig = str(dlg.resultado.get("siguiente_folio") or "P2935")
+            if hasattr(self, "btn_consecutivo"):
+                self.btn_consecutivo.setText(f"Consecutivo: {sig}")
+            show_toast(self, f"Consecutivo actualizado a {sig}.", level="success")
 
     # =========================================================================
     # Bandeja (Vista 0) — Carga asíncrona y paginación <= 35 filas
@@ -1364,11 +1541,15 @@ class InformesAjusteTab(QWidget):
             )
         )
 
-    def _on_list_done(self, seq: int, informes: list, patrones: list) -> None:
+    def _on_list_done(self, seq: int, informes: list, patrones: list, cfg_cons: Optional[dict] = None) -> None:
         if seq != self._list_seq:
             return
         self._patrones_cat = patrones or []
         self._informes = informes or []
+        if isinstance(cfg_cons, dict) and hasattr(self, "btn_consecutivo"):
+            sig = str(cfg_cons.get("siguiente_folio") or "").strip()
+            if sig:
+                self.btn_consecutivo.setText(f"Consecutivo: {sig}")
         self._sync_bandeja_role_defaults()
         self._poblar_combo_tecnicos_bandeja()
         if hasattr(self, "lbl_bandeja_status"):
@@ -1501,7 +1682,14 @@ class InformesAjusteTab(QWidget):
                 self.tbl_bandeja.setRowHeight(i, 46)
                 est_norm = normalizar_estado_informe(r.get("estado"))
                 es_sin = est_norm == ESTADO_SIN_INFORME
-                num_inf = "Pendiente" if es_sin else str(r.get("numero_informe") or "")
+                raw_num_inf = str(r.get("numero_informe") or "").strip()
+                es_bloq = bool(r.get("folio_bloqueado")) or (bool(raw_num_inf) and est_norm in (ESTADO_PENDIENTE_REVISION, ESTADO_APROBADO))
+                if es_sin:
+                    num_inf = "Pendiente"
+                elif not raw_num_inf:
+                    num_inf = "Borrador"
+                else:
+                    num_inf = raw_num_inf
                 fol_os = str(r.get("folio_os") or "")
                 cli = str(r.get("cliente_nombre") or "")
                 eq = f"{r.get('marca', '')} {r.get('modelo', '')}".strip()
@@ -1518,8 +1706,16 @@ class InformesAjusteTab(QWidget):
                         f = it.font()
                         f.setBold(True)
                         it.setFont(f)
-                        if es_sin:
+                        if es_sin or not raw_num_inf:
                             it.setForeground(QColor(PALETTE.get("text_secondary", "#6E6E73")))
+                            if not es_sin and not raw_num_inf:
+                                it.setToolTip("Borrador sin folio asignado aún")
+                        elif est_norm == ESTADO_PENDIENTE_REVISION and es_bloq:
+                            it.setIcon(_make_lock_icon(PALETTE.get("text_secondary", "#6E6E73")))
+                            it.setToolTip("Folio reservado y bloqueado en revisión")
+                        elif est_norm == ESTADO_BORRADOR and es_bloq:
+                            it.setIcon(_make_lock_icon(PALETTE.get("text_secondary", "#6E6E73")))
+                            it.setToolTip("Folio reservado y bloqueado (en corrección)")
                     self.tbl_bandeja.setItem(i, c_i, it)
 
                 # Celda monocromática de estado (sin fondos pastel)
@@ -1788,7 +1984,7 @@ class InformesAjusteTab(QWidget):
             est = normalizar_estado_informe(d.get("estado"))
             self._current_data["estado"] = est
 
-            num_inf = str(d.get("numero_informe") or "Nuevo Borrador")
+            num_inf = str(d.get("numero_informe") or "").strip() or "Pendiente de folio"
             fol_os = str(d.get("folio_os") or "—")
             self.lbl_ws_title.setText(f"{num_inf}  ·  {fol_os}")
 
@@ -2676,10 +2872,15 @@ class InformesAjusteTab(QWidget):
             self._cargar_en_formulario(saved)
             self.recargar_todo()
             self._trigger_preview_now()
+            fol_res = str(saved.get("numero_informe") or "").strip()
             msg = (
-                f"Informe {saved.get('numero_informe')} enviado a Revisión (PENDIENTE_REVISION)."
+                f"Informe {fol_res} enviado a Revisión (folio bloqueado)."
                 if enviar_a_revision
-                else f"Borrador {saved.get('numero_informe')} guardado."
+                else (
+                    f"Borrador guardado ({fol_res} bloqueado)."
+                    if fol_res
+                    else "Borrador guardado (pendiente de folio)."
+                )
             )
             show_toast(self, msg, level="success")
             return saved
