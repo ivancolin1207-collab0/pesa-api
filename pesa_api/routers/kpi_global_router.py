@@ -32,6 +32,7 @@ from services.kpi_global_service import (  # noqa: E402
     calcular_puntaje_desde_criterios,
     calcular_resumen_kpi_global,
     normalizar_nombre_clave,
+    validar_ponderaciones_area,
 )
 
 router = APIRouter()
@@ -63,6 +64,7 @@ class PersonalUpsertBody(BaseModel):
 
 class KpiUpdateItem(BaseModel):
     id: int
+    nombre: Optional[str] = None
     peso_porcentaje: float
     meta_objetivo: float = 90.0
     umbral_amarillo: float = 75.0
@@ -84,7 +86,7 @@ class NuevaAreaBody(BaseModel):
 
 class NuevoKpiBody(BaseModel):
     area_id: int
-    codigo: str
+    codigo: Optional[str] = None
     nombre: str
     descripcion: Optional[str] = None
     tipo_medicion: str = "PORCENTAJE"
@@ -99,6 +101,8 @@ class ConfigUpdateBody(BaseModel):
     criterios: List[CriterioUpsertItem] = Field(default_factory=list)
     nueva_area: Optional[NuevaAreaBody] = None
     nuevo_kpi: Optional[NuevoKpiBody] = None
+    eliminar_kpi_id: Optional[int] = None
+    eliminar_criterio_id: Optional[int] = None
 
 
 async def _cargar_catalogos_async(db) -> dict[str, Any]:
@@ -545,11 +549,17 @@ async def put_config_kpi_global(
         )
 
     if body.nuevo_kpi is not None:
+        import uuid
         nk = body.nuevo_kpi
-        cod = str(nk.codigo or "").strip().upper()
         nom = str(nk.nombre or "").strip()
-        if not cod or not nom:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Código y nombre del KPI son obligatorios.")
+        cod = str(nk.codigo or "").strip().upper() or f"KPI_{int(nk.area_id)}_{uuid.uuid4().hex[:6].upper()}"
+        if not nom:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El nombre del KPI es obligatorio.")
+        if nk.peso_porcentaje <= 0 or nk.peso_porcentaje > 100 or not (0 <= nk.umbral_amarillo <= nk.meta_objetivo <= 100):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Verifica Peso (1–100) y 0 ≤ Amarillo ≤ Verde ≤ 100.",
+            )
         await db.execute(
             """
             INSERT INTO kpi_global_kpis (
@@ -575,26 +585,75 @@ async def put_config_kpi_global(
             float(nk.umbral_amarillo),
         )
 
-    for k in body.kpis or []:
-        if k.peso_porcentaje < 0 or k.peso_porcentaje > 100:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Peso porcentual inválido (0-100).")
-        await db.execute(
-            """
-            UPDATE kpi_global_kpis
-            SET peso_porcentaje = $1, meta_objetivo = $2, umbral_amarillo = $3, activo = $4
-            WHERE id = $5
-            """,
-            float(k.peso_porcentaje),
-            float(k.meta_objetivo),
-            float(k.umbral_amarillo),
-            bool(k.activo),
-            int(k.id),
-        )
+    if body.eliminar_kpi_id is not None:
+        await db.execute("UPDATE kpi_global_kpis SET activo = FALSE WHERE id = $1", int(body.eliminar_kpi_id))
+
+    if body.eliminar_criterio_id is not None:
+        await db.execute("UPDATE kpi_global_criterios SET activo = FALSE WHERE id = $1", int(body.eliminar_criterio_id))
+
+    if body.kpis:
+        # Validar por área combinando los cambios enviados con los KPIs existentes del área
+        existing_kpis = [
+            dict(r)
+            for r in await db.fetch(
+                "SELECT id, area_id, nombre, peso_porcentaje, meta_objetivo, umbral_amarillo, activo FROM kpi_global_kpis"
+            )
+        ]
+        by_id = {int(ek["id"]): dict(ek) for ek in existing_kpis}
+        touched_areas: set[int] = set()
+        for k in body.kpis:
+            kid = int(k.id)
+            cur_k = by_id.get(kid, {"id": kid, "area_id": 1, "nombre": k.nombre or f"KPI {kid}"})
+            touched_areas.add(int(cur_k.get("area_id") or 1))
+            cur_k["nombre"] = str(k.nombre).strip() if k.nombre is not None else str(cur_k.get("nombre") or f"KPI {kid}")
+            cur_k["peso_porcentaje"] = float(k.peso_porcentaje)
+            cur_k["meta_objetivo"] = float(k.meta_objetivo)
+            cur_k["umbral_amarillo"] = float(k.umbral_amarillo)
+            cur_k["activo"] = bool(k.activo)
+            by_id[kid] = cur_k
+
+        for aid in touched_areas:
+            kpis_area = [item for item in by_id.values() if int(item.get("area_id") or 1) == aid]
+            ok_val, _tot, err_msg = validar_ponderaciones_area(kpis_area)
+            if not ok_val:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg)
+
+        for k in body.kpis:
+            if k.nombre is not None:
+                await db.execute(
+                    """
+                    UPDATE kpi_global_kpis
+                    SET nombre = $1, peso_porcentaje = $2, meta_objetivo = $3, umbral_amarillo = $4, activo = $5
+                    WHERE id = $6
+                    """,
+                    str(k.nombre).strip(),
+                    float(k.peso_porcentaje),
+                    float(k.meta_objetivo),
+                    float(k.umbral_amarillo),
+                    bool(k.activo),
+                    int(k.id),
+                )
+            else:
+                await db.execute(
+                    """
+                    UPDATE kpi_global_kpis
+                    SET peso_porcentaje = $1, meta_objetivo = $2, umbral_amarillo = $3, activo = $4
+                    WHERE id = $5
+                    """,
+                    float(k.peso_porcentaje),
+                    float(k.meta_objetivo),
+                    float(k.umbral_amarillo),
+                    bool(k.activo),
+                    int(k.id),
+                )
 
     for c in body.criterios or []:
         nom_c = str(c.nombre_criterio or "").strip()
         if not nom_c:
-            continue
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El nombre de la falta no puede quedar vacío.")
+        pts_c = abs(float(c.puntos_maximos))
+        if pts_c <= 0.0 or pts_c > 100.0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El descuento de cada falta debe estar entre 1 y 100%.")
         if c.id is not None:
             await db.execute(
                 """
@@ -603,7 +662,7 @@ async def put_config_kpi_global(
                 WHERE id = $4
                 """,
                 nom_c,
-                abs(float(c.puntos_maximos)),
+                pts_c,
                 bool(c.activo),
                 int(c.id),
             )
@@ -615,7 +674,7 @@ async def put_config_kpi_global(
                 """,
                 int(c.kpi_id),
                 nom_c,
-                abs(float(c.puntos_maximos)),
+                pts_c,
                 bool(c.activo),
             )
 

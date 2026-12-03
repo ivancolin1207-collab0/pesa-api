@@ -320,13 +320,66 @@ class TestPyQtOffscreenV4(unittest.TestCase):
                 tab_log.stop_background_tasks()
                 tab_log.close()
 
-                # Admin sí ve tab Configuración
+                # Admin sí ve tab Configuración y verificamos combos/botones/ponderaciones/23 criterios sin recorte
+                from services.kpi_global_service import SEED_CRITERIOS, SEED_KPIS
                 session.set(user_id=1, username="admin", nombre_completo="Admin", roles=["Administrador"], jwt_token="tok")
+                cfg_full = {
+                    "areas": [{"id": 1, "nombre": "Servicio", "activa": True}],
+                    "personal": sample_cfg["personal"],
+                    "kpis": [
+                        {
+                            "id": idx + 1, "area_id": 1, "codigo": k["codigo"], "nombre": k["nombre"],
+                            "peso_porcentaje": k["peso_porcentaje"], "meta_objetivo": k["meta_objetivo"],
+                            "umbral_amarillo": k["umbral_amarillo"], "activo": True,
+                            "criterios": [
+                                {"id": ci + 1, "kpi_id": idx + 1, "nombre_criterio": c["nombre_criterio"], "puntos_maximos": c["puntos_maximos"], "activo": True}
+                                for ci, c in enumerate(SEED_CRITERIOS) if c["kpi_codigo"] == k["codigo"]
+                            ],
+                        }
+                        for idx, k in enumerate(SEED_KPIS)
+                    ],
+                    "periodos_disponibles": ["2026-12"],
+                    "permisos": {"puede_configurar": True, "puede_eliminar": True},
+                }
                 tab_adm = KpiGlobalTab(auto_load=False)
-                tab_adm._aplicar_config(sample_cfg)
+                tab_adm.resize(1366, 820)
+                tab_adm.show()
+                tab_adm._aplicar_config(cfg_full)
                 tab_adm.aplicar_datos_cargados(sample_res, sample_evals)
+                _APP.processEvents()
+
                 idx_cfg_a = tab_adm.subtabs.indexOf(tab_adm.tab_config_widget)
                 self.assertTrue(tab_adm.subtabs.isTabVisible(idx_cfg_a))
+
+                # Verificar combos sin recorte (>= 150 px)
+                self.assertGreaterEqual(tab_adm.cmb_periodo.width(), 150)
+                self.assertGreaterEqual(tab_adm.cmb_area.width(), 150)
+
+                # Verificar Historial: fila >= 44px, columna ACCIONES >= 168px y botones Editar/Eliminar sin recorte
+                tab_adm.subtabs.setCurrentIndex(2)
+                _APP.processEvents()
+                self.assertGreaterEqual(tab_adm.tbl_historial.rowHeight(0), 44)
+                self.assertGreaterEqual(tab_adm.tbl_historial.columnWidth(7), 168)
+                acc_widget = tab_adm.tbl_historial.cellWidget(0, 7)
+                self.assertIsNotNone(acc_widget)
+                btns_hist = [acc_widget.layout().itemAt(i).widget() for i in range(acc_widget.layout().count())]
+                self.assertEqual([b.text() for b in btns_hist], ["Editar", "Eliminar"])
+                for b in btns_hist:
+                    self.assertLessEqual(b.sizeHint().width(), b.width(), f"Botón recortado: {b.text()} {b.width()} < {b.sizeHint().width()}")
+
+                # Verificar Ponderaciones y 23 faltas cargadas + bloqueo si suma != 100%
+                tab_adm.subtabs.setCurrentIndex(3)
+                _APP.processEvents()
+                self.assertEqual(tab_adm.tbl_cfg_kpis.rowCount(), 4)
+                self.assertTrue(tab_adm.btn_guardar_pesos.isEnabled())
+                first_kid = next(iter(tab_adm._cfg_weight_inputs))
+                tab_adm._cfg_weight_inputs[first_kid][1].setValue(10.0)
+                _APP.processEvents()
+                self.assertFalse(tab_adm.btn_guardar_pesos.isEnabled())
+
+                total_crit_loaded = sum(len(k.get("criterios") or []) for k in cfg_full["kpis"])
+                self.assertEqual(total_crit_loaded, 23)
+
                 tab_adm.stop_background_tasks()
                 tab_adm.close()
         finally:

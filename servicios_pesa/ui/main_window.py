@@ -20,6 +20,8 @@ Layout:
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Optional
 
 from PyQt6.QtCore    import QObject, QRunnable, Qt, QThreadPool, QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QPointF, QRectF, pyqtSignal
@@ -43,14 +45,9 @@ except ImportError:
     _HAS_SESSION = False
     _session = None
 
-# ─── Carga diferida (Lazy Loading) de pestañas secundarias ────────────────────
-# Evita importar todos los módulos de UI pesados al arranque; se importan bajo demanda en _create_page.
-try:
-    from ui.widgets.dashboard_widget import DashboardWidget
-except Exception as _e_dash:
-    logger.debug("DashboardWidget precarga: %s", _e_dash)
-    DashboardWidget = None
-
+# ─── Carga diferida (Lazy Loading) de todas las vistas ────────────────────────
+# Evita importar módulos de UI pesados al arranque; se importan bajo demanda en _create_page.
+DashboardWidget = None
 BatchGeneratorWidget = None
 OSFormWidget = None
 LPFormWidget = None
@@ -475,27 +472,48 @@ class ConnectionIndicator(QWidget):
 
 
 class _MainBgSignals(QObject):
-    conn_checked = pyqtSignal(object)
+    conn_checked = pyqtSignal(int, object, str)
     session_checked = pyqtSignal(str, object)
 
 
 class _ConnCheckWorker(QRunnable):
-    def __init__(self, bridge: _MainBgSignals, initialize_pool: bool = False) -> None:
+    def __init__(self, gen_id: int, bridge: _MainBgSignals, initialize_pool: bool = False) -> None:
         super().__init__()
+        self._gen_id = gen_id
         self._bridge = bridge
         self._init_pool = initialize_pool
 
     def run(self) -> None:
         ok = False
+        mode_label = ""
+        # 1. Intentar PostgreSQL directo si hay configuración (DATABASE_URL o PESA_DB_PASSWORD)
+        has_pg_creds = bool(
+            os.getenv("DATABASE_URL", "").strip() or os.getenv("PESA_DB_PASSWORD", "").strip()
+        )
+        if has_pg_creds:
+            try:
+                from database.connection import db_pool
+                if self._init_pool or not db_pool.is_pool_ready():
+                    db_pool.initialize()
+                ok = bool(db_pool.test_connection())
+                if ok:
+                    mode_label = "PostgreSQL"
+            except Exception:
+                ok = False
+
+        # 2. Fallback ligero vía HTTP Keep-Alive a Render /health (laptops sin .env local)
+        if not ok:
+            try:
+                from services.api_client import api_client
+                resp = api_client.get("/health", timeout=(4.0, 6.0), token="")
+                if getattr(resp, "status_code", 0) == 200:
+                    ok = True
+                    mode_label = "API Render"
+            except Exception:
+                ok = False
+
         try:
-            from database.connection import db_pool
-            if self._init_pool:
-                db_pool.initialize()
-            ok = bool(db_pool.test_connection())
-        except Exception:
-            ok = False
-        try:
-            self._bridge.conn_checked.emit(ok)
+            self._bridge.conn_checked.emit(self._gen_id, ok, mode_label)
         except RuntimeError:
             pass
 
@@ -532,6 +550,7 @@ class MainWindow(QMainWindow):
     """
 
     def __init__(self, restored_session: Optional[dict] = None) -> None:
+        t0 = time.perf_counter()
         super().__init__()
         self._pages:       dict[str, QWidget] = {}
         self._nav_buttons: dict[str, SidebarNavButton] = {}
@@ -541,6 +560,7 @@ class MainWindow(QMainWindow):
         self._restored_session = restored_session
         self._db_initialized = False
         self._conn_busy = False
+        self._conn_gen = 0
         self._closing = False
         self._bg_signals = _MainBgSignals(self)
         self._bg_signals.conn_checked.connect(self._on_conn_bg_done)
@@ -558,12 +578,13 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Aplicar permisos de rol en el sidebar y precalentar catálogos/sesión en segundo plano
+        # Aplicar permisos y diferir navegación + warmup al event loop (0 bloqueo en arranque)
         QTimer.singleShot(0, self.aplicar_permisos_rol)
-        QTimer.singleShot(20, self._warmup_catalogs_async)
-        QTimer.singleShot(60, lambda: self._navigate("dashboard"))
+        QTimer.singleShot(20, lambda: self._navigate("dashboard"))
+        QTimer.singleShot(1500, self._warmup_catalogs_async)
         if restored_session and str(restored_session.get("token") or "").strip():
-            QTimer.singleShot(150, self._verify_restored_session_bg)
+            QTimer.singleShot(250, self._verify_restored_session_bg)
+        logger.info("[PERF] MainWindow.__init__ completado en %.1f ms", (time.perf_counter() - t0) * 1000.0)
 
     def _warmup_catalogs_async(self) -> None:
         try:
@@ -1095,6 +1116,7 @@ class MainWindow(QMainWindow):
 
     def _navigate(self, key: str) -> None:
         """Navega al módulo indicado (lazy loading) con RBAC."""
+        t_nav0 = time.perf_counter()
         # Validación RBAC
         allowed = self._get_allowed_nav_keys()
         if allowed and key not in allowed:
@@ -1140,7 +1162,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "_btn_header_nuevo") and self._btn_header_nuevo is not None:
                 self._btn_header_nuevo.setVisible(("lote" in allowed) and key not in ("dashboard", "lote"))
             self.statusBar().showMessage("Listo")
-            logger.debug("Navegado a: %s", key)
+            logger.info("[PERF] Navegación UI a '%s' completada en %.1f ms", key, (time.perf_counter() - t_nav0) * 1000.0)
 
     def _create_page(self, key: str) -> Optional[QWidget]:
         """Instancia la página del módulo (lazy load)."""
@@ -1434,21 +1456,28 @@ class MainWindow(QMainWindow):
                 dash.refresh()
         self._navigate("dashboard")
 
-    def _sync_conn_widgets(self, connected: Optional[bool]) -> None:
+    def _sync_conn_widgets(self, connected: Optional[bool], mode_label: str = "") -> None:
         self._conn_indicator.set_status(connected)
         if hasattr(self, "_header_conn_badge") and self._header_conn_badge is not None:
             if connected is True:
-                self._header_conn_badge.set_status("PostgreSQL", "#34C759")
+                lbl_ok = str(mode_label or "").strip() or "PostgreSQL"
+                self._header_conn_badge.set_status(lbl_ok, "#34C759")
             elif connected is False:
                 self._header_conn_badge.set_status("Modo Offline", "#FF9500")
             else:
                 self._header_conn_badge.set_status("Verificando BD…", "#FF9500")
+        dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
+        if dash is not None and hasattr(dash, "set_connection_status"):
+            try:
+                dash.set_connection_status(connected, mode_label)
+            except Exception:
+                pass
 
     def _test_connection(self) -> None:
         from database.connection import db_pool
         self._sync_conn_widgets(None)
         ok = db_pool.test_connection()
-        self._sync_conn_widgets(ok)
+        self._sync_conn_widgets(ok, "PostgreSQL" if ok else "")
         if ok:
             ver = db_pool.get_server_version()
             QMessageBox.information(self, "Conexión Exitosa",
@@ -1467,19 +1496,22 @@ class MainWindow(QMainWindow):
         self._conn_timer = QTimer(self)
         self._conn_timer.timeout.connect(self._check_connection_bg)
         self._conn_timer.start(30_000)
-        QTimer.singleShot(800, self._check_connection_bg)
+        QTimer.singleShot(50, self._check_connection_bg)
 
     def _check_connection_bg(self) -> None:
         if getattr(self, "_closing", False) or self._conn_busy:
             return
         self._conn_busy = True
+        self._conn_gen += 1
         init_pool = not self._db_initialized
         self._db_initialized = True
-        QThreadPool.globalInstance().start(_ConnCheckWorker(self._bg_signals, initialize_pool=init_pool))
+        QThreadPool.globalInstance().start(_ConnCheckWorker(self._conn_gen, self._bg_signals, initialize_pool=init_pool))
 
-    def _on_conn_bg_done(self, ok: object) -> None:
+    def _on_conn_bg_done(self, gen_id: int, ok: object, mode_label: str) -> None:
         self._conn_busy = False
-        self._sync_conn_widgets(bool(ok))
+        if gen_id != getattr(self, "_conn_gen", 0):
+            return
+        self._sync_conn_widgets(bool(ok), mode_label)
 
     def _verify_restored_session_bg(self) -> None:
         saved = self._restored_session

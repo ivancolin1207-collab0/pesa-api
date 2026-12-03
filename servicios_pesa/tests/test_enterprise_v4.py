@@ -7081,5 +7081,255 @@ class TestV445KpiGlobalFusionAppKPIsYRBAC(unittest.TestCase):
             self.assertEqual(client.get("/api/admin/kpi-calidad/documentos").status_code, 403, rol)
 
 
+class TestV446NoFreezePonderacionesAppKPIsYRedisenioUI(unittest.TestCase):
+    """Verifica arranque sin freeze (< 500 ms, 0 I/O síncrono), ponderaciones/faltas AppKPIs y validación 100%."""
+
+    def test_01_startup_sin_freeze_cero_io_sincrono_en_hilo_principal(self) -> None:
+        import os
+        import threading
+        import time
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication([])
+
+        import psycopg2
+        from auth.session_context import session
+        from database.connection import db_pool
+        from sync_manager import sync_manager
+        from ui.main_window import MainWindow
+        from ui.widgets.dashboard_widget import DashboardWidget
+
+        main_thread_sync_calls: list[str] = []
+
+        def _rec(tag: str):
+            def _fn(*_a, **_k):
+                if threading.current_thread() is threading.main_thread():
+                    main_thread_sync_calls.append(tag)
+                    raise AssertionError(f"Llamada síncrona prohibida en hilo GUI: {tag}")
+                raise ConnectionError("Worker background aislado en test")
+            return _fn
+
+        session.set(user_id=1, username="ivancolin1207", nombre_completo="Iván Colín", roles=["Administrador"], jwt_token="tok")
+        try:
+            with patch.object(psycopg2, "connect", side_effect=_rec("psycopg2.connect")), \
+                 patch.object(db_pool, "get_connection", side_effect=_rec("db_pool.get_connection")), \
+                 patch.object(sync_manager, "is_online", side_effect=_rec("sync_manager.is_online")), \
+                 patch.object(MainWindow, "_start_conn_monitor", lambda _s: None), \
+                 patch.object(MainWindow, "_verify_restored_session_bg", lambda _s: None), \
+                 patch.object(MainWindow, "_warmup_catalogs_async", lambda _s: None):
+                t0 = time.perf_counter()
+                mw = MainWindow()
+                mw.show()
+                mw_ms = (time.perf_counter() - t0) * 1000.0
+
+                t1 = time.perf_counter()
+                dash = DashboardWidget()
+                dash.show()
+                dash_ms = (time.perf_counter() - t1) * 1000.0
+                _app.processEvents()
+
+                print(f"\n[PERF_TEST] MainWindow startup: {mw_ms:.1f} ms | DashboardWidget: {dash_ms:.1f} ms")
+                self.assertEqual(main_thread_sync_calls, [], "No debe haber llamadas síncronas BD/red en hilo GUI al arrancar")
+                self.assertLess(mw_ms, 500.0, f"Arranque MainWindow lento en hilo GUI: {mw_ms:.1f} ms")
+                self.assertLess(dash_ms, 500.0, f"Construcción DashboardWidget lenta en hilo GUI: {dash_ms:.1f} ms")
+                dash.close()
+                with patch.object(mw, "closeEvent", lambda ev: ev.accept()):
+                    mw.close()
+        finally:
+            session.logout()
+
+    def test_02_auditoria_appkpis_4_kpis_23_criterios_y_validacion_pesos_100(self) -> None:
+        import sqlite3
+        import types
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from services.kpi_global_service import (
+            SEED_CRITERIOS,
+            SEED_KPIS,
+            calcular_resumen_kpi_global,
+            validar_ponderaciones_area,
+        )
+
+        # 1. Paridad exacta de catálogo de KPIs y 23 faltas reales en ./AppKPIs/kpis.db
+        db_path = Path(__file__).resolve().parents[2] / "AppKPIs" / "kpis.db"
+        self.assertTrue(db_path.exists())
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            db_kpis = conn.execute(
+                """
+                SELECT k.codigo, k.nombre, v.peso_porcentaje, v.meta_objetivo, v.umbral_amarillo
+                FROM kpis k
+                JOIN kpi_config_vigencia v ON v.kpi_id = k.id AND v.vigente_hasta IS NULL
+                WHERE k.activo = 1
+                ORDER BY k.id
+                """
+            ).fetchall()
+            db_crits = conn.execute(
+                """
+                SELECT k.codigo AS kpi_codigo, c.nombre_criterio, c.puntos_maximos
+                FROM kpi_criterios c
+                JOIN kpis k ON k.id = c.kpi_id
+                WHERE c.activo = 1
+                ORDER BY c.id
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        self.assertEqual(len(db_kpis), len(SEED_KPIS))
+        self.assertEqual(len(db_crits), len(SEED_CRITERIOS))
+        for r_db, r_seed in zip(db_kpis, SEED_KPIS):
+            self.assertEqual(r_db["codigo"], r_seed["codigo"])
+            self.assertEqual(float(r_db["peso_porcentaje"]), float(r_seed["peso_porcentaje"]))
+            self.assertEqual(float(r_db["meta_objetivo"]), float(r_seed["meta_objetivo"]))
+            self.assertEqual(float(r_db["umbral_amarillo"]), float(r_seed["umbral_amarillo"]))
+        for c_db, c_seed in zip(db_crits, SEED_CRITERIOS):
+            self.assertEqual(c_db["kpi_codigo"], c_seed["kpi_codigo"])
+            self.assertEqual(c_db["nombre_criterio"], c_seed["nombre_criterio"])
+            self.assertEqual(float(c_db["puntos_maximos"]), float(c_seed["puntos_maximos"]))
+
+        ok_100, tot_100, _ = validar_ponderaciones_area(SEED_KPIS)
+        self.assertTrue(ok_100)
+        self.assertEqual(tot_100, 100.0)
+        ok_bad, tot_bad, _ = validar_ponderaciones_area([{"nombre": "A", "peso_porcentaje": 60.0}, {"nombre": "B", "peso_porcentaje": 30.0}])
+        self.assertFalse(ok_bad)
+        self.assertEqual(tot_bad, 90.0)
+
+        # 2. Backend PUT /config rechaza suma != 100% con HTTP 400, acepta 100% solo ADMIN y recalcula ranking
+        if "asyncpg" not in sys.modules:
+            sys.modules["asyncpg"] = types.ModuleType("asyncpg")
+        if "jose" not in sys.modules:
+            jm = types.ModuleType("jose")
+            jm.JWTError = Exception
+            jm.jwt = types.SimpleNamespace(encode=lambda *a, **k: "tok", decode=lambda *a, **k: {})
+            sys.modules["jose"] = jm
+        if "passlib.context" not in sys.modules:
+            pm = types.ModuleType("passlib")
+            pc = types.ModuleType("passlib.context")
+            pc.CryptContext = lambda *a, **k: types.SimpleNamespace(verify=lambda *a: True, hash=lambda x: x)
+            sys.modules["passlib"] = pm
+            sys.modules["passlib.context"] = pc
+        if "pydantic_settings" not in sys.modules:
+            ps = types.ModuleType("pydantic_settings")
+            ps.BaseSettings = object
+            sys.modules["pydantic_settings"] = ps
+
+        from pesa_api.core.database import get_db
+        from pesa_api.core.security import get_current_user
+        from pesa_api.routers import kpi_global_router
+
+        class _FakeWeightsDb:
+            def __init__(self) -> None:
+                self.areas = [{"id": 1, "nombre": "Servicio", "descripcion": "Soporte", "activa": True}]
+                self.personal = [{"id": 1, "area_id": 1, "codigo_empleado": "EMP-1", "nombre_completo": "Alan Guevara", "puesto": "Jefe", "usuario_id": None, "activo": True}]
+                self.kpis = [
+                    {"id": 1, "area_id": 1, "codigo": "DOC", "nombre": "Documentación", "descripcion": "", "tipo_medicion": "PORCENTAJE", "unidad": "%", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 25.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True},
+                    {"id": 2, "area_id": 1, "codigo": "TIEMPO", "nombre": "Tiempo", "descripcion": "", "tipo_medicion": "TIEMPO_INDICE", "unidad": "min", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 25.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True},
+                    {"id": 3, "area_id": 1, "codigo": "CALIDAD", "nombre": "Calidad", "descripcion": "", "tipo_medicion": "PORCENTAJE", "unidad": "%", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 30.0, "meta_objetivo": 95.0, "umbral_amarillo": 80.0, "activo": True},
+                    {"id": 4, "area_id": 1, "codigo": "ACTITUD", "nombre": "Actitud", "descripcion": "", "tipo_medicion": "RUBRICA_PUNTOS", "unidad": "pts", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 20.0, "meta_objetivo": 85.0, "umbral_amarillo": 70.0, "activo": True},
+                ]
+                self.criterios = [
+                    {"id": 1, "kpi_id": 1, "nombre_criterio": "Ortografía", "puntos_maximos": 10.0, "es_penalizacion": True, "activo": True},
+                ]
+                self.evals = [
+                    {"id": 1, "area_id": 1, "area_nombre": "Servicio", "empleado_id": 1, "empleado_nombre": "Alan Guevara", "kpi_id": 1, "kpi_codigo": "DOC", "kpi_nombre": "Documentación", "anio": 2026, "mes": 12, "fecha_evento": "2026-12-03", "referencia_externa": "OS-1", "valor_objetivo": 100.0, "valor_real": 80.0, "puntaje_normalizado": 80.0, "comentario": "", "evaluado_por_id": 1, "evaluado_por_nombre": "Admin", "evaluado_por_rol": "ADMIN"},
+                    {"id": 2, "area_id": 1, "area_nombre": "Servicio", "empleado_id": 1, "empleado_nombre": "Alan Guevara", "kpi_id": 2, "kpi_codigo": "TIEMPO", "kpi_nombre": "Tiempo", "anio": 2026, "mes": 12, "fecha_evento": "2026-12-03", "referencia_externa": "OS-1", "valor_objetivo": 100.0, "valor_real": 100.0, "puntaje_normalizado": 100.0, "comentario": "", "evaluado_por_id": 1, "evaluado_por_nombre": "Admin", "evaluado_por_rol": "ADMIN"},
+                ]
+
+            async def execute(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if s.startswith("update kpi_global_kpis set nombre"):
+                    kid = int(args[5])
+                    for k in self.kpis:
+                        if k["id"] == kid:
+                            k["nombre"] = str(args[0])
+                            k["peso_porcentaje"] = float(args[1])
+                            k["meta_objetivo"] = float(args[2])
+                            k["umbral_amarillo"] = float(args[3])
+                            k["activo"] = bool(args[4])
+                elif s.startswith("update kpi_global_criterios set nombre_criterio"):
+                    cid = int(args[3])
+                    for c in self.criterios:
+                        if c["id"] == cid:
+                            c["nombre_criterio"] = str(args[0])
+                            c["puntos_maximos"] = float(args[1])
+                            c["activo"] = bool(args[2])
+                elif s.startswith("insert into kpi_global_criterios"):
+                    self.criterios.append({"id": len(self.criterios) + 1, "kpi_id": int(args[0]), "nombre_criterio": str(args[1]), "puntos_maximos": float(args[2]), "es_penalizacion": True, "activo": bool(args[3])})
+                return "OK"
+
+            async def fetchval(self, sql: str, *args):
+                return len(self.areas) if "from kpi_global_areas" in sql.lower() else 0
+
+            async def fetchrow(self, sql: str, *args):
+                return None
+
+            async def fetch(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "from kpi_global_areas" in s:
+                    return self.areas
+                if "from kpi_global_personal" in s:
+                    return self.personal
+                if "from kpi_global_kpis" in s:
+                    return self.kpis
+                if "from kpi_global_criterios" in s:
+                    return self.criterios
+                if "distinct anio, mes" in s:
+                    return [{"anio": 2026, "mes": 12}]
+                if "from kpi_global_evaluaciones" in s:
+                    return self.evals
+                return []
+
+        fake_db = _FakeWeightsDb()
+        active_user = {"id": 1, "username": "admin", "nombre_completo": "Admin", "role": "admin"}
+        app = FastAPI()
+        app.include_router(kpi_global_router.router, prefix="/api/kpi-global")
+        app.dependency_overrides[get_db] = lambda: fake_db
+        app.dependency_overrides[get_current_user] = lambda: active_user
+        client = TestClient(app)
+
+        # Antes: DOC(80)*25 + TIEMPO(100)*25 / 50 = 90.00
+        r_before = client.get("/api/kpi-global/resumen?anio=2026&mes=12")
+        self.assertEqual(r_before.status_code, 200)
+        self.assertEqual(r_before.json()["ranking"][0]["calificacion"], 90.0)
+
+        # Suma != 100% -> 400 Bad Request
+        bad_payload = {
+            "kpis": [
+                {"id": 1, "nombre": "Documentación", "peso_porcentaje": 10.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0},
+                {"id": 2, "nombre": "Tiempo", "peso_porcentaje": 25.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0},
+                {"id": 3, "nombre": "Calidad", "peso_porcentaje": 30.0, "meta_objetivo": 95.0, "umbral_amarillo": 80.0},
+                {"id": 4, "nombre": "Actitud", "peso_porcentaje": 20.0, "meta_objetivo": 85.0, "umbral_amarillo": 70.0},
+            ]
+        }
+        self.assertEqual(client.put("/api/kpi-global/config", json=bad_payload).status_code, 400)
+
+        # Logística y Recepción -> 403 al editar ponderaciones
+        valid_payload = {
+            "kpis": [
+                {"id": 1, "nombre": "Documentación", "peso_porcentaje": 40.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0},
+                {"id": 2, "nombre": "Tiempo", "peso_porcentaje": 20.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0},
+                {"id": 3, "nombre": "Calidad", "peso_porcentaje": 20.0, "meta_objetivo": 95.0, "umbral_amarillo": 80.0},
+                {"id": 4, "nombre": "Actitud", "peso_porcentaje": 20.0, "meta_objetivo": 85.0, "umbral_amarillo": 70.0},
+            ],
+            "criterios": [{"id": 1, "kpi_id": 1, "nombre_criterio": "Ortografía severa", "puntos_maximos": 15.0, "activo": True}],
+        }
+        for rol in ("logistica", "recepcion", "tecnico"):
+            active_user["role"] = rol
+            self.assertEqual(client.put("/api/kpi-global/config", json=valid_payload).status_code, 403)
+
+        # Admin guarda nuevas ponderaciones (40/20/20/20 = 100%) -> recalcula inmediatamente:
+        # (80*40 + 100*20) / 60 = 5200 / 60 = 86.67
+        active_user["role"] = "admin"
+        r_upd = client.put("/api/kpi-global/config", json=valid_payload)
+        self.assertEqual(r_upd.status_code, 200)
+        r_after = client.get("/api/kpi-global/resumen?anio=2026&mes=12")
+        self.assertEqual(r_after.status_code, 200)
+        self.assertEqual(r_after.json()["ranking"][0]["calificacion"], 86.67)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1986,10 +1986,12 @@ class DashboardWidget(QWidget):
         self._swr = SwrCache(ttl_seconds=20.0)
         self._data_cache: dict = {}
         self._cache_valid: bool = False
+        self._last_conn_online: Optional[bool] = None
+        self._last_conn_label: str = ""
 
         self._build_ui()
         # Primera carga: incluir filtros (load_filters=True)
-        QTimer.singleShot(200, lambda: self._async_refresh(load_filters=True))
+        QTimer.singleShot(50, lambda: self._async_refresh(load_filters=True))
 
         # Auto-sync silencioso en background
         self._auto_sync_timer = QTimer(self)
@@ -2590,13 +2592,13 @@ class DashboardWidget(QWidget):
         self._lbl_conn_mode = QLabel()
         self._lbl_conn_mode.setFixedHeight(20)
         self._lbl_conn_mode.setProperty("role", "subSectionTitle")
-        self._update_conn_badge()
+        self._update_conn_badge(None)
         lay.addWidget(self._lbl_conn_mode)
 
         self._lbl_pending_count = QLabel()
         self._lbl_pending_count.setProperty("role", "warningText")
         lay.addWidget(self._lbl_pending_count)
-        self._refresh_pending_count()
+        QTimer.singleShot(150, self._refresh_pending_count)
 
         # ── Indicador de carga asíncrona ────────────────────────────────────
         self._lbl_loading = QLabel("Actualizando datos…")
@@ -2945,17 +2947,36 @@ class DashboardWidget(QWidget):
 
 
     # =========================================================================
-    # Badges de conexion
+    # Badges de conexion (100% no bloqueante; el sondeo corre en QThreadPool)
     # =========================================================================
-    def _update_conn_badge(self) -> None:
+    def set_connection_status(self, is_online: Optional[bool], label_override: str = "") -> None:
+        """Actualiza de forma instantánea el indicador de conexión desde un worker en background."""
+        self._last_conn_online = is_online
+        self._last_conn_label = str(label_override or "").strip()
+        self._update_conn_badge(is_online, self._last_conn_label)
+
+    def _update_conn_badge(self, is_online: Optional[bool] = None, label_override: str = "") -> None:
         if not hasattr(self, "_lbl_conn_mode"):
             return
-        is_on = bool(_HAS_SYNC and _sync_manager and _sync_manager.is_online())
+        if is_online is None:
+            is_online = getattr(self, "_last_conn_online", None)
+        lbl_ovr = str(label_override or getattr(self, "_last_conn_label", "") or "").strip()
+
+        if is_online is None:
+            if hasattr(self, "_sync_conn_dot") and self._sync_conn_dot is not None:
+                self._sync_conn_dot.setStyleSheet("background-color: #FF9500; border-radius: 3px;")
+            self._lbl_conn_mode.setText("Verificando conexión…")
+            self._lbl_conn_mode.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #8E8E93; background: transparent;"
+            )
+            return
+
         if hasattr(self, "_sync_conn_dot") and self._sync_conn_dot is not None:
-            dot_c = "#16A34A" if is_on else "#D97706"
+            dot_c = "#16A34A" if is_online else "#D97706"
             self._sync_conn_dot.setStyleSheet(f"background-color: {dot_c}; border-radius: 3px;")
-        if is_on:
-            self._lbl_conn_mode.setText("Conectado · PostgreSQL")
+        if is_online:
+            txt = f"Conectado · {lbl_ovr}" if lbl_ovr else "Conectado · PostgreSQL"
+            self._lbl_conn_mode.setText(txt)
             self._lbl_conn_mode.setStyleSheet(
                 "font-size: 12px; font-weight: 600; background: transparent;"
             )
@@ -3027,7 +3048,6 @@ class DashboardWidget(QWidget):
         self._cache_valid = False
         self._data_cache.clear()
         self._refresh_pending_count()
-        self._update_conn_badge()
         self._async_refresh(load_filters=False, force=True)
 
     def _on_sync_clicked(self) -> None:
@@ -3084,7 +3104,6 @@ class DashboardWidget(QWidget):
         self._cache_valid = False
         self._data_cache.clear()
         self._refresh_pending_count()
-        self._update_conn_badge()
         self._async_refresh(load_filters=False, force=True)
         if _show_toast:
             _show_toast(self, "Sin pendientes locales. Lista actualizada desde PostgreSQL.", level="success")
@@ -3299,7 +3318,6 @@ class DashboardWidget(QWidget):
         self._card_proceso.set_value(str(proceso))
         self._card_cerrados.set_value(str(terminadas))
         self._card_fisicos.set_value(str(fisicos))
-        self._update_conn_badge()
         self._refresh_pending_count()
         # Actualizar caché de KPIs
         self._data_cache['kpis'] = (total, proceso, terminadas, fisicos)

@@ -134,7 +134,7 @@ def _parse_db_url(url: str) -> dict:
         "database":         (p.path or "/pesa_db").lstrip("/"),
         "user":             p.username or "pesa_user",
         "password":         p.password or os.getenv("PESA_DB_PASSWORD", ""),
-        "connect_timeout":  30,   # Render puede tardar ~10-15s la primera query
+        "connect_timeout":  int(os.getenv("PESA_DB_CONNECT_TIMEOUT", "4")),
         "application_name": APP_NAME,
         "options":          "-c search_path=public",
         "sslmode":          "require" if p.hostname and (".render.com" in p.hostname or "sslmode=require" in url) else "require",
@@ -159,7 +159,7 @@ else:
         "database":         db_name,
         "user":             db_user,
         "password":         db_pass,
-        "connect_timeout":  30,
+        "connect_timeout":  int(os.getenv("PESA_DB_CONNECT_TIMEOUT", "4")),
         "application_name": APP_NAME,
         "options":          "-c search_path=public",
         "sslmode":          ssl_mode,

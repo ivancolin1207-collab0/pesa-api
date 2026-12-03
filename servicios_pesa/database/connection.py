@@ -5,6 +5,7 @@ optimizado para el entorno VPN (latencia variable).
 """
 import logging
 import os
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Generator, Optional
@@ -62,11 +63,17 @@ class DatabasePool:
     _instance: Optional["DatabasePool"] = None
     _pool: Optional[pg_pool.ThreadedConnectionPool] = None
     _config: dict = {}
+    _init_lock = threading.RLock()
+    _schema_ensured: bool = False
 
     def __new__(cls) -> "DatabasePool":
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
+
+    def is_pool_ready(self) -> bool:
+        """Retorna True si el pool ya fue inicializado, sin bloquear red."""
+        return self._pool is not None
 
     # ── Inicialización ────────────────────────────────────────────────────────
 
@@ -75,96 +82,93 @@ class DatabasePool:
         db_config: Optional[dict] = None,
         min_conn: int = 1,
         max_conn: int = 8,
+        force: bool = False,
     ) -> None:
         """
-        Inicializa el pool de conexiones.
-
-        Args:
-            db_config: Diccionario con parámetros de conexión psycopg2.
-                       Si es None, usa la configuración de config.py.
-            min_conn: Número mínimo de conexiones en el pool.
-            max_conn: Número máximo de conexiones en el pool.
+        Inicializa el pool de conexiones de forma thread-safe (con lock y DDL una sola vez).
         """
-        if db_config is not None:
-            self._config = db_config
-        else:
-            # Importación diferida para evitar ciclos
-            from config import DB_CONFIG
-            self._config = DB_CONFIG.copy()
+        with self._init_lock:
+            if self._pool is not None and not force and db_config is None:
+                return
 
-        # Cerrar pool existente si hay uno
-        if self._pool is not None:
+            if db_config is not None:
+                self._config = db_config.copy()
+            else:
+                from config import DB_CONFIG
+                self._config = DB_CONFIG.copy()
+            self._config.setdefault("connect_timeout", 4)
+
+            if self._pool is not None:
+                try:
+                    self._pool.closeall()
+                except Exception:
+                    pass
+                self._pool = None
+
+            def _try_create_pool(cfg: dict) -> None:
+                """Intenta crear el pool con la configuración dada."""
+                self._pool = pg_pool.ThreadedConnectionPool(
+                    minconn=min_conn,
+                    maxconn=max_conn,
+                    **cfg,
+                )
+
+            primary_error: Optional[str] = None
             try:
-                self._pool.closeall()
-            except Exception:
-                pass
-            self._pool = None
-
-        def _try_create_pool(cfg: dict) -> None:
-            """Intenta crear el pool con la configuración dada."""
-            self._pool = pg_pool.ThreadedConnectionPool(
-                minconn=min_conn,
-                maxconn=max_conn,
-                **cfg,
-            )
-
-        # ── Intento 1: host configurado (puede ser LAN o localhost) ───────────
-        primary_error: Optional[str] = None
-        try:
-            _try_create_pool(self._config)
-            logger.info(
-                "Pool de conexiones inicializado: %s:%s/%s (min=%d, max=%d)",
-                self._config.get('host'), self._config.get('port'),
-                self._config.get('database'), min_conn, max_conn,
-            )
-            self._ensure_schema()
-            return  # éxito con el host primario
-
-        except (OperationalError, UnicodeDecodeError) as exc:
-            primary_error = _safe_pg_error_str(exc)
-            logger.warning(
-                "Conexión a host primario %s:%s falló: %s",
-                self._config.get('host'), self._config.get('port'), primary_error,
-            )
-
-        # ── Intento 2: fallback automático a 127.0.0.1 ───────────────────────
-        # Solo aplica cuando el host primario NO es ya localhost.
-        _primary_host = str(self._config.get("host", "")).strip()
-        _is_local = _primary_host in ("127.0.0.1", "localhost", "::1", "")
-
-        if not _is_local:
-            logger.info("Intentando fallback local a 127.0.0.1…")
-            _fallback_cfg = dict(self._config)
-            _fallback_cfg["host"] = "127.0.0.1"
-            try:
-                _try_create_pool(_fallback_cfg)
+                _try_create_pool(self._config)
                 logger.info(
-                    "Pool inicializado en fallback local: 127.0.0.1:%s/%s",
-                    _fallback_cfg.get('port'), _fallback_cfg.get('database'),
+                    "Pool de conexiones inicializado: %s:%s/%s (min=%d, max=%d)",
+                    self._config.get('host'), self._config.get('port'),
+                    self._config.get('database'), min_conn, max_conn,
                 )
-                self._ensure_schema()
-                return  # éxito con fallback local
+                if not self._schema_ensured:
+                    self._ensure_schema()
+                    self._schema_ensured = True
+                return
 
-            except (OperationalError, UnicodeDecodeError) as fallback_exc:
-                fallback_error = _safe_pg_error_str(fallback_exc)
-                logger.warning("Fallback local también falló: %s", fallback_error)
-                # Reportar ambos errores para diagnóstico
-                primary_error = (
-                    f"Host {_primary_host}: {primary_error}\n"
-                    f"Fallback 127.0.0.1: {fallback_error}"
+            except (OperationalError, UnicodeDecodeError) as exc:
+                primary_error = _safe_pg_error_str(exc)
+                logger.warning(
+                    "Conexión a host primario %s:%s falló: %s",
+                    self._config.get('host'), self._config.get('port'), primary_error,
                 )
 
-        # ── Sin conexión disponible ────────────────────────────────────────────
-        logger.error("Error al crear pool de conexiones: %s", primary_error)
-        raise DatabaseConnectionError(
-            f"No se pudo conectar a PostgreSQL en "
-            f"{self._config.get('host')}:{self._config.get('port')}.\n"
-            f"Detalle: {primary_error}\n\n"
-            "Verifique:\n"
-            "  \u2022 La VPN/SD-WAN est\u00e9 activa y conectada\n"
-            "  \u2022 El servidor PostgreSQL est\u00e9 iniciado\n"
-            "  \u2022 Las credenciales en .env o config.py sean correctas"
-        )
+            _primary_host = str(self._config.get("host", "")).strip()
+            _is_local = _primary_host in ("127.0.0.1", "localhost", "::1", "")
+
+            if not _is_local:
+                logger.info("Intentando fallback local a 127.0.0.1…")
+                _fallback_cfg = dict(self._config)
+                _fallback_cfg["host"] = "127.0.0.1"
+                try:
+                    _try_create_pool(_fallback_cfg)
+                    logger.info(
+                        "Pool inicializado en fallback local: 127.0.0.1:%s/%s",
+                        _fallback_cfg.get('port'), _fallback_cfg.get('database'),
+                    )
+                    if not self._schema_ensured:
+                        self._ensure_schema()
+                        self._schema_ensured = True
+                    return
+
+                except (OperationalError, UnicodeDecodeError) as fallback_exc:
+                    fallback_error = _safe_pg_error_str(fallback_exc)
+                    logger.warning("Fallback local también falló: %s", fallback_error)
+                    primary_error = (
+                        f"Host {_primary_host}: {primary_error}\n"
+                        f"Fallback 127.0.0.1: {fallback_error}"
+                    )
+
+            logger.error("Error al crear pool de conexiones: %s", primary_error)
+            raise DatabaseConnectionError(
+                f"No se pudo conectar a PostgreSQL en "
+                f"{self._config.get('host')}:{self._config.get('port')}.\n"
+                f"Detalle: {primary_error}\n\n"
+                "Verifique:\n"
+                "  \u2022 La VPN/SD-WAN est\u00e9 activa y conectada\n"
+                "  \u2022 El servidor PostgreSQL est\u00e9 iniciado\n"
+                "  \u2022 Las credenciales en .env o config.py sean correctas"
+            )
 
 
 
@@ -294,6 +298,24 @@ class DatabasePool:
             conn = self._pool.getconn()  # type: ignore[union-attr]
             conn.autocommit = True
             with conn.cursor() as cur:
+                try:
+                    cur.execute(
+                        """
+                        SELECT
+                            EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='celdas_json')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='es_entrenamiento')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
+                            AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL
+                            AND to_regclass('public.kpi_global_areas') IS NOT NULL
+                        """
+                    )
+                    row_fast = cur.fetchone()
+                    if row_fast and bool(row_fast[0]):
+                        logger.info("_ensure_schema: fast-path OK (esquema ya actualizado).")
+                        return
+                except Exception:
+                    pass
+
                 for stmt in _MIGRATIONS:
                     try:
                         cur.execute(stmt)

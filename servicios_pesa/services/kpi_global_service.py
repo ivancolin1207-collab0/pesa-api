@@ -272,6 +272,33 @@ def calcular_calificacion_global(
     return round(num / den, 2)
 
 
+def validar_ponderaciones_area(kpis_area: Iterable[Dict[str, Any]]) -> Tuple[bool, float, str]:
+    """Valida reglas estrictas de AppKPIs para un área: pesos > 0, 0<=amarillo<=meta<=100 y suma=100%."""
+    activos = [k for k in (kpis_area or []) if k.get("activo", True)]
+    if not activos:
+        return False, 0.0, "El área debe tener al menos un KPI activo."
+    suma = 0.0
+    for k in activos:
+        nom = str(k.get("nombre") or "KPI").strip()
+        if not nom:
+            return False, 0.0, "El nombre del KPI no puede estar vacío."
+        try:
+            peso = float(k.get("peso_porcentaje") or 0.0)
+            meta = float(k.get("meta_objetivo") if k.get("meta_objetivo") is not None else 90.0)
+            amar = float(k.get("umbral_amarillo") if k.get("umbral_amarillo") is not None else 75.0)
+        except (TypeError, ValueError):
+            return False, 0.0, f"Valores numéricos inválidos en KPI '{nom}'."
+        if peso <= 0.0 or peso > 100.0:
+            return False, round(suma, 2), f"La ponderación de '{nom}' debe ser > 0% y <= 100%."
+        if not (0.0 <= amar <= meta <= 100.0):
+            return False, round(suma, 2), f"Umbrales inválidos en '{nom}': requiere 0 <= Amarillo <= Verde <= 100."
+        suma += peso
+    suma_r = round(suma, 2)
+    if abs(suma_r - 100.0) > 0.01:
+        return False, suma_r, f"La suma de ponderaciones debe ser exactamente 100.00% (actual: {suma_r:.2f}%)."
+    return True, suma_r, ""
+
+
 def calcular_resumen_kpi_global(
     *,
     evaluaciones: List[Dict[str, Any]],

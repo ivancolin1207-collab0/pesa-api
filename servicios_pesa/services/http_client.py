@@ -28,7 +28,7 @@ except ImportError:
     urllib3 = None  # type: ignore[assignment]
     _HAS_URLLIB3 = False
 
-DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (6.0, 25.0)
+DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (4.0, 15.0)
 
 _lock = threading.Lock()
 _session = None
@@ -40,7 +40,7 @@ def _normalize_timeout(timeout: Any) -> tuple[float, float] | float:
         return (float(timeout[0]), float(timeout[1]))
     try:
         t = float(timeout)
-        return (min(6.0, max(1.0, t)), t)
+        return (min(4.0, max(1.0, t)), t)
     except Exception:
         return DEFAULT_HTTP_TIMEOUT
 
