@@ -30,8 +30,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from nom010_engine import (
     _to_decimal_flexible,
+    actualizar_observaciones_con_max_prima,
     clasificar_instrumento_nom010,
     evaluar_mediciones_nom010,
+    generar_leyenda_max_prima,
     normalizar_clase_exactitud,
 )
 from informe_ajuste_pdf import generar_pdf_informe_ajuste
@@ -1491,6 +1493,23 @@ def construir_borrador_desde_os(
         or pdf_meta.get("observaciones")
         or "Se realiza ajuste metrológico dejando el instrumento operando dentro de EMT en servicio conforme a NOM-010-SCFI-1994."
     ).strip()
+    leyenda_max_prima = generar_leyenda_max_prima(
+        nom["capacidad_maxima"],
+        unidad=unidad,
+        d=nom["division_e"],
+        repetibilidad=rep_eval,
+        excentricidad=exc_eval,
+        linealidad=eval_res["puntos"],
+        carga_excentricidad=carga_exc_def,
+        aplica_excentricidad=bool(aplica_exc),
+        aplica_cargas_sustitucion=bool(usa_sust),
+    )
+    obs_val = actualizar_observaciones_con_max_prima(
+        obs_val,
+        "",
+        leyenda_max_prima,
+        editado_manualmente=False,
+    )
 
     return {
         "os_id": os_row.get("id"),
@@ -1533,6 +1552,7 @@ def construir_borrador_desde_os(
             else ("NO CUMPLE CON EMT EN SERVICIO" if eval_res["todos_cumplen"] is False else "PENDIENTE DE EVALUACIÓN")
         ),
         "observaciones": obs_val,
+        "leyenda_max_prima_auto": leyenda_max_prima,
         "tecnico_id": os_row.get("id_tecnico") or os_row.get("tecnico_id"),
         "tecnico_nombre": str(os_row.get("tecnico_nombre") or ""),
         "firma_tecnico_b64": os_row.get("firma_tecnico_b64") or os_row.get("firma_tecnico_descargada") or os_row.get("firma_digital") or "",

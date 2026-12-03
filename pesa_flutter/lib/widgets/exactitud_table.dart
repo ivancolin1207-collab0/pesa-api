@@ -11,6 +11,8 @@ class ExactitudTable extends StatefulWidget {
   final ValueChanged<List<Map<String, dynamic>>> onChanged;
   /// División mínima en kg — controla decimales y validación de múltiplos
   final double? divMin;
+  /// Carga objetivo sugerida según NOM-010 (ej. 'Alcance objetivo (100% Máx): 1 000 kg')
+  final String? cargaSugeridaHint;
   /// Widget opcional al final de la tabla (ej. observaciones + dictamen + botón a firmas)
   final Widget? footer;
 
@@ -20,6 +22,7 @@ class ExactitudTable extends StatefulWidget {
     required this.rows,
     required this.onChanged,
     this.divMin,
+    this.cargaSugeridaHint,
     this.footer,
   });
 
@@ -192,6 +195,22 @@ class _ExactitudTableState extends State<ExactitudTable>
                     ],
                   ),
                   const SizedBox(height: 12),
+                  if (widget.cargaSugeridaHint != null && widget.cargaSugeridaHint!.trim().isNotEmpty) ...[
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: c.surfaceMuted,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Text(
+                        widget.cargaSugeridaHint!,
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.textSecondary),
+                      ),
+                    ),
+                  ],
                   Table(
                     border: TableBorder.all(color: c.border),
                     columnWidths: const {

@@ -29,6 +29,8 @@ class ExcentricidadTable extends StatefulWidget {
   final ValueChanged<String>? onGeometriaChanged;
   /// Callback cuando el técnico cambia el número de secciones (camionera)
   final ValueChanged<int>? onNumSeccionesChanged;
+  /// Carga objetivo sugerida según NOM-010 (ej. 'Carga sugerida (1/3 Máx): 340 kg')
+  final String? cargaSugeridaHint;
 
   const ExcentricidadTable({
     super.key,
@@ -44,6 +46,7 @@ class ExcentricidadTable extends StatefulWidget {
     this.onMotivoNoChanged,
     this.onGeometriaChanged,
     this.onNumSeccionesChanged,
+    this.cargaSugeridaHint,
   });
 
   @override
@@ -606,6 +609,21 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                     ),
                   ),
                 ),
+                if (widget.cargaSugeridaHint != null && widget.cargaSugeridaHint!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: c.surfaceMuted,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: c.border),
+                    ),
+                    child: Text(
+                      widget.cargaSugeridaHint!,
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.textSecondary),
+                    ),
+                  ),
+                ],
                 if (cargaInvalida) ...[
                   const SizedBox(height: 6),
                   Text(

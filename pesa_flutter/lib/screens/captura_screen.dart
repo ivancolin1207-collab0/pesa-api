@@ -15,6 +15,7 @@ import '../services/sync_service.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 import '../services/tipo_servicio_rules.dart';
 import '../services/metrology_helper.dart';
+import '../utils/metrologia_max_prima.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/pesa_components.dart';
@@ -201,6 +202,9 @@ class _CapturaScreenState extends State<CapturaScreen>
   bool   _dataLoaded = false;
   int    _dataVersion = 0;
   bool   _mostrarErroresInstrumento = false;
+  String _ultimaLeyendaMaxPrima = '';
+  bool   _obsMaxPrimaManual = false;
+  bool   _actualizandoObsAuto = false;
 
   static const _tiposInstrumento = [
     'Báscula de plataforma',
@@ -233,6 +237,7 @@ class _CapturaScreenState extends State<CapturaScreen>
     _divMinCtrl.addListener(() {
       if (mounted) setState(() {});
     });
+    _obsCtrl.addListener(_onObsManualCheck);
     _precargaCampos();
     _normalizarTipoServicio(); // garantiza que id_tipo_servicio nunca quede null si hay nombre
     _loadLocalData();
@@ -981,11 +986,116 @@ class _CapturaScreenState extends State<CapturaScreen>
       _actualizarCargasSugeridas(force: false);
     }
 
+    // Inicializar estado de leyenda Max' sin sobrescribir notas históricas editadas
+    final leyendaInit = _calcularLeyendaMaxPrimaActual();
+    final txtInit = _obsCtrl.text;
+    final matchInit = leyendaMaxPrimaRegex.firstMatch(txtInit);
+    if (matchInit != null) {
+      _ultimaLeyendaMaxPrima = matchInit.group(0)!.trim();
+      _obsMaxPrimaManual = leyendaInit.isNotEmpty && _ultimaLeyendaMaxPrima != leyendaInit;
+    } else if (leyendaInit.isNotEmpty && txtInit.trim().isNotEmpty) {
+      _ultimaLeyendaMaxPrima = leyendaInit;
+      _obsMaxPrimaManual = true;
+    } else if (leyendaInit.isNotEmpty && txtInit.trim().isEmpty) {
+      _ultimaLeyendaMaxPrima = leyendaInit;
+      _actualizandoObsAuto = true;
+      try {
+        _obsCtrl.text = leyendaInit;
+      } finally {
+        _actualizandoObsAuto = false;
+      }
+      _obsMaxPrimaManual = false;
+    }
+
     if (mounted) {
       setState(() {
         _dataLoaded = true;
         _dataVersion++;
       });
+    }
+  }
+
+  double? get _capMaxDouble => double.tryParse(_capMaxCtrl.text.trim().replaceAll(',', '.'));
+
+  String? get _cargaSugeridaRepHint {
+    final sug = sugerirCargaRepetibilidad(_capMaxDouble, d: _dValue);
+    if (sug == null || sug <= 0) return null;
+    return 'Carga sugerida (50% Máx): ${formatearCargaObjetivoHint(sug, unidad: _unidadMedida)}';
+  }
+
+  String? get _cargaSugeridaExcHint {
+    if (!_aplExc) return null;
+    final sug = sugerirCargaExcentricidad(_capMaxDouble, d: _dValue);
+    if (sug == null || sug <= 0) return null;
+    return 'Carga sugerida (1/3 Máx): ${formatearCargaObjetivoHint(sug, unidad: _unidadMedida)}';
+  }
+
+  String? get _cargaSugeridaLinHint {
+    final cap = _capMaxDouble;
+    if (cap == null || cap <= 0) return null;
+    return 'Alcance objetivo (100% Máx): ${formatearCargaObjetivoHint(cap, unidad: _unidadMedida)}';
+  }
+
+  String _calcularLeyendaMaxPrimaActual() {
+    return generarLeyendaMaxPrima(
+      capacidadMaxima: _capMaxDouble,
+      unidad: _unidadMedida,
+      d: _dValue,
+      repetibilidad: _repRows,
+      excentricidad: _excRows,
+      linealidad: _exacRows,
+      aplicaExcentricidad: _aplExc,
+      aplicaCargasSustitucion: _usaSustitucion,
+    );
+  }
+
+  void _onObsManualCheck() {
+    if (_actualizandoObsAuto || !_dataLoaded) return;
+    final txt = _obsCtrl.text;
+    if (_ultimaLeyendaMaxPrima.isNotEmpty) {
+      if (!txt.contains(_ultimaLeyendaMaxPrima)) {
+        if (!_obsMaxPrimaManual && mounted) {
+          setState(() => _obsMaxPrimaManual = true);
+        } else {
+          _obsMaxPrimaManual = true;
+        }
+      }
+    } else {
+      final m = leyendaMaxPrimaRegex.firstMatch(txt);
+      if (m != null) {
+        _ultimaLeyendaMaxPrima = m.group(0)!.trim();
+      }
+    }
+  }
+
+  void _sincronizarNotaMaxPrimaObservaciones({bool forzar = false}) {
+    if (!_dataLoaded && !forzar) return;
+    final prevManual = _obsMaxPrimaManual;
+    final prevUltima = _ultimaLeyendaMaxPrima;
+    if (forzar) {
+      _obsMaxPrimaManual = false;
+    }
+    final nueva = _calcularLeyendaMaxPrimaActual();
+    final actual = _obsCtrl.text;
+    final nuevoTxt = actualizarObservacionesConMaxPrima(
+      textoActual: actual,
+      leyendaAnterior: _ultimaLeyendaMaxPrima,
+      leyendaNueva: nueva,
+      editadoManualmente: _obsMaxPrimaManual,
+    );
+    if (!_obsMaxPrimaManual) {
+      _ultimaLeyendaMaxPrima = nueva;
+      if (nuevoTxt != actual) {
+        _actualizandoObsAuto = true;
+        try {
+          _obsCtrl.text = nuevoTxt;
+        } finally {
+          _actualizandoObsAuto = false;
+        }
+      }
+    }
+    if (mounted && (forzar || prevManual != _obsMaxPrimaManual || prevUltima != _ultimaLeyendaMaxPrima)) {
+      setState(() {});
     }
   }
 
@@ -1589,7 +1699,8 @@ class _CapturaScreenState extends State<CapturaScreen>
               hasError: _mostrarErroresInstrumento && _capMaxCtrl.text.trim().isEmpty,
               onChanged: (_) {
                 _actualizarCargasSugeridas();
-                if (_mostrarErroresInstrumento) setState(() {});
+                _sincronizarNotaMaxPrimaObservaciones();
+                if (mounted) setState(() {});
               },
             ),
             Row(
@@ -1602,6 +1713,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                     hasError: _mostrarErroresInstrumento && _divMinCtrl.text.trim().isEmpty,
                     onChanged: (_) {
                       _actualizarCargasSugeridas();
+                      _sincronizarNotaMaxPrimaObservaciones();
                       if (_mostrarErroresInstrumento) setState(() {});
                     },
                   ),
@@ -1616,12 +1728,15 @@ class _CapturaScreenState extends State<CapturaScreen>
                       DropdownMenuItem(value: 'kg', child: Text('kg', style: TextStyle(fontWeight: FontWeight.bold))),
                       DropdownMenuItem(value: 'g',  child: Text('g',  style: TextStyle(fontWeight: FontWeight.bold))),
                     ],
-                    onChanged: (v) => setState(() {
-                      _unidadMedida = v ?? 'kg';
-                      _os['unidad_medida'] = _unidadMedida;
-                      _dataVersion++;
-                      _actualizarCargasSugeridas();
-                    }),
+                    onChanged: (v) {
+                      setState(() {
+                        _unidadMedida = v ?? 'kg';
+                        _os['unidad_medida'] = _unidadMedida;
+                        _dataVersion++;
+                        _actualizarCargasSugeridas();
+                      });
+                      _sincronizarNotaMaxPrimaObservaciones();
+                    },
                   ),
                 ),
               ],
@@ -1675,49 +1790,52 @@ class _CapturaScreenState extends State<CapturaScreen>
                     ButtonSegment(value: true,  label: Text('Sí')),
                   ],
                   selected: {_aplExc},
-                  onSelectionChanged: (s) => setState(() {
-                    final nuevoVal = s.first;
-                    _aplExcOverride = nuevoVal;
-                    _os['aplica_excentricidad'] = nuevoVal;
-                    if (nuevoVal) {
-                      _os['motivo_no_excentricidad'] = '';
-                      _os['tipo_no_apto'] = '';
-                      _os['motivo_no_aplica'] = '';
-                      _os['tipo_no_aplica_exc'] = null;
-                      if (_puntosApoyo < 4) {
-                        _puntosApoyo = getPuntosApoyoPorDefecto(_tipoInstrumento, fallback: 5);
-                        if (_puntosApoyo < 4) _puntosApoyo = 5;
-                        _os['puntos_apoyo'] = _puntosApoyo;
+                  onSelectionChanged: (s) {
+                    setState(() {
+                      final nuevoVal = s.first;
+                      _aplExcOverride = nuevoVal;
+                      _os['aplica_excentricidad'] = nuevoVal;
+                      if (nuevoVal) {
+                        _os['motivo_no_excentricidad'] = '';
+                        _os['tipo_no_apto'] = '';
+                        _os['motivo_no_aplica'] = '';
+                        _os['tipo_no_aplica_exc'] = null;
+                        if (_puntosApoyo < 4) {
+                          _puntosApoyo = getPuntosApoyoPorDefecto(_tipoInstrumento, fallback: 5);
+                          if (_puntosApoyo < 4) _puntosApoyo = 5;
+                          _os['puntos_apoyo'] = _puntosApoyo;
+                        }
+                        _geometriaExcentricidad = getGeometriaPorDefecto(_tipoInstrumento);
+                        _os['geometria_excentricidad'] = _geometriaExcentricidad;
+                        _os['geometria_plataforma']    = _geometriaExcentricidad;
+                        if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc < 2) {
+                          _numSeccionesExc = 4;
+                        }
+                        _os['num_secciones']       = _numSeccionesExc;
+                        _os['secciones_camionera'] = _numSeccionesExc;
+                        final numPos = _geometriaExcentricidad == 'Camionera' ? _numSeccionesExc.clamp(2, 50) : 5;
+                        if (_excRows.isEmpty) {
+                          _excRows = List.generate(numPos, (i) => {
+                            'posicion_id': i + 1,
+                            'carga': _cargaExcAutoCalculada,
+                            'lectura_inicial': null,
+                            'lectura_final': null,
+                            'error': null,
+                            'valido_d': true,
+                          });
+                        }
+                        _actualizarCargasSugeridas(force: false);
+                      } else {
+                        _motivoNoExcentricidad = inferirMotivoNoExcentricidad(_motivoNoExcentricidad, _tipoInstrumento);
+                        _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
+                        _os['tipo_no_apto']            = _motivoNoExcentricidad;
+                        _os['motivo_no_aplica']        = _motivoNoExcentricidad;
+                        _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
                       }
-                      _geometriaExcentricidad = getGeometriaPorDefecto(_tipoInstrumento);
-                      _os['geometria_excentricidad'] = _geometriaExcentricidad;
-                      _os['geometria_plataforma']    = _geometriaExcentricidad;
-                      if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc < 2) {
-                        _numSeccionesExc = 4;
-                      }
-                      _os['num_secciones']       = _numSeccionesExc;
-                      _os['secciones_camionera'] = _numSeccionesExc;
-                      final numPos = _geometriaExcentricidad == 'Camionera' ? _numSeccionesExc.clamp(2, 50) : 5;
-                      if (_excRows.isEmpty) {
-                        _excRows = List.generate(numPos, (i) => {
-                          'posicion_id': i + 1,
-                          'carga': _cargaExcAutoCalculada,
-                          'lectura_inicial': null,
-                          'lectura_final': null,
-                          'error': null,
-                          'valido_d': true,
-                        });
-                      }
-                      _actualizarCargasSugeridas(force: false);
-                    } else {
-                      _motivoNoExcentricidad = inferirMotivoNoExcentricidad(_motivoNoExcentricidad, _tipoInstrumento);
-                      _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-                      _os['tipo_no_apto']            = _motivoNoExcentricidad;
-                      _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-                      _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
-                    }
-                    _dataVersion++;
-                  }),
+                      _dataVersion++;
+                    });
+                    _sincronizarNotaMaxPrimaObservaciones();
+                  },
                   style: const ButtonStyle(visualDensity: VisualDensity.compact),
                 ),
               ],
@@ -1951,27 +2069,30 @@ class _CapturaScreenState extends State<CapturaScreen>
                     ButtonSegment(value: true,  label: Text('Sí')),
                   ],
                   selected: {_usaSustitucion},
-                  onSelectionChanged: (s) => setState(() {
-                    _usaSustitucion = s.first;
-                    if (_usaSustitucion && _numEnlacesSustitucion < 1) {
-                      _numEnlacesSustitucion = 5;
-                    }
-                    final int cantEnl = _usaSustitucion ? _numEnlacesSustitucion : 0;
-                    _os['aplica_cargas_sustitucion'] = _usaSustitucion;
-                    _os['aplica_enlaces_sustitucion'] = _usaSustitucion;
-                    _os['aplica_sustitucion'] = _usaSustitucion;
-                    _os['usa_sustitucion'] = _usaSustitucion;
-                    _os['es_sustitucion'] = _usaSustitucion;
-                    _os['es_enlace_sustitucion'] = _usaSustitucion;
-                    _os['cantidad_enlaces'] = cantEnl;
-                    _os['num_enlaces_sustitucion'] = cantEnl;
-                    _os['num_enlaces'] = cantEnl;
-                    if (!_usaSustitucion) {
-                      _os['aplica_sustituto'] = false;
-                      _os['sustitutos'] = const <Map<String, dynamic>>[];
-                    }
-                    _dataVersion++;
-                  }),
+                  onSelectionChanged: (s) {
+                    setState(() {
+                      _usaSustitucion = s.first;
+                      if (_usaSustitucion && _numEnlacesSustitucion < 1) {
+                        _numEnlacesSustitucion = 5;
+                      }
+                      final int cantEnl = _usaSustitucion ? _numEnlacesSustitucion : 0;
+                      _os['aplica_cargas_sustitucion'] = _usaSustitucion;
+                      _os['aplica_enlaces_sustitucion'] = _usaSustitucion;
+                      _os['aplica_sustitucion'] = _usaSustitucion;
+                      _os['usa_sustitucion'] = _usaSustitucion;
+                      _os['es_sustitucion'] = _usaSustitucion;
+                      _os['es_enlace_sustitucion'] = _usaSustitucion;
+                      _os['cantidad_enlaces'] = cantEnl;
+                      _os['num_enlaces_sustitucion'] = cantEnl;
+                      _os['num_enlaces'] = cantEnl;
+                      if (!_usaSustitucion) {
+                        _os['aplica_sustituto'] = false;
+                        _os['sustitutos'] = const <Map<String, dynamic>>[];
+                      }
+                      _dataVersion++;
+                    });
+                    _sincronizarNotaMaxPrimaObservaciones();
+                  },
                   style: const ButtonStyle(visualDensity: VisualDensity.compact),
                 ),
               ],
@@ -2090,7 +2211,11 @@ class _CapturaScreenState extends State<CapturaScreen>
       key: ValueKey('rep_${_dataVersion}_$_dValue'),
       rows: _repRows,
       divMin: _dValue,
-      onChanged: (r) => _repRows = r,
+      cargaSugeridaHint: _cargaSugeridaRepHint,
+      onChanged: (r) {
+        _repRows = r;
+        _sincronizarNotaMaxPrimaObservaciones();
+      },
       footer: SizedBox(
         width: double.infinity,
         height: 50,
@@ -2201,6 +2326,7 @@ class _CapturaScreenState extends State<CapturaScreen>
             tipoInstrumento: _tipoInstrumento,
             aplicaExcentricidad: _aplExc,
             motivoNoExcentricidad: _motivoNoExcentricidad,
+            cargaSugeridaHint: _cargaSugeridaExcHint,
             onMotivoNoChanged: (mot) {
               setState(() {
                 _motivoNoExcentricidad = mot;
@@ -2231,7 +2357,10 @@ class _CapturaScreenState extends State<CapturaScreen>
                 _os['secciones_camionera'] = sec;
               });
             },
-            onChanged: (r) => _excRows = r,
+            onChanged: (r) {
+              _excRows = r;
+              _sincronizarNotaMaxPrimaObservaciones();
+            },
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
@@ -2272,7 +2401,11 @@ class _CapturaScreenState extends State<CapturaScreen>
         divMin: _dValue,
         sustitutos: _sustitutosRows,
         unidadMedida: _unidadMedida,
-        onChanged: (r) => _exacRows = r,
+        cargaSugeridaHint: _cargaSugeridaLinHint,
+        onChanged: (r) {
+          _exacRows = r;
+          _sincronizarNotaMaxPrimaObservaciones();
+        },
         onSustitutosChanged: (s) => _sustitutosRows = s,
         footer: _buildExactitudFooter(folio),
       );
@@ -2282,7 +2415,11 @@ class _CapturaScreenState extends State<CapturaScreen>
       numPuntos: nPuntos,
       rows: _exacRows,
       divMin: _dValue,
-      onChanged: (r) => _exacRows = r,
+      cargaSugeridaHint: _cargaSugeridaLinHint,
+      onChanged: (r) {
+        _exacRows = r;
+        _sincronizarNotaMaxPrimaObservaciones();
+      },
       footer: _buildExactitudFooter(folio),
     );
   }
@@ -2291,6 +2428,12 @@ class _CapturaScreenState extends State<CapturaScreen>
   Widget _buildExactitudFooter(String folio) {
     final c = PesaColors.of(context);
     final nombreVacio = _firmaClienteNombreCtrl.text.trim().isEmpty;
+    final leyendaActual = _calcularLeyendaMaxPrimaActual();
+    final obsTextoActual = _obsCtrl.text;
+    final notaAutoActiva =
+        leyendaActual.isNotEmpty && obsTextoActual.contains(leyendaActual) && !_obsMaxPrimaManual;
+    final mostrarRegenerar =
+        _obsMaxPrimaManual && (leyendaActual.isNotEmpty || leyendaMaxPrimaRegex.hasMatch(obsTextoActual));
     return Card(
       elevation: 0,
       shape: RoundedRectangleBorder(
@@ -2307,12 +2450,36 @@ class _CapturaScreenState extends State<CapturaScreen>
               children: [
                 Icon(Icons.notes, color: c.brandAccent, size: 20),
                 const SizedBox(width: 8),
-                Text(
-                  'Observaciones del Servicio',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: c.textPrimary),
+                Expanded(
+                  child: Text(
+                    'Observaciones del Servicio',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: c.textPrimary),
+                  ),
                 ),
+                if (mostrarRegenerar)
+                  TextButton.icon(
+                    onPressed: () => _sincronizarNotaMaxPrimaObservaciones(forzar: true),
+                    icon: Icon(Icons.refresh, size: 14, color: c.textSecondary),
+                    label: Text(
+                      "Regenerar nota Max'",
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textSecondary),
+                    ),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
               ],
             ),
+            if (notaAutoActiva || mostrarRegenerar) ...[
+              const SizedBox(height: 4),
+              Text(
+                notaAutoActiva
+                    ? "Nota Max' generada automáticamente · Editable"
+                    : "Observaciones editadas manualmente",
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: c.textSecondary),
+              ),
+            ],
             const SizedBox(height: 10),
             TextField(
               controller: _obsCtrl,

@@ -1670,7 +1670,13 @@ class PdfService {
   // 8. OBSERVACIONES — ajuste multilínea dinámico sin cortes
   // ══════════════════════════════════════════════════════════════════════════
   pw.Widget _buildObservaciones(Map<String, dynamic> orden) {
-    final String obsTexto = (orden['observaciones'] ?? orden['observaciones_tecnico'] ?? '').toString().trim();
+    final String obsRaw = (orden['observaciones'] ?? orden['observaciones_tecnico'] ?? '').toString().trim();
+    final String obsTexto = obsRaw
+        .replaceAll('\u2032', "'")
+        .replaceAll('\u2019', "'")
+        .replaceAll('\u2018', "'")
+        .replaceAll('\u00b4', "'")
+        .replaceAll('\u25a0', '-');
     final double obsFontSize = obsTexto.length > 350
         ? 6.8
         : (obsTexto.length > 200 ? 7.5 : 8.5);

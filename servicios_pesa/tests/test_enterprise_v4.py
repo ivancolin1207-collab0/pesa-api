@@ -5574,5 +5574,239 @@ class TestV441ExcentricidadCargaErrorDualYFirmaOS(unittest.TestCase):
                 doc.close()
 
 
+class TestV442LeyendaMaxPrimaObservaciones(unittest.TestCase):
+    """Pruebas unitarias e integración PyQt6/PDF para cargas objetivo y leyenda Max'."""
+
+    def test_01_cargas_objetivo_y_todos_los_escenarios_leyenda_max_prima(self) -> None:
+        from nom010_engine import (
+            generar_leyenda_max_prima,
+            sugerir_carga_excentricidad,
+            sugerir_carga_repetibilidad,
+        )
+
+        # 1. Cargas sugeridas NOM-010 para Max = 1000 kg, d = 0.5 kg
+        self.assertEqual(sugerir_carga_repetibilidad(1000, 0.5), 500.0)
+        self.assertEqual(sugerir_carga_excentricidad(1000, 0.5), 340.0)
+
+        # Escenario 1: Todas cumplen objetivo (500, 340, 1000) -> sin leyenda
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=500,
+                carga_excentricidad=340,
+                carga_max_linealidad=1000,
+                aplica_excentricidad=True,
+            ),
+            "",
+        )
+
+        # Escenario 2: Solo Repetibilidad por debajo (400)
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=400,
+                carga_excentricidad=340,
+                carga_max_linealidad=1000,
+                aplica_excentricidad=True,
+            ),
+            "Se realiza prueba de Repetibilidad con Max' = 400 kg en común acuerdo con el cliente.",
+        )
+
+        # Escenario 3: Repetibilidad (400) y Excentricidad (300) con distinto Max'
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=400,
+                carga_excentricidad=300,
+                carga_max_linealidad=1000,
+                aplica_excentricidad=True,
+            ),
+            "Se realiza prueba de Repetibilidad con Max' = 400 kg y Excentricidad con Max' = 300 kg en común acuerdo con el cliente.",
+        )
+
+        # Escenario 4: Las 3 pruebas con distinto Max' (400, 300, 800)
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=400,
+                carga_excentricidad=300,
+                carga_max_linealidad=800,
+                aplica_excentricidad=True,
+            ),
+            "Se realiza prueba de Repetibilidad con Max' = 400 kg, Excentricidad con Max' = 300 kg y Linealidad con Max' = 800 kg en común acuerdo con el cliente.",
+        )
+
+        # Escenario 5: Mismo valor Max' (300 kg) en Repetibilidad y Excentricidad
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=300,
+                carga_excentricidad=300,
+                carga_max_linealidad=1000,
+                aplica_excentricidad=True,
+            ),
+            "Se realiza prueba de Repetibilidad y Excentricidad con Max' = 300 kg en común acuerdo con el cliente.",
+        )
+
+        # Escenario 6: Tolva con aplica_excentricidad=False no menciona Excentricidad
+        self.assertEqual(
+            generar_leyenda_max_prima(
+                1000,
+                unidad="kg",
+                d=0.5,
+                carga_repetibilidad=500,
+                carga_excentricidad=100,
+                carga_max_linealidad=1000,
+                aplica_excentricidad=False,
+            ),
+            "",
+        )
+
+    def test_02_fusion_no_destructiva_sin_duplicacion_en_borrador_desde_os(self) -> None:
+        from nom010_engine import actualizar_observaciones_con_max_prima
+        from services.informe_ajuste_service import construir_borrador_desde_os
+
+        # Fusión preserva notas manuales y respeta editado_manualmente
+        manual_txt = "Cliente solicita revisión en turno vespertino."
+        ley1 = "Se realiza prueba de Repetibilidad con Max' = 400 kg en común acuerdo con el cliente."
+        ley2 = "Se realiza prueba de Repetibilidad con Max' = 350 kg en común acuerdo con el cliente."
+        comb = actualizar_observaciones_con_max_prima(manual_txt, "", ley1, editado_manualmente=False)
+        self.assertIn(manual_txt, comb)
+        self.assertIn(ley1, comb)
+        comb2 = actualizar_observaciones_con_max_prima(comb, ley1, ley2, editado_manualmente=False)
+        self.assertEqual(comb2.count("Se realiza prueba de"), 1)
+        self.assertIn(manual_txt, comb2)
+        self.assertIn(ley2, comb2)
+        comb_manual = actualizar_observaciones_con_max_prima(comb2 + " Nota custom", ley2, "", editado_manualmente=True)
+        self.assertIn("Nota custom", comb_manual)
+        self.assertIn(ley2, comb_manual)
+
+        # Precarga desde OS que YA contiene la leyenda Max' no duplica
+        os_row = {
+            "id": 9901,
+            "folio_os": "OS-26-990",
+            "cliente_nombre": "Industrias PESA",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 1000.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": True,
+            "carga_excentricidad": 300.0,
+            "observaciones": f"Servicio en planta.\n{ley1}",
+        }
+        borrador = construir_borrador_desde_os(
+            os_row,
+            det_repetibilidad=[{"punto": "1", "carga_conocida": 400.0, "indicacion_inicial": 400.0, "indicacion_final": 400.0}],
+            det_excentricidad=[
+                {"posicion": "Centro", "carga_conocida": 300.0, "indicacion_inicial": 300.0, "indicacion_final": 300.0},
+                {"posicion": "Esquina 1", "carga_conocida": 300.0, "indicacion_inicial": 300.0, "indicacion_final": 300.0},
+            ],
+            det_exactitud=[
+                {"punto": 1, "carga_conocida": 200.0, "indicacion_inicial": 200.0, "indicacion_final": 200.0},
+                {"punto": 2, "carga_conocida": 800.0, "indicacion_inicial": 800.0, "indicacion_final": 800.0},
+            ],
+        )
+        obs_b = borrador["observaciones"]
+        self.assertIn("Servicio en planta.", obs_b)
+        self.assertEqual(obs_b.count("Se realiza prueba de"), 1)
+        self.assertIn("Max' = 400 kg", obs_b)
+        self.assertIn("Max' = 300 kg", obs_b)
+        self.assertIn("Max' = 800 kg", obs_b)
+
+    def test_03_pyqt6_offscreen_live_max_prima_y_pdf_2_paginas_sin_cuadros(self) -> None:
+        import tempfile
+        import fitz
+        from PyQt6.QtWidgets import QApplication
+        from unittest.mock import patch
+        from auth.session_context import session
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.informe_ajuste_service import construir_borrador_desde_os
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        os_row = {
+            "id": 9902,
+            "folio_os": "OS-26-992",
+            "cliente_nombre": "Planta Modelo S.A.",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 1000.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": True,
+            "carga_excentricidad": 340.0,
+            "observaciones": "Ajuste general realizado.",
+        }
+        borrador = construir_borrador_desde_os(
+            os_row,
+            det_repetibilidad=[{"punto": "1", "carga_conocida": 500.0, "indicacion_inicial": 500.0, "indicacion_final": 500.0}],
+            det_excentricidad=[{"posicion": "Centro", "carga_conocida": 340.0, "indicacion_inicial": 340.0, "indicacion_final": 340.0}],
+            det_exactitud=[{"punto": 1, "carga_conocida": 1000.0, "indicacion_inicial": 1000.0, "indicacion_final": 1000.0}],
+        )
+        self.assertEqual(borrador["observaciones"], "Ajuste general realizado.")
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
+            theme_manager.apply("light", persist=False)
+            with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                tab = InformesAjusteTab()
+            tab._cargar_en_formulario(borrador, is_new=True)
+            _app.processEvents()
+            self.assertIn("500 kg", tab.lbl_cargas_sugeridas_pruebas.text())
+            self.assertIn("340 kg", tab.lbl_cargas_sugeridas_pruebas.text())
+            self.assertEqual(tab.ed_observaciones.toPlainText().strip(), "Ajuste general realizado.")
+
+            # Bajar carga de excentricidad a 300 kg -> debe actualizar en vivo sin borrar nota previa
+            tab.ed_carga_exc_uniforme.setText("300")
+            tab._on_carga_exc_uniforme_changed()
+            _app.processEvents()
+            obs_vivo = tab.ed_observaciones.toPlainText()
+            self.assertIn("Ajuste general realizado.", obs_vivo)
+            self.assertIn("Se realiza prueba de Excentricidad con Max' = 300 kg en común acuerdo con el cliente.", obs_vivo)
+
+            # Simular edición manual del usuario -> siguientes cambios de carga no pisan lo editado manualmente
+            tab.ed_observaciones.setPlainText(obs_vivo + "\nNota manual del metrólogo.")
+            tab.ed_observaciones.setPlainText("Texto editado a mano por el usuario.")
+            _app.processEvents()
+            tab.ed_carga_exc_uniforme.setText("250")
+            tab._on_carga_exc_uniforme_changed()
+            _app.processEvents()
+            self.assertEqual(tab.ed_observaciones.toPlainText(), "Texto editado a mano por el usuario.")
+
+            # Botón "Regenerar nota Max'" restaura la leyenda con 250 kg
+            tab.btn_regen_max_prima.click()
+            _app.processEvents()
+            self.assertIn("Max' = 250 kg", tab.ed_observaciones.toPlainText())
+
+            payload = tab._recolectar_payload()
+            tab.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_pdf = Path(td) / "INF-MAX-PRIMA.pdf"
+            pdf_bytes = generar_pdf_informe_ajuste(payload, output_path=str(out_pdf))
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                self.assertEqual(len(doc), 2)
+                full_txt = "\n".join(doc[i].get_text("text") for i in range(len(doc)))
+                self.assertIn("Max' = 250 kg", full_txt)
+                self.assertNotIn("■", full_txt)
+            finally:
+                doc.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

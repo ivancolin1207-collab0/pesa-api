@@ -632,3 +632,284 @@ def evaluar_mediciones_nom010(
         "total_puntos": len(evaluados),
         "puntos_no_cumplen": sum(1 for r in evaluados if r.get("cumple") is False),
     }
+
+
+# =============================================================================
+# Cargas objetivo NOM-010 y leyenda automática editable de carga reducida (Max')
+# =============================================================================
+
+LEYENDA_MAX_PRIMA_RE = re.compile(
+    r"Se\s+realiza\s+prueba\s+de\s+[^\r\n]*?\s+en\s+com[uú]n\s+acuerdo\s+con\s+el\s+cliente\.?",
+    re.IGNORECASE,
+)
+
+
+def _paso_practico_carga(capacidad_maxima: float, division_d: Optional[float] = None) -> float:
+    """Determina un escalón práctico de pesas patrón según la capacidad máxima y d."""
+    if capacidad_maxima >= 200.0:
+        base_step = 10.0
+    elif capacidad_maxima >= 50.0:
+        base_step = 5.0
+    elif capacidad_maxima >= 10.0:
+        base_step = 1.0
+    elif division_d is not None and division_d > 0:
+        base_step = float(division_d)
+    else:
+        base_step = 0.1
+    if division_d is not None and division_d > base_step:
+        return float(division_d)
+    return float(base_step)
+
+
+def _ceil_to_step(raw_val: float, step: float, cap_max: float) -> float:
+    if step <= 0:
+        return min(round(raw_val, 6), cap_max)
+    q = math.ceil((raw_val / step) - 1e-9)
+    res = round(q * step, 6)
+    if res > cap_max:
+        return round(cap_max, 6)
+    return res
+
+
+def sugerir_carga_repetibilidad(capacidad_maxima: Any, d: Any = None) -> Optional[float]:
+    """Sugiere la carga práctica mínima (>= 50% Máx) para prueba de Repetibilidad."""
+    cap = _to_float(capacidad_maxima)
+    if cap is None or cap <= 0:
+        return None
+    d_val = _to_float(d)
+    if d_val is not None and d_val <= 0:
+        d_val = None
+    step = _paso_practico_carga(cap, d_val)
+    return _ceil_to_step(cap * 0.5, step, cap)
+
+
+def sugerir_carga_excentricidad(capacidad_maxima: Any, d: Any = None) -> Optional[float]:
+    """Sugiere la carga práctica redondeada hacia arriba (>= 1/3 Máx) para Excentricidad."""
+    cap = _to_float(capacidad_maxima)
+    if cap is None or cap <= 0:
+        return None
+    d_val = _to_float(d)
+    if d_val is not None and d_val <= 0:
+        d_val = None
+    step = _paso_practico_carga(cap, d_val)
+    return _ceil_to_step(cap / 3.0, step, cap)
+
+
+def formatear_carga_leyenda(valor: Any, unidad: str = "kg") -> str:
+    """Formatea un valor de carga para leyendas sin ceros decimales innecesarios."""
+    v = _to_float(valor)
+    if v is None:
+        return ""
+    u = (unidad or "kg").strip() or "kg"
+    if abs(v - round(v)) < 1e-6:
+        num_txt = str(int(round(v)))
+    else:
+        num_txt = f"{v:.6f}".rstrip("0").rstrip(".")
+        if num_txt == "-0":
+            num_txt = "0"
+    return f"{num_txt} {u}".strip()
+
+
+def sugerir_cargas_objetivo(
+    capacidad_maxima: Any,
+    d: Any = None,
+    unidad: str = "kg",
+    aplica_excentricidad: bool = True,
+) -> Dict[str, Any]:
+    """Retorna las cargas objetivo sugeridas (50% Rep., 1/3 Exc., 100% Lin.)."""
+    cap = _to_float(capacidad_maxima)
+    u = (unidad or "kg").strip() or "kg"
+    if cap is None or cap <= 0:
+        return {
+            "repetibilidad": None,
+            "excentricidad": None,
+            "linealidad": None,
+            "repetibilidad_texto": "-",
+            "excentricidad_texto": "N/A" if not aplica_excentricidad else "-",
+            "linealidad_texto": "-",
+        }
+    rep = sugerir_carga_repetibilidad(cap, d)
+    exc = sugerir_carga_excentricidad(cap, d) if aplica_excentricidad else None
+    lin = round(cap, 6)
+    return {
+        "repetibilidad": rep,
+        "excentricidad": exc,
+        "linealidad": lin,
+        "repetibilidad_texto": formatear_carga_leyenda(rep, u) if rep is not None else "-",
+        "excentricidad_texto": formatear_carga_leyenda(exc, u) if exc is not None else ("N/A" if not aplica_excentricidad else "-"),
+        "linealidad_texto": formatear_carga_leyenda(lin, u),
+    }
+
+
+def _extraer_carga_subprueba(filas: Optional[List[Dict[str, Any]]]) -> Optional[float]:
+    if not isinstance(filas, list):
+        return None
+    cargas: List[float] = []
+    for row in filas:
+        if not isinstance(row, dict):
+            continue
+        for k in ("carga", "carga_conocida", "valor", "valor_kg", "carga_kg"):
+            val = _to_float(row.get(k))
+            if val is not None and val > 0:
+                cargas.append(val)
+                break
+    return max(cargas) if cargas else None
+
+
+def _extraer_carga_max_linealidad(
+    filas: Optional[List[Dict[str, Any]]],
+    aplica_cargas_sustitucion: bool = False,
+) -> Optional[float]:
+    if not isinstance(filas, list):
+        return None
+    cargas: List[float] = []
+    for row in filas:
+        if not isinstance(row, dict):
+            continue
+        es_sust = bool(aplica_cargas_sustitucion or row.get("es_sustitucion"))
+        val: Optional[float] = None
+        if es_sust or row.get("agua_pesas") is not None or (row.get("agua") is not None and row.get("pesas") is not None):
+            ap = _to_float(row.get("agua_pesas"))
+            if ap is not None and ap > 0:
+                val = ap
+            else:
+                agua = _to_float(row.get("agua"))
+                pesas = _to_float(row.get("pesas"))
+                if agua is not None and pesas is not None and (agua + pesas) > 0:
+                    val = round(agua + pesas, 6)
+        if val is None:
+            for k in ("carga_conocida", "valor_nominal", "carga", "valor", "nominal", "pesas"):
+                cand = _to_float(row.get(k))
+                if cand is not None and cand > 0:
+                    val = cand
+                    break
+        if val is not None and val > 0:
+            cargas.append(val)
+    return max(cargas) if cargas else None
+
+
+def generar_leyenda_max_prima(
+    capacidad_maxima: Any,
+    *,
+    unidad: str = "kg",
+    d: Any = None,
+    repetibilidad: Optional[List[Dict[str, Any]]] = None,
+    excentricidad: Optional[List[Dict[str, Any]]] = None,
+    linealidad: Optional[List[Dict[str, Any]]] = None,
+    carga_repetibilidad: Any = None,
+    carga_excentricidad: Any = None,
+    carga_max_linealidad: Any = None,
+    aplica_excentricidad: bool = True,
+    aplica_cargas_sustitucion: bool = False,
+) -> str:
+    """Genera la leyenda automática editable de carga reducida (Max') con apóstrofo ASCII.
+
+    Evalúa en orden: Repetibilidad (< 50% Máx), Excentricidad si aplica (< 1/3 Máx)
+    y Linealidad (< 100% Máx). Retorna cadena vacía cuando todas alcanzan su objetivo
+    o cuando no hay carga capturada (> 0) por debajo del umbral.
+    """
+    cap = _to_float(capacidad_maxima)
+    if cap is None or cap <= 0:
+        return ""
+    _ = _to_float(d)
+    u = (unidad or "kg").strip() or "kg"
+
+    c_rep = _to_float(carga_repetibilidad)
+    if c_rep is None:
+        c_rep = _extraer_carga_subprueba(repetibilidad)
+
+    c_exc: Optional[float] = None
+    if aplica_excentricidad:
+        c_exc = _to_float(carga_excentricidad)
+        if c_exc is None:
+            c_exc = _extraer_carga_subprueba(excentricidad)
+
+    c_lin = _to_float(carga_max_linealidad)
+    if c_lin is None:
+        c_lin = _extraer_carga_max_linealidad(
+            linealidad,
+            aplica_cargas_sustitucion=aplica_cargas_sustitucion,
+        )
+
+    reducidas: List[Tuple[str, float, str]] = []
+    if c_rep is not None and c_rep > 0 and c_rep < (cap * 0.5) - 1e-6:
+        reducidas.append(("Repetibilidad", c_rep, formatear_carga_leyenda(c_rep, u)))
+    if aplica_excentricidad and c_exc is not None and c_exc > 0 and c_exc < (cap / 3.0) - 1e-6:
+        reducidas.append(("Excentricidad", c_exc, formatear_carga_leyenda(c_exc, u)))
+    if c_lin is not None and c_lin > 0 and c_lin < cap - 1e-6:
+        reducidas.append(("Linealidad", c_lin, formatear_carga_leyenda(c_lin, u)))
+
+    if not reducidas:
+        return ""
+
+    if len(reducidas) == 1:
+        nombre, _, val_txt = reducidas[0]
+        return f"Se realiza prueba de {nombre} con Max' = {val_txt} en común acuerdo con el cliente."
+
+    mismo_valor = all(abs(r[1] - reducidas[0][1]) <= 1e-6 for r in reducidas[1:])
+    if mismo_valor:
+        nombres = [r[0] for r in reducidas]
+        if len(nombres) == 2:
+            lista_pruebas = f"{nombres[0]} y {nombres[1]}"
+        else:
+            lista_pruebas = f"{', '.join(nombres[:-1])} y {nombres[-1]}"
+        return f"Se realiza prueba de {lista_pruebas} con Max' = {reducidas[0][2]} en común acuerdo con el cliente."
+
+    partes = [f"{nombre} con Max' = {val_txt}" for nombre, _, val_txt in reducidas]
+    if len(partes) == 2:
+        cuerpo = f"{partes[0]} y {partes[1]}"
+    else:
+        cuerpo = f"{', '.join(partes[:-1])} y {partes[-1]}"
+    return f"Se realiza prueba de {cuerpo} en común acuerdo con el cliente."
+
+
+def actualizar_observaciones_con_max_prima(
+    texto_actual: str,
+    leyenda_anterior: str,
+    leyenda_nueva: str,
+    editado_manualmente: bool = False,
+) -> str:
+    """Fusiona o actualiza la leyenda Max' en Observaciones sin borrar notas manuales ni duplicarla."""
+    actual = str(texto_actual or "").replace("\r\n", "\n")
+    if editado_manualmente:
+        return actual
+
+    prev = str(leyenda_anterior or "").strip()
+    nueva = str(leyenda_nueva or "").strip()
+
+    # Conservar únicamente líneas no-leyenda y marcar dónde reemplazar la primera leyenda detectada
+    lineas_orig = actual.split("\n") if actual else []
+    nuevas_lineas: List[str] = []
+    reemplazo_hecho = False
+
+    for linea in lineas_orig:
+        linea_norm = linea
+        es_prev = bool(prev and prev in linea_norm)
+        es_regex = bool(LEYENDA_MAX_PRIMA_RE.search(linea_norm))
+        if es_prev or es_regex:
+            # Limpiar cualquier leyenda previa dentro de esa línea preservando texto adicional si lo hubiera
+            limpia = linea_norm
+            if prev and prev in limpia:
+                limpia = limpia.replace(prev, "")
+            limpia = LEYENDA_MAX_PRIMA_RE.sub("", limpia).strip()
+            if limpia:
+                nuevas_lineas.append(limpia)
+            if not reemplazo_hecho:
+                if nueva:
+                    nuevas_lineas.append(nueva)
+                reemplazo_hecho = True
+        else:
+            nuevas_lineas.append(linea_norm)
+
+    if not reemplazo_hecho and nueva:
+        while nuevas_lineas and not nuevas_lineas[-1].strip():
+            nuevas_lineas.pop()
+        nuevas_lineas.append(nueva)
+
+    while nuevas_lineas and not nuevas_lineas[-1].strip():
+        nuevas_lineas.pop()
+    while nuevas_lineas and not nuevas_lineas[0].strip():
+        nuevas_lineas.pop(0)
+
+    return "\n".join(nuevas_lineas)
+

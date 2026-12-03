@@ -50,11 +50,15 @@ from PyQt6.QtWidgets import (
 from auth.session_context import session
 from informe_ajuste_pdf import generar_pdf_informe_ajuste, render_pdf_pages_to_qimages
 from nom010_engine import (
+    LEYENDA_MAX_PRIMA_RE,
+    actualizar_observaciones_con_max_prima,
     clasificar_instrumento_nom010,
     decimales_de_d,
     es_multiplo_de_d,
     evaluar_mediciones_nom010,
     formatear_lectura_d,
+    generar_leyenda_max_prima,
+    sugerir_cargas_objetivo,
 )
 from services.informe_ajuste_service import (
     DEFAULT_METODO_AJUSTE,
@@ -509,6 +513,9 @@ class InformesAjusteTab(QWidget):
         self._preload_seq: int = 0
         self._preview_seq: int = 0
         self._lecturas_d_invalidas_count: int = 0
+        self._last_max_prima_leyenda: str = ""
+        self._obs_max_prima_manual_edit: bool = False
+        self._syncing_max_prima: bool = False
 
         self._bridge = _SignalsBridge(self)
         self._bridge.list_done.connect(self._on_list_done)
@@ -1065,6 +1072,13 @@ class InformesAjusteTab(QWidget):
         self.frm_alerta_division_d.setVisible(False)
         lay.addWidget(self.frm_alerta_division_d)
 
+        self.lbl_cargas_sugeridas_pruebas = QLabel(
+            "Cargas objetivo NOM-010 — Repetibilidad (50% Máx): - · Excentricidad (1/3 Máx): - · Linealidad (100% Máx): -"
+        )
+        self.lbl_cargas_sugeridas_pruebas.setProperty("role", "muted")
+        self.lbl_cargas_sugeridas_pruebas.setWordWrap(True)
+        lay.addWidget(self.lbl_cargas_sugeridas_pruebas)
+
         self.pruebas_stack = QStackedWidget()
 
         # 0: Linealidad / Exactitud (con opción de Cargas de Sustitución)
@@ -1075,7 +1089,7 @@ class InformesAjusteTab(QWidget):
         lin_hdr = QHBoxLayout()
         self.chk_sustitucion = QCheckBox("Prueba con cargas de sustitución (Agua / Pesas)")
         self.chk_sustitucion.setChecked(False)
-        self.chk_sustitucion.stateChanged.connect(lambda _s: self._schedule_preview_refresh())
+        self.chk_sustitucion.stateChanged.connect(self._on_sustitucion_toggled)
         lin_hdr.addWidget(self.chk_sustitucion)
         lin_hdr.addStretch()
         lin_l.addLayout(lin_hdr)
@@ -1133,6 +1147,7 @@ class InformesAjusteTab(QWidget):
         self.ed_carga_exc_uniforme = QLineEdit()
         self.ed_carga_exc_uniforme.setPlaceholderText("Ej. 600")
         self.ed_carga_exc_uniforme.setFixedWidth(105)
+        self.ed_carga_exc_uniforme.textChanged.connect(lambda _t: self._sincronizar_max_prima_observaciones())
         self.ed_carga_exc_uniforme.editingFinished.connect(self._on_carga_exc_uniforme_changed)
         forma_l.addWidget(lbl_ce)
         forma_l.addWidget(self.ed_carga_exc_uniforme)
@@ -1183,12 +1198,30 @@ class InformesAjusteTab(QWidget):
         self.lbl_emt_ref.setProperty("role", "muted")
         lay.addWidget(self.lbl_emt_ref)
 
+        obs_hdr = QHBoxLayout()
+        obs_hdr.setSpacing(8)
         lb_obs = QLabel("Observaciones Técnicas y Conclusiones")
         lb_obs.setProperty("role", "fieldLabel")
-        lay.addWidget(lb_obs)
+        obs_hdr.addWidget(lb_obs)
+        obs_hdr.addStretch()
+
+        self.lbl_nota_max_prima = QLabel("")
+        self.lbl_nota_max_prima.setProperty("role", "muted")
+        self.lbl_nota_max_prima.setVisible(False)
+        obs_hdr.addWidget(self.lbl_nota_max_prima)
+
+        self.btn_regen_max_prima = QPushButton("Regenerar nota Max'")
+        self.btn_regen_max_prima.setProperty("variant", "tableBtn")
+        self.btn_regen_max_prima.setFixedHeight(24)
+        self.btn_regen_max_prima.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_regen_max_prima.clicked.connect(lambda: self._sincronizar_max_prima_observaciones(force=True))
+        self.btn_regen_max_prima.setVisible(False)
+        obs_hdr.addWidget(self.btn_regen_max_prima)
+        lay.addLayout(obs_hdr)
+
         self.ed_observaciones = QTextEdit()
         self.ed_observaciones.setFixedHeight(78)
-        self.ed_observaciones.textChanged.connect(self._schedule_preview_refresh)
+        self.ed_observaciones.textChanged.connect(self._on_observaciones_text_changed)
         lay.addWidget(self.ed_observaciones)
         return w
 
@@ -1846,7 +1879,24 @@ class InformesAjusteTab(QWidget):
         finally:
             self._updating_ui = False
 
+        self._obs_max_prima_manual_edit = False
+        self._last_max_prima_leyenda = ""
         self._recalcular_nom010_en_vivo(schedule_preview=False)
+        leyenda_init = self._calcular_leyenda_max_prima_actual()
+        txt_init = self.ed_observaciones.toPlainText()
+        if is_new:
+            self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
+        else:
+            m_init = LEYENDA_MAX_PRIMA_RE.search(txt_init)
+            if m_init:
+                leyenda_en_txt = m_init.group(0).strip()
+                self._last_max_prima_leyenda = leyenda_en_txt
+                if leyenda_init and leyenda_en_txt != leyenda_init:
+                    self._obs_max_prima_manual_edit = True
+            elif leyenda_init:
+                self._last_max_prima_leyenda = leyenda_init
+                self._obs_max_prima_manual_edit = True
+        self._actualizar_cargas_sugeridas_ui()
         self._set_patrones_error_highlight(False)
         self._sync_action_buttons_by_state_and_role()
 
@@ -1900,6 +1950,105 @@ class InformesAjusteTab(QWidget):
         self.btn_abrir_pdf.setVisible(bool(self._last_pdf_bytes or self._current_id))
         self.btn_descargar_pdf.setVisible(est == ESTADO_APROBADO)
         self.btn_reabrir_admin.setVisible(est == ESTADO_APROBADO and es_admin_user and bool(self._current_id))
+        if hasattr(self, "btn_regen_max_prima") and not editable:
+            self.btn_regen_max_prima.setVisible(False)
+
+    def _actualizar_cargas_sugeridas_ui(self) -> None:
+        if not hasattr(self, "lbl_cargas_sugeridas_pruebas"):
+            return
+        cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
+        div_e = self._division_e_float()
+        unidad = self.cmb_unidad.currentText()
+        aplica_exc = self.chk_aplica_exc.isChecked() if hasattr(self, "chk_aplica_exc") else True
+        sug = sugerir_cargas_objetivo(cap, div_e, unidad=unidad, aplica_excentricidad=aplica_exc)
+        exc_txt = sug["excentricidad_texto"] if aplica_exc else "N/A (no aplica)"
+        self.lbl_cargas_sugeridas_pruebas.setText(
+            f"Cargas objetivo NOM-010 — Repetibilidad (50% Máx): {sug['repetibilidad_texto']}  ·  "
+            f"Excentricidad (1/3 Máx): {exc_txt}  ·  Linealidad (100% Máx): {sug['linealidad_texto']}"
+        )
+        self._actualizar_estado_badge_max_prima()
+
+    def _calcular_leyenda_max_prima_actual(self) -> str:
+        cap = _safe_float_cell_txt(self.ed_cap.text()) or 0.0
+        div_e = self._division_e_float()
+        unidad = self.cmb_unidad.currentText()
+        aplica_exc = self.chk_aplica_exc.isChecked() if hasattr(self, "chk_aplica_exc") else True
+        usa_sust = self.chk_sustitucion.isChecked() if hasattr(self, "chk_sustitucion") else False
+        rep_rows = self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep") if hasattr(self, "tbl_repetibilidad") else []
+        exc_rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc") if (aplica_exc and hasattr(self, "tbl_excentricidad")) else []
+        med_rows = self._leer_tabla_exactitud() if hasattr(self, "tbl_mediciones") else []
+        carga_exc_uni = _safe_float_cell_txt(self.ed_carga_exc_uniforme.text()) if (aplica_exc and hasattr(self, "ed_carga_exc_uniforme")) else None
+        return generar_leyenda_max_prima(
+            cap,
+            unidad=unidad,
+            d=div_e,
+            repetibilidad=rep_rows,
+            excentricidad=exc_rows,
+            linealidad=med_rows,
+            carga_excentricidad=carga_exc_uni,
+            aplica_excentricidad=aplica_exc,
+            aplica_cargas_sustitucion=usa_sust,
+        )
+
+    def _actualizar_estado_badge_max_prima(self, leyenda_actual: Optional[str] = None) -> None:
+        if not hasattr(self, "lbl_nota_max_prima") or not hasattr(self, "btn_regen_max_prima"):
+            return
+        est = normalizar_estado_informe(self._current_data.get("estado"))
+        editable = est != ESTADO_APROBADO
+        ley = leyenda_actual if leyenda_actual is not None else self._calcular_leyenda_max_prima_actual()
+        txt_obs = self.ed_observaciones.toPlainText() if hasattr(self, "ed_observaciones") else ""
+        tiene_leyenda_activa = bool(ley and ley in txt_obs and not self._obs_max_prima_manual_edit)
+        if tiene_leyenda_activa:
+            self.lbl_nota_max_prima.setText("Nota Max' generada automáticamente · Editable")
+            self.lbl_nota_max_prima.setVisible(True)
+        elif self._obs_max_prima_manual_edit and (ley or LEYENDA_MAX_PRIMA_RE.search(txt_obs)):
+            self.lbl_nota_max_prima.setText("Observaciones editadas manualmente")
+            self.lbl_nota_max_prima.setVisible(True)
+        else:
+            self.lbl_nota_max_prima.setText("")
+            self.lbl_nota_max_prima.setVisible(False)
+        mostrar_regen = bool(editable and self._obs_max_prima_manual_edit and (ley or LEYENDA_MAX_PRIMA_RE.search(txt_obs)))
+        self.btn_regen_max_prima.setVisible(mostrar_regen)
+
+    def _on_observaciones_text_changed(self) -> None:
+        if self._updating_ui or self._syncing_max_prima:
+            return
+        txt = self.ed_observaciones.toPlainText()
+        if self._last_max_prima_leyenda:
+            if self._last_max_prima_leyenda not in txt:
+                self._obs_max_prima_manual_edit = True
+        else:
+            m = LEYENDA_MAX_PRIMA_RE.search(txt)
+            if m:
+                self._last_max_prima_leyenda = m.group(0).strip()
+        self._actualizar_estado_badge_max_prima()
+        self._schedule_preview_refresh()
+
+    def _sincronizar_max_prima_observaciones(self, force: bool = False, schedule_preview: bool = True) -> None:
+        if self._updating_ui or not hasattr(self, "ed_observaciones"):
+            return
+        if force:
+            self._obs_max_prima_manual_edit = False
+        nueva = self._calcular_leyenda_max_prima_actual()
+        actual = self.ed_observaciones.toPlainText()
+        nuevo_txt = actualizar_observaciones_con_max_prima(
+            actual,
+            self._last_max_prima_leyenda,
+            nueva,
+            editado_manualmente=self._obs_max_prima_manual_edit,
+        )
+        if not self._obs_max_prima_manual_edit:
+            self._last_max_prima_leyenda = nueva
+            if nuevo_txt != actual:
+                self._syncing_max_prima = True
+                try:
+                    self.ed_observaciones.setPlainText(nuevo_txt)
+                finally:
+                    self._syncing_max_prima = False
+        self._actualizar_cargas_sugeridas_ui()
+        self._actualizar_estado_badge_max_prima(leyenda_actual=nueva)
+        if schedule_preview and self._stack.currentWidget() == self._page_workspace:
+            self._schedule_preview_refresh()
 
     # =========================================================================
     # Cálculo en vivo NOM-010, formato/validación por división d y tablas
@@ -2073,6 +2222,7 @@ class InformesAjusteTab(QWidget):
         exc_rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
         self._poblar_tabla_subprueba(self.tbl_excentricidad, exc_rows, "exc", d_raw=d_raw)
         self._validar_todas_lecturas_d()
+        self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
         if schedule_preview and self._stack.currentWidget() == self._page_workspace:
             self._schedule_preview_refresh()
 
@@ -2250,6 +2400,7 @@ class InformesAjusteTab(QWidget):
         rows = self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep")
         self._poblar_tabla_subprueba(self.tbl_repetibilidad, rows, "rep", d_raw=d_raw)
         self._validar_todas_lecturas_d()
+        self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
         self._schedule_preview_refresh()
 
     def _on_exc_cell_changed(self, item: QTableWidgetItem) -> None:
@@ -2267,6 +2418,7 @@ class InformesAjusteTab(QWidget):
                 finally:
                     self._updating_ui = False
         self._validar_todas_lecturas_d()
+        self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
         self._schedule_preview_refresh()
 
     def _on_carga_exc_uniforme_changed(self) -> None:
@@ -2275,6 +2427,8 @@ class InformesAjusteTab(QWidget):
             return
         carga_val = _safe_float_cell_txt(self.ed_carga_exc_uniforme.text())
         if carga_val is None or carga_val <= 0:
+            self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
+            self._schedule_preview_refresh()
             return
         carga_txt = _fmt_cell(carga_val)
         d_raw = self._division_e_raw()
@@ -2296,16 +2450,23 @@ class InformesAjusteTab(QWidget):
         rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
         self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc", d_raw=d_raw)
         self._validar_todas_lecturas_d()
+        self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
         self._schedule_preview_refresh()
 
     def _switch_prueba_subtab(self, idx: int) -> None:
         self.pruebas_stack.setCurrentIndex(idx)
+
+    def _on_sustitucion_toggled(self, _state: int) -> None:
+        if not self._updating_ui:
+            self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
+            self._schedule_preview_refresh()
 
     def _on_aplica_exc_toggled(self, state: int) -> None:
         aplica = state == Qt.CheckState.Checked.value
         self._sync_exc_visibility(aplica)
         self._validar_todas_lecturas_d()
         if not self._updating_ui:
+            self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
             self._schedule_preview_refresh()
 
     def _sync_exc_visibility(self, aplica: bool) -> None:
@@ -2373,6 +2534,7 @@ class InformesAjusteTab(QWidget):
         if idx == 0:
             self._recalcular_nom010_en_vivo()
         else:
+            self._sincronizar_max_prima_observaciones(force=False, schedule_preview=False)
             self._schedule_preview_refresh()
 
     # =========================================================================
@@ -2405,6 +2567,7 @@ class InformesAjusteTab(QWidget):
             "mediciones": self._leer_tabla_exactitud(),
             "repetibilidad": self._leer_tabla_subprueba(self.tbl_repetibilidad, "rep"),
             "excentricidad": self._leer_tabla_subprueba(self.tbl_excentricidad, "exc") if self.chk_aplica_exc.isChecked() else [],
+            "carga_excentricidad": _safe_float_cell_txt(self.ed_carga_exc_uniforme.text()) if self.chk_aplica_exc.isChecked() else None,
             "aplica_excentricidad": self.chk_aplica_exc.isChecked(),
             "forma_excentricidad": self.cmb_forma_exc.currentData() or "rectangular",
             "motivo_no_excentricidad": self.cmb_motivo_no_exc.currentData() if not self.chk_aplica_exc.isChecked() else "",

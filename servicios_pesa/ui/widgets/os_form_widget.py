@@ -16,6 +16,12 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal, QDate, QStringListModel
 from PyQt6.QtGui import QFont, QColor
 
+from nom010_engine import (
+    LEYENDA_MAX_PRIMA_RE,
+    actualizar_observaciones_con_max_prima,
+    generar_leyenda_max_prima,
+    sugerir_cargas_objetivo,
+)
 from ui.widgets.pruebas_metrologicas import PruebasMetrologicasWidget
 
 logger = logging.getLogger(__name__)
@@ -63,6 +69,10 @@ class OSFormWidget(QWidget):
         self._os_id   = os_id
         self._is_edit = os_id is not None
         self._folio_os: str = ""
+        self._loading_os: bool = False
+        self._syncing_max_prima_os: bool = False
+        self._obs_max_prima_manual_os: bool = False
+        self._last_max_prima_os: str = ""
 
         # Datos de catálogos (se cargan desde BD)
         self._clientes:          list[dict] = []
@@ -100,6 +110,7 @@ class OSFormWidget(QWidget):
             exc_widget.set_excentricidad_config(True, filas)
         else:
             exc_widget.set_excentricidad_config(False, 0)
+        self._sincronizar_nota_max_prima_os()
 
     def _setup_ui(self) -> None:
         # Layout raíz: scroll area + barra inferior de acciones
@@ -312,6 +323,8 @@ class OSFormWidget(QWidget):
         self._txt_ns              = _make_line_edit("Número de Serie", 100)
         self._spin_alcance_max    = make_spin(2)
         self._spin_div_minima     = make_spin(4)
+        self._spin_alcance_max.valueChanged.connect(lambda _v: self._sincronizar_nota_max_prima_os())
+        self._spin_div_minima.valueChanged.connect(lambda _v: self._sincronizar_nota_max_prima_os())
         
         self._combo_tipo_instrumento = QComboBox()
         self._txt_ubicacion       = _make_line_edit("Ej. Almacén 2", 200)
@@ -414,9 +427,17 @@ class OSFormWidget(QWidget):
     def _build_pruebas_section(self) -> QGroupBox:
         grp = QGroupBox("PRUEBAS METROLÓGICAS")
         layout = QVBoxLayout(grp)
-        layout.setSpacing(0)
+        layout.setSpacing(6)
+
+        self._lbl_cargas_objetivo_os = QLabel(
+            "Cargas objetivo NOM-010 — Repetibilidad (50% Máx): -  ·  Excentricidad (1/3 Máx): -  ·  Exactitud (100% Máx): -"
+        )
+        self._lbl_cargas_objetivo_os.setStyleSheet("color:#86868B; font-size:11px; font-weight:600;")
+        self._lbl_cargas_objetivo_os.setWordWrap(True)
+        layout.addWidget(self._lbl_cargas_objetivo_os)
 
         self._pruebas_widget = PruebasMetrologicasWidget()
+        self._pruebas_widget.data_changed.connect(self._sincronizar_nota_max_prima_os)
         layout.addWidget(self._pruebas_widget)
         return grp
 
@@ -424,14 +445,115 @@ class OSFormWidget(QWidget):
     def _build_observaciones_section(self) -> QGroupBox:
         grp = QGroupBox("OBSERVACIONES")
         layout = QVBoxLayout(grp)
+        layout.setSpacing(6)
+
+        obs_bar = QHBoxLayout()
+        obs_bar.setSpacing(8)
+        self._lbl_nota_max_prima_os = QLabel("")
+        self._lbl_nota_max_prima_os.setStyleSheet("color:#86868B; font-size:11px; font-weight:500;")
+        self._lbl_nota_max_prima_os.setVisible(False)
+        obs_bar.addWidget(self._lbl_nota_max_prima_os)
+        obs_bar.addStretch()
+
+        self._btn_regen_max_prima_os = QPushButton("Regenerar nota Max'")
+        self._btn_regen_max_prima_os.setFixedHeight(24)
+        self._btn_regen_max_prima_os.setVisible(False)
+        self._btn_regen_max_prima_os.clicked.connect(lambda: self._sincronizar_nota_max_prima_os(force=True))
+        obs_bar.addWidget(self._btn_regen_max_prima_os)
+        layout.addLayout(obs_bar)
 
         self._txt_observaciones = QTextEdit()
         self._txt_observaciones.setPlaceholderText(
             "Observaciones técnicas, condiciones del servicio, recomendaciones..."
         )
         self._txt_observaciones.setFixedHeight(90)
+        self._txt_observaciones.textChanged.connect(self._on_os_observaciones_changed)
         layout.addWidget(self._txt_observaciones)
         return grp
+
+    def _on_os_observaciones_changed(self) -> None:
+        if self._loading_os or self._syncing_max_prima_os:
+            return
+        txt = self._txt_observaciones.toPlainText()
+        if self._last_max_prima_os and self._last_max_prima_os not in txt:
+            self._obs_max_prima_manual_os = True
+        elif not self._last_max_prima_os:
+            m = LEYENDA_MAX_PRIMA_RE.search(txt)
+            if m:
+                self._last_max_prima_os = m.group(0).strip()
+        self._actualizar_estado_max_prima_os_ui()
+
+    def _actualizar_estado_max_prima_os_ui(self, leyenda: Optional[str] = None) -> None:
+        if not hasattr(self, "_lbl_nota_max_prima_os") or not hasattr(self, "_btn_regen_max_prima_os"):
+            return
+        txt = self._txt_observaciones.toPlainText() if hasattr(self, "_txt_observaciones") else ""
+        ley = leyenda if leyenda is not None else self._calcular_leyenda_max_prima_os()
+        activa = bool(ley and ley in txt and not self._obs_max_prima_manual_os)
+        if activa:
+            self._lbl_nota_max_prima_os.setText("Nota Max' generada automáticamente · Editable")
+            self._lbl_nota_max_prima_os.setVisible(True)
+        elif self._obs_max_prima_manual_os and (ley or LEYENDA_MAX_PRIMA_RE.search(txt)):
+            self._lbl_nota_max_prima_os.setText("Observaciones editadas manualmente")
+            self._lbl_nota_max_prima_os.setVisible(True)
+        else:
+            self._lbl_nota_max_prima_os.setVisible(False)
+        self._btn_regen_max_prima_os.setVisible(
+            bool(self._obs_max_prima_manual_os and (ley or LEYENDA_MAX_PRIMA_RE.search(txt)))
+        )
+
+    def _calcular_leyenda_max_prima_os(self) -> str:
+        if not hasattr(self, "_spin_alcance_max") or not hasattr(self, "_pruebas_widget"):
+            return ""
+        cap = float(self._spin_alcance_max.value() or 0.0)
+        d_val = float(self._spin_div_minima.value() or 0.0) or 1.0
+        pruebas = self._pruebas_widget.get_all_data()
+        unidad = self._pruebas_widget.get_unidad() or "kg"
+        aplica_exc = bool(pruebas.get("aplica_excentricidad", True))
+        usa_sust = bool(pruebas.get("usa_sustitucion") or pruebas.get("aplica_cargas_sustitucion"))
+        return generar_leyenda_max_prima(
+            cap,
+            unidad=unidad,
+            d=d_val,
+            repetibilidad=pruebas.get("repetibilidad") or [],
+            excentricidad=pruebas.get("excentricidad") or [],
+            linealidad=pruebas.get("exactitud") or [],
+            aplica_excentricidad=aplica_exc,
+            aplica_cargas_sustitucion=usa_sust,
+        )
+
+    def _sincronizar_nota_max_prima_os(self, force: bool = False) -> None:
+        if hasattr(self, "_lbl_cargas_objetivo_os") and hasattr(self, "_spin_alcance_max"):
+            cap = float(self._spin_alcance_max.value() or 0.0)
+            d_val = float(self._spin_div_minima.value() or 0.0) or 1.0
+            unidad = self._pruebas_widget.get_unidad() if hasattr(self, "_pruebas_widget") else "kg"
+            aplica_exc = self._combo_aplica_exc.currentText() in ("SI", "SÍ") if hasattr(self, "_combo_aplica_exc") else True
+            sug = sugerir_cargas_objetivo(cap, d_val, unidad=unidad, aplica_excentricidad=aplica_exc)
+            exc_txt = sug["excentricidad_texto"] if aplica_exc else "N/A (no aplica)"
+            self._lbl_cargas_objetivo_os.setText(
+                f"Cargas objetivo NOM-010 — Repetibilidad (50% Máx): {sug['repetibilidad_texto']}  ·  "
+                f"Excentricidad (1/3 Máx): {exc_txt}  ·  Exactitud (100% Máx): {sug['linealidad_texto']}"
+            )
+        if self._loading_os or not hasattr(self, "_txt_observaciones"):
+            return
+        if force:
+            self._obs_max_prima_manual_os = False
+        nueva = self._calcular_leyenda_max_prima_os()
+        actual = self._txt_observaciones.toPlainText()
+        nuevo_txt = actualizar_observaciones_con_max_prima(
+            actual,
+            self._last_max_prima_os,
+            nueva,
+            editado_manualmente=self._obs_max_prima_manual_os,
+        )
+        if not self._obs_max_prima_manual_os:
+            self._last_max_prima_os = nueva
+            if nuevo_txt != actual:
+                self._syncing_max_prima_os = True
+                try:
+                    self._txt_observaciones.setPlainText(nuevo_txt)
+                finally:
+                    self._syncing_max_prima_os = False
+        self._actualizar_estado_max_prima_os_ui(leyenda=nueva)
 
     # ── Sección 6: Técnico y Firma ────────────────────────────────────────────
     def _build_firmas_section(self) -> QGroupBox:
@@ -529,6 +651,7 @@ class OSFormWidget(QWidget):
 
     def _load_os(self, os_id: int) -> None:
         """Carga los datos de una OS existente en el formulario."""
+        self._loading_os = True
         try:
             from models.orden_servicio import orden_servicio_repo
 
@@ -717,6 +840,27 @@ class OSFormWidget(QWidget):
         except Exception as exc:
             logger.error(f"Error al cargar OS ID={os_id}: {exc}")
             QMessageBox.critical(self, "Error", f"No se pudo cargar la OS:\n{exc}")
+        finally:
+            self._loading_os = False
+            ley_load = self._calcular_leyenda_max_prima_os()
+            txt_load = self._txt_observaciones.toPlainText()
+            self._obs_max_prima_manual_os = False
+            self._last_max_prima_os = ""
+            m_load = LEYENDA_MAX_PRIMA_RE.search(txt_load)
+            if m_load:
+                self._last_max_prima_os = m_load.group(0).strip()
+                if ley_load and self._last_max_prima_os != ley_load:
+                    self._obs_max_prima_manual_os = True
+            elif ley_load:
+                self._last_max_prima_os = ley_load
+                self._obs_max_prima_manual_os = True
+            prev_l = self._loading_os
+            self._loading_os = True
+            try:
+                self._sincronizar_nota_max_prima_os(force=False)
+            finally:
+                self._loading_os = prev_l
+            self._actualizar_estado_max_prima_os_ui(ley_load)
 
     # ── Slots ─────────────────────────────────────────────────────────────────
 
@@ -1208,11 +1352,18 @@ class OSFormWidget(QWidget):
         self._txt_id_equipo.lineEdit().clear()
         self._txt_id_equipo.blockSignals(False)
 
-        self._spin_alcance_max.setValue(0)
-        self._spin_div_minima.setValue(0)
-        self._spin_div_verificacion.setValue(0)
-        self._txt_observaciones.clear()
-        self._pruebas_widget.clear_all()
+        self._loading_os = True
+        try:
+            self._spin_alcance_max.setValue(0)
+            self._spin_div_minima.setValue(0)
+            self._spin_div_verificacion.setValue(0)
+            self._txt_observaciones.clear()
+            self._pruebas_widget.clear_all()
+        finally:
+            self._loading_os = False
+        self._last_max_prima_os = ""
+        self._obs_max_prima_manual_os = False
+        self._actualizar_estado_max_prima_os_ui("")
         self._btn_guardar.setText("Guardar OS")
 
     # ── Utilidades ────────────────────────────────────────────────────────────

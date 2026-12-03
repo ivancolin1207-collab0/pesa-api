@@ -10,6 +10,8 @@ class RepetibilidadTable extends StatefulWidget {
   final ValueChanged<List<Map<String, dynamic>>> onChanged;
   /// División mínima en kg — controla decimales y validación de múltiplos
   final double? divMin;
+  /// Carga objetivo sugerida según NOM-010 (ej. 'Carga sugerida (50% Máx): 500 kg')
+  final String? cargaSugeridaHint;
   /// Widget opcional al final de la tabla (ej. botón de avance)
   final Widget? footer;
 
@@ -18,6 +20,7 @@ class RepetibilidadTable extends StatefulWidget {
     required this.rows,
     required this.onChanged,
     this.divMin,
+    this.cargaSugeridaHint,
     this.footer,
   });
 
@@ -253,6 +256,22 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                       ),
                     ],
                   ),
+                  if (widget.cargaSugeridaHint != null && widget.cargaSugeridaHint!.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: c.surfaceMuted,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: c.border),
+                        ),
+                        child: Text(
+                          widget.cargaSugeridaHint!,
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.textSecondary),
+                        ),
+                      ),
+                    ),
                   if (cargaInvalida)
                     Padding(
                       padding: const EdgeInsets.only(top: 8, left: 32),

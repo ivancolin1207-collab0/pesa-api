@@ -12,6 +12,7 @@ class EnlacesSustitucionTable extends StatefulWidget {
   final List<Map<String, dynamic>>? sustitutos;
   final ValueChanged<List<Map<String, dynamic>>>? onSustitutosChanged;
   final String unidadMedida;
+  final String? cargaSugeridaHint;
 
   const EnlacesSustitucionTable({
     super.key,
@@ -23,6 +24,7 @@ class EnlacesSustitucionTable extends StatefulWidget {
     this.sustitutos,
     this.onSustitutosChanged,
     this.unidadMedida = 'kg',
+    this.cargaSugeridaHint,
   });
 
   @override
@@ -517,6 +519,21 @@ class _EnlacesSustitucionTableState extends State<EnlacesSustitucionTable> {
                     ],
                   ),
                   const SizedBox(height: 12),
+                  if (widget.cargaSugeridaHint != null && widget.cargaSugeridaHint!.trim().isNotEmpty) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: c.surfaceMuted,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Text(
+                        widget.cargaSugeridaHint!,
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.textSecondary),
+                      ),
+                    ),
+                  ],
                   SizedBox(
                     width: double.infinity,
                     child: Table(
