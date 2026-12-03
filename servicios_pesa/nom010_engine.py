@@ -551,7 +551,12 @@ def evaluar_mediciones_nom010(
 
         err_ini = _to_float(row.get("error_inicial"))
         if err_ini is None and ind_ini is not None:
-            err_ini = round(ind_ini - carga_ref, 6)
+            d_ini = _to_decimal(row.get("indicacion_inicial")) or _to_decimal(ind_ini)
+            d_cref = _to_decimal(carga_ref)
+            if d_ini is not None and d_cref is not None:
+                err_ini = float((d_ini - d_cref).quantize(Decimal("0.000001")))
+            else:
+                err_ini = round(ind_ini - carga_ref, 6)
 
         err_fin = _to_float(row.get("error_final"))
         if err_fin is None and ind_fin is not None:
@@ -571,7 +576,12 @@ def evaluar_mediciones_nom010(
                 err_reg = round(regreso - agua, 6)
                 err_fin = err_reg if abs(err_reg) > abs(err_carga) else err_carga
             else:
-                err_fin = round(ind_fin - carga_ref, 6)
+                d_fin = _to_decimal(row.get("indicacion_final")) or _to_decimal(ind_fin)
+                d_cref = _to_decimal(carga_ref)
+                if d_fin is not None and d_cref is not None:
+                    err_fin = float((d_fin - d_cref).quantize(Decimal("0.000001")))
+                else:
+                    err_fin = round(ind_fin - carga_ref, 6)
 
         emt_info = calcular_emt_servicio(
             clase=clase,

@@ -1004,6 +1004,10 @@ class SyncService extends ChangeNotifier {
         'repetibilidad':     _decodeJson(os['rep_json']),
         'excentricidad':     _decodeJson(os['exc_json']),
         'exactitud':         _decodeJson(os['exac_json']),
+        if (_extractCargaPush(os, 'valor_repetibilidad', _decodeJson(os['rep_json']), const ['valor_kg', 'valor', 'carga']) != null)
+          'valor_repetibilidad': _extractCargaPush(os, 'valor_repetibilidad', _decodeJson(os['rep_json']), const ['valor_kg', 'valor', 'carga']),
+        if (_extractCargaPush(os, 'valor_excentricidad', _decodeJson(os['exc_json']), const ['carga', 'carga_kg', 'carga_conocida']) != null)
+          'valor_excentricidad': _extractCargaPush(os, 'valor_excentricidad', _decodeJson(os['exc_json']), const ['carga', 'carga_kg', 'carga_conocida']),
         if (pdfB64 != null && pdfB64.isNotEmpty) 'pdf_b64': pdfB64,
         if ((os['firma_tecnico']        as String?)?.isNotEmpty == true) 'firma_tecnico': os['firma_tecnico'],
         if ((os['firma_cliente']        as String?)?.isNotEmpty == true) 'firma_cliente': os['firma_cliente'],
@@ -2533,6 +2537,29 @@ class SyncService extends ChangeNotifier {
     _state   = s;
     _message = msg;
     notifyListeners();
+  }
+
+  static double? _extractCargaPush(
+    Map<String, dynamic> os,
+    String osKey,
+    dynamic rowsRaw,
+    List<String> rowKeys,
+  ) {
+    final direct = osKey == 'valor_excentricidad'
+        ? double.tryParse('${os['valor_excentricidad'] ?? os['carga_excentricidad'] ?? ''}'.replaceAll(',', '.').trim())
+        : double.tryParse('${os['valor_repetibilidad'] ?? ''}'.replaceAll(',', '.').trim());
+    if (direct != null && direct > 0) return direct;
+    if (rowsRaw is List) {
+      for (final item in rowsRaw) {
+        if (item is Map) {
+          for (final rk in rowKeys) {
+            final v = double.tryParse('${item[rk] ?? ''}'.replaceAll(',', '.').trim());
+            if (v != null && v > 0) return v;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   dynamic _decodeJson(dynamic raw) {

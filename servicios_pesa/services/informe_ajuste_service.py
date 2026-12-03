@@ -20,13 +20,20 @@ import os
 import re
 import smtplib
 import ssl
+from collections import Counter
 from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional, Tuple
 
-from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010, normalizar_clase_exactitud
+from nom010_engine import (
+    _to_decimal_flexible,
+    clasificar_instrumento_nom010,
+    evaluar_mediciones_nom010,
+    normalizar_clase_exactitud,
+)
 from informe_ajuste_pdf import generar_pdf_informe_ajuste
 
 logger = logging.getLogger("informe_ajuste_service")
@@ -850,6 +857,11 @@ def extraer_datos_os_desde_pdf_bytes(pdf_bytes: Optional[bytes]) -> Dict[str, An
         if up.startswith("EXCENTRICIDAD") and not up.startswith("POSICIONES DE EXCENTRICIDAD"):
             _flush_cell_buf(rep_cell_buf, out["repetibilidad"])
             _flush_cell_buf(exa_cell_buf, out["exactitud"])
+            m_ce = re.search(r"\(\s*Carga\s*:\s*([0-9][0-9\s,\.]*)", line, re.IGNORECASE)
+            if m_ce:
+                ce_val = _to_float_opt(m_ce.group(1))
+                if ce_val is not None and ce_val > 0:
+                    out["carga_excentricidad"] = ce_val
             section = "EXC"
             continue
         if up.startswith("EXACTITUD"):
@@ -874,7 +886,7 @@ def extraer_datos_os_desde_pdf_bytes(pdf_bytes: Optional[bytes]) -> Dict[str, An
             obs_lines.append(line)
             continue
 
-        if up.startswith("ERROR MÁXIMO") or up.startswith("ERROR MAXIMO"):
+        if up.startswith("ERROR MÁX") or up.startswith("ERROR MAX"):
             continue
         if (
             up in ("N", "CARGA (KG)", "NOMINAL (KG)", "L. INICIAL (KG)", "L. FINAL (KG)", "ERROR (KG)", "POSICION")
@@ -1024,6 +1036,137 @@ def _normalizar_motivo_no_exc(raw: Any, tipo_inst: str = "") -> str:
     return ""
 
 
+def _snap_decimal_d(val: Decimal, d_dec: Optional[Decimal]) -> Decimal:
+    """Cuantiza un Decimal al múltiplo más cercano de d (si d > 0)."""
+    if d_dec is not None and d_dec > 0:
+        return (val / d_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * d_dec
+    return val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP).normalize()
+
+
+def deducir_carga_excentricidad(
+    os_row: Optional[Dict[str, Any]] = None,
+    dt_json: Optional[Dict[str, Any]] = None,
+    pdf_meta: Optional[Dict[str, Any]] = None,
+    raw_exc: Optional[List[Dict[str, Any]]] = None,
+    division_e: Any = 1,
+    capacidad_maxima: Any = 0,
+) -> Optional[float]:
+    """Determina la carga real de Excentricidad sin recurrir a la carga de Repetibilidad.
+
+    Prioridad estricta:
+      1. Campo explícito numérico > 0 en filas de excentricidad (`carga`, `carga_conocida`,
+         `carga_kg`, `valor_nominal`) o en encabezado OS/JSON/PDF (`carga_excentricidad`,
+         `carga_exc`, `carga_prueba_excentricidad`, `valor_excentricidad`).
+      2. Inferencia desde las lecturas de excentricidad:
+         a) Si existe lectura final y error (`lectura_final - error`), usa moda/mediana
+            cuantizada al múltiplo más cercano de `d`.
+         b) Si no hay error guardado, usa la lectura del Centro (Posición 1) o mediana de
+            lecturas disponibles redondeada al escalón cercano.
+      3. ÚNICAMENTE si no hay lecturas de excentricidad capturadas, `capacidad_maxima / 3`
+         redondeado al múltiplo de `d`.
+    """
+    os_d = os_row or {}
+    dt_d = dt_json or {}
+    pm_d = pdf_meta or {}
+    rows = [r for r in (raw_exc or []) if isinstance(r, dict)]
+    d_dec = _to_decimal_flexible(division_e)
+    if d_dec is not None and d_dec <= 0:
+        d_dec = None
+
+    # 1. Campo explícito en filas o bloque de excentricidad
+    for r in rows:
+        for fk in ("carga_conocida", "carga", "carga_kg", "valor_nominal"):
+            c_dec = _to_decimal_flexible(r.get(fk))
+            if c_dec is not None and c_dec > 0:
+                return float(c_dec)
+
+    for src in (os_d, dt_d, pm_d):
+        if not isinstance(src, dict):
+            continue
+        for hk in (
+            "carga_excentricidad",
+            "carga_exc",
+            "carga_prueba_excentricidad",
+            "valor_excentricidad",
+        ):
+            c_dec = _to_decimal_flexible(src.get(hk))
+            if c_dec is not None and c_dec > 0:
+                return float(c_dec)
+
+    # 2a. Inferencia desde (L. Final - Error) con Decimal
+    cands_from_err: List[Decimal] = []
+    lecturas_centro: List[Decimal] = []
+    lecturas_todas: List[Decimal] = []
+
+    for idx, r in enumerate(rows):
+        ind_f_raw = (
+            r.get("indicacion_final")
+            if r.get("indicacion_final") is not None
+            else (r.get("lectura_final") if r.get("lectura_final") is not None else r.get("indicacion"))
+        )
+        ind_i_raw = (
+            r.get("indicacion_inicial")
+            if r.get("indicacion_inicial") is not None
+            else r.get("lectura_inicial")
+        )
+        err_f_raw = (
+            r.get("error_final")
+            if r.get("error_final") is not None
+            else (r.get("error") if r.get("error") is not None else r.get("error_fila"))
+        )
+        f_dec = _to_decimal_flexible(ind_f_raw)
+        i_dec = _to_decimal_flexible(ind_i_raw)
+        e_dec = _to_decimal_flexible(err_f_raw)
+
+        if f_dec is not None and f_dec > 0 and e_dec is not None:
+            cand = _snap_decimal_d(f_dec - e_dec, d_dec)
+            if cand > 0:
+                cands_from_err.append(cand)
+        elif i_dec is not None and i_dec > 0:
+            err_i_dec = _to_decimal_flexible(r.get("error_inicial"))
+            if err_i_dec is not None:
+                cand_i = _snap_decimal_d(i_dec - err_i_dec, d_dec)
+                if cand_i > 0:
+                    cands_from_err.append(cand_i)
+
+        pos_txt = str(r.get("posicion") or r.get("posicion_label") or r.get("posicion_nombre") or "").strip().lower()
+        pos_id = parsear_int_seguro(r.get("posicion_id") or r.get("punto"), None)
+        best_l = f_dec if (f_dec is not None and f_dec > 0) else (i_dec if (i_dec is not None and i_dec > 0) else None)
+        if best_l is not None:
+            lecturas_todas.append(best_l)
+            if "centro" in pos_txt or pos_id == 1 or (idx == 0 and not pos_txt):
+                lecturas_centro.append(best_l)
+
+    if cands_from_err:
+        counts = Counter(cands_from_err).most_common()
+        max_freq = counts[0][1]
+        top_vals = sorted([val for val, freq in counts if freq == max_freq])
+        chosen = top_vals[len(top_vals) // 2]
+        return float(chosen)
+
+    # 2b. Centro o mediana de lecturas disponibles
+    if lecturas_centro:
+        c0 = lecturas_centro[0]
+        snapped = _snap_decimal_d(c0, d_dec) if d_dec is not None else c0.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if snapped > 0:
+            return float(snapped)
+
+    if lecturas_todas:
+        s_vals = sorted(lecturas_todas)
+        med = s_vals[len(s_vals) // 2]
+        snapped = _snap_decimal_d(med, d_dec) if d_dec is not None else med.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if snapped > 0:
+            return float(snapped)
+
+    # 3. Fallback solo si NO hay ninguna lectura capturada todavía
+    cap_dec = _to_decimal_flexible(capacidad_maxima)
+    if cap_dec is not None and cap_dec > 0:
+        tercio = _snap_decimal_d(cap_dec / Decimal("3"), d_dec)
+        if tercio > 0:
+            return float(tercio)
+    return None
+
+
 def _evaluar_subpruebas_nom010(
     rows: List[Dict[str, Any]],
     clase: str,
@@ -1036,20 +1179,28 @@ def _evaluar_subpruebas_nom010(
         return []
     prepared: List[Dict[str, Any]] = []
     for idx, r in enumerate(rows, start=1):
-        carga = r.get("carga_conocida")
-        if carga is None:
-            carga = r.get("valor_nominal") if r.get("valor_nominal") is not None else r.get("carga")
+        carga = None
+        for fk in ("carga_conocida", "valor_nominal", "carga", "carga_kg"):
+            cand_c = r.get(fk)
+            cand_num = parsear_float_seguro(cand_c)
+            if cand_num is not None and cand_num > 0:
+                carga = cand_c
+                break
         if carga is None:
             carga = carga_default
         ind_i = r.get("indicacion_inicial") if r.get("indicacion_inicial") is not None else r.get("lectura_inicial")
         ind_f = r.get("indicacion_final") if r.get("indicacion_final") is not None else r.get("lectura_final")
-        err_f = r.get("error_final") if r.get("error_final") is not None else r.get("error")
+        has_carga = parsear_float_seguro(carga) is not None and (parsear_float_seguro(carga) or 0.0) > 0
+        # Recalcular siempre con Decimal desde Indicación - Carga cuando existan lecturas y carga real
+        err_i = None if (has_carga and parsear_float_seguro(ind_i) is not None) else r.get("error_inicial")
+        err_f_raw = r.get("error_final") if r.get("error_final") is not None else (r.get("error") if r.get("error") is not None else r.get("error_fila"))
+        err_f = None if (has_carga and parsear_float_seguro(ind_f) is not None) else err_f_raw
         item = {
             "punto": r.get("posicion") or r.get("punto") or r.get("punto_id") or idx,
             "posicion": r.get("posicion") or str(r.get("punto") or idx),
             "carga_conocida": carga if carga is not None else (ind_f if ind_f is not None else 0),
             "indicacion_inicial": ind_i,
-            "error_inicial": r.get("error_inicial"),
+            "error_inicial": err_i,
             "indicacion_final": ind_f,
             "error_final": err_f,
         }
@@ -1320,11 +1471,13 @@ def construir_borrador_desde_os(
         exc_rows=raw_exc,
     )
 
-    carga_exc_def = _to_float_opt(
-        os_row.get("valor_excentricidad") or dt_json.get("valor_excentricidad") or dt_json.get("carga_excentricidad")
-    ) or next(
-        (r.get("carga_conocida") for r in rep_eval if r.get("carga_conocida")),
-        None,
+    carga_exc_def = deducir_carga_excentricidad(
+        os_row=os_row,
+        dt_json=dt_json,
+        pdf_meta=pdf_meta,
+        raw_exc=raw_exc,
+        division_e=nom["division_e"],
+        capacidad_maxima=nom["capacidad_maxima"],
     )
     exc_eval = _evaluar_subpruebas_nom010(raw_exc, nom["clase"], nom["division_e"], unidad, carga_default=carga_exc_def) if aplica_exc else []
 
@@ -1367,6 +1520,7 @@ def construir_borrador_desde_os(
         "mediciones": eval_res["puntos"],
         "repetibilidad": rep_eval,
         "excentricidad": exc_eval,
+        "carga_excentricidad": carga_exc_def,
         "aplica_excentricidad": bool(aplica_exc),
         "motivo_no_excentricidad": motivo_no_exc,
         "forma_excentricidad": forma_exc,

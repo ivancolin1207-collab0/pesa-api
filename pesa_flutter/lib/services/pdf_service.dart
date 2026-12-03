@@ -179,19 +179,29 @@ class PdfService {
       catch (_) {}
     }
 
-    // Firmas
+    // Firmas (saneadas 100% RGB sobre blanco opaco sin canal alfa / SMask)
     pw.ImageProvider? firmaTecImg;
     pw.ImageProvider? firmaCliImg;
-    if (firmaTecBase64 != null && firmaTecBase64.isNotEmpty) {
+    final String rawTecStr = (firmaTecBase64 != null && firmaTecBase64.isNotEmpty)
+        ? firmaTecBase64
+        : _s(osData, 'firma_tecnico', _s(osData, 'firma_tecnico_b64', ''));
+    if (rawTecStr.isNotEmpty) {
       try {
-        final raw = firmaTecBase64.contains(',') ? firmaTecBase64.split(',').last : firmaTecBase64;
-        firmaTecImg = pw.MemoryImage(base64Decode(raw));
+        final raw = rawTecStr.contains(',') ? rawTecStr.split(',').last.trim() : rawTecStr.trim();
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(raw));
+        if (cleanBytes != null) firmaTecImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
-    if (!modoPreviewSinFirma && firmaCliBase64 != null && firmaCliBase64.isNotEmpty) {
+    final String rawCliStr = modoPreviewSinFirma
+        ? ''
+        : ((firmaCliBase64 != null && firmaCliBase64.isNotEmpty)
+            ? firmaCliBase64
+            : _s(osData, 'firma_cliente', _s(osData, 'firma_cliente_b64', '')));
+    if (!modoPreviewSinFirma && rawCliStr.isNotEmpty) {
       try {
-        final raw = firmaCliBase64.contains(',') ? firmaCliBase64.split(',').last : firmaCliBase64;
-        firmaCliImg = pw.MemoryImage(base64Decode(raw));
+        final raw = rawCliStr.contains(',') ? rawCliStr.split(',').last.trim() : rawCliStr.trim();
+        final cleanBytes = sanitizeSignaturePngBytes(base64Decode(raw));
+        if (cleanBytes != null) firmaCliImg = pw.MemoryImage(cleanBytes);
       } catch (_) {}
     }
 
@@ -756,14 +766,22 @@ class PdfService {
 
     final double? cargaGlobal = _toNum(os['valor_repetibilidad'] ?? os['carga_repetibilidad']);
 
-    // Calcular error máximo: Error = L. Final - Carga
-    double maxErr = 0;
+    double? _roundClean(double v) => double.parse(v.toStringAsFixed(6));
+
+    // Calcular error máximo inicial y final con respecto a la carga
+    double maxErrIni = 0;
+    double maxErrFin = 0;
     for (final r in display) {
       final carga = _toNum(r['valor'] ?? r['valor_kg'] ?? r['carga']) ?? cargaGlobal;
+      final ini   = _toNum(r['lectura_inicial']);
       final fin   = _toNum(r['lectura_final']);
+      if (ini != null && carga != null) {
+        final eIni = (_roundClean((ini - carga).abs()) ?? 0).abs();
+        if (eIni > maxErrIni) maxErrIni = eIni;
+      }
       if (fin != null && carga != null) {
-        final err = fin - carga;
-        if (err.abs() > maxErr) maxErr = err.abs();
+        final eFin = (_roundClean((fin - carga).abs()) ?? 0).abs();
+        if (eFin > maxErrFin) maxErrFin = eFin;
       }
     }
 
@@ -788,7 +806,7 @@ class PdfService {
           final fin   = _toNum(r['lectura_final']);
           double? err;
           if (fin != null && carga != null) {
-            err = fin - carga;
+            err = double.parse((fin - carga).toStringAsFixed(6));
           }
           return _dataRow([
             carga != null ? '${e.key + 1}' : '',
@@ -798,13 +816,16 @@ class PdfService {
             err != null ? _fmtDec(err, dec) : '',
           ], [0.08, 0.22, 0.24, 0.24, 0.22], e.key % 2 == 1);
         }),
-        // Footer Error Máximo
-        _errMaxRow('ERROR MÁXIMO ENCONTRADO:', _fmtDec(maxErr, dec)),
+        // Footer dual Error Máximo Inicial / Final
+        _errMaxDualRow(
+          _fmtDec(maxErrIni, dec),
+          _fmtDec(maxErrFin, dec),
+          enBlanco: _esFormatoFisico(os, tieneDatos: rows.isNotEmpty),
+        ),
       ],
     );
   }
 
-  // ══════════════════════════════════════════════════════════════════════════
   // ══════════════════════════════════════════════════════════════════════════
   // EXACTITUD — 5 columnas: N | NOMINAL | L. INICIAL | L. FINAL | ERROR
   // ══════════════════════════════════════════════════════════════════════════
@@ -832,17 +853,23 @@ class PdfService {
         : 'Clase III';
     final titulo = 'EXACTITUD - $claseClean';
 
-    double maxErr = 0;
+    double maxErrIni = 0;
+    double maxErrFin = 0;
     for (final r in display) {
       final nom = _toNum(r['valor_nominal'] ?? r['carga_patron'] ?? r['carga']);
+      final ini = _toNum(r['lectura_inicial']);
       final fin = _toNum(r['lectura_final'] ?? r['lectura_subida'] ?? r['lectura']);
+      if (ini != null && nom != null) {
+        final eIni = double.parse((ini - nom).toStringAsFixed(6)).abs();
+        if (eIni > maxErrIni) maxErrIni = eIni;
+      }
       double? err;
       if (fin != null && nom != null) {
-        err = fin - nom;
+        err = double.parse((fin - nom).toStringAsFixed(6));
       } else if (r['error'] != null) {
         err = _toNum(r['error']);
       }
-      if (err != null && err.abs() > maxErr) maxErr = err.abs();
+      if (err != null && err.abs() > maxErrFin) maxErrFin = err.abs();
     }
 
     return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
@@ -861,7 +888,7 @@ class PdfService {
         final ini = _toNum(r['lectura_inicial']);
         double? err;
         if (fin != null && nom != null) {
-          err = fin - nom;
+          err = double.parse((fin - nom).toStringAsFixed(6));
         } else if (r['error'] != null) {
           err = _toNum(r['error']);
         }
@@ -873,7 +900,11 @@ class PdfService {
           err != null ? _fmtDec(err, dec) : '',
         ], [0.08, 0.22, 0.245, 0.245, 0.21], e.key % 2 == 1);
       }),
-      _errMaxRow('ERROR MÁXIMO ENCONTRADO:', _fmtDec(maxErr, dec)),
+      _errMaxDualRow(
+        _fmtDec(maxErrIni, dec),
+        _fmtDec(maxErrFin, dec),
+        enBlanco: _esFormatoFisico(os, tieneDatos: validRows.isNotEmpty),
+      ),
     ]);
   }
 
@@ -917,33 +948,57 @@ class PdfService {
     final u = (os['unidad_medida'] ?? 'kg').toString().trim().isNotEmpty
         ? (os['unidad_medida'] ?? 'kg').toString().trim() : 'kg';
 
-    final double? cargaGlobal = _toNum(
-      os['valor_excentricidad'] ??
-      os['carga_prueba_excentricidad'] ??
-      os['carga_excentricidad']
-    );
-
-    double maxErr = 0;
-    for (final r in display) {
-      final carga = _toNum(r['carga'] ?? r['carga_kg']) ?? cargaGlobal;
-      final ini   = _toNum(r['lectura_inicial']);
-      final fin   = _toNum(r['lectura_final']);
-      double? err = calcularErrorExcentricidad(
-        fin: fin,
-        ini: ini,
-        carga: carga,
-        isCamionera: isCam,
-      );
-      if (err == null && isCam && fin != null && carga != null) {
-        err = fin - carga;
-      } else if (err == null && !isCam && r['error'] != null) {
-        err = _toNum(r['error']);
+    double? cargaGlobal;
+    for (final k in const ['valor_excentricidad', 'carga_prueba_excentricidad', 'carga_excentricidad']) {
+      final cCand = _toNum(os[k]);
+      if (cCand != null && cCand > 0) {
+        cargaGlobal = cCand;
+        break;
       }
-      if (err != null && err.abs() > maxErr) maxErr = err.abs();
+    }
+    if (cargaGlobal == null) {
+      for (final r in display) {
+        final cRow = _toNum(r['carga'] ?? r['carga_kg']);
+        if (cRow != null && cRow > 0) {
+          cargaGlobal = cRow;
+          break;
+        }
+      }
     }
 
+    final double? centroIni = display.isNotEmpty ? _toNum(display.first['lectura_inicial']) : null;
+    final double? centroFin = display.isNotEmpty ? _toNum(display.first['lectura_final']) : null;
+
+    double maxErrIni = 0;
+    double maxErrFin = 0;
+    bool tieneDatosExc = false;
+    for (final r in display) {
+      final cRaw  = _toNum(r['carga'] ?? r['carga_kg']);
+      final carga = (cRaw != null && cRaw > 0) ? cRaw : cargaGlobal;
+      final ini   = _toNum(r['lectura_inicial']);
+      final fin   = _toNum(r['lectura_final']);
+      if (ini != null || fin != null) tieneDatosExc = true;
+      final double? refIni = (carga != null && carga > 0) ? carga : centroIni;
+      final double? refFin = (carga != null && carga > 0) ? carga : centroFin;
+      if (ini != null && refIni != null) {
+        final eIni = double.parse((ini - refIni).toStringAsFixed(6)).abs();
+        if (eIni > maxErrIni) maxErrIni = eIni;
+      }
+      double? err;
+      if (fin != null && refFin != null) {
+        err = double.parse((fin - refFin).toStringAsFixed(6));
+      } else if (!isCam && r['error'] != null) {
+        err = _toNum(r['error']);
+      }
+      if (err != null && err.abs() > maxErrFin) maxErrFin = err.abs();
+    }
+
+    final String excTitulo = (cargaGlobal != null && cargaGlobal > 0)
+        ? 'EXCENTRICIDAD (Carga: ${_fmtDec(cargaGlobal, dec)} $u)'
+        : 'EXCENTRICIDAD';
+
     return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
-      _tblHeader('EXCENTRICIDAD'),
+      _tblHeader(excTitulo),
       pw.Row(children: [
         _redHdrCell('POSICION',           0.28),
         _redHdrCell('L. INICIAL ($u)',    0.24),
@@ -954,18 +1009,15 @@ class PdfService {
         final r     = e.value;
         final ini   = _toNum(r['lectura_inicial']);
         final fin   = _toNum(r['lectura_final']);
-        final carga = _toNum(r['carga'] ?? r['carga_kg']) ?? cargaGlobal;
+        final cRaw  = _toNum(r['carga'] ?? r['carga_kg']);
+        final carga = (cRaw != null && cRaw > 0) ? cRaw : cargaGlobal;
         final lbl   = e.key < labels.length ? labels[e.key] : 'Pos ${e.key + 1}';
 
-        double? err = calcularErrorExcentricidad(
-          fin: fin,
-          ini: ini,
-          carga: carga,
-          isCamionera: isCam,
-        );
-        if (err == null && isCam && fin != null && carga != null) {
-          err = fin - carga;
-        } else if (err == null && !isCam && r['error'] != null) {
+        final double? refFin = (carga != null && carga > 0) ? carga : centroFin;
+        double? err;
+        if (fin != null && refFin != null) {
+          err = double.parse((fin - refFin).toStringAsFixed(6));
+        } else if (!isCam && r['error'] != null) {
           err = _toNum(r['error']);
         }
 
@@ -976,7 +1028,11 @@ class PdfService {
           err != null ? _fmtDec(err, dec) : '',
         ], [0.28, 0.24, 0.24, 0.24], e.key % 2 == 1);
       }),
-      _errMaxRow('ERROR MÁXIMO ENCONTRADO:', _fmtDec(maxErr, dec)),
+      _errMaxDualRow(
+        _fmtDec(maxErrIni, dec),
+        _fmtDec(maxErrFin, dec),
+        enBlanco: _esFormatoFisico(os, tieneDatos: tieneDatosExc),
+      ),
     ]);
   }
 
@@ -1274,13 +1330,39 @@ class PdfService {
       return r['error'] != null ? _toNum(r['error']) : null;
     }
 
+    double maxErrIni = 0;
+    double maxErrFin = 0;
     double maxErr = 0;
+    bool hasIniSust = false;
+    bool hasRegSust = false;
     for (final r in display) {
+      final p = _toNum(r['pesas']);
+      final a = _toNum(r['agua']);
+      double? ap = _toNum(r['agua_pesas']);
+      if (p != null && a != null) {
+        ap = p + a;
+      } else if (ap == null && (p != null || a != null)) {
+        ap = (p ?? 0) + (a ?? 0);
+      }
+      final ind = _toNum(r['indicacion'] ?? r['lectura_inicial']);
+      final reg = _toNum(r['regreso'] ?? r['lectura_final']);
+      if (ind != null && ap != null) {
+        hasIniSust = true;
+        final eIni = double.parse((ind - ap).toStringAsFixed(6)).abs();
+        if (eIni > maxErrIni) maxErrIni = eIni;
+      }
+      if (reg != null && a != null) {
+        hasRegSust = true;
+        final eFin = double.parse((reg - a).toStringAsFixed(6)).abs();
+        if (eFin > maxErrFin) maxErrFin = eFin;
+      }
       final err = calcFilaError(r);
       if (err != null && err.abs() > maxErr) {
         maxErr = err.abs();
       }
     }
+    final double showIniSust = hasIniSust ? maxErrIni : maxErr;
+    final double showFinSust = hasRegSust ? maxErrFin : maxErr;
 
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
@@ -1360,35 +1442,10 @@ class PdfService {
             ),
           );
         }),
-        pw.Container(
-          height: rowH,
-          decoration: const pw.BoxDecoration(
-            color: PdfColors.white,
-            border: pw.Border(
-              left: pw.BorderSide(color: borderColor, width: 0.4),
-              right: pw.BorderSide(color: borderColor, width: 0.4),
-              bottom: pw.BorderSide(color: borderColor, width: 0.4),
-            ),
-          ),
-          child: pw.Row(
-            children: [
-              pw.Padding(
-                padding: const pw.EdgeInsets.only(left: 6),
-                child: pw.Text(
-                  'ERROR MÁXIMO ENCONTRADO:',
-                  style: pw.TextStyle(fontSize: 7.0, fontWeight: pw.FontWeight.bold, color: PdfColors.black),
-                ),
-              ),
-              pw.Spacer(),
-              pw.Padding(
-                padding: const pw.EdgeInsets.only(right: 6),
-                child: pw.Text(
-                  esFisico && maxErr == 0 ? '' : formatoMilesEspacio(formatearErrorSinCeros(maxErr)),
-                  style: pw.TextStyle(fontSize: 7.0, fontWeight: pw.FontWeight.bold, color: PdfColors.black),
-                ),
-              ),
-            ],
-          ),
+        _errMaxDualRow(
+          formatoMilesEspacio(_fmtDec(showIniSust, dec)),
+          formatoMilesEspacio(_fmtDec(showFinSust, dec)),
+          enBlanco: esFisico && maxErr == 0 && !hasIniSust && !hasRegSust,
         ),
       ],
     );
@@ -1771,7 +1828,44 @@ class PdfService {
         ),
       );
 
-  /// Fila footer con "ERROR MÁXIMO ENCONTRADO:"
+  /// Fila footer compacta dual: ERROR MÁX. INICIAL | ERROR MÁX. FINAL
+  pw.Widget _errMaxDualRow(String valIni, String valFin, {bool enBlanco = false}) =>
+      pw.Container(
+        padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 2.5),
+        decoration: pw.BoxDecoration(
+          color: _white,
+          border: pw.Border.all(color: _grayL, width: 0.4),
+        ),
+        child: pw.Row(
+          children: [
+            pw.Expanded(
+              child: pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('ERROR MÁX. INICIAL:',
+                      style: pw.TextStyle(fontSize: 5.5, fontWeight: pw.FontWeight.bold)),
+                  pw.Text(enBlanco ? '' : valIni,
+                      style: pw.TextStyle(fontSize: 6.0, fontWeight: pw.FontWeight.bold, color: _redBright)),
+                ],
+              ),
+            ),
+            pw.Container(width: 0.4, height: 9, margin: const pw.EdgeInsets.symmetric(horizontal: 4), color: _grayL),
+            pw.Expanded(
+              child: pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('ERROR MÁX. FINAL:',
+                      style: pw.TextStyle(fontSize: 5.5, fontWeight: pw.FontWeight.bold)),
+                  pw.Text(enBlanco ? '' : valFin,
+                      style: pw.TextStyle(fontSize: 6.0, fontWeight: pw.FontWeight.bold, color: _redBright)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+
+  /// Fila footer con "ERROR MÁXIMO ENCONTRADO:" (conservada por compatibilidad)
   pw.Widget _errMaxRow(String label, String val) => pw.Container(
     padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3),
     decoration: pw.BoxDecoration(

@@ -18,6 +18,7 @@ import logging
 import re
 import io
 import base64
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
@@ -391,6 +392,44 @@ def _limpiar_b64_firma(valor) -> Optional[str]:
     if cabecera.startswith(b"\x89PNG") or cabecera.startswith(b"\xff\xd8"):
         return s
     return None
+
+
+def _sanear_imagen_firma_rgb(raw_bytes: Optional[bytes]) -> Optional[io.BytesIO]:
+    """Decodifica PNG/JPEG, aplana alfa sobre fondo blanco (255, 255, 255) en RGB y retorna PNG limpio."""
+    if not raw_bytes or len(raw_bytes) < 16:
+        return None
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(raw_bytes))
+        if im.width <= 0 or im.height <= 0:
+            return None
+        if im.mode in ("RGBA", "LA", "P") or "transparency" in im.info:
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            flat = Image.alpha_composite(bg, rgba).convert("RGB")
+        else:
+            flat = im.convert("RGB")
+        out_buf = io.BytesIO()
+        flat.save(out_buf, format="PNG")
+        out_buf.seek(0)
+        return out_buf
+    except Exception:
+        return None
+
+
+def _to_dec_num(val) -> Optional[Decimal]:
+    """Convierte número/cadena a Decimal seguro para evitar ruido flotante en diferencias."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip().replace(",", ".").replace(" ", "")
+    if not s or s.lower() in ("-", "none", "nan", "/"):
+        return None
+    try:
+        d = Decimal(s)
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
 
 
 def _firma_perfil_tecnico(os_data: dict) -> Optional[str]:
@@ -1611,35 +1650,27 @@ class OsPdfGenerator:
                 c.line(cx_line, y, cx_line, y - row_h)
             y -= row_h
 
-        # Fila footer: Error Máximo Encontrado
-        c.setFillColor(_WHITE)
-        c.rect(x, y - row_h, w, row_h, fill=1, stroke=1)
-        c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 7)
-        c.drawString(x + 3, y - row_h + 6, "ERROR MÁXIMO ENCONTRADO:")
-        d_rep = parse_d(str(d_raw)) if d_raw else None
+        # Fila footer dual: ERROR MÁX. INICIAL | ERROR MÁX. FINAL
         d_dec_rep = self._get_decimals(d_raw) if d_raw else 0
-        errors = []
+        errors_ini_rep: list[float] = []
+        errors_fin_rep: list[float] = []
+        carga_def_rep = os_data.get("valor_repetibilidad") if os_data else None
         for r in (data or []):
-            lf    = _validar_num(r.get("lectura_final"))
-            li    = _validar_num(r.get("lectura_inicial"))
-            cargo = _validar_num(r.get("valor_kg"))
-            if lf is not None and cargo is not None:
-                errors.append(abs(lf - cargo))
-        # REGLA FÍSICA: cuando modalidad no es DIGITAL, pie en blanco (incluye acentos).
-        _is_fisico_rep = not self._es_digital(os_data)   # blanco a menos que sea DIGITAL explícito
-        if errors:
-            if _is_fisico_rep:
-                pass  # físico: celda en blanco
-            else:
-                c.setFillColor(_RED)
-                c.drawRightString(x + w - 3, y - row_h + 6, self._fmt(max(errors), d_dec_rep))
-        else:
-            if not _is_fisico_rep:
-                # Digital sin datos: mostrar 0 formateado
-                c.setFillColor(_RED)
-                c.drawRightString(x + w - 3, y - row_h + 6, self._fmt(0, d_dec_rep))
-            # Físico sin datos: celda en blanco para llenado manual
+            cargo = r.get("valor_kg") if r.get("valor_kg") is not None else (r.get("valor") if r.get("valor") is not None else (r.get("carga") if r.get("carga") is not None else carga_def_rep))
+            d_c = _to_dec_num(cargo)
+            d_li = _to_dec_num(r.get("lectura_inicial"))
+            d_lf = _to_dec_num(r.get("lectura_final"))
+            if d_c is not None and d_li is not None:
+                errors_ini_rep.append(float(abs(d_li - d_c)))
+            if d_c is not None and d_lf is not None:
+                errors_fin_rep.append(float(abs(d_lf - d_c)))
+        _is_fisico_rep = not self._es_digital(os_data)
+        self._draw_dual_error_footer(
+            c, x, y, w, row_h,
+            errors_ini_rep, errors_fin_rep,
+            d_dec_rep, _is_fisico_rep,
+            bg_color=_WHITE,
+        )
         y -= row_h
         return y
 
@@ -1892,31 +1923,44 @@ class OsPdfGenerator:
 
         # ── Carga de prueba global ──────────────────────────────────────────
         _sf = self._seguro_float
-        _carga_global = (
-            os_data.get("carga_prueba_excentricidad")
-            or os_data.get("carga_excentricidad")
-        )
+        _carga_global = None
+        for _hk in (
+            "carga_prueba_excentricidad",
+            "carga_excentricidad",
+            "valor_excentricidad",
+        ):
+            _v_cg = _validar_num((os_data or {}).get(_hk))
+            if _v_cg is not None and _v_cg > 0:
+                _carga_global = _v_cg
+                break
         if _carga_global is None and data:
             for _r in data:
-                _c = _r.get("carga")
-                if _c is not None and str(_c).strip():
-                    _carga_global = _c
+                _v_cg = _validar_num(_r.get("carga") if _r.get("carga") is not None else _r.get("carga_kg"))
+                if _v_cg is not None and _v_cg > 0:
+                    _carga_global = _v_cg
                     break
+
+        d_dec = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
 
         # ── Altura de fila dinámica ─────────────────────────────────────────
         row_h = 12.5 if n_rows <= 5 else (11.5 if n_rows == 6 else 10.0)
         data_font_size = 7.5 if n_rows <= 6 else 6.5
 
-        # ── Encabezado oscuro de sección ────────────────────────────────────
+        # ── Encabezado oscuro de sección (incluye Carga cuando es > 0) ──────
+        _u_exc = str((os_data or {}).get("unidad_medida") or "kg").strip() or "kg"
+        hdr_titulo = (
+            f"{titulo} (Carga: {self._fmt(_carga_global, d_dec)} {_u_exc})"
+            if (_carga_global is not None and _carga_global > 0)
+            else titulo
+        )
         c.setFillColor(_DARK_HDR)
         c.rect(x, y - hdr_h, w, hdr_h, fill=1, stroke=0)
         c.setFillColor(_WHITE)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawCentredString(x + w / 2, y - hdr_h + 4, titulo)
+        c.setFont("Helvetica-Bold", 7.5 if len(hdr_titulo) > 18 else 8.0)
+        c.drawCentredString(x + w / 2, y - hdr_h + 4, hdr_titulo)
         y -= hdr_h
 
         # ── Sub-cabecera de columnas (con unidad de medida) ─────────────────
-        _u_exc = str((os_data or {}).get("unidad_medida") or "kg").strip() or "kg"
         cols = ["POSICION", f"L. INICIAL ({_u_exc})", f"L. FINAL ({_u_exc})", f"ERROR ({_u_exc})"]
         c.setFillColor(_TBL_HDR)
         c.rect(x, y - row_h, w, row_h, fill=1, stroke=0)
@@ -1959,8 +2003,11 @@ class OsPdfGenerator:
             _POSICIONES_STD = ["Centro", "Esquina 1", "Esquina 2", "Esquina 3",
                                "Esquina 4", "Posición 5", "Posición 6"]
 
-        d_dec = self._get_decimals(os_data.get('div_minima'))
-        errors_all = []
+        d_dec = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
+        errors_ini_all: list[float] = []
+        errors_all: list[float] = []
+        centro_ini_dec = _to_dec_num((data[0] if data else {}).get("lectura_inicial"))
+        centro_fin_dec = _to_dec_num((data[0] if data else {}).get("lectura_final"))
 
         # ── Filas de datos ───────────────────────────────────────────────────
         for i in range(n_rows):
@@ -1983,16 +2030,19 @@ class OsPdfGenerator:
 
             ini_val   = row.get("lectura_inicial")
             fin_val   = row.get("lectura_final")
-            # REGLA METROLÓGICA: carga_row es la carga de prueba global únicamente.
-            # lectura_inicial NO se usa como fallback para calcular el error.
-            carga_row = _carga_global or row.get("carga")
+            carga_row = _carga_global or _validar_num(row.get("carga") if row.get("carga") is not None else row.get("carga_kg"))
+            d_c_exc = _to_dec_num(carga_row) if (carga_row is not None and _sf(carga_row) > 0) else None
+            d_ini_exc = _to_dec_num(ini_val)
+            d_fin_exc = _to_dec_num(fin_val)
 
-            # Calcular error de esta fila: |L.FINAL - Carga de Prueba|
-            # El error se calcula aunque lectura_inicial sea None (diagonal "/")
+            ref_ini_exc = d_c_exc if d_c_exc is not None else centro_ini_dec
+            ref_fin_exc = d_c_exc if d_c_exc is not None else centro_fin_dec
+            if d_ini_exc is not None and ref_ini_exc is not None:
+                errors_ini_all.append(float(abs(d_ini_exc - ref_ini_exc)))
+
             error_val = None
-            if fin_val is not None and str(fin_val).strip() and \
-               carga_row is not None and str(carga_row).strip():
-                error_val = _sf(fin_val) - _sf(carga_row)
+            if d_fin_exc is not None and ref_fin_exc is not None:
+                error_val = float(d_fin_exc - ref_fin_exc)
                 errors_all.append(abs(error_val))
 
             c.setFillColor(_BLACK)
@@ -2053,27 +2103,16 @@ class OsPdfGenerator:
                 c.line(cx_line, y, cx_line, y - row_h)
             y -= row_h
 
-        # ── Fila pie: ERROR MÁXIMO ENCONTRADO ───────────────────────────────
+        # ── Fila pie dual: ERROR MÁX. INICIAL | ERROR MÁX. FINAL ─────────────
         footer_h = row_h
-        c.setFillColor(_GRAY_LIGHT)
-        c.rect(x, y - footer_h, w, footer_h, fill=1, stroke=1)
-        c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", max(5.5, data_font_size - 0.5))
-        c.drawString(x + 3, y - footer_h + max(2, footer_h * 0.28),
-                     "ERROR MAXIMO ENCONTRADO:")
-        d_dec_exc = self._get_decimals((os_data or {}).get('div_minima'))
-        _is_fisico_exc = not self._es_digital(os_data)  # True cuando FISICO/FÍSICO/Fisico/None
-        if errors_all and not _is_fisico_exc:
-            # Digital con datos: mostrar error máximo en rojo
-            err_max_txt = self._fmt(max(errors_all), d_dec_exc)
-            c.setFillColor(_RED)
-            c.drawRightString(x + w - 3, y - footer_h + max(2, footer_h * 0.28), err_max_txt)
-        elif not _is_fisico_exc:
-            # Digital sin datos: 0 formateado
-            c.setFillColor(_RED)
-            c.drawRightString(x + w - 3, y - footer_h + max(2, footer_h * 0.28),
-                              self._fmt(0.0, d_dec_exc))
-        # Físico: celda del error queda en blanco para llenado manual
+        d_dec_exc = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
+        _is_fisico_exc = not self._es_digital(os_data)
+        self._draw_dual_error_footer(
+            c, x, y, w, footer_h,
+            errors_ini_all, errors_all,
+            d_dec_exc, _is_fisico_exc,
+            bg_color=_GRAY_LIGHT,
+        )
         y -= footer_h
 
         return y
@@ -2191,27 +2230,24 @@ class OsPdfGenerator:
             
             y -= row_h
 
-        c.setFillColor(_WHITE)
-        c.rect(x, y - row_h, w, row_h, fill=1, stroke=1)
-        c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 7)
-        c.drawString(x + 3, y - row_h + 4, "ERROR MAXIMO ENCONTRADO:")
-        errors_ex = []
-        for r in data:
-            lf = _validar_num(r.get("lectura_final"))
-            vn = _validar_num(r.get("valor_nominal"))
-            if lf is not None and vn is not None:
-                errors_ex.append(abs(lf - vn))
-        d_dec_ex = self._get_decimals(_od.get('div_minima') if _od else None)
-        # REGLA FÍSICO: en modalidad Físico el pie ERROR MÁXIMO se deja en blanco
-        # (el técnico lo anota a mano). En digital se imprime el valor o '0'.
-        _is_fisico_emax = not self._es_digital(_od)   # True para FISICO/FÍSICO/Fisico/None
-        if not _is_fisico_emax:          # NUNCA imprimir en físico
-            if errors_ex:
-                c.drawRightString(x + w - 3, y - row_h + 4, self._fmt(max(errors_ex), d_dec_ex))
-            else:
-                c.drawRightString(x + w - 3, y - row_h + 4, self._fmt(0, d_dec_ex))
-        # Físico: celda del error queda en blanco para llenado manual
+        errors_ini_ex: list[float] = []
+        errors_ex: list[float] = []
+        for r in (data or []):
+            d_li = _to_dec_num(r.get("lectura_inicial"))
+            d_lf = _to_dec_num(r.get("lectura_final"))
+            d_vn = _to_dec_num(r.get("valor_nominal"))
+            if d_li is not None and d_vn is not None:
+                errors_ini_ex.append(float(abs(d_li - d_vn)))
+            if d_lf is not None and d_vn is not None:
+                errors_ex.append(float(abs(d_lf - d_vn)))
+        d_dec_ex = self._get_decimals(_od.get('div_minima') or _od.get('division_minima'))
+        _is_fisico_emax = not self._es_digital(_od)
+        self._draw_dual_error_footer(
+            c, x, y, w, row_h,
+            errors_ini_ex, errors_ex,
+            d_dec_ex, _is_fisico_emax,
+            bg_color=_WHITE,
+        )
         y -= row_h
         return y
 
@@ -2439,6 +2475,8 @@ class OsPdfGenerator:
         c.setStrokeColor(_TBL_BORDER)
         c.setLineWidth(0.3)
 
+        errors_ini_sust: list[float] = []
+        errors_fin_sust: list[float] = []
         errors = []
         _sf = self._seguro_float
 
@@ -2475,6 +2513,17 @@ class OsPdfGenerator:
 
             ind_val = _sf(indicacion_raw) if has_ind else None
             reg_val = _sf(regreso_raw) if (regreso_raw is not None and str(regreso_raw).strip() != "") else None
+
+            if ind_val is not None and ap_val is not None:
+                d_ind_s = _to_dec_num(ind_val)
+                d_ap_s = _to_dec_num(ap_val)
+                if d_ind_s is not None and d_ap_s is not None:
+                    errors_ini_sust.append(float(abs(d_ind_s - d_ap_s)))
+            if reg_val is not None and a_val is not None:
+                d_reg_s = _to_dec_num(reg_val)
+                d_a_s = _to_dec_num(a_val)
+                if d_reg_s is not None and d_a_s is not None:
+                    errors_fin_sust.append(float(abs(d_reg_s - d_a_s)))
 
             # ERROR unificado: mayor magnitud entre INDICACIÓN-(AGUA+PESAS) y REGRESO-AGUA
             err_val = calcular_error_sustitucion(
@@ -2513,18 +2562,68 @@ class OsPdfGenerator:
             self._draw_col_lines(c, x, y, row_h, col_w)
             y -= row_h
 
-        # Fila base de Error Encontrado
-        c.setFillColor(_WHITE)
-        c.rect(x, y - row_h, w, row_h, fill=1, stroke=1)
-        c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 7.5)
-        c.drawString(x + 5, y - row_h + 4, "ERROR MÁXIMO ENCONTRADO:")
-        
-        if errors:
-            c.drawRightString(x + w - 5, y - row_h + 4, formatear_error_sin_ceros(max(errors)))
-            
+        # Fila base dual: ERROR MÁX. INICIAL | ERROR MÁX. FINAL
+        d_dec_sust = self._get_decimals((_od or {}).get("div_minima") or (_od or {}).get("division_minima"))
+        _is_fisico_sust = not self._es_digital(_od)
+        self._draw_dual_error_footer(
+            c, x, y, w, row_h,
+            errors_ini_sust if errors_ini_sust else errors,
+            errors_fin_sust if errors_fin_sust else errors,
+            d_dec_sust,
+            _is_fisico_sust,
+            bg_color=_WHITE,
+        )
         y -= row_h
         return y
+
+    def _draw_dual_error_footer(
+        self,
+        c,
+        x: float,
+        y: float,
+        w: float,
+        footer_h: float,
+        errors_ini: list,
+        errors_fin: list,
+        d_dec: int,
+        is_fisico: bool,
+        bg_color=_WHITE,
+    ) -> None:
+        """Dibuja una sola fila compacta con ERROR MÁX. INICIAL | ERROR MÁX. FINAL respetando decimales de d."""
+        half_w = w / 2.0
+        y_bot = y - footer_h
+        text_y = y_bot + max(2.2, footer_h * 0.28)
+        font_sz = 5.4 if half_w < 130 else 5.8
+
+        c.setFillColor(bg_color)
+        c.rect(x, y_bot, w, footer_h, fill=1, stroke=1)
+        c.setStrokeColor(_TBL_BORDER)
+        c.setLineWidth(0.35)
+        c.line(x + half_w, y, x + half_w, y_bot)
+
+        val_ini_txt = ""
+        val_fin_txt = ""
+        if not is_fisico:
+            val_ini_txt = self._fmt(max(errors_ini), d_dec) if errors_ini else self._fmt(0, d_dec)
+            val_fin_txt = self._fmt(max(errors_fin), d_dec) if errors_fin else self._fmt(0, d_dec)
+
+        # Izquierda: ERROR MÁX. INICIAL
+        c.setFillColor(_BLACK)
+        c.setFont("Helvetica-Bold", font_sz)
+        c.drawString(x + 3, text_y, "ERROR MÁX. INICIAL:")
+        if val_ini_txt:
+            c.setFillColor(_RED)
+            c.setFont("Helvetica-Bold", font_sz + 0.4)
+            c.drawRightString(x + half_w - 3, text_y, val_ini_txt)
+
+        # Derecha: ERROR MÁX. FINAL
+        c.setFillColor(_BLACK)
+        c.setFont("Helvetica-Bold", font_sz)
+        c.drawString(x + half_w + 3, text_y, "ERROR MÁX. FINAL:")
+        if val_fin_txt:
+            c.setFillColor(_RED)
+            c.setFont("Helvetica-Bold", font_sz + 0.4)
+            c.drawRightString(x + w - 3, text_y, val_fin_txt)
 
     def _draw_col_lines(self, c, x: float, y: float, row_h: float, col_w: list) -> None:
         """Dibuja las líneas divisorias verticales de una fila, dado el ancho de cada columna."""
@@ -2823,21 +2922,23 @@ class OsPdfGenerator:
             img_y = firma_y - img_h
 
             # ── Firma del técnico ─────────────────────────────────────────────
-            # Prioridad: base64 > ruta de archivo
+            # Prioridad: base64 > ruta de archivo (saneando alfa -> RGB sobre blanco)
             firma_tec_rendered = False
             if _firma_b64_efectiva:
                 try:
                     from reportlab.lib.utils import ImageReader
                     img_bytes = base64.b64decode(_firma_b64_efectiva)
-                    img_reader = ImageReader(io.BytesIO(img_bytes))
-                    c.drawImage(
-                        img_reader, left_x, img_y,
-                        width=col_w, height=img_h,
-                        preserveAspectRatio=True,
-                        anchor="c",
-                        mask="auto",
-                    )
-                    firma_tec_rendered = True
+                    clean_buf = _sanear_imagen_firma_rgb(img_bytes)
+                    if clean_buf is not None:
+                        img_reader = ImageReader(clean_buf)
+                        c.drawImage(
+                            img_reader, left_x, img_y,
+                            width=col_w, height=img_h,
+                            preserveAspectRatio=True,
+                            anchor="c",
+                            mask=None,
+                        )
+                        firma_tec_rendered = True
                 except Exception as e:
                     logger.warning("No se pudo incrustar firma_tecnico_b64: %s", e)
 
@@ -2869,12 +2970,16 @@ class OsPdfGenerator:
                 firma_tec_path = firma_tec_path
                 if firma_tec_path and Path(firma_tec_path).exists():
                     try:
-                        c.drawImage(
-                            firma_tec_path, left_x, img_y,
-                            width=col_w, height=img_h,
-                            preserveAspectRatio=True,
-                            mask="auto",
-                        )
+                        from reportlab.lib.utils import ImageReader
+                        clean_buf = _sanear_imagen_firma_rgb(Path(firma_tec_path).read_bytes())
+                        if clean_buf is not None:
+                            c.drawImage(
+                                ImageReader(clean_buf), left_x, img_y,
+                                width=col_w, height=img_h,
+                                preserveAspectRatio=True,
+                                anchor="c",
+                                mask=None,
+                            )
                     except Exception as e:
                         logger.warning("No se pudo incrustar firma_tecnico_path: %s", e)
 
@@ -2887,15 +2992,17 @@ class OsPdfGenerator:
                 try:
                     from reportlab.lib.utils import ImageReader
                     cli_bytes = base64.b64decode(_firma_cli_b64)
-                    cli_reader = ImageReader(io.BytesIO(cli_bytes))
-                    c.drawImage(
-                        cli_reader, right_x, img_y,
-                        width=col_w, height=img_h,
-                        preserveAspectRatio=True,
-                        anchor="c",
-                        mask="auto",
-                    )
-                    has_firma_cli = True
+                    clean_cli_buf = _sanear_imagen_firma_rgb(cli_bytes)
+                    if clean_cli_buf is not None:
+                        cli_reader = ImageReader(clean_cli_buf)
+                        c.drawImage(
+                            cli_reader, right_x, img_y,
+                            width=col_w, height=img_h,
+                            preserveAspectRatio=True,
+                            anchor="c",
+                            mask=None,
+                        )
+                        has_firma_cli = True
                 except Exception as e:
                     logger.warning("No se pudo incrustar firma_cliente_b64: %s", e)
 
@@ -2903,13 +3010,17 @@ class OsPdfGenerator:
                 firma_cli_path = os_data.get("firma_cliente_path")
                 if firma_cli_path and Path(firma_cli_path).exists():
                     try:
-                        c.drawImage(
-                            firma_cli_path, right_x, img_y,
-                            width=col_w, height=img_h,
-                            preserveAspectRatio=True,
-                            mask="auto",
-                        )
-                        has_firma_cli = True
+                        from reportlab.lib.utils import ImageReader
+                        clean_cli_buf = _sanear_imagen_firma_rgb(Path(firma_cli_path).read_bytes())
+                        if clean_cli_buf is not None:
+                            c.drawImage(
+                                ImageReader(clean_cli_buf), right_x, img_y,
+                                width=col_w, height=img_h,
+                                preserveAspectRatio=True,
+                                anchor="c",
+                                mask=None,
+                            )
+                            has_firma_cli = True
                     except Exception as e:
                         logger.warning("No se pudo incrustar firma_cliente_path: %s", e)
 

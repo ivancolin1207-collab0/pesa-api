@@ -261,12 +261,20 @@ class MetrologicaTableWidget(QWidget):
     def _build_footer(self) -> QHBoxLayout:
         layout = QHBoxLayout()
         layout.setSpacing(10)
-        lbl = QLabel("ERROR MÁXIMO ENCONTRADO:")
-        lbl.setStyleSheet(f"color: {_GRAY}; font-size: 12px; font-weight: 600;")
+        lbl_ini = QLabel("ERROR MÁX. INICIAL:")
+        lbl_ini.setStyleSheet(f"color: {_GRAY}; font-size: 11px; font-weight: 600;")
+        layout.addWidget(lbl_ini)
+        self._lbl_error_max_ini = QLabel("—")
+        self._lbl_error_max_ini.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+        self._lbl_error_max_ini.setMinimumWidth(68)
+        layout.addWidget(self._lbl_error_max_ini)
+
+        lbl = QLabel("ERROR MÁX. FINAL:")
+        lbl.setStyleSheet(f"color: {_GRAY}; font-size: 11px; font-weight: 600;")
         layout.addWidget(lbl)
         self._lbl_error_max = QLabel("—")
         self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
-        self._lbl_error_max.setMinimumWidth(90)
+        self._lbl_error_max.setMinimumWidth(68)
         layout.addWidget(self._lbl_error_max)
         layout.addStretch()
 
@@ -328,24 +336,37 @@ class MetrologicaTableWidget(QWidget):
             self._recalculate()
             self.data_changed.emit()
 
+    @staticmethod
+    def _apply_err_label(lbl: QLabel, errs: list[float], decimals: int, format_fn=None) -> None:
+        if errs:
+            mx = max(errs)
+            style = _ERROR_MAX_VALUE_STYLE if mx > 0 else _ERROR_MAX_OK_STYLE
+            txt = format_fn(mx) if format_fn else f"{mx:.{decimals}f}"
+            lbl.setText(txt)
+            lbl.setStyleSheet(style)
+        else:
+            lbl.setText("—")
+            lbl.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+
     def _recalculate(self) -> None:
         errors = []
+        errors_ini = []
         d = getattr(self, '_d', None)
         decimals = decimals_from_d(d) if d else 4
         for row in range(self._table.rowCount()):
             err = self._get_row_error(row)
             if err is not None:
                 errors.append(err)
-        if errors:
-            max_err = max(errors)
-            style = _ERROR_MAX_VALUE_STYLE if max_err > 0 else _ERROR_MAX_OK_STYLE
-            # Error cero es un valor numérico válido: mostrar con decimales de d
-            self._lbl_error_max.setText(f"{max_err:.{decimals}f}")
-            self._lbl_error_max.setStyleSheet(style)
-        else:
-            # Sin datos suficientes → guión
-            self._lbl_error_max.setText("—")
-            self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+            if self.NOMINAL_COL >= 0:
+                sb_nom = self._table.cellWidget(row, self.NOMINAL_COL)
+                sb_ini = self._table.cellWidget(row, self.INITIAL_COL)
+                nom_v = _val_or_none(sb_nom) if sb_nom else None
+                ini_v = _val_or_none(sb_ini) if sb_ini else None
+                if nom_v is not None and ini_v is not None:
+                    errors_ini.append(abs(ini_v - nom_v))
+        if hasattr(self, "_lbl_error_max_ini"):
+            self._apply_err_label(self._lbl_error_max_ini, errors_ini, decimals)
+        self._apply_err_label(self._lbl_error_max, errors, decimals)
 
     def _get_row_error(self, row: int) -> Optional[float]:
         sb_ini = self._table.cellWidget(row, self.INITIAL_COL)
@@ -582,33 +603,32 @@ class RepetibilidadWidget(MetrologicaTableWidget):
                 self._table.setHorizontalHeaderItem(i, QTableWidgetItem(h))
 
     def _recalculate(self) -> None:
-        """Override: calcula ERROR (L.Final − Carga) y actualiza footer."""
+        """Override: calcula ERROR (L.Final − Carga) y actualiza footer inicial/final."""
         d = getattr(self, '_d', None)
         decimals = decimals_from_d(d) if d else 4
         errors = []
+        errors_ini = []
         for row in range(self._table.rowCount()):
             sb_val = self._table.cellWidget(row, 1)
+            sb_ini = self._table.cellWidget(row, 2)
             sb_fin = self._table.cellWidget(row, 3)
             carga = _val_or_none(sb_val) if sb_val else None
+            ini_v = _val_or_none(sb_ini) if sb_ini else None
             fin_v = _val_or_none(sb_fin) if sb_fin else None
+            if carga is not None and ini_v is not None:
+                errors_ini.append(abs(ini_v - carga))
             if carga is not None and fin_v is not None:
                 error_v = fin_v - carga
                 errors.append(abs(error_v))
-                # Actualizar celda ERROR (ahora col 4)
                 err_item = self._table.item(row, 4)
                 if err_item:
                     err_txt = f"{error_v:.{decimals}f}"
                     color = _RED if abs(error_v) > 0 else _GREEN
                     err_item.setText(err_txt)
                     err_item.setForeground(QBrush(QColor(color)))
-        if errors:
-            max_err = max(errors)
-            style = _ERROR_MAX_VALUE_STYLE if max_err > 0 else _ERROR_MAX_OK_STYLE
-            self._lbl_error_max.setText(f"{max_err:.{decimals}f}")
-            self._lbl_error_max.setStyleSheet(style)
-        else:
-            self._lbl_error_max.setText("—")
-            self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+        if hasattr(self, "_lbl_error_max_ini"):
+            self._apply_err_label(self._lbl_error_max_ini, errors_ini, decimals)
+        self._apply_err_label(self._lbl_error_max, errors, decimals)
 
     def get_data(self) -> list[dict]:
         rows = []
@@ -807,10 +827,18 @@ class ExcentricidadCondicionalWidget(QWidget):
         # Columnas EMT y ERROR son solo lectura (calculadas)
         tabla_lay.addWidget(self._table)
 
-        # Footer error maximo
+        # Footer error maximo (Inicial + Final)
         footer = QHBoxLayout()
-        lbl_f = QLabel("ERROR MAXIMO ENCONTRADO:")
-        lbl_f.setStyleSheet(f"color: {_GRAY}; font-size: 12px; font-weight: 600;")
+        footer.setSpacing(10)
+        lbl_f_ini = QLabel("ERROR MÁX. INICIAL:")
+        lbl_f_ini.setStyleSheet(f"color: {_GRAY}; font-size: 11px; font-weight: 600;")
+        footer.addWidget(lbl_f_ini)
+        self._lbl_error_max_ini = QLabel("—")
+        self._lbl_error_max_ini.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+        footer.addWidget(self._lbl_error_max_ini)
+
+        lbl_f = QLabel("ERROR MÁX. FINAL:")
+        lbl_f.setStyleSheet(f"color: {_GRAY}; font-size: 11px; font-weight: 600;")
         footer.addWidget(lbl_f)
         self._lbl_error_max = QLabel("—")
         self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
@@ -993,9 +1021,11 @@ class ExcentricidadCondicionalWidget(QWidget):
         d = getattr(self, '_d', None)
         decimals = decimals_from_d(d) if d else 3
         errors = []
+        errors_ini = []
 
         for row in range(self._table.rowCount()):
             sb_carga_fila = self._table.cellWidget(row, 1)  # CARGA
+            sb_ini        = self._table.cellWidget(row, 2)  # LECTURA INICIAL
             sb_fin        = self._table.cellWidget(row, 3)  # LECTURA FINAL
             err_item      = self._table.item(row, 4)         # ERROR col 4
 
@@ -1006,7 +1036,11 @@ class ExcentricidadCondicionalWidget(QWidget):
                 self._table.setItem(row, 4, err_item)
 
             carga_v = _val_or_none(sb_carga_fila) if sb_carga_fila else None
+            ini_v   = _val_or_none(sb_ini)        if sb_ini        else None
             fin_v   = _val_or_none(sb_fin)        if sb_fin        else None
+
+            if ini_v is not None and carga_v is not None:
+                errors_ini.append(abs(ini_v - carga_v))
 
             # ERROR = L.Final - Carga (con signo)
             if fin_v is not None and carga_v is not None:
@@ -1019,15 +1053,10 @@ class ExcentricidadCondicionalWidget(QWidget):
             else:
                 err_item.setText("—")
 
-        # Footer
-        if errors:
-            max_err = max(errors)
-            style = _ERROR_MAX_VALUE_STYLE if max_err > 0 else _ERROR_MAX_OK_STYLE
-            self._lbl_error_max.setText(f"{max_err:.{decimals}f}")
-            self._lbl_error_max.setStyleSheet(style)
-        else:
-            self._lbl_error_max.setText("—")
-            self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+        # Footer Inicial + Final
+        if hasattr(self, "_lbl_error_max_ini"):
+            MetrologicaTableWidget._apply_err_label(self._lbl_error_max_ini, errors_ini, decimals)
+        MetrologicaTableWidget._apply_err_label(self._lbl_error_max, errors, decimals)
 
     # ── API Publica ───────────────────────────────────────────────────────────
 
@@ -1185,11 +1214,32 @@ class ExcentricidadCondicionalWidget(QWidget):
     def set_tipo_instrumento(self, tipo: str, celdas: int = None) -> None:
         pass
 
-    def get_valor(self) -> None:
+    def get_valor(self) -> Optional[float]:
+        for i in range(self._table.rowCount()):
+            sb_c = self._table.cellWidget(i, 1)
+            v = _val_or_none(sb_c) if sb_c else None
+            if v is not None and v > 0:
+                return v
+        if hasattr(self, "_sb_carga"):
+            v = _val_or_none(self._sb_carga)
+            if v is not None and v > 0:
+                return v
         return None
 
     def set_valor(self, value: float) -> None:
-        pass
+        if value is None:
+            return
+        self._blocking = True
+        try:
+            if hasattr(self, "_sb_carga"):
+                self._sb_carga.setValue(float(value))
+            for i in range(self._table.rowCount()):
+                sb_c = self._table.cellWidget(i, 1)
+                if isinstance(sb_c, QDoubleSpinBox):
+                    sb_c.setValue(float(value))
+        finally:
+            self._blocking = False
+        self._recalculate()
 
     def get_error_maximo(self) -> Optional[float]:
         if not self.get_aplica_excentricidad():
@@ -1494,6 +1544,7 @@ class ExactitudWidget(MetrologicaTableWidget):
         d = getattr(self, '_d', None)
         decimals = decimals_from_d(d) if d else 4
         errors = []
+        errors_ini = []
         if self._modo_sustitucion:
             for row in range(self._table.rowCount()):
                 sb_p   = self._table.cellWidget(row, 1)
@@ -1507,6 +1558,8 @@ class ExactitudWidget(MetrologicaTableWidget):
                 ap_v   = (p_v + a_v) if (p_v is not None and a_v is not None) else (_val_or_none(sb_ap) if sb_ap else None)
                 ind_v  = _val_or_none(sb_ind) if sb_ind else None
                 reg_v  = _val_or_none(sb_reg) if sb_reg else None
+                if ind_v is not None and ap_v is not None:
+                    errors_ini.append(abs(ind_v - ap_v))
                 err_v  = calcular_error_sustitucion(
                     p_v,
                     a_v,
@@ -1520,28 +1573,31 @@ class ExactitudWidget(MetrologicaTableWidget):
                         err_it.setForeground(QBrush(QColor(_RED if abs(err_v) > 0 else _GREEN)))
                     else:
                         err_it.setText("—")
-                if err_v is not None:
+                if reg_v is not None and a_v is not None:
+                    errors.append(abs(reg_v - a_v))
+                elif err_v is not None:
                     errors.append(abs(err_v))
         else:
             for row in range(self._table.rowCount()):
                 sb_nom = self._table.cellWidget(row, 1)
+                sb_ini = self._table.cellWidget(row, 2)
                 sb_fin = self._table.cellWidget(row, 3)
                 nom   = _val_or_none(sb_nom) if sb_nom else None
+                ini_v = _val_or_none(sb_ini) if sb_ini else None
                 fin_v = _val_or_none(sb_fin) if sb_fin else None
+                if nom is not None and ini_v is not None:
+                    errors_ini.append(abs(ini_v - nom))
                 if nom is not None and fin_v is not None:
                     errors.append(abs(fin_v - nom))
 
-        if errors:
-            max_err = max(errors)
-            style = _ERROR_MAX_VALUE_STYLE if max_err > 0 else _ERROR_MAX_OK_STYLE
-            if self._modo_sustitucion:
-                self._lbl_error_max.setText(formatear_error_sin_ceros(max_err))
-            else:
-                self._lbl_error_max.setText(formato_miles_espacio(f"{max_err:.{decimals}f}"))
-            self._lbl_error_max.setStyleSheet(style)
-        else:
-            self._lbl_error_max.setText("—")
-            self._lbl_error_max.setStyleSheet(_ERROR_MAX_VALUE_STYLE)
+        fmt_fn = (
+            (lambda v: formatear_error_sin_ceros(v))
+            if self._modo_sustitucion
+            else (lambda v: formato_miles_espacio(f"{v:.{decimals}f}"))
+        )
+        if hasattr(self, "_lbl_error_max_ini"):
+            self._apply_err_label(self._lbl_error_max_ini, errors_ini, decimals, format_fn=fmt_fn)
+        self._apply_err_label(self._lbl_error_max, errors, decimals, format_fn=fmt_fn)
 
     def set_division_minima(self, d: float) -> None:
         self._d = d

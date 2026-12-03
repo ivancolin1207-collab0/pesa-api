@@ -101,12 +101,13 @@ Future<Uint8List?> exportSignatureToCleanPng(
     }
   }
 
-  final Uint8List encoded = Uint8List.fromList(img.encodePng(canvasImg));
+  final Uint8List encoded = Uint8List.fromList(img.encodePng(canvasImg.convert(numChannels: 3)));
   return esPngValido(encoded) ? encoded : null;
 }
 
 /// Decodifica bytes PNG/imagen y aplana cualquier canal alfa sobre fondo blanco
-/// opaco (#FFFFFF) para garantizar impresión limpia en PDF sin artefactos GPU.
+/// opaco (#FFFFFF) en formato RGB (3 canales sin alfa) para garantizar impresión
+/// limpia en PDF sin artefactos GPU ni SMask.
 Uint8List? sanitizeSignaturePngBytes(Uint8List? rawBytes) {
   if (rawBytes == null || rawBytes.isEmpty) return null;
   try {
@@ -124,7 +125,8 @@ Uint8List? sanitizeSignaturePngBytes(Uint8List? rawBytes) {
     );
     img.fill(flattened, color: img.ColorRgba8(255, 255, 255, 255));
     img.compositeImage(flattened, rgba);
-    final Uint8List out = Uint8List.fromList(img.encodePng(flattened));
+    final img.Image rgb = flattened.convert(numChannels: 3);
+    final Uint8List out = Uint8List.fromList(img.encodePng(rgb));
     return esPngValido(out) ? out : rawBytes;
   } catch (_) {
     return esPngValido(rawBytes) ? rawBytes : null;

@@ -5391,5 +5391,188 @@ class TestV440KpiRevisionFormatosDedupYPortabilidad(unittest.TestCase):
         self.assertNotIn('(".env", ".")', spec_txt)
 
 
+class TestV441ExcentricidadCargaErrorDualYFirmaOS(unittest.TestCase):
+    """Pruebas de carga real de Excentricidad (600 vs 800), Error Máx Inicial/Final por prueba y firma limpia."""
+
+    def test_01_os_26_895_deduccion_carga_excentricidad_600_y_recalculo_live(self) -> None:
+        from unittest.mock import patch
+        from services.informe_ajuste_service import construir_borrador_desde_os
+        from PyQt6.QtWidgets import QApplication
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+        import ui.widgets.informes_ajuste_tab as iat_mod
+        from ui.theme import theme_manager
+        from auth.session_context import session
+
+        os_row = {
+            "id": 672,
+            "folio_os": "OS-26-895",
+            "cliente_nombre": "Aditivos Mexicanos S.A. de C.V.",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 2500.0,
+            "division_minima": 0.5,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": True,
+            "valor_repetibilidad": 800.0,
+            "valor_excentricidad": None,
+            "observaciones": "Ajuste OS-26-895.",
+        }
+        det_rep = [
+            {"punto": 1, "carga_conocida": 800.0, "lectura_inicial": 800.5, "lectura_final": 800.0},
+            {"punto": 2, "carga_conocida": 800.0, "lectura_inicial": 800.0, "lectura_final": 800.0},
+            {"punto": 3, "carga_conocida": 800.0, "lectura_inicial": 800.0, "lectura_final": 800.0},
+        ]
+        # Histórica sin campo carga explícito ni valor_excentricidad, igual que OS-26-895
+        det_exc = [
+            {"posicion": "Centro", "lectura_inicial": 600.0, "lectura_final": 600.0, "error_final": 0.0},
+            {"posicion": "Esquina 1", "lectura_inicial": 600.0, "lectura_final": 600.0, "error_final": 0.0},
+            {"posicion": "Esquina 2", "lectura_inicial": 600.5, "lectura_final": 600.5, "error_final": 0.5},
+            {"posicion": "Esquina 3", "lectura_inicial": 600.0, "lectura_final": 600.0, "error_final": 0.0},
+            {"posicion": "Esquina 4", "lectura_inicial": 600.5, "lectura_final": 600.5, "error_final": 0.5},
+        ]
+        det_exa = [
+            {"punto_id": i + 1, "valor_nominal": float((i + 1) * 500), "lectura_inicial": float((i + 1) * 500), "lectura_final": float((i + 1) * 500)}
+            for i in range(5)
+        ]
+
+        borrador = construir_borrador_desde_os(
+            os_row,
+            det_exactitud=det_exa,
+            det_repetibilidad=det_rep,
+            det_excentricidad=det_exc,
+        )
+        self.assertEqual(borrador["carga_excentricidad"], 600.0)
+        exc = borrador["excentricidad"]
+        self.assertEqual(len(exc), 5)
+        self.assertEqual([r["carga_conocida"] for r in exc], [600.0] * 5)
+        self.assertEqual([r["error_inicial"] for r in exc], [0.0, 0.0, 0.5, 0.0, 0.5])
+        self.assertEqual([r["error_final"] for r in exc], [0.0, 0.0, 0.5, 0.0, 0.5])
+        for r in exc:
+            self.assertNotAlmostEqual(r["error_inicial"], -200.0)
+            self.assertNotAlmostEqual(r["error_final"], -200.0)
+
+        # Inferencia adicional cuando NO existe error_final guardado (solo lectura de Centro)
+        det_exc_sin_err = [
+            {"posicion": "Centro", "lectura_inicial": 600.0, "lectura_final": 600.0},
+            {"posicion": "Esquina 1", "lectura_inicial": 600.5, "lectura_final": 600.5},
+        ]
+        b2 = construir_borrador_desde_os(os_row, det_exactitud=det_exa, det_repetibilidad=det_rep, det_excentricidad=det_exc_sin_err)
+        self.assertEqual(b2["carga_excentricidad"], 600.0)
+        self.assertEqual([r["error_final"] for r in b2["excentricidad"]], [0.0, 0.5])
+
+        # Recálculo al vuelo en PyQt6 Offscreen editando ed_carga_exc_uniforme
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            session.set(user_id=1, username="admin", nombre_completo="Iván Colín", roles=["Administrador"])
+            theme_manager.apply("light", persist=False)
+            with patch.object(InformesAjusteTab, "recargar_todo", lambda _s: None):
+                tab = InformesAjusteTab()
+            tab._cargar_en_formulario(borrador, is_new=True)
+            _app.processEvents()
+            self.assertEqual(tab.ed_carga_exc_uniforme.text().strip(), "600")
+            tab.ed_carga_exc_uniforme.setText("500")
+            tab._on_carga_exc_uniforme_changed()
+            _app.processEvents()
+            # Centro 600.0 - 500 = 100.0
+            self.assertEqual(tab.tbl_excentricidad.item(0, 1).text().strip(), "500")
+            self.assertEqual(tab.tbl_excentricidad.item(0, 5).text().strip(), "100.0")
+            tab.close()
+        finally:
+            session.logout()
+            theme_manager.apply(prev_theme, persist=False)
+
+    def test_02_os_pdf_1_pagina_error_dual_carga_exc_y_firma_saneada(self) -> None:
+        import base64
+        import io
+        import tempfile
+        import fitz
+        from PIL import Image, ImageDraw
+        from services.os_pdf_generator import os_pdf_generator, _sanear_imagen_firma_rgb
+
+        # Firma PNG RGBA con transparencia y borde rojo simulando corrupción GPU previa
+        im_raw = Image.new("RGBA", (180, 70), (255, 255, 255, 0))
+        dr = ImageDraw.Draw(im_raw)
+        dr.line([(12, 42), (90, 22), (168, 45)], fill=(0, 0, 0, 255), width=4)
+        buf_in = io.BytesIO()
+        im_raw.save(buf_in, format="PNG")
+        sig_bytes = buf_in.getvalue()
+        sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
+
+        clean_buf = _sanear_imagen_firma_rgb(sig_bytes)
+        self.assertIsNotNone(clean_buf)
+        clean_im = Image.open(clean_buf)
+        self.assertEqual(clean_im.mode, "RGB")
+        self.assertEqual(clean_im.getpixel((0, 0)), (255, 255, 255))
+
+        os_data = {
+            "folio_os": "OS-26-895",
+            "modalidad": "Digital",
+            "tipo_servicio": "Ajuste",
+            "cliente": "Aditivos Mexicanos S.A. de C.V.",
+            "direccion": "Norte 3 13, San Juan del Río",
+            "marca": "Rice Lake",
+            "modelo": "IQ Plus 355 2A",
+            "ns": "168063",
+            "id_equipo": "BP2",
+            "ubicacion": "Almacén",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 2500.0,
+            "alcance_max": "2500 kg",
+            "div_minima": "0.5",
+            "division_minima": 0.5,
+            "unidad_medida": "kg",
+            "aplica_excentricidad": True,
+            "valor_repetibilidad": 800.0,
+            "valor_excentricidad": 600.0,
+            "carga_excentricidad": 600.0,
+            "tecnico_nombre": "Alan Terrazas",
+            "nombre_cliente_firma": "Oscar Rodríguez",
+            "firma_tecnico_b64": sig_b64,
+            "firma_cliente_b64": sig_b64,
+            "observaciones": "Ajuste metrológico finalizado.",
+        }
+        rep = [
+            {"valor_kg": 800.0, "lectura_inicial": 800.5, "lectura_final": 800.0},
+            {"valor_kg": 800.0, "lectura_inicial": 800.0, "lectura_final": 800.0},
+            {"valor_kg": 800.0, "lectura_inicial": 800.0, "lectura_final": 800.0},
+        ]
+        exc = [
+            {"posicion_label": "Centro", "carga": 600.0, "lectura_inicial": 600.0, "lectura_final": 600.0},
+            {"posicion_label": "Esquina 1", "carga": 600.0, "lectura_inicial": 600.0, "lectura_final": 600.0},
+            {"posicion_label": "Esquina 2", "carga": 600.0, "lectura_inicial": 600.5, "lectura_final": 600.5},
+            {"posicion_label": "Esquina 3", "carga": 600.0, "lectura_inicial": 600.0, "lectura_final": 600.0},
+            {"posicion_label": "Esquina 4", "carga": 600.0, "lectura_inicial": 600.5, "lectura_final": 600.5},
+        ]
+        exa = [
+            {"valor_nominal": float((i + 1) * 500), "lectura_inicial": float((i + 1) * 500), "lectura_final": float((i + 1) * 500)}
+            for i in range(5)
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            out_pdf = Path(td) / "OS-26-895-TEST.pdf"
+            os_pdf_generator.generate_os_pdf(
+                os_data,
+                repetibilidad=rep,
+                excentricidad=exc,
+                exactitud=exa,
+                output_path=str(out_pdf),
+                digital=True,
+                force=True,
+            )
+            doc = fitz.open(str(out_pdf))
+            try:
+                self.assertEqual(len(doc), 1)
+                txt = doc[0].get_text("text")
+                self.assertIn("EXCENTRICIDAD (Carga: 600.0 kg)", txt)
+                self.assertGreaterEqual(txt.count("ERROR MÁX. INICIAL:"), 3)
+                self.assertGreaterEqual(txt.count("ERROR MÁX. FINAL:"), 3)
+                self.assertNotIn("ERROR MÁXIMO ENCONTRADO:", txt)
+                self.assertIn("0.5", txt)
+                self.assertIn("0.0", txt)
+                self.assertIn("Oscar Rodríguez", txt)
+            finally:
+                doc.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

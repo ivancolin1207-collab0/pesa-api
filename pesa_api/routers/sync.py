@@ -1240,6 +1240,42 @@ async def sync_push(
         if effective_id_equipo:
             effective_id_equipo = effective_id_equipo.strip()
 
+        # Resolver cargas globales de Repetibilidad y Excentricidad si no vinieron explícitas
+        effective_valor_rep = payload.valor_repetibilidad
+        if effective_valor_rep is None:
+            for _rr in (payload.repetibilidad or []):
+                if isinstance(_rr, dict):
+                    _cand_r = _rr.get("valor") if _rr.get("valor") is not None else (_rr.get("valor_kg") if _rr.get("valor_kg") is not None else _rr.get("carga"))
+                    try:
+                        _fv = float(str(_cand_r).replace(",", "."))
+                        if _fv > 0:
+                            effective_valor_rep = _fv
+                            break
+                    except Exception:
+                        pass
+
+        effective_valor_exc = payload.valor_excentricidad
+        if effective_valor_exc is None and isinstance(payload.datos_tecnicos_json, dict):
+            for _hk in ("carga_excentricidad", "valor_excentricidad", "carga_prueba_excentricidad"):
+                try:
+                    _fv = float(str(payload.datos_tecnicos_json.get(_hk)).replace(",", "."))
+                    if _fv > 0:
+                        effective_valor_exc = _fv
+                        break
+                except Exception:
+                    pass
+        if effective_valor_exc is None:
+            for _er in (payload.excentricidad or []):
+                if isinstance(_er, dict):
+                    _cand_e = _er.get("carga") if _er.get("carga") is not None else _er.get("carga_kg")
+                    try:
+                        _fv = float(str(_cand_e).replace(",", "."))
+                        if _fv > 0:
+                            effective_valor_exc = _fv
+                            break
+                    except Exception:
+                        pass
+
         # Actualizar OS en el servidor
         # [FIX] Primer intento con sync_version, sync_at, device_id, pdf_b64, unidad_medida.
         # Si alguna columna no existe (BD sin migrar), reintenta sin ellas.
@@ -1290,8 +1326,8 @@ async def sync_push(
                 """,
                 nuevo_estado,
                 payload.observaciones,
-                payload.valor_repetibilidad,
-                payload.valor_excentricidad,
+                effective_valor_rep,
+                effective_valor_exc,
                 id_clase,
                 payload.marca, payload.modelo, payload.ns, payload.ubicacion,
                 effective_id_equipo,
@@ -1340,8 +1376,8 @@ async def sync_push(
                 """,
                 nuevo_estado,
                 payload.observaciones,
-                payload.valor_repetibilidad,
-                payload.valor_excentricidad,
+                effective_valor_rep,
+                effective_valor_exc,
                 id_clase,
                 payload.marca, payload.modelo, payload.ns, payload.ubicacion,
                 effective_id_equipo,

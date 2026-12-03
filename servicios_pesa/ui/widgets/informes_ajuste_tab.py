@@ -1128,6 +1128,14 @@ class InformesAjusteTab(QWidget):
         self.cmb_forma_exc.currentIndexChanged.connect(lambda _i: self._schedule_preview_refresh())
         forma_l.addWidget(lbl_f)
         forma_l.addWidget(self.cmb_forma_exc)
+        lbl_ce = QLabel("Carga de prueba:")
+        lbl_ce.setProperty("role", "fieldLabel")
+        self.ed_carga_exc_uniforme = QLineEdit()
+        self.ed_carga_exc_uniforme.setPlaceholderText("Ej. 600")
+        self.ed_carga_exc_uniforme.setFixedWidth(105)
+        self.ed_carga_exc_uniforme.editingFinished.connect(self._on_carga_exc_uniforme_changed)
+        forma_l.addWidget(lbl_ce)
+        forma_l.addWidget(self.ed_carga_exc_uniforme)
         forma_l.addStretch()
         exc_l.addWidget(self.frm_forma_exc)
 
@@ -1825,7 +1833,16 @@ class InformesAjusteTab(QWidget):
             idx_m = self.cmb_motivo_no_exc.findData(mot_val)
             self.cmb_motivo_no_exc.setCurrentIndex(idx_m if idx_m >= 0 else 0)
             self._sync_exc_visibility(aplica_exc)
-            self._poblar_tabla_subprueba(self.tbl_excentricidad, d.get("excentricidad") or [], "exc")
+            exc_list = d.get("excentricidad") or []
+            self._poblar_tabla_subprueba(self.tbl_excentricidad, exc_list, "exc")
+            carga_exc_uni = d.get("carga_excentricidad")
+            if carga_exc_uni is None:
+                for er in exc_list:
+                    cv = _safe_float_cell_txt(str(er.get("carga_conocida") or er.get("carga") or ""))
+                    if cv is not None and cv > 0:
+                        carga_exc_uni = cv
+                        break
+            self.ed_carga_exc_uniforme.setText(_fmt_cell(carga_exc_uni) if carga_exc_uni is not None else "")
         finally:
             self._updating_ui = False
 
@@ -1849,6 +1866,7 @@ class InformesAjusteTab(QWidget):
             self.ed_marca, self.ed_modelo, self.ed_serie, self.ed_id_eq,
             self.ed_ubicacion, self.ed_tipo, self.ed_cap, self.ed_div_e,
             self.ed_metodo, self.ed_norma, self.ed_trazabilidad, self.ed_observaciones,
+            self.ed_carga_exc_uniforme,
         ):
             ed.setReadOnly(not editable)
         self.cmb_unidad.setEnabled(editable)
@@ -2238,6 +2256,43 @@ class InformesAjusteTab(QWidget):
         if self._updating_ui or item.column() not in (0, 1, 2, 4):
             return
         d_raw = self._division_e_raw()
+        rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
+        self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc", d_raw=d_raw)
+        if item.column() == 1 and rows:
+            cargas = {_fmt_cell(r.get("carga_conocida")) for r in rows if r.get("carga_conocida") is not None}
+            if len(cargas) == 1:
+                self._updating_ui = True
+                try:
+                    self.ed_carga_exc_uniforme.setText(next(iter(cargas)))
+                finally:
+                    self._updating_ui = False
+        self._validar_todas_lecturas_d()
+        self._schedule_preview_refresh()
+
+    def _on_carga_exc_uniforme_changed(self) -> None:
+        """Aplica la carga de prueba uniforme a todas las filas de Excentricidad y recalcula errores."""
+        if self._updating_ui:
+            return
+        carga_val = _safe_float_cell_txt(self.ed_carga_exc_uniforme.text())
+        if carga_val is None or carga_val <= 0:
+            return
+        carga_txt = _fmt_cell(carga_val)
+        d_raw = self._division_e_raw()
+        self._updating_ui = True
+        self.tbl_excentricidad.blockSignals(True)
+        try:
+            self.ed_carga_exc_uniforme.setText(carga_txt)
+            for r in range(self.tbl_excentricidad.rowCount()):
+                it = self.tbl_excentricidad.item(r, 1)
+                if it is None:
+                    it = QTableWidgetItem(carga_txt)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.tbl_excentricidad.setItem(r, 1, it)
+                else:
+                    it.setText(carga_txt)
+        finally:
+            self.tbl_excentricidad.blockSignals(False)
+            self._updating_ui = False
         rows = self._leer_tabla_subprueba(self.tbl_excentricidad, "exc")
         self._poblar_tabla_subprueba(self.tbl_excentricidad, rows, "exc", d_raw=d_raw)
         self._validar_todas_lecturas_d()

@@ -415,11 +415,18 @@ async def precargar_desde_os(
 
     det_exc = []
     try:
-        raw_exc_rows = await db.fetch(
-            "SELECT posicion_id, lectura_inicial, lectura_final "
-            "FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id ASC",
-            os_row["id"],
-        )
+        try:
+            raw_exc_rows = await db.fetch(
+                "SELECT posicion_id, lectura_inicial, lectura_final, error_fila "
+                "FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id ASC",
+                os_row["id"],
+            )
+        except Exception:
+            raw_exc_rows = await db.fetch(
+                "SELECT posicion_id, lectura_inicial, lectura_final, NULL::double precision AS error_fila "
+                "FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id ASC",
+                os_row["id"],
+            )
         val_exc_def = _to_float_opt(os_row.get("valor_excentricidad"))
         es_cam_os = any(
             k in f"{os_row.get('geometria_puntos') or ''} {os_row.get('tipo_instrumento') or ''}".lower()
@@ -431,6 +438,7 @@ async def precargar_desde_os(
                 "carga_conocida": val_exc_def,
                 "lectura_inicial": r["lectura_inicial"],
                 "lectura_final": r["lectura_final"],
+                "error_final": r.get("error_fila"),
             }
             for r in raw_exc_rows
         ]

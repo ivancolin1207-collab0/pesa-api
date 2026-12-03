@@ -1065,6 +1065,17 @@ class _FirmaScreenState extends State<FirmaScreen>
       ordenMutable['fecha'] = fechaEjecucionHoy;
       ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
+      if (excRows.isNotEmpty) {
+        for (final er in excRows) {
+          final cVal = double.tryParse('${er['carga'] ?? er['carga_kg'] ?? ''}'.replaceAll(',', '.').trim());
+          if (cVal != null && cVal > 0) {
+            ordenMutable['valor_excentricidad'] ??= cVal;
+            ordenMutable['carga_excentricidad'] ??= cVal;
+            ordenMutable['carga_prueba_excentricidad'] ??= cVal;
+            break;
+          }
+        }
+      }
       final enrichedOs = ordenMutable;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(

@@ -2928,6 +2928,18 @@ class _CapturaScreenState extends State<CapturaScreen>
       }
     }
 
+    double? _extractCargaPos(List<Map<String, dynamic>> rows, List<String> keys) {
+      for (final r in rows) {
+        for (final k in keys) {
+          final v = double.tryParse('${r[k] ?? ''}'.replaceAll(',', '.').trim());
+          if (v != null && v > 0) return v;
+        }
+      }
+      return null;
+    }
+    final double? _cargaRepEff = _extractCargaPos(_repRows, const ['valor_kg', 'valor', 'carga']);
+    final double? _cargaExcEff = _aplExc ? _extractCargaPos(_excRows, const ['carga', 'carga_kg', 'carga_conocida']) : null;
+
     if (!mounted) return;
     final extraPayload = <String, dynamic>{
       ..._os,
@@ -2944,6 +2956,12 @@ class _CapturaScreenState extends State<CapturaScreen>
       'rep_rows':              _repRows,
       'exc_rows':              _excRows,
       'exac_rows':             _exacRows,
+      if (_cargaRepEff != null) 'valor_repetibilidad': _cargaRepEff,
+      if (_cargaExcEff != null) ...{
+        'valor_excentricidad': _cargaExcEff,
+        'carga_excentricidad': _cargaExcEff,
+        'carga_prueba_excentricidad': _cargaExcEff,
+      },
       'observaciones':         _obsCtrl.text.trim(),
       'firma_cliente_nombre':  nombreCliente,
       'nombre_ing':            nombreCliente,
@@ -3149,6 +3167,18 @@ class _CapturaScreenState extends State<CapturaScreen>
         unidadMedida: _unidadMedida,
       );
 
+      double? _extractCargaLista(List<Map<String, dynamic>> rows, List<String> keys) {
+        for (final r in rows) {
+          for (final k in keys) {
+            final v = double.tryParse('${r[k] ?? ''}'.replaceAll(',', '.').trim());
+            if (v != null && v > 0) return v;
+          }
+        }
+        return null;
+      }
+      final double? cargaRepEff = _extractCargaLista(_repRows, const ['valor_kg', 'valor', 'carga']);
+      final double? cargaExcEff = _aplExc ? _extractCargaLista(_excRows, const ['carga', 'carga_kg', 'carga_conocida']) : null;
+
       final datosTecnicos = <String, dynamic>{
         'marca': _marcaCtrl.text.trim(),
         'modelo': _modeloCtrl.text.trim(),
@@ -3163,6 +3193,12 @@ class _CapturaScreenState extends State<CapturaScreen>
         'division_minima': formatearDivisionMinima(_divMinCtrl.text.trim()),
         'aplica_excentricidad': _aplExc,
         'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        if (cargaRepEff != null) 'valor_repetibilidad': cargaRepEff,
+        if (cargaExcEff != null) ...{
+          'valor_excentricidad': cargaExcEff,
+          'carga_excentricidad': cargaExcEff,
+          'carga_prueba_excentricidad': cargaExcEff,
+        },
         'aplica_cargas_sustitucion': _usaSustitucion,
         'aplica_enlaces_sustitucion': _usaSustitucion,
         'cantidad_enlaces': _usaSustitucion ? (_numEnlacesSustitucion > 0 ? _numEnlacesSustitucion : 5) : 0,
@@ -3194,6 +3230,8 @@ class _CapturaScreenState extends State<CapturaScreen>
         'unidad_medida': _unidadMedida,
         'aplica_excentricidad': _aplExc,
         'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        if (cargaRepEff != null) 'valor_repetibilidad': cargaRepEff,
+        if (cargaExcEff != null) 'valor_excentricidad': cargaExcEff,
         'aplica_cargas_sustitucion': _usaSustitucion,
         'aplica_enlaces_sustitucion': _usaSustitucion,
         'cantidad_enlaces': _usaSustitucion ? (_numEnlacesSustitucion > 0 ? _numEnlacesSustitucion : 5) : 0,

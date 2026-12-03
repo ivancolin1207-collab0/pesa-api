@@ -338,6 +338,8 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                         _dataRow(i, dec, c),
                     ],
                   ),
+                  const SizedBox(height: 10),
+                  _buildDualErrorSummaryRep(c),
                 ],
               ),
             ),
@@ -346,6 +348,63 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
             const SizedBox(height: 20),
             widget.footer!,
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDualErrorSummaryRep(PesaPalette c) {
+    final carga = double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.'));
+    double? maxIni;
+    double? maxFin;
+    if (carga != null) {
+      for (final r in _rows) {
+        final ini = double.tryParse(r.inicialCtrl.text.trim().replaceAll(',', '.'));
+        final fin = double.tryParse(r.finalCtrl.text.trim().replaceAll(',', '.'));
+        if (ini != null) {
+          final e = (ini - carga).abs();
+          if (maxIni == null || e > maxIni) maxIni = e;
+        }
+        if (fin != null) {
+          final e = (fin - carga).abs();
+          if (maxFin == null || e > maxFin) maxFin = e;
+        }
+      }
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: c.surfaceElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.border),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Text(
+                  maxIni != null ? formatMetrologicalValue(maxIni, widget.divMin) : '—',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxIni ?? 0) > 0 ? c.brandAccent : c.dotGreen),
+                ),
+              ],
+            ),
+          ),
+          Container(width: 1, height: 16, margin: const EdgeInsets.symmetric(horizontal: 10), color: c.border),
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Text(
+                  maxFin != null ? formatMetrologicalValue(maxFin, widget.divMin) : '—',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxFin ?? 0) > 0 ? c.brandAccent : c.dotGreen),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );

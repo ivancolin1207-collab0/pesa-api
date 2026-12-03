@@ -664,6 +664,8 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                   _row(i, _posLabels, dec, c),
               ],
             ),
+            const SizedBox(height: 10),
+            _buildDualErrorSummaryExc(c),
 
             // ── Controles de Secciones Dinámicas para Camionera / Ferrocarril ─
             if (_isCamioneraOrFerro) ...[
@@ -715,6 +717,65 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
         verticalGap: 14,
         first: configColumn,
         second: tableCard,
+      ),
+    );
+  }
+
+  Widget _buildDualErrorSummaryExc(PesaPalette c) {
+    final carga = double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.'));
+    final double? cIni = _inicialCtrls.isNotEmpty ? double.tryParse(_inicialCtrls.first.text.trim().replaceAll(',', '.')) : null;
+    final double? cFin = _finalCtrls.isNotEmpty ? double.tryParse(_finalCtrls.first.text.trim().replaceAll(',', '.')) : null;
+    final double? refIni = (carga != null && carga > 0) ? carga : cIni;
+    final double? refFin = (carga != null && carga > 0) ? carga : cFin;
+    double? maxIni;
+    double? maxFin;
+    for (int i = 0; i < _numPos; i++) {
+      final ini = double.tryParse(_inicialCtrls[i].text.trim().replaceAll(',', '.'));
+      final fin = double.tryParse(_finalCtrls[i].text.trim().replaceAll(',', '.'));
+      if (ini != null && refIni != null) {
+        final e = (ini - refIni).abs();
+        if (maxIni == null || e > maxIni) maxIni = e;
+      }
+      if (fin != null && refFin != null) {
+        final e = (fin - refFin).abs();
+        if (maxFin == null || e > maxFin) maxFin = e;
+      }
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: c.surfaceElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.border),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Text(
+                  maxIni != null ? formatMetrologicalValue(maxIni, widget.divMin) : '—',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxIni ?? 0) > 0 ? c.brandAccent : c.dotGreen),
+                ),
+              ],
+            ),
+          ),
+          Container(width: 1, height: 16, margin: const EdgeInsets.symmetric(horizontal: 10), color: c.border),
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Text(
+                  maxFin != null ? formatMetrologicalValue(maxFin, widget.divMin) : '—',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxFin ?? 0) > 0 ? c.brandAccent : c.dotGreen),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
