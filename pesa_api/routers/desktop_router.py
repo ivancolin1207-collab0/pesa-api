@@ -477,7 +477,8 @@ async def get_catalogos_resumen_desktop(
             SELECT id, cliente_id, COALESCE(nombre_sucursal, '') AS nombre_sucursal,
                    COALESCE(direccion, '') AS direccion,
                    COALESCE(contacto_nombre, '') AS contacto_nombre,
-                   COALESCE(telefono, '') AS telefono,
+                   COALESCE(contacto_telefono, '') AS contacto_telefono,
+                   COALESCE(contacto_telefono, '') AS telefono,
                    COALESCE(email, '') AS email,
                    COALESCE(activo, TRUE) AS activo
             FROM cliente_sucursales
@@ -486,7 +487,8 @@ async def get_catalogos_resumen_desktop(
             """
         )
         sucursales = [_row_to_dict(r) for r in suc_rows]
-    except Exception:
+    except Exception as exc_suc:
+        logger.warning("get_catalogos_resumen_desktop sucursales fallback: %s", exc_suc)
         sucursales = []
 
     try:
@@ -648,23 +650,24 @@ async def post_tecnico_desktop(
         raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
     pwd_hash = _hash_sha256(body.password) if body.password else None
     try:
+        next_id = int(await db.fetchval("SELECT COALESCE(MAX(id), 0) + 1 FROM cat_tecnicos") or 1)
         if pwd_hash:
             row = await db.fetchrow(
                 """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, password_hash, telefono, email, activo)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, password_hash, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
                 RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
                 """,
-                nom, usr, body.rol or "Técnico", body.roles, pwd_hash, body.telefono, body.email,
+                next_id, nom, usr, body.rol or "Técnico", body.roles, pwd_hash, body.telefono, body.email,
             )
         else:
             row = await db.fetchrow(
                 """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, telefono, email, activo)
-                VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
                 RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
                 """,
-                nom, usr, body.rol or "Técnico", body.roles, body.telefono, body.email,
+                next_id, nom, usr, body.rol or "Técnico", body.roles, body.telefono, body.email,
             )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"No se pudo crear usuario: {exc}")
