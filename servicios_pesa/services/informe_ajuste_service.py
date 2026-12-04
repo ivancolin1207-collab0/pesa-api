@@ -2404,7 +2404,29 @@ class InformeAjusteDesktopRepo:
 
     def __init__(self, db_conn=None) -> None:
         self._db = db_conn
+        self._explicit_db = db_conn is not None
         self._schema_ready = False
+
+    def _use_api(self) -> bool:
+        if getattr(self, "_explicit_db", False):
+            return False
+        from services.api_client import api_client
+        return api_client.should_use_api()
+
+    @staticmethod
+    def _raise_api_error(resp, default_msg: str) -> None:
+        code = int(getattr(resp, "status_code", 0) or 0)
+        detail = ""
+        try:
+            detail = str((resp.json() or {}).get("detail") or "")
+        except Exception:
+            detail = str(getattr(resp, "text", "") or "")[:240]
+        msg = detail or f"{default_msg} (HTTP {code})"
+        if code == 400:
+            raise ValueError(msg)
+        if code == 403:
+            raise PermissionError(msg)
+        raise RuntimeError(msg)
 
     def _get_pg_conn(self):
         if self._db is None:
@@ -2430,6 +2452,12 @@ class InformeAjusteDesktopRepo:
 
     # ── Patrones de pesas ────────────────────────────────────────────────────
     def listar_patrones(self, solo_activos: bool = False) -> List[Dict[str, Any]]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get("/api/patrones", params={"solo_activos": bool(solo_activos)}, timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error listando patrones")
+            return list(resp.json() or [])
         conn = self._get_pg_conn()
         if conn is not None:
             try:
@@ -2446,6 +2474,25 @@ class InformeAjusteDesktopRepo:
         return [dict(p, id=i + 1, activo=True, vigencia=None) for i, p in enumerate(SEED_PATRONES_OFICIALES)]
 
     def guardar_patron(self, datos: Dict[str, Any], patron_id: Optional[int] = None) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            body = {
+                "numero_certificado": str(datos.get("numero_certificado") or ""),
+                "identificador": str(datos.get("identificador") or ""),
+                "descripcion": str(datos.get("descripcion") or ""),
+                "clase_exactitud": str(datos.get("clase_exactitud") or "M1 (NOM-EM-020-SE-2020)"),
+                "piezas": str(datos.get("piezas") or ""),
+                "material": str(datos.get("material") or ""),
+                "activo": bool(datos.get("activo", True)),
+                "vigencia": datos.get("vigencia"),
+            }
+            if patron_id:
+                resp = api_client.put(f"/api/patrones/{int(patron_id)}", json_body=body, timeout=(10.0, 30.0))
+            else:
+                resp = api_client.post("/api/patrones", json_body=body, timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) not in (200, 201):
+                self._raise_api_error(resp, "Error guardando patrón")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Se requiere conexión a PostgreSQL para editar el catálogo de patrones.")
@@ -2498,6 +2545,37 @@ class InformeAjusteDesktopRepo:
 
     # ── OS -> Borrador e Informes ────────────────────────────────────────────
     def listar_os_ajuste_elegibles(self, incluir_entrenamiento: bool = False, limit: int = 80) -> List[Dict[str, Any]]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(
+                "/api/informes-ajuste/bandeja",
+                params={
+                    "estado": "SIN_INFORME",
+                    "incluir_entrenamiento": bool(incluir_entrenamiento),
+                    "limit": int(limit),
+                },
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error listando OS elegibles")
+            data = resp.json() or {}
+            out: List[Dict[str, Any]] = []
+            for it in (data.get("items") or []):
+                out.append({
+                    "id": it.get("os_id") or it.get("id"),
+                    "folio_os": it.get("folio_os") or "",
+                    "fecha": it.get("fecha_servicio") or "",
+                    "cliente_nombre": it.get("cliente_nombre") or "",
+                    "tecnico_nombre": it.get("tecnico_nombre") or "",
+                    "tipo_servicio": it.get("tipo_servicio") or "Ajuste",
+                    "marca": it.get("marca") or "",
+                    "modelo": it.get("modelo") or "",
+                    "serie": it.get("numero_serie") or "",
+                    "capacidad_maxima": it.get("capacidad_maxima") or "",
+                    "division_minima": it.get("division_e") or "",
+                    "unidad_medida": it.get("unidad_medida") or "kg",
+                })
+            return out
         conn = self._get_pg_conn()
         if conn is None:
             return []
@@ -2543,6 +2621,18 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def preparar_desde_os(self, folio_os: str) -> Dict[str, Any]:
+        if self._use_api():
+            from urllib.parse import quote
+            from services.api_client import api_client
+            resp = api_client.get(
+                f"/api/informes-ajuste/desde-os/{quote(str(folio_os or '').strip(), safe='')}",
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) == 404:
+                raise ValueError(f"OS {folio_os} no encontrada.")
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, f"Error precargando OS {folio_os}")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Sin conexión a PostgreSQL.")
@@ -2731,6 +2821,15 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def listar_informes(self, filtro_texto: str = "", solo_entrenamiento: Optional[bool] = None, limit: int = 120) -> List[Dict[str, Any]]:
+        if self._use_api():
+            from services.api_client import api_client
+            params: Dict[str, Any] = {"filtro": filtro_texto or "", "limit": int(limit)}
+            if solo_entrenamiento is not None:
+                params["es_entrenamiento"] = bool(solo_entrenamiento)
+            resp = api_client.get("/api/informes-ajuste", params=params, timeout=(10.0, 35.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error listando informes de ajuste")
+            return list(resp.json() or [])
         conn = self._get_pg_conn()
         if conn is None:
             return []
@@ -2789,6 +2888,22 @@ class InformeAjusteDesktopRepo:
         limit: int = 300,
     ) -> Dict[str, Any]:
         """Obtiene informes reales + OS de Ajuste cerradas/con PDF sin informe (SIN_INFORME)."""
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(
+                "/api/informes-ajuste/bandeja",
+                params={
+                    "filtro": filtro_texto or "",
+                    "estado": estado_filtro or "",
+                    "tecnico": tecnico_filtro or "",
+                    "incluir_entrenamiento": bool(incluir_entrenamiento),
+                    "limit": int(limit),
+                },
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error cargando bandeja de informes")
+            return resp.json() or {"items": [], "conteos": {"sin_informe": 0, "borrador": 0, "pendiente_revision": 0, "aprobado": 0, "todos": 0}, "tecnicos_disponibles": []}
         conn = self._get_pg_conn()
         if conn is None:
             return {"items": [], "conteos": {"sin_informe": 0, "borrador": 0, "pendiente_revision": 0, "aprobado": 0, "todos": 0}, "tecnicos_disponibles": []}
@@ -2858,6 +2973,14 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def obtener_informe(self, informe_id: int) -> Optional[Dict[str, Any]]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(f"/api/informes-ajuste/{int(informe_id)}", timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) == 404:
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error obteniendo informe")
+            return resp.json() or None
         conn = self._get_pg_conn()
         if conn is None:
             return None
@@ -2894,6 +3017,16 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def obtener_consecutivo_config(self, es_entrenamiento: bool = False) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(
+                "/api/informes-ajuste/consecutivo",
+                params={"es_entrenamiento": bool(es_entrenamiento)},
+                timeout=(10.0, 30.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error consultando consecutivo")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             pref = DEFAULT_PREFIJO_ENT if es_entrenamiento else DEFAULT_PREFIJO_PROD
@@ -2924,6 +3057,20 @@ class InformeAjusteDesktopRepo:
     ) -> Dict[str, Any]:
         if not es_admin_informes(rol_usuario):
             raise PermissionError("Acceso denegado: solo el rol ADMIN puede modificar el consecutivo.")
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.put(
+                "/api/admin/informes-ajuste/consecutivo",
+                json_body={
+                    "prefijo": str(prefijo or "P"),
+                    "siguiente_numero": int(siguiente_numero),
+                    "es_entrenamiento": bool(es_entrenamiento),
+                },
+                timeout=(10.0, 30.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error actualizando consecutivo")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Se requiere conexión a PostgreSQL para actualizar el consecutivo.")
@@ -2952,6 +3099,24 @@ class InformeAjusteDesktopRepo:
         enviar_a_revision: bool = False,
     ) -> Dict[str, Any]:
         norm = _recalcular_y_normalizar_payload(payload)
+        if self._use_api():
+            from services.api_client import api_client
+            body = dict(norm)
+            for dt_k in ("fecha_servicio", "fecha_emision", "fecha_proximo_servicio"):
+                if dt_k in body and body[dt_k] is not None:
+                    body[dt_k] = parsear_fecha_iso(body[dt_k])
+            body["enviar_a_revision"] = bool(enviar_a_revision)
+            if not enviar_a_revision and payload.get("estado"):
+                body["estado"] = payload.get("estado")
+            # Evitar campos no JSON o reservados del esquema
+            body.pop("pdf_base64", None)
+            if informe_id:
+                resp = api_client.put(f"/api/informes-ajuste/{int(informe_id)}", json_body=body, timeout=(10.0, 40.0))
+            else:
+                resp = api_client.post("/api/informes-ajuste", json_body=body, timeout=(10.0, 40.0))
+            if getattr(resp, "status_code", 0) not in (200, 201):
+                self._raise_api_error(resp, "Error guardando informe de ajuste")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Se requiere conexión a PostgreSQL.")
@@ -3104,6 +3269,12 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def enviar_a_revision(self, informe_id: int) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post(f"/api/informes-ajuste/{int(informe_id)}/enviar-revision", timeout=(10.0, 40.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error enviando informe a revisión")
+            return resp.json() or {}
         inf = self.obtener_informe(informe_id)
         if not inf:
             raise ValueError("Informe no encontrado.")
@@ -3145,6 +3316,16 @@ class InformeAjusteDesktopRepo:
         nota_clean = str(nota or "").strip()
         if not nota_clean:
             raise ValueError("Indica el motivo o nota de corrección.")
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post(
+                f"/api/informes-ajuste/{int(informe_id)}/devolver-correccion",
+                json_body={"nota": nota_clean},
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error devolviendo informe a corrección")
+            return resp.json() or {}
         inf = self.obtener_informe(informe_id)
         if not inf:
             raise ValueError("Informe no encontrado.")
@@ -3190,6 +3371,12 @@ class InformeAjusteDesktopRepo:
     def revisar_y_firmar_informe(self, informe_id: int, revisor_id: int, revisor_rol: str) -> Dict[str, Any]:
         if not puede_revisar_informe(revisor_rol):
             raise PermissionError("Solo Admin, Logística o Recepción pueden revisar y autorizar informes.")
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post(f"/api/informes-ajuste/{int(informe_id)}/revisar-firmar", timeout=(10.0, 40.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error al revisar y firmar informe")
+            return resp.json() or {}
         conn = self._get_pg_conn()
         if conn is None:
             raise RuntimeError("Sin conexión a PostgreSQL.")
@@ -3258,6 +3445,16 @@ class InformeAjusteDesktopRepo:
             self._put_pg_conn(conn)
 
     def obtener_pdf_bytes(self, informe_id: int) -> Tuple[bytes, str]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(f"/api/informes-ajuste/{int(informe_id)}/pdf", timeout=(10.0, 40.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error descargando PDF de informe")
+            cd = str(resp.headers.get("content-disposition") or "")
+            fname = f"Informe_Ajuste_{int(informe_id)}.pdf"
+            if 'filename="' in cd:
+                fname = cd.split('filename="', 1)[1].split('"', 1)[0] or fname
+            return resp.content or b"", fname
         inf = self.obtener_informe(informe_id)
         if not inf:
             raise ValueError("Informe no encontrado.")
@@ -3267,6 +3464,22 @@ class InformeAjusteDesktopRepo:
         return pdf_bytes, fname
 
     def enviar_informe_por_correo(self, informe_id: int, correo_destino: str, cc_adicional: str = "") -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post(
+                f"/api/informes-ajuste/{int(informe_id)}/enviar",
+                json_body={"correo_destino": str(correo_destino or "").strip(), "cc_adicional": str(cc_adicional or "").strip()},
+                timeout=(10.0, 45.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "No se pudo enviar el correo del informe")
+            res = resp.json() or {}
+            return {
+                "ok": bool(res.get("ok", True)),
+                "mensaje": f"Correo enviado a {correo_destino}",
+                "cc": res.get("correo_cc") or "",
+                "informe": self.obtener_informe(informe_id),
+            }
         inf = self.obtener_informe(informe_id)
         if not inf:
             raise ValueError("Informe no encontrado.")

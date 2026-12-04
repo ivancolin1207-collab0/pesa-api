@@ -25,7 +25,7 @@ from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, control_recepcion,
     informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
-    kpi_global_router,
+    kpi_global_router, desktop_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -278,6 +278,9 @@ app.include_router(kpi_calidad_router.router, prefix="/api/v1/admin/kpi-calidad"
 # ── KPI Global (exclusivo ADMIN, LOGISTICA y RECEPCION — v4.4.5) ──────
 app.include_router(kpi_global_router.router,  prefix="/api/kpi-global",           tags=["KPI Global"])
 app.include_router(kpi_global_router.router,  prefix="/api/v1/kpi-global",        tags=["KPI Global V1"])
+# ── Cliente Desktop Windows Portátil (v4.4.8) ─────────────────────────
+app.include_router(desktop_router.router,     prefix="/api/v1/desktop",           tags=["Desktop Portátil V1"])
+app.include_router(desktop_router.router,     prefix="/api/desktop",              tags=["Desktop Portátil"])
 # ── Notificaciones y Medidor de Calidad del Técnico (v4.3.8) ──────────
 app.include_router(tecnico_calidad_router.router, prefix="/api/tecnico/mi-calidad",    tags=["Mi Calidad Técnico"])
 app.include_router(tecnico_calidad_router.router, prefix="/api/v1/tecnico/mi-calidad", tags=["Mi Calidad Técnico V1"])

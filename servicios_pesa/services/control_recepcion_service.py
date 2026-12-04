@@ -996,6 +996,31 @@ class ControlRecepcionDesktopRepo:
         kpi_filter: str = "",
         limit: int = 1200,
     ) -> dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            params: dict[str, Any] = {
+                "q": q or "",
+                "solo_pendientes": bool(solo_pendientes),
+                "tecnico": tecnico or "",
+                "kpi_filter": kpi_filter or "",
+                "limit": int(limit),
+            }
+            if desde:
+                params["desde"] = str(desde)[:10]
+            if hasta:
+                params["hasta"] = str(hasta)[:10]
+            resp = api_client.get("/api/recepcion/control", params=params, timeout=(10.0, 35.0))
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error Control Recepción (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
         from database.connection import db_pool
 
         conn = db_pool.get_connection()
@@ -1060,11 +1085,30 @@ class ControlRecepcionDesktopRepo:
         updates: dict[str, Any],
         updated_by: str,
     ) -> dict[str, Any]:
-        from database.connection import db_pool
-
         gkey = str(grupo_key or "").strip()
         if not gkey:
             raise ValueError("grupo_key vacío")
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            from urllib.parse import quote
+            resp = api_client.patch(
+                f"/api/recepcion/control/{quote(gkey, safe='')}",
+                json_body=dict(updates or {}),
+                timeout=(10.0, 30.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error actualizando grupo (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
+        from database.connection import db_pool
 
         now_mx = now_mexico_naive()
         conn = db_pool.get_connection()

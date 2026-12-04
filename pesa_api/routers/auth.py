@@ -1,7 +1,8 @@
 import hashlib
 import hmac
+import json
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
@@ -36,7 +37,29 @@ class TokenResponse(BaseModel):
     id: Optional[int] = None
     usuario: Optional[str] = None
     rol: Optional[str] = None
+    roles: Optional[list[str]] = None
     firma_digital: Optional[str] = None
+
+
+def _parse_roles_list(rol_principal: str, roles_raw: Any) -> list[str]:
+    base = str(rol_principal or "Técnico").strip() or "Técnico"
+    if isinstance(roles_raw, list):
+        out = [str(r).strip() for r in roles_raw if str(r).strip()]
+        return out or [base]
+    if isinstance(roles_raw, str):
+        s = roles_raw.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    out = [str(r).strip() for r in parsed if str(r).strip()]
+                    return out or [base]
+            except Exception:
+                pass
+        if s:
+            out = [p.strip() for p in s.split(",") if p.strip()]
+            return out or [base]
+    return [base]
 
 class RefreshRequest(BaseModel):
     refresh_token: str
@@ -107,6 +130,7 @@ def _check_password(plain_password: str, stored: str) -> bool:
 # to_jsonb(t) tolera instalaciones donde las columnas legacy no existen.
 SQL_LOGIN = """
     SELECT t.id, t.usuario, t.nombre_completo, t.password_hash, t.activo, t.rol,
+           to_jsonb(t)->>'roles'         AS roles_raw,
            to_jsonb(t)->>'password'      AS password_legacy,
            to_jsonb(t)->>'firma_digital' AS firma_digital
     FROM cat_tecnicos t
@@ -117,7 +141,7 @@ SQL_LOGIN = """
     LIMIT 1
 """
 
-SQL_REFRESH = "SELECT id, usuario, nombre_completo, activo, rol FROM cat_tecnicos WHERE id = $1"
+SQL_REFRESH = "SELECT id, usuario, nombre_completo, activo, rol, to_jsonb(cat_tecnicos)->>'roles' AS roles_raw FROM cat_tecnicos WHERE id = $1"
 
 _CRED_INVALIDAS = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -191,13 +215,15 @@ async def login(
         logger.info("[LOGIN] Rechazado (contraseña inválida): %s", clean_user)
         raise _CRED_INVALIDAS
 
-    user_role = str(row["rol"] or "tecnico")
-    usuario   = str(row["usuario"] or clean_user).strip()
-    nombre    = str(row["nombre_completo"] or usuario).strip()
+    user_role  = str(row["rol"] or "tecnico")
+    roles_list = _parse_roles_list(user_role, dict(row).get("roles_raw"))
+    usuario    = str(row["usuario"] or clean_user).strip()
+    nombre     = str(row["nombre_completo"] or usuario).strip()
     access = create_access_token({
         "sub":        str(row["id"]),
         "id":         row["id"],          # [FIX] ID numérico explícito para Flutter
         "role":       user_role,
+        "roles":      roles_list,
         "id_tecnico": row["id"],          # Compatibilidad backward
         "username":   usuario,
         "nombre":     nombre,             # [FIX] nombre explícito para sync_pull y Flutter
@@ -205,7 +231,7 @@ async def login(
     refresh = create_refresh_token(row["id"])
 
     firma = (row["firma_digital"] or "").strip() or None
-    logger.info("[LOGIN] OK: %s (id=%s, rol=%s)", usuario, row["id"], user_role)
+    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s)", usuario, row["id"], user_role, roles_list)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -215,6 +241,7 @@ async def login(
         id=row["id"],
         usuario=usuario,
         rol=user_role,
+        roles=roles_list,
         firma_digital=firma,
     )
 
@@ -244,13 +271,15 @@ async def refresh_token_endpoint(
             detail="Usuario no encontrado o inactivo",
         )
 
-    user_role = str(row["rol"] or "tecnico")
-    usuario   = str(row["usuario"] or "").strip()
-    nombre    = str(row["nombre_completo"] or usuario).strip()
+    user_role  = str(row["rol"] or "tecnico")
+    roles_list = _parse_roles_list(user_role, dict(row).get("roles_raw"))
+    usuario    = str(row["usuario"] or "").strip()
+    nombre     = str(row["nombre_completo"] or usuario).strip()
     access = create_access_token({
         "sub":        str(row["id"]),
         "id":         row["id"],          # [FIX] ID numérico explícito
         "role":       user_role,
+        "roles":      roles_list,
         "id_tecnico": row["id"],          # Compatibilidad backward
         "username":   usuario,
         "nombre":     nombre,             # [FIX] nombre explícito
@@ -266,6 +295,7 @@ async def refresh_token_endpoint(
         id=row["id"],
         usuario=usuario,
         rol=user_role,
+        roles=roles_list,
     )
 
 @router.get(

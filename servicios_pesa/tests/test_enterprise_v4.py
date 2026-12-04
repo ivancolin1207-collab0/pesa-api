@@ -7667,5 +7667,263 @@ class TestV447KpiGlobalSyncCrudDeleteYDiseno(unittest.TestCase):
                 self.assertEqual(client.get("/api/kpi-global/config").status_code, 403)
 
 
+class TestV448PortableRenderSinEnv(unittest.TestCase):
+    """v4.4.8: Portabilidad total en laptops externas sin .env vía API Render + certifi."""
+
+    def test_config_frozen_sin_env_default_render(self) -> None:
+        import os
+        import shutil
+        import subprocess
+        cfg_path = SERVICIOS_DIR / "config.py"
+        spec_path = SERVICIOS_DIR / "desktop.spec"
+        spec_txt = spec_path.read_text(encoding="utf-8")
+        self.assertIn("collect_data_files('certifi')", spec_txt)
+        self.assertIn("datas_certifi", spec_txt)
+
+        with tempfile.TemporaryDirectory(prefix="pesa_clean_cfg_") as tmp_dir:
+            tmp_p = Path(tmp_dir)
+            tmp_cfg = tmp_p / "config.py"
+            shutil.copy2(str(cfg_path), str(tmp_cfg))
+            tmp_app = tmp_p / "appdata"
+            tmp_app.mkdir(parents=True, exist_ok=True)
+            env_clean = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("PESA_") and k not in ("DATABASE_URL", "API_URL", "LOCALAPPDATA", "APPDATA")
+            }
+            env_clean["LOCALAPPDATA"] = str(tmp_app)
+            env_clean["APPDATA"] = str(tmp_app)
+            code = (
+                "import sys, importlib.util\n"
+                "sys.frozen = True\n"
+                "sys.executable = r'" + str(tmp_p / "Servicios_PESA.exe") + "'\n"
+                "spec = importlib.util.spec_from_file_location('cfg_isolated', r'" + str(tmp_cfg) + "')\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert mod.API_BASE_URL == mod.DEFAULT_RENDER_API_URL == 'https://pesa-api-za9i.onrender.com', mod.API_BASE_URL\n"
+                "assert mod.HAS_DIRECT_DB_CONFIG is False, mod.HAS_DIRECT_DB_CONFIG\n"
+                "assert mod.LOG_FILE.name == 'pesa.log', mod.LOG_FILE\n"
+                "print('CFG_FROZEN_OK')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(tmp_p),
+                env=env_clean,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("CFG_FROZEN_OK", proc.stdout)
+
+    def test_should_use_api_and_certifi_bundle(self) -> None:
+        import os
+        from unittest import mock
+        from services.api_client import api_client
+        from services.http_client import get_ca_bundle_path
+
+        ca = get_ca_bundle_path()
+        self.assertTrue(ca is None or os.path.exists(ca))
+
+        with mock.patch.dict(os.environ, {"PESA_FORCE_API_MODE": "1"}, clear=False):
+            self.assertTrue(api_client.should_use_api())
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertTrue(api_client.should_use_api())
+
+    def test_repositorios_enrutados_por_api_sin_bd_local(self) -> None:
+        import json
+        import os
+        from unittest import mock
+        from services.api_client import api_client
+        from services.control_recepcion_service import ControlRecepcionDesktopRepo
+        from services.equipo_service import EquipoDesktopRepo
+        from services.informe_ajuste_service import InformeAjusteDesktopRepo
+        from services.kpi_calidad_service import KpiCalidadDesktopRepo
+        from models.catalogo import ClienteRepository, SucursalRepository, TecnicoRepository
+        from models.orden_servicio import OrdenServicioRepository
+
+        class _FakeResp:
+            def __init__(self, status_code=200, json_data=None, content=b"", headers=None):
+                self.status_code = status_code
+                self._json = json_data
+                self.content = content
+                self.text = json.dumps(json_data) if json_data is not None else ""
+                self.headers = headers or {}
+
+            def json(self):
+                return self._json
+
+        calls = []
+
+        def _fake_request(method, path, *, params=None, json_body=None, **kwargs):
+            calls.append((method.upper(), path))
+            if "/api/recepcion/control" in path and method.upper() == "GET":
+                return _FakeResp(200, {"ok": True, "total": 1, "total_sin_filtro": 1, "kpis": {}, "tecnicos": ["Tec"], "filas": [{"grupo_key": "OS-1"}]})
+            if "/api/recepcion/control/" in path and method.upper() == "PATCH":
+                return _FakeResp(200, {"ok": True, "grupo_key": "OS-1"})
+            if path == "/api/admin/kpi-calidad/resumen":
+                return _FakeResp(200, {"total_pdfs": 5, "tecnicos_disponibles": ["Tec"]})
+            if path == "/api/admin/kpi-calidad/documentos":
+                return _FakeResp(200, {"items": [{"folio": "OS-1"}], "total": 1, "page": 1, "total_pages": 1, "resumen": {"total_pdfs": 1}})
+            if "/api/admin/kpi-calidad/pdf/" in path:
+                return _FakeResp(200, content=b"%PDF-1.4\n%fake\n" + b"0" * 600)
+            if path == "/api/equipos":
+                return _FakeResp(200, {"total": 2, "equipos": [{"id": 10, "marca": "Rice Lake"}]})
+            if path == "/api/equipos/10":
+                return _FakeResp(200, {"id": 10, "marca": "Rice Lake", "historial": []})
+            if path == "/api/v1/ordenes/OS-26-100/pdf":
+                return _FakeResp(200, content=b"%PDF-1.4\n%fake\n" + b"0" * 600)
+            if path == "/api/patrones":
+                return _FakeResp(200, [{"id": 1, "identificador": "P1"}])
+            if path == "/api/informes-ajuste/bandeja":
+                return _FakeResp(200, {"items": [{"folio_os": "OS-26-100", "estado_informe": "SIN_INFORME"}], "conteos": {"todos": 1}, "tecnicos_disponibles": []})
+            if path == "/api/informes-ajuste/consecutivo":
+                return _FakeResp(200, {"prefijo": "P", "siguiente_numero": 100, "siguiente_folio": "P0100"})
+            if path == "/api/informes-ajuste/7/pdf":
+                return _FakeResp(200, content=b"%PDF-1.4\n%inf\n", headers={"content-disposition": 'inline; filename="Inf_P0100.pdf"'})
+            if path == "/api/v1/desktop/catalogos/resumen":
+                return _FakeResp(200, {
+                    "clientes": [{"id": 1, "razon_social": "Cliente Demo", "activo": True}],
+                    "sucursales": [{"id": 2, "cliente_id": 1, "nombre_sucursal": "Planta Norte", "activo": True}],
+                    "tecnicos": [{"id": 3, "nombre_completo": "Tec Demo", "rol": "Técnico", "activo": True}],
+                    "tipos_servicio": [{"id": 1, "nombre": "Calibración"}],
+                    "tipos_instrumento": [{"id": 1, "nombre": "Plataforma"}],
+                })
+            if path == "/api/v1/desktop/orden/OS-26-100":
+                return _FakeResp(200, {"id": 55, "folio_os": "OS-26-100", "cliente": "Cliente Demo"})
+            return _FakeResp(404, {"detail": "no mocked"})
+
+        with mock.patch.dict(os.environ, {"PESA_FORCE_API_MODE": "1"}, clear=False):
+            with mock.patch.object(api_client, "request", side_effect=_fake_request):
+                ctrl = ControlRecepcionDesktopRepo.fetch_control()
+                self.assertEqual(ctrl["total"], 1)
+                self.assertTrue(ControlRecepcionDesktopRepo.patch_grupo("OS-1", {"factura_estatus": "EMITIDA"}, "admin")["ok"])
+
+                kpi_repo = KpiCalidadDesktopRepo()
+                self.assertEqual(kpi_repo.obtener_resumen()["total_pdfs"], 5)
+                self.assertEqual(kpi_repo.listar_documentos()["total"], 1)
+                self.assertTrue(kpi_repo.obtener_pdf_bytes("ORDEN", "OS-1").startswith(b"%PDF"))
+
+                eqs = EquipoDesktopRepo.listar_equipos()
+                self.assertEqual(eqs["total"], 2)
+                self.assertEqual(EquipoDesktopRepo.obtener_equipo_detalle(10)["marca"], "Rice Lake")
+                self.assertTrue(EquipoDesktopRepo.obtener_pdf_folio_bytes("OS-26-100").startswith(b"%PDF"))
+
+                inf_repo = InformeAjusteDesktopRepo()
+                self.assertEqual(inf_repo.listar_patrones()[0]["identificador"], "P1")
+                self.assertEqual(inf_repo.listar_bandeja()["conteos"]["todos"], 1)
+                self.assertEqual(inf_repo.obtener_consecutivo_config()["siguiente_folio"], "P0100")
+                pdf_b, pdf_n = inf_repo.obtener_pdf_bytes(7)
+                self.assertTrue(pdf_b.startswith(b"%PDF"))
+                self.assertEqual(pdf_n, "Inf_P0100.pdf")
+
+                self.assertEqual(ClienteRepository().get_all()[0]["razon_social"], "Cliente Demo")
+                self.assertEqual(TecnicoRepository().get_all()[0]["nombre_completo"], "Tec Demo")
+                self.assertEqual(SucursalRepository().get_by_cliente(1)[0]["nombre_sucursal"], "Planta Norte")
+                self.assertEqual(OrdenServicioRepository().get_by_folio("OS-26-100")["id"], 55)
+
+        self.assertGreaterEqual(len(calls), 12)
+
+    def test_desktop_router_endpoints_y_rbac(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from pydantic import BaseModel
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        stubs = {}
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict)),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "tok", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+        ):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = mod_stub
+
+        with mock.patch.dict(sys.modules, stubs):
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import desktop_router
+
+        class _MockDeskDb:
+            async def fetchval(self, sql, *args):
+                return 2
+
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "total_periodo" in s:
+                    return {"total_periodo": 10, "en_proceso": 4, "cerrados": 6, "formatos_fisicos": 1}
+                return None
+
+            async def fetch(self, sql, *args):
+                s = " ".join(sql.split()).lower()
+                if "from cat_tecnicos" in s:
+                    return [{"id": 3, "nombre_completo": "Tec Demo", "usuario": "tec", "rol": "Técnico", "roles": None, "telefono": "", "email": "", "activo": True}]
+                if "from cat_clientes" in s:
+                    return [{"id": 1, "razon_social": "Cliente Demo", "rfc": "", "direccion": "", "municipio": "", "estado_rep": "", "telefono": "", "email": "", "activo": True}]
+                if "from cliente_sucursales" in s:
+                    return []
+                if "from cliente_equipos" in s:
+                    return []
+                if "from cat_tipo_servicio" in s:
+                    return [{"id": 1, "nombre": "Calibración", "descripcion": "Cal"}]
+                if "from cat_tipo_instrumento" in s:
+                    return [{"id": 1, "nombre": "Plataforma", "descripcion": "Plat"}]
+                if "from catalogo_marcas_modelos" in s:
+                    return [{"m": "Rice Lake", "md": "880"}]
+                if "from ordenes_servicio" in s and "folio_os, fecha_str" in s:
+                    row_dict = {
+                        "folio_os": "OS-26-100", "fecha_str": "2026-12-01", "razon_social": "Cliente Demo",
+                        "ubicacion_final": "Planta", "nombre_completo": "Tec Demo", "tipo_servicio_final": "Calibración",
+                        "modalidad": "DIGITAL", "estado_final": "Cerrado", "id": 100, "id_lote": None,
+                        "tiene_adjunto": False, "sync_status": "SYNCED", "rango_lote": None,
+                        "sync_check_status": "ASIGNADA", "db_has_pdf": True, "pdf_path": None, "pdf_url": None,
+                        "datos_tecnicos_json": None, "estatus_real": "Cerrado", "tipo_instrumento": "Plataforma",
+                        "marca": "Rice Lake", "modelo": "880", "email_enviado": False, "correo_cliente": "",
+                        "fecha_envio_email": None, "ns": "123", "id_equipo": "B1", "ubicacion_equipo": "Planta",
+                        "numero_cca": "", "numero_dve": "", "correo_cc": "recepcion@basculaspesa.com.mx",
+                        "motivo_cancelacion": "", "cancelada_por": "", "fecha_cancelacion": "",
+                        "pendiente_firma": False, "tecnico_recaba_firma_id": None,
+                        "tecnico_recaba_firma_nombre": "", "firma_recabada_por": "",
+                    }
+                    return [row_dict]
+                if "from control_folios" in s:
+                    return [{"tipo_folio": "OS", "ultimo_consecutivo": 900}]
+                return []
+
+            async def execute(self, sql, *args):
+                return "OK"
+
+        active_user = {"id": 1, "username": "admin", "nombre_completo": "Admin", "role": "admin"}
+        app = FastAPI()
+        app.include_router(desktop_router.router, prefix="/api/v1/desktop")
+        app.dependency_overrides[get_db] = lambda: _MockDeskDb()
+        app.dependency_overrides[get_current_user] = lambda: active_user
+        client = TestClient(app)
+
+        r_dash = client.get("/api/v1/desktop/dashboard")
+        self.assertEqual(r_dash.status_code, 200)
+        dash = r_dash.json()
+        self.assertEqual(dash["kpis"]["total"], 10)
+        self.assertEqual(len(dash["rows"]), 1)
+        self.assertEqual(len(dash["rows"][0]), 38)
+
+        r_cat = client.get("/api/v1/desktop/catalogos/resumen")
+        self.assertEqual(r_cat.status_code, 200)
+        self.assertEqual(r_cat.json()["clientes"][0]["razon_social"], "Cliente Demo")
+
+        active_user["role"] = "tecnico"
+        r_forb = client.put("/api/v1/desktop/consecutivos", json={"OS": 999, "RE": 10, "RMA": 5})
+        self.assertEqual(r_forb.status_code, 403)
+        active_user["role"] = "admin"
+        r_ok = client.put("/api/v1/desktop/consecutivos", json={"OS": 905, "RE": 10, "RMA": 5})
+        self.assertEqual(r_ok.status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1992,6 +1992,19 @@ class EquipoDesktopRepo:
 
     @classmethod
     def backfill_desde_historial(cls) -> dict[str, int]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.post("/api/admin/equipos/reconstruir", timeout=(10.0, 90.0))
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error reconstruyendo equipos (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
         return cls.backfill_sync()
 
     @classmethod
@@ -2005,6 +2018,29 @@ class EquipoDesktopRepo:
         limit: int = 200,
         offset: int = 0,
     ) -> dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            params: dict[str, Any] = {
+                "solo_con_revision": bool(solo_con_revision),
+                "solo_con_celdas": bool(solo_con_celdas),
+                "limit": int(limit),
+                "offset": int(offset),
+            }
+            if cliente_id:
+                params["cliente_id"] = int(cliente_id)
+            if sucursal_id:
+                params["sucursal_id"] = int(sucursal_id)
+            if (q or "").strip():
+                params["q"] = str(q).strip()
+            resp = api_client.get("/api/equipos", params=params, timeout=(10.0, 35.0))
+            if getattr(resp, "status_code", 0) != 200:
+                raise RuntimeError(f"Error cargando básculas (HTTP {getattr(resp, 'status_code', 0)})")
+            data = resp.json() or {}
+            return {
+                "total": int(data.get("total", len(data.get("equipos") or [])) or 0),
+                "equipos": list(data.get("equipos") or []),
+            }
+
         pool = cls._get_pool()
         conn = pool.get_connection()
         try:
@@ -2083,6 +2119,15 @@ class EquipoDesktopRepo:
 
     @classmethod
     def obtener_equipo_detalle(cls, equipo_id: int) -> Optional[dict[str, Any]]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.get(f"/api/equipos/{int(equipo_id)}", timeout=(10.0, 35.0))
+            if getattr(resp, "status_code", 0) == 404:
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                raise RuntimeError(f"Error consultando equipo (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or None
+
         pool = cls._get_pool()
         conn = pool.get_connection()
         try:
@@ -2149,6 +2194,21 @@ class EquipoDesktopRepo:
     @classmethod
     def obtener_pdf_folio_bytes(cls, folio: str) -> Optional[bytes]:
         """Recupera los bytes PDF reales almacenados en PostgreSQL para cualquier folio histórico."""
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            from urllib.parse import quote
+            clean_f = str(folio or "").strip()
+            if not clean_f:
+                return None
+            try:
+                resp = api_client.get(f"/api/v1/ordenes/{quote(clean_f, safe='')}/pdf", timeout=(10.0, 35.0))
+                content = resp.content or b""
+                if getattr(resp, "status_code", 0) == 200 and len(content) > 200 and content.startswith(b"%PDF"):
+                    return content
+            except Exception as exc_api:
+                logger.debug("obtener_pdf_folio_bytes API(%s): %s", clean_f, exc_api)
+            return None
+
         pool = cls._get_pool()
         conn = pool.get_connection()
         try:
@@ -2172,6 +2232,27 @@ class EquipoDesktopRepo:
 
     @classmethod
     def guardar_equipo_manual(cls, equipo_id: Optional[int], data: dict[str, Any]) -> dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            payload = dict(data or {})
+            for num_k in ("puntos_apoyo", "celda_cantidad", "caja_sumas_canales", "cliente_id", "sucursal_id"):
+                if num_k in payload:
+                    payload[num_k] = _to_int(payload[num_k])
+            if equipo_id:
+                resp = api_client.patch(f"/api/equipos/{int(equipo_id)}", json_body=payload, timeout=(10.0, 30.0))
+            else:
+                resp = api_client.post("/api/equipos", json_body=payload, timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) not in (200, 201):
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error guardando báscula (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
         pool = cls._get_pool()
         conn = pool.get_connection()
         try:

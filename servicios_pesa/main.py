@@ -149,11 +149,11 @@ def _setup_logging() -> logging.Logger:
             if _sistema == "Darwin":
                 _log_dir = Path.home() / "Library" / "Application Support" / "PesaServicios" / "logs"
             elif _sistema == "Windows":
-                _log_dir = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())) / "Servicios_PESA" / "logs"
+                _log_dir = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())) / "Servicios_PESA"
             else:
                 _log_dir = Path.home() / ".pesaservicios" / "logs"
             _log_dir.mkdir(parents=True, exist_ok=True)
-            log_file = str(_log_dir / "servicios_pesa.log")
+            log_file = str(_log_dir / "pesa.log")
 
         fh = logging.FileHandler(log_file, encoding="utf-8")
         handlers.append(fh)

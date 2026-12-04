@@ -7,12 +7,16 @@ persistente (Keep-Alive, pool 16/16, compresión gzip/deflate y timeouts (6s, 25
 from __future__ import annotations
 
 import logging
+import os
+import sys
+import time
 from typing import Any, Optional
 
 from services.http_client import (
     DEFAULT_HTTP_TIMEOUT,
     _normalize_timeout,
     _resolve_api_url,
+    get_ca_bundle_path,
     get_http_session,
 )
 
@@ -20,7 +24,7 @@ logger = logging.getLogger("services.api_client")
 
 
 class ApiClient:
-    """Cliente singleton compartido sobre `requests.Session` con HTTP Keep-Alive."""
+    """Cliente singleton compartido sobre `requests.Session` con HTTP Keep-Alive y TLS certifi."""
 
     def __init__(self, base_url: Optional[str] = None) -> None:
         self._base_url_override = str(base_url or "").strip().rstrip("/") or None
@@ -39,6 +43,28 @@ class ApiClient:
         except Exception:
             return "https://pesa-api-za9i.onrender.com"
 
+    @staticmethod
+    def should_use_api() -> bool:
+        """
+        Retorna True cuando el cliente debe operar 100% vía API HTTP Render:
+          - Siempre en ejecutables congelados (`sys.frozen`), salvo `PESA_FORCE_DIRECT_DB=1`.
+          - Cuando no existen credenciales PostgreSQL directas (`DATABASE_URL` / `PESA_DB_PASSWORD`).
+          - O si tiene JWT activo y no se forzó BD directa explícitamente.
+        """
+        if os.getenv("PESA_FORCE_DIRECT_DB", "").strip() == "1":
+            return False
+        if os.getenv("PESA_FORCE_API_MODE", "").strip() == "1":
+            return True
+        if getattr(sys, "frozen", False):
+            return True
+        try:
+            import config as _cfg
+            if not bool(getattr(_cfg, "HAS_DIRECT_DB_CONFIG", False)):
+                return True
+        except Exception:
+            return True
+        return False
+
     def request(
         self,
         method: str,
@@ -50,6 +76,8 @@ class ApiClient:
         timeout: Any = DEFAULT_HTTP_TIMEOUT,
         token: Optional[str] = None,
         api_url: Optional[str] = None,
+        retries: int = 1,
+        **extra_kwargs: Any,
     ):
         sess = self.session
         if sess is None:
@@ -57,7 +85,7 @@ class ApiClient:
         url = _resolve_api_url(path_or_url, api_url or self.base_url())
         req_headers = dict(headers or {})
         eff_token = token
-        if not eff_token:
+        if eff_token is None:
             try:
                 from auth.session_context import session as ctx_session
                 eff_token = getattr(ctx_session, "jwt_token", None)
@@ -73,7 +101,36 @@ class ApiClient:
         }
         if json_body is not None:
             kwargs["json"] = json_body
-        return sess.request(method.upper(), url, **kwargs)
+        if "data" in extra_kwargs and extra_kwargs["data"] is not None:
+            kwargs["data"] = extra_kwargs["data"]
+        if "files" in extra_kwargs and extra_kwargs["files"] is not None:
+            kwargs["files"] = extra_kwargs["files"]
+        ca_path = get_ca_bundle_path()
+        if ca_path:
+            kwargs["verify"] = ca_path
+
+        try:
+            import requests as _req
+            retry_excs: tuple[type[BaseException], ...] = (
+                _req.exceptions.ConnectionError,
+                _req.exceptions.ReadTimeout,
+            )
+        except Exception:
+            retry_excs = (ConnectionError, TimeoutError)
+
+        attempts = max(1, 1 + int(retries))
+        last_exc: Optional[BaseException] = None
+        for idx in range(attempts):
+            try:
+                return sess.request(method.upper(), url, **kwargs)
+            except retry_excs as exc:
+                last_exc = exc
+                if idx + 1 < attempts:
+                    logger.warning("Reintentando %s %s tras error transitorio/cold start: %s", method.upper(), url, exc)
+                    time.sleep(1.2)
+                    continue
+                raise
+        raise last_exc  # pragma: no cover
 
     def get(self, path_or_url: str, **kwargs):
         return self.request("GET", path_or_url, **kwargs)
@@ -90,28 +147,53 @@ class ApiClient:
     def delete(self, path_or_url: str, **kwargs):
         return self.request("DELETE", path_or_url, **kwargs)
 
+    def check_render_health(self, timeout: tuple[float, float] = (8.0, 20.0)) -> tuple[bool, str, str]:
+        """Verifica conexión real contra Render /health retornando `(ok, badge_label, error_detail)`."""
+        base = self.base_url()
+        try:
+            resp = self.get("/health", timeout=timeout, token="", retries=1)
+            if getattr(resp, "status_code", 0) == 200:
+                return (True, "API Render", "")
+            return (False, "Sin conexión a Render", f"HTTP {resp.status_code} desde {base}/health")
+        except Exception as exc:
+            msg = str(exc).strip() or exc.__class__.__name__
+            logger.warning("Healthcheck Render falló (%s): %s", base, msg)
+            return (False, "Sin conexión a Render", f"{exc.__class__.__name__}: {msg}")
+
     def login(
         self,
         username: str,
         password: str,
         *,
         api_url: Optional[str] = None,
-        timeout: tuple[float, float] = (6.0, 20.0),
+        timeout: tuple[float, float] = (10.0, 40.0),
     ) -> Optional[dict[str, Any]]:
-        """Autentica contra `/auth/login` reutilizando el pool Keep-Alive. Retorna payload o None si 401."""
-        resp = self.post(
-            "/auth/login",
-            json_body={"username": username.strip(), "password": password.strip()},
-            api_url=api_url,
-            timeout=timeout,
-            token="",
-        )
+        """Autentica contra `/api/auth/login` con Keep-Alive. Retorna dict en 200, None en 401/403 o lanza en red/TLS/5xx."""
+        try:
+            resp = self.post(
+                "/api/auth/login",
+                json_body={"username": username.strip(), "password": password.strip()},
+                api_url=api_url,
+                timeout=timeout,
+                token="",
+                retries=1,
+            )
+        except Exception as exc:
+            logger.error("Error de red/TLS al autenticar en %s: %s", api_url or self.base_url(), exc)
+            raise RuntimeError(
+                f"No se pudo conectar con el servidor Render ({api_url or self.base_url()}): {exc}"
+            ) from exc
+
         if resp.status_code == 200:
             return resp.json()
         if resp.status_code in (401, 403):
             return None
-        resp.raise_for_status()
-        return None
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = (resp.text or "")[:200]
+        raise RuntimeError(f"Error del servidor Render (HTTP {resp.status_code}): {detail or 'Respuesta inesperada'}")
 
     def verify_session(
         self,

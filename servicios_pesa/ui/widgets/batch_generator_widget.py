@@ -1472,6 +1472,80 @@ class _CatalogLoader(QThread):
 
     def run(self) -> None:
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                from services.catalog_cache import catalog_cache
+                res = catalog_cache.get_resumen_raw() if not catalog_cache.is_stale() else {}
+                if not res:
+                    resp = api_client.get("/api/v1/desktop/catalogos/resumen", timeout=(10.0, 35.0))
+                    if getattr(resp, "status_code", 0) != 200:
+                        raise RuntimeError(f"Error catálogos Render: HTTP {getattr(resp, 'status_code', 0)}")
+                    res = resp.json() or {}
+                    catalog_cache.warm_up_async()
+
+                clientes = []
+                seen_noms: set[str] = set()
+                for c in (res.get("clientes") or []):
+                    cid = c.get("id")
+                    clean = str(c.get("razon_social") or "").strip()
+                    if cid is not None and clean and clean.lower() not in seen_noms:
+                        seen_noms.add(clean.lower())
+                        clientes.append((int(cid), clean))
+                self.clientes_ready.emit(clientes)
+
+                suc_map: dict[int, list] = {}
+                for s in (res.get("sucursales") or []):
+                    cid_s = s.get("cliente_id")
+                    sid_s = s.get("id")
+                    if cid_s is not None and sid_s is not None:
+                        suc_map.setdefault(int(cid_s), []).append(
+                            (int(sid_s), str(s.get("nombre_sucursal") or ""), str(s.get("direccion") or ""))
+                        )
+                self.sucursales_ready.emit(suc_map)
+
+                tecnicos = [
+                    (int(t["id"]), str(t.get("nombre_completo") or ""))
+                    for t in (res.get("tecnicos") or [])
+                    if t.get("id") is not None
+                ]
+                self.tecnicos_ready.emit(tecnicos)
+
+                tipos_srv = [
+                    (int(ts["id"]), str(ts.get("nombre") or ""))
+                    for ts in (res.get("tipos_servicio") or [])
+                    if ts.get("id") is not None
+                ]
+                self.tipos_srv_ready.emit(tipos_srv)
+
+                tipos_inst = [
+                    (int(ti["id"]), str(ti.get("nombre") or ""))
+                    for ti in (res.get("tipos_instrumento") or [])
+                    if ti.get("id") is not None
+                ]
+                self.tipos_inst_ready.emit(tipos_inst)
+
+                mm_rows = [
+                    (str(m[0] or "").strip(), str(m[1] or "").strip())
+                    for m in (res.get("marcas_modelos") or [])
+                    if isinstance(m, (list, tuple)) and len(m) >= 2
+                ]
+                self.marcas_modelos_ready.emit(mm_rows)
+
+                correos_map = res.get("correos") or {}
+                if isinstance(correos_map, dict):
+                    self.correos_ready.emit(correos_map)
+                return
+        except Exception as exc_api:
+            try:
+                from services.api_client import api_client as _ac
+                if _ac.should_use_api():
+                    logger.error("[CatalogLoader API] %s", exc_api)
+                    self.error.emit(str(exc_api))
+                    return
+            except Exception:
+                pass
+
+        try:
             from services.catalog_cache import catalog_cache
             if not catalog_cache.is_stale():
                 clientes = catalog_cache.get_clientes()

@@ -90,8 +90,15 @@ class _LoginConnWorker(QRunnable):
 
     def run(self) -> None:
         ok = False
-        msg = "Sin conexión — modo API/offline"
-        if _HAS_DB and db_pool is not None:
+        msg = "Sin conexión a Render"
+        use_api_only = False
+        try:
+            from services.api_client import api_client
+            use_api_only = api_client.should_use_api()
+        except Exception:
+            api_client = None  # type: ignore[assignment]
+
+        if not use_api_only and _HAS_DB and db_pool is not None:
             try:
                 db_pool.initialize()
                 conn = db_pool.get_connection()
@@ -100,15 +107,12 @@ class _LoginConnWorker(QRunnable):
                 msg = "BD Conectada — PostgreSQL"
             except Exception as exc:
                 logger.debug("BD check login async: %s", exc)
-        if not ok:
-            try:
-                from services.api_client import api_client
-                r = api_client.get("/health", timeout=(4.0, 6.0), token="")
-                if r.status_code == 200:
-                    ok = True
-                    msg = "API Conectada — Render Cloud"
-            except Exception:
-                pass
+        if not ok and api_client is not None:
+            ok, _lbl, err_det = api_client.check_render_health(timeout=(8.0, 20.0))
+            if ok:
+                msg = "API Render conectada"
+            else:
+                msg = f"Sin conexión a Render ({err_det[:80]})" if err_det else "Sin conexión a Render"
         try:
             self._bridge.done.emit(ok, msg)
         except RuntimeError:
@@ -640,8 +644,34 @@ class LoginDialog(QDialog):
         return hashlib.sha256(plain.encode("utf-8")).hexdigest()
 
     def _authenticate(self, username: str, password: str) -> Optional[dict]:
+        import sys as _sys
         input_hash = self._hash_pw(password)
-        print(f"[LOGIN DEBUG] Buscando usuario: '{username}' | Hash SHA-256: {input_hash[:16]}...")
+        use_api_first = False
+        try:
+            from services.api_client import api_client
+            use_api_first = api_client.should_use_api()
+        except Exception:
+            api_client = None  # type: ignore[assignment]
+
+        # ── Modo Portátil / Sin .env: autenticar 100% contra Render API ──────
+        if use_api_first and api_client is not None:
+            api_res = api_client.login(username, password, timeout=(10.0, 40.0))
+            if not isinstance(api_res, dict) or not api_res.get("access_token"):
+                return None
+            rol_api = api_res.get("rol") or api_res.get("role") or "Técnico"
+            roles_api = api_res.get("roles")
+            if not isinstance(roles_api, list) or not roles_api:
+                roles_api = [rol_api]
+            return {
+                "id": api_res.get("id") or api_res.get("id_tecnico") or 0,
+                "username": api_res.get("usuario") or username.strip(),
+                "nombre_completo": api_res.get("nombre") or username.strip(),
+                "rol": rol_api,
+                "roles": roles_api,
+                "id_tecnico": api_res.get("id_tecnico") or api_res.get("id"),
+                "jwt_token": api_res.get("access_token"),
+                "refresh_token": api_res.get("refresh_token"),
+            }
 
         if _HAS_DB and db_pool is not None:
             conn = None
@@ -761,23 +791,30 @@ class LoginDialog(QDialog):
         # ── Fallback vía API HTTP Keep-Alive (Render) para laptops sin .env ───
         try:
             from services.api_client import api_client
-            api_res = api_client.login(username, password, timeout=(5.0, 15.0))
+            api_res = api_client.login(username, password, timeout=(10.0, 40.0))
             if isinstance(api_res, dict) and api_res.get("access_token"):
                 rol_api = api_res.get("rol") or api_res.get("role") or "Técnico"
+                roles_api = api_res.get("roles")
+                if not isinstance(roles_api, list) or not roles_api:
+                    roles_api = [rol_api]
                 return {
                     "id": api_res.get("id") or api_res.get("id_tecnico") or 0,
                     "username": api_res.get("usuario") or username.strip(),
                     "nombre_completo": api_res.get("nombre") or username.strip(),
                     "rol": rol_api,
-                    "roles": [rol_api],
+                    "roles": roles_api,
                     "id_tecnico": api_res.get("id_tecnico") or api_res.get("id"),
                     "jwt_token": api_res.get("access_token"),
                     "refresh_token": api_res.get("refresh_token"),
                 }
         except Exception as exc_api:
-            logger.debug("Fallback login API no disponible: %s", exc_api)
+            logger.warning("Fallback login API error: %s", exc_api)
+            raise
 
-        # ── Modo Demo (sin BD) ────────────────────────────────────────────────
+        # ── Modo Demo (solo desarrollo explícito, nunca en .exe congelado) ──
+        import sys as _sys
+        if getattr(_sys, "frozen", False) or os.getenv("PESA_ALLOW_DEMO_LOGIN", "").strip() != "1":
+            return None
         _DEMO = {
             "admin":         ("Administrador [Demo]",          "admin",     None),
             "ivancolin1207": ("Iván Colín [Demo]",             "admin",     None),

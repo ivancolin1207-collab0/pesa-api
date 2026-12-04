@@ -103,6 +103,10 @@ async def get_documentos_kpi_calidad(
     universo = await _fetch_universo_kpi_async(db)
     para_kpi = filtrar_documentos_kpi(universo, desde=desde, hasta=hasta, tecnico=tecnico, tipo=tipo)
     resumen = calcular_resumen_kpi(para_kpi)
+    resumen["tecnicos_disponibles"] = sorted(
+        {str(r.get("tecnico_nombre") or "").strip() for r in universo if str(r.get("tecnico_nombre") or "").strip()},
+        key=lambda x: x.lower(),
+    )
     filtrados = filtrar_documentos_kpi(para_kpi, estatus_auditoria=estatus_auditoria, q=q)
     total = len(filtrados)
     total_pages = max(1, (total + limit - 1) // limit)

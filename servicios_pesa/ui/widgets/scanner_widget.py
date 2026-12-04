@@ -164,12 +164,24 @@ class ScannerWidget(QWidget):
 
     def _populate_folios(self) -> None:
         try:
-            from database.connection import db_pool
-            conn = db_pool.get_connection()
-            with conn.cursor() as cur:
-                cur.execute("SELECT folio_os FROM ordenes_servicio WHERE estado = 'PROCESO' ORDER BY fecha DESC, created_at DESC")
-                folios = [row[0] for row in cur.fetchall() if row[0]]
-            db_pool.release_connection(conn)
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.get(
+                    "/api/v1/desktop/dashboard",
+                    params={"estado": "PROCESO", "limit": 200},
+                    timeout=(10.0, 30.0),
+                )
+                if getattr(resp, "status_code", 0) != 200:
+                    raise RuntimeError(f"HTTP {getattr(resp, 'status_code', 0)}")
+                data = resp.json() or {}
+                folios = [str(r[0]) for r in (data.get("rows") or []) if r and r[0]]
+            else:
+                from database.connection import db_pool
+                conn = db_pool.get_connection()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT folio_os FROM ordenes_servicio WHERE estado = 'PROCESO' ORDER BY fecha DESC, created_at DESC")
+                    folios = [row[0] for row in cur.fetchall() if row[0]]
+                db_pool.release_connection(conn)
             
             self._txt_folio.clear()
             self._txt_folio.addItem("") # Vacío

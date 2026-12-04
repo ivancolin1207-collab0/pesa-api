@@ -2,6 +2,7 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 hidden_reportlab = collect_submodules('reportlab')
 datas_reportlab  = collect_data_files('reportlab')
+datas_certifi    = collect_data_files('certifi')
 hidden_openpyxl  = collect_submodules('openpyxl')
 
 hidden_ui        = collect_submodules('ui')
@@ -88,6 +89,11 @@ all_hidden = sorted(list(set(
         'fitz',
         'pymupdf',
         'openpyxl',
+        'certifi',
+        'requests',
+        'urllib3',
+        'charset_normalizer',
+        'idna',
     ]
 )))
 
@@ -102,7 +108,7 @@ a = Analysis(
         ('database', 'database'),
         ('auth', 'auth'),
         ('models', 'models'),
-    ] + datas_reportlab,
+    ] + datas_reportlab + datas_certifi,
     hiddenimports=all_hidden,
     hookspath=[],
     hooksconfig={},

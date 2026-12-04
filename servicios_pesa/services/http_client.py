@@ -7,10 +7,21 @@ handshakes TLS repetitivos en peticiones API, descargas de PDF y sync.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import threading
 import urllib.error
 import urllib.request
 from typing import Any, Optional
+
+logger = logging.getLogger("services.http_client")
+
+try:
+    import certifi
+    _HAS_CERTIFI = True
+except ImportError:
+    certifi = None  # type: ignore[assignment]
+    _HAS_CERTIFI = False
 
 try:
     import requests
@@ -28,7 +39,23 @@ except ImportError:
     urllib3 = None  # type: ignore[assignment]
     _HAS_URLLIB3 = False
 
-DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (4.0, 15.0)
+DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (10.0, 40.0)
+
+
+def get_ca_bundle_path() -> Optional[str]:
+    """Retorna la ruta real de certificados CA (`certifi.where()`) verificando su existencia."""
+    for env_key in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        p_env = os.getenv(env_key, "").strip()
+        if p_env and os.path.isfile(p_env):
+            return p_env
+    if _HAS_CERTIFI and certifi is not None:
+        try:
+            ca_p = certifi.where()
+            if ca_p and os.path.isfile(ca_p):
+                return ca_p
+        except Exception as exc:
+            logger.warning("No se pudo resolver certifi.where(): %s", exc)
+    return None
 
 _lock = threading.Lock()
 _session = None
@@ -46,7 +73,7 @@ def _normalize_timeout(timeout: Any) -> tuple[float, float] | float:
 
 
 def get_http_session():
-    """Retorna una instancia singleton de `requests.Session` con Keep-Alive y pool 16/16."""
+    """Retorna una instancia singleton de `requests.Session` con Keep-Alive, pool 16/16 y TLS certifi."""
     global _session
     if not _HAS_REQUESTS:
         return None
@@ -54,6 +81,9 @@ def get_http_session():
         with _lock:
             if _session is None:
                 s = requests.Session()
+                ca_path = get_ca_bundle_path()
+                if ca_path:
+                    s.verify = ca_path
                 adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
                 s.mount("https://", adapter)
                 s.mount("http://", adapter)
@@ -73,7 +103,11 @@ def _get_urllib3_pool():
     if _pool_manager is None:
         with _lock:
             if _pool_manager is None:
-                _pool_manager = urllib3.PoolManager(num_pools=16, maxsize=16)
+                ca_path = get_ca_bundle_path()
+                kw: dict[str, Any] = {"num_pools": 16, "maxsize": 16}
+                if ca_path:
+                    kw["ca_certs"] = ca_path
+                _pool_manager = urllib3.PoolManager(**kw)
     return _pool_manager
 
 

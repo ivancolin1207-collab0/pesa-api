@@ -81,14 +81,16 @@ def _cargar_env() -> None:
         candidatos.append(exe_dir.parent.parent / ".env")
         candidatos.append(exe_dir.parent.parent.parent / ".env")  # junto al .app
 
-    # ─ 3. Directorio de trabajo y código fuente ──────────────────────────────
-    candidatos.append(Path(__file__).parent / ".env")
+    # ─ 3. Directorio de trabajo y código fuente (solo en modo desarrollo) ────
+    if not frozen:
+        candidatos.append(Path(__file__).parent / ".env")
+        candidatos.append(Path(__file__).parent.parent / ".env")
     candidatos.append(Path(os.getcwd()) / ".env")
-    candidatos.append(Path(__file__).parent.parent / ".env")
 
     # ─ 4. Bundle PyInstaller (valores empaquetados) ──────────────────────────
-    if frozen:
-        candidatos.append(Path(sys._MEIPASS) / ".env")  # type: ignore[attr-defined]
+    _meipass = getattr(sys, "_MEIPASS", None)
+    if frozen and _meipass:
+        candidatos.append(Path(_meipass) / ".env")
 
     for ruta in candidatos:
         try:
@@ -113,7 +115,23 @@ _cargar_env()
 APP_NAME         = "Servicios PESA"
 APP_VERSION      = "1.0.0"
 APP_ORGANIZATION = "Básculas PESA"
-API_BASE_URL     = os.getenv("PESA_API_URL", "https://pesa-api-za9i.onrender.com").strip().rstrip("/")
+DEFAULT_RENDER_API_URL = "https://pesa-api-za9i.onrender.com"
+
+_raw_api_url = (
+    os.getenv("PESA_API_URL", "")
+    or os.getenv("API_URL", "")
+    or DEFAULT_RENDER_API_URL
+).strip().rstrip("/")
+if getattr(sys, "frozen", False) and os.getenv("PESA_ALLOW_LOCALHOST_API", "").strip() != "1":
+    _low_url = _raw_api_url.lower()
+    if (not _raw_api_url) or ("127.0.0.1" in _low_url) or ("localhost" in _low_url):
+        _raw_api_url = DEFAULT_RENDER_API_URL
+API_BASE_URL     = _raw_api_url or DEFAULT_RENDER_API_URL
+
+_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+HAS_DIRECT_DB_CONFIG: bool = bool(
+    _DATABASE_URL or os.getenv("PESA_DB_PASSWORD", "").strip()
+)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -235,9 +253,9 @@ OFFLINE_SYNC_INTERVAL_MS: int = int(os.getenv("PESA_SYNC_INTERVAL_MS", "300000")
 # ══════════════════════════════════════════════════════════════════════════════
 # LOGGING (siempre en APP_DATA_DIR, nunca junto al binario)
 # ══════════════════════════════════════════════════════════════════════════════
-LOG_DIR: Path = APP_DATA_DIR / "logs"
+LOG_DIR: Path = APP_DATA_DIR
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE  = LOG_DIR / "servicios_pesa.log"
+LOG_FILE  = APP_DATA_DIR / "pesa.log"
 LOG_LEVEL = os.getenv("PESA_LOG_LEVEL", "INFO")
 
 

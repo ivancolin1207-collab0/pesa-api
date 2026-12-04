@@ -1148,7 +1148,67 @@ class _DashboardLoader(QThread):
         self._modo_entrenamiento = bool(modo_entrenamiento)
 
     # ------------------------------------------------------------------
+    def _run_api(self) -> None:
+        from services.api_client import api_client
+        params: dict[str, Any] = {
+            "modo_entrenamiento": "true" if self._modo_entrenamiento else "false",
+            "limit": 500,
+        }
+        if self._fd is not None:
+            params["fecha_desde"] = self._fd.isoformat() if hasattr(self._fd, "isoformat") else str(self._fd)
+        if self._fh is not None:
+            params["fecha_hasta"] = self._fh.isoformat() if hasattr(self._fh, "isoformat") else str(self._fh)
+        if self._tec_filter is not None:
+            params["tecnico_id"] = int(self._tec_filter)
+        if self._estado_filt:
+            params["estado"] = str(self._estado_filt)
+
+        resp = api_client.get("/api/v1/desktop/dashboard", params=params, timeout=(10.0, 40.0))
+        if getattr(resp, "status_code", 0) != 200:
+            detail = ""
+            try:
+                detail = str((resp.json() or {}).get("detail") or "")
+            except Exception:
+                detail = str(getattr(resp, "text", "") or "")[:200]
+            raise RuntimeError(f"Error API Render (HTTP {getattr(resp, 'status_code', 0)}): {detail}")
+
+        data = resp.json() or {}
+        self.ent_count_ready.emit(int(data.get("ent_count", 0) or 0))
+        kpis = data.get("kpis") or {}
+        self.kpis_ready.emit(
+            int(kpis.get("total", 0) or 0),
+            int(kpis.get("proceso", 0) or 0),
+            int(kpis.get("cerrados", 0) or 0),
+            int(kpis.get("formatos_fisicos", kpis.get("fisicos", 0)) or 0),
+        )
+        if self._load_filters:
+            global _TECNICOS_CACHE
+            import time as _t
+            tecs = [
+                (int(t["id"]), str(t.get("nombre_completo") or ""))
+                for t in (data.get("tecnicos") or [])
+                if isinstance(t, dict) and t.get("id") is not None
+            ]
+            _TECNICOS_CACHE = (_t.monotonic(), tecs)
+            self.filters_ready.emit(tecs)
+
+        rows = [tuple(r) for r in (data.get("rows") or [])]
+        self.rows_ready.emit(rows)
+
+    # ------------------------------------------------------------------
     def run(self) -> None:
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                try:
+                    self._run_api()
+                except Exception as exc:
+                    logger.warning("[DashboardLoader API] Error: %s", exc)
+                    self.error.emit(str(exc))
+                return
+        except Exception:
+            pass
+
         if not _DEPS_OK or _db_pool is None:
             self._run_offline()
             return
@@ -1800,6 +1860,18 @@ class _SearchWorker(QThread):
 
     def run(self):
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                params: dict[str, Any] = {"q": self.search_text, "limit": 100}
+                if self.tec_id_filter is not None:
+                    params["tecnico_id"] = int(self.tec_id_filter)
+                resp = api_client.get("/api/v1/desktop/dashboard", params=params, timeout=(10.0, 35.0))
+                if getattr(resp, "status_code", 0) != 200:
+                    raise RuntimeError(f"Error buscando en API Render: HTTP {getattr(resp, 'status_code', 0)}")
+                data = resp.json() or {}
+                self.rows_ready.emit([tuple(r) for r in (data.get("rows") or [])])
+                return
+
             conn = _db_pool.get_connection()
             _asegurar_columnas_correo_bd_sync(conn)
             like_val = f"%{self.search_text}%"
@@ -6808,8 +6880,10 @@ class DashboardWidget(QWidget):
         self._limpiar_cache_temp_folio(clean_folio)
 
         # 1. FUENTE DE VERDAD: PostgreSQL (pdf_b64 / pdf_base64 siempre sobrescrito al rehacer/finalizar)
+        from services.api_client import api_client
+        use_api_only = api_client.should_use_api()
         pdf_src = None
-        if _DEPS_OK and _db_pool:
+        if (not use_api_only) and _DEPS_OK and _db_pool:
             try:
                 conn = _db_pool.get_connection()
                 pdf_b64 = None
@@ -6846,31 +6920,30 @@ class DashboardWidget(QWidget):
             except Exception as exc:
                 logger.warning("No se pudo obtener pdf_b64 de la BD para %s: %s", clean_folio, exc)
 
-        # 2. Respaldo en vivo: descarga directa desde Render sin caché
+        # 2. Respaldo en vivo (o fuente principal en API Render): descarga autenticada con certifi TLS
         if not pdf_src or not _os.path.exists(pdf_src):
             import tempfile
             import time as _time
-            from services.http_client import http_request
             ts_bust = int(_time.time() * 1000)
-            render_endpoints = [
-                f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
-                f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
-                f"https://pesa-api-za9i.onrender.com/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
+            render_paths = [
+                f"/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
+                f"/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
+                f"/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
             ]
-            for render_url in render_endpoints:
+            for render_path in render_paths:
                 try:
-                    status, _hdrs, content = http_request(
-                        "GET",
-                        render_url,
+                    resp = api_client.get(
+                        render_path,
                         headers={
                             "User-Agent": "PesaDesktop/1.0",
                             "Accept": "application/pdf",
                             "Cache-Control": "no-cache, no-store, must-revalidate",
                             "Pragma": "no-cache",
                         },
-                        timeout=12.0,
+                        timeout=(10.0, 35.0),
                     )
-                    if status == 200 and len(content) > 500 and (content.startswith(b"%PDF") or b"%PDF" in content[:1024]):
+                    content = resp.content or b""
+                    if resp.status_code == 200 and len(content) > 500 and (content.startswith(b"%PDF") or b"%PDF" in content[:1024]):
                         temp_dir = _os.path.join(tempfile.gettempdir(), "Pesa_PDFs")
                         _os.makedirs(temp_dir, exist_ok=True)
                         temp_pdf = _os.path.join(temp_dir, f"{clean_folio}.pdf")
@@ -6881,7 +6954,7 @@ class DashboardWidget(QWidget):
                         pdf_src = temp_pdf
                         break
                 except Exception as exc_render:
-                    logger.debug("No se pudo descargar PDF desde Render (%s) en _descargar_pdf_os para %s: %s", render_url, clean_folio, exc_render)
+                    logger.debug("No se pudo descargar PDF desde Render (%s) en _descargar_pdf_os para %s: %s", render_path, clean_folio, exc_render)
 
         # 3. Último recurso: buscar PDF en disco local si la BD/Render no tienen blob
         if not pdf_src or not _os.path.exists(pdf_src):
@@ -8098,67 +8171,70 @@ class DashboardWidget(QWidget):
         temp_dir.mkdir(parents=True, exist_ok=True)
         target_path = temp_dir / f"{clean_folio}.pdf"
 
-        # 1. Estrategia: Base de datos PostgreSQL central (pdf_b64 / pdf_base64)
-        try:
-            conn = _db_pool.get_connection()
-            _asegurar_columnas_correo_bd_sync(conn)
+        from services.api_client import api_client
+        use_api_only = api_client.should_use_api()
+
+        # 1. Estrategia: Base de datos PostgreSQL central (solo si usa BD directa)
+        if not use_api_only and _db_pool:
             try:
-                with conn.cursor() as cur:
-                    try:
-                        cur.execute(
-                            "SELECT COALESCE(NULLIF(pdf_b64, ''), NULLIF(pdf_base64, '')) "
-                            "FROM ordenes_servicio WHERE folio_os = %s",
-                            (clean_folio,),
-                        )
-                    except Exception:
-                        conn.rollback()
-                        cur.execute(
-                            "SELECT pdf_b64 FROM ordenes_servicio WHERE folio_os = %s",
-                            (clean_folio,),
-                        )
-                    row_b64 = cur.fetchone()
-                conn.commit()
-            finally:
-                _db_pool.release_connection(conn)
+                conn = _db_pool.get_connection()
+                _asegurar_columnas_correo_bd_sync(conn)
+                try:
+                    with conn.cursor() as cur:
+                        try:
+                            cur.execute(
+                                "SELECT COALESCE(NULLIF(pdf_b64, ''), NULLIF(pdf_base64, '')) "
+                                "FROM ordenes_servicio WHERE folio_os = %s",
+                                (clean_folio,),
+                            )
+                        except Exception:
+                            conn.rollback()
+                            cur.execute(
+                                "SELECT pdf_b64 FROM ordenes_servicio WHERE folio_os = %s",
+                                (clean_folio,),
+                            )
+                        row_b64 = cur.fetchone()
+                    conn.commit()
+                finally:
+                    _db_pool.release_connection(conn)
 
-            if row_b64 and row_b64[0]:
-                pdf_bytes = base64.b64decode(row_b64[0])
-                if len(pdf_bytes) > 500:
-                    tmp_write = target_path.with_suffix(".pdf.tmp")
-                    tmp_write.write_bytes(pdf_bytes)
-                    os.replace(str(tmp_write), str(target_path))
-                    logger.info("PDF obtenido desde PostgreSQL (pdf_b64/pdf_base64) → %s", target_path)
-                    _open_file(str(target_path))
-                    return True
-        except Exception as exc_db:
-            logger.warning("Error leyendo pdf_b64 de BD para %s: %s", clean_folio, exc_db)
+                if row_b64 and row_b64[0]:
+                    pdf_bytes = base64.b64decode(row_b64[0])
+                    if len(pdf_bytes) > 500:
+                        tmp_write = target_path.with_suffix(".pdf.tmp")
+                        tmp_write.write_bytes(pdf_bytes)
+                        os.replace(str(tmp_write), str(target_path))
+                        logger.info("PDF obtenido desde PostgreSQL (pdf_b64/pdf_base64) → %s", target_path)
+                        _open_file(str(target_path))
+                        return True
+            except Exception as exc_db:
+                logger.warning("Error leyendo pdf_b64 de BD para %s: %s", clean_folio, exc_db)
 
-        # 2. Estrategia: Descarga HTTP GET directa desde la API de Render sin caché
+        # 2. Estrategia: Descarga HTTP GET autenticada desde la API de Render sin caché (tls certifi)
         import time as _time
-        from services.http_client import http_request
         ts_bust = int(_time.time() * 1000)
-        render_endpoints = [
-            f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
-            f"https://pesa-api-za9i.onrender.com/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
-            f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
-            f"https://pesa-api-za9i.onrender.com/api/v1/os/{clean_folio}/download-pdf?t={ts_bust}",
+        render_paths = [
+            f"/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
+            f"/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
+            f"/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
+            f"/api/v1/os/{clean_folio}/download-pdf?t={ts_bust}",
         ]
-        for url in render_endpoints:
+        for r_path in render_paths:
             try:
-                logger.info("Descargando PDF desde Render: %s", url)
-                status, hdrs, content = http_request(
-                    "GET",
-                    url,
+                logger.info("Descargando PDF desde Render: %s", r_path)
+                resp = api_client.get(
+                    r_path,
                     headers={
                         "User-Agent": "PesaWindowsApp/1.0",
                         "Accept": "application/pdf",
                         "Cache-Control": "no-cache, no-store, must-revalidate",
                         "Pragma": "no-cache",
                     },
-                    timeout=12.0,
+                    timeout=(10.0, 35.0),
                 )
-                c_type = hdrs.get("content-type", "").lower()
-                if status == 200 and len(content) > 500 and (content.startswith(b"%PDF") or b"%PDF" in content[:1024] or "pdf" in c_type):
+                content = resp.content or b""
+                c_type = (resp.headers.get("content-type") or "").lower()
+                if resp.status_code == 200 and len(content) > 500 and (content.startswith(b"%PDF") or b"%PDF" in content[:1024] or "pdf" in c_type):
                     tmp_write = target_path.with_suffix(".pdf.tmp")
                     tmp_write.write_bytes(content)
                     os.replace(str(tmp_write), str(target_path))
@@ -8166,7 +8242,7 @@ class DashboardWidget(QWidget):
                     _open_file(str(target_path))
                     return True
             except Exception as exc_http:
-                logger.debug("Fallo descarga HTTP desde %s: %s", url, exc_http)
+                logger.debug("Fallo descarga HTTP desde %s: %s", r_path, exc_http)
 
         # 3. Estrategia: Adjunto escaneado en BD
         try:

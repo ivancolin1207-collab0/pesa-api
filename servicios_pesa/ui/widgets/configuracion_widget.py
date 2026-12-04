@@ -293,9 +293,27 @@ class ConfiguracionWidget(QWidget):
         lay.addWidget(self._lbl_conn_detail)
         return card
 
-    # ── Info de BD ────────────────────────────────────────────────────────────
+    # ── Info de BD / API Render ───────────────────────────────────────────────
     def _build_db_info_card(self) -> QFrame:
         card, lay = _section_card()
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            lay.addWidget(_section_title("Conexión Nube Render (HTTPS)", ""))
+            lay.addWidget(_sep())
+            try:
+                from services.http_client import get_ca_bundle_path
+                ca_lbl = get_ca_bundle_path() or "Sistema / Por defecto"
+            except Exception:
+                ca_lbl = "Por defecto"
+            for k, v in [
+                ("Modo:", "API Render Autenticada (Sin .env)"),
+                ("Endpoint:", api_client.base_url()),
+                ("Certificados TLS:", ca_lbl),
+                ("Protocolo:", "HTTPS / TLS Keep-Alive"),
+            ]:
+                lay.addLayout(_info_row(k, v))
+            return card
+
         lay.addWidget(_section_title("Parámetros de Base de Datos", ""))
         lay.addWidget(_sep())
 
@@ -461,7 +479,26 @@ class ConfiguracionWidget(QWidget):
         return card
 
     def _load_consecutivos_actuales(self) -> None:
-        """Carga los consecutivos actuales de OS, RE y RMA desde la BD."""
+        """Carga los consecutivos actuales de OS, RE y RMA desde API Render o BD."""
+        mapping = {
+            "OS":  "_spin_consec_os",
+            "RE":  "_spin_consec_re",
+            "RMA": "_spin_consec_rma",
+        }
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.get("/api/v1/desktop/consecutivos", timeout=(10.0, 25.0))
+                if getattr(resp, "status_code", 0) == 200:
+                    data = resp.json() or {}
+                    for tipo, attr in mapping.items():
+                        if hasattr(self, attr) and tipo in data:
+                            getattr(self, attr).setValue(int(data[tipo] or 0))
+                return
+        except Exception as exc_api:
+            logger.warning("No se pudo leer consecutivos desde API Render: %s", exc_api)
+            return
+
         if not _HAS_DB or db_pool is None:
             return
         anio = datetime.datetime.now().year
@@ -476,11 +513,6 @@ class ConfiguracionWidget(QWidget):
                 rows = {r[0]: int(r[1] or 0) for r in cur.fetchall()}
             conn.commit()
             db_pool.release_connection(conn)
-            mapping = {
-                "OS":  "_spin_consec_os",
-                "RE":  "_spin_consec_re",
-                "RMA": "_spin_consec_rma",
-            }
             for tipo, attr in mapping.items():
                 if hasattr(self, attr) and tipo in rows:
                     getattr(self, attr).setValue(rows[tipo])
@@ -517,6 +549,34 @@ class ConfiguracionWidget(QWidget):
             return
 
         lbl = getattr(self, "_lbl_seq_result", None)
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                r_put = api_client.put(
+                    "/api/v1/desktop/consecutivos",
+                    json_body={"OS": int(v_os), "RE": int(v_re), "RMA": int(v_rma)},
+                    timeout=(10.0, 25.0),
+                )
+                if getattr(r_put, "status_code", 0) != 200:
+                    detail = ""
+                    try:
+                        detail = str((r_put.json() or {}).get("detail") or "")
+                    except Exception:
+                        detail = str(getattr(r_put, "text", "") or "")[:200]
+                    raise RuntimeError(detail or f"HTTP {getattr(r_put, 'status_code', 0)}")
+                if lbl:
+                    lbl.setText(
+                        f"\u2705  Guardado en API Render: OS\u2192{v_os} | RE\u2192{v_re} | RMA\u2192{v_rma}  "
+                        f"({datetime.datetime.now().strftime('%H:%M:%S')})"
+                    )
+                    lbl.setStyleSheet(f"font-size: 11px; background: transparent; color: {_GREEN};")
+                return
+        except Exception as exc_api:
+            if lbl:
+                lbl.setText(f"\u274c  Error: {exc_api}")
+                lbl.setStyleSheet(f"font-size: 11px; background: transparent; color: {_RED};")
+            return
+
         if not _HAS_DB or db_pool is None:
             if lbl:
                 lbl.setText("\u26a0\ufe0f  Sin BD \u2014 cambio simulado")
@@ -718,11 +778,20 @@ class ConfiguracionWidget(QWidget):
 
     # ── Verificar conexión ────────────────────────────────────────────────────
     def _check_connection(self) -> None:
-        """Verifica la conexión a BD y actualiza el indicador."""
+        """Verifica la conexión a API Render o BD y actualiza el indicador."""
         self._dot.setStyleSheet(f"color: {_AMBER}; font-size: 12px; background: transparent;")
         self._lbl_conn_status.setText("Verificando…")
 
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                ok, label, err = api_client.check_render_health()
+                self._set_conn_status(ok, f"Conectado — {label}" if ok else label)
+                self._lbl_conn_detail.setText(
+                    f"Servidor activo · {api_client.base_url()}" if ok else (err or api_client.base_url())
+                )
+                return
+
             if not _HAS_DB or db_pool is None:
                 self._set_conn_status(False, "Sin módulo de BD — modo demo")
                 return

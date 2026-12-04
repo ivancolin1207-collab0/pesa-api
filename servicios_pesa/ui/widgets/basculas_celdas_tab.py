@@ -169,6 +169,28 @@ class _CatalogosWorker(QRunnable):
 
     def run(self) -> None:
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                from services.catalog_cache import catalog_cache
+                res = catalog_cache.get_resumen_raw() if not catalog_cache.is_stale() else {}
+                if not res:
+                    resp = api_client.get("/api/v1/desktop/catalogos/resumen", timeout=(10.0, 35.0))
+                    if getattr(resp, "status_code", 0) != 200:
+                        raise RuntimeError(f"Error catálogos Render: HTTP {getattr(resp, 'status_code', 0)}")
+                    res = resp.json() or {}
+                clientes = [
+                    (int(c["id"]), str(c.get("razon_social") or ""))
+                    for c in (res.get("clientes") or [])
+                    if c.get("id") is not None and str(c.get("razon_social") or "").strip()
+                ]
+                sucursales = [
+                    (int(s["id"]), int(s["cliente_id"]), str(s.get("nombre_sucursal") or ""))
+                    for s in (res.get("sucursales") or [])
+                    if s.get("id") is not None and s.get("cliente_id") is not None and str(s.get("nombre_sucursal") or "").strip()
+                ]
+                self.signals.finished.emit({"clientes": clientes, "sucursales": sucursales})
+                return
+
             from database.connection import db_pool
             conn = db_pool.get_connection()
             try:

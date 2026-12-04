@@ -147,6 +147,15 @@ class OrdenServicioRepository(BaseRepository):
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
         """Retorna una OS completa (datos generales) por su ID."""
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.get(f"/api/v1/desktop/orden/{int(record_id)}", timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) == 404:
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                raise RuntimeError(f"Error consultando OS {record_id} (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or None
+
         row = self._fetch_one(
             f"SELECT * FROM ({_V_OS_QUERY}) AS v_ordenes_servicio WHERE id = %s", (record_id,)
         )
@@ -175,6 +184,19 @@ class OrdenServicioRepository(BaseRepository):
 
     def get_by_folio(self, folio: str) -> Optional[dict]:
         """Busca una OS por su folio."""
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            from urllib.parse import quote
+            clean_f = str(folio or "").strip()
+            if not clean_f:
+                return None
+            resp = api_client.get(f"/api/v1/desktop/orden/{quote(clean_f, safe='')}", timeout=(10.0, 30.0))
+            if getattr(resp, "status_code", 0) == 404:
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                raise RuntimeError(f"Error consultando OS {clean_f} (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or None
+
         return self._fetch_one(
             f"SELECT * FROM ({_V_OS_QUERY}) AS v_ordenes_servicio WHERE folio_os = %s", (folio,)
         )

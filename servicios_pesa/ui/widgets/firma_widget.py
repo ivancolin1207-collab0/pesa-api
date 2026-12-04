@@ -47,6 +47,19 @@ class _LoadFirmaWorker(QThread):
 
     def run(self) -> None:
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.get("/api/usuarios/mi-firma", timeout=(10.0, 30.0))
+                if getattr(resp, "status_code", 0) != 200:
+                    raise RuntimeError(f"Error cargando firma desde Render (HTTP {getattr(resp, 'status_code', 0)})")
+                data = resp.json() or {}
+                b64 = str(data.get("firma_base64") or "").strip()
+                if b64:
+                    self.loaded.emit(b64)
+                else:
+                    self.empty.emit()
+                return
+
             with db_pool.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -75,6 +88,23 @@ class _SaveFirmaWorker(QThread):
     def run(self) -> None:
         closed_orders: list[tuple] = []
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.put(
+                    "/api/usuarios/mi-firma",
+                    json_body={"firma_base64": self._b64},
+                    timeout=(10.0, 30.0),
+                )
+                if getattr(resp, "status_code", 0) != 200:
+                    detail = ""
+                    try:
+                        detail = str((resp.json() or {}).get("detail") or "")
+                    except Exception:
+                        detail = str(getattr(resp, "text", "") or "")[:200]
+                    raise RuntimeError(detail or f"Error guardando firma (HTTP {getattr(resp, 'status_code', 0)})")
+                self.saved_ok.emit(self._b64, 0)
+                return
+
             with db_pool.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(

@@ -588,6 +588,24 @@ class KpiCalidadDesktopRepo:
         tecnico: str = "",
         tipo: str = "",
     ) -> Dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.get(
+                "/api/admin/kpi-calidad/resumen",
+                params={"desde": desde, "hasta": hasta, "tecnico": tecnico, "tipo": tipo},
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error KPI Calidad (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
         universo = self._cargar_universo_sync()
         filtrados = filtrar_documentos_kpi(universo, desde=desde, hasta=hasta, tecnico=tecnico, tipo=tipo)
         res = calcular_resumen_kpi(filtrados)
@@ -609,6 +627,34 @@ class KpiCalidadDesktopRepo:
         page: int = 1,
         limit: int = 35,
     ) -> Dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            eff_limit = max(1, min(35, int(limit or 35)))
+            resp = api_client.get(
+                "/api/admin/kpi-calidad/documentos",
+                params={
+                    "desde": desde,
+                    "hasta": hasta,
+                    "tecnico": tecnico,
+                    "tipo": tipo,
+                    "estatus_auditoria": estatus_auditoria,
+                    "q": q,
+                    "page": max(1, int(page or 1)),
+                    "limit": eff_limit,
+                },
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error KPI Calidad (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
         universo = self._cargar_universo_sync()
         para_kpi = filtrar_documentos_kpi(universo, desde=desde, hasta=hasta, tecnico=tecnico, tipo=tipo)
         resumen = calcular_resumen_kpi(para_kpi)
@@ -658,6 +704,36 @@ class KpiCalidadDesktopRepo:
         if not fol_clean:
             raise ValueError("El folio del documento es obligatorio.")
         tipo_norm = normalizar_tipo_documento_kpi(fol_clean, tipo_documento)
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.post(
+                "/api/admin/kpi-calidad/evaluar",
+                json_body={
+                    "origen": orig_norm,
+                    "folio": fol_clean,
+                    "tipo_documento": tipo_norm,
+                    "tecnico_id": tecnico_id,
+                    "tecnico_nombre": str(tecnico_nombre or "").strip(),
+                    "cliente_nombre": str(cliente_nombre or "").strip(),
+                    "fecha_documento": str(fecha_documento or "")[:10],
+                    "estatus_auditoria": est_norm,
+                    "observaciones_falla": obs_norm if est_norm == ESTATUS_CON_FALLAS else (obs_norm or ""),
+                },
+                timeout=(10.0, 30.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                if getattr(resp, "status_code", 0) == 400:
+                    raise ValueError(detail or "Datos inválidos al evaluar PDF.")
+                if getattr(resp, "status_code", 0) == 403:
+                    raise PermissionError(detail or "Acceso denegado.")
+                raise RuntimeError(detail or f"Error evaluando PDF (HTTP {getattr(resp, 'status_code', 0)})")
+            return resp.json() or {}
+
         now_dt = ahora_mexico_naive()
 
         conn = self._get_pg_conn()
@@ -722,6 +798,22 @@ class KpiCalidadDesktopRepo:
         fol_clean = str(folio or "").strip()
         if not fol_clean:
             raise ValueError("Folio vacío.")
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            from urllib.parse import quote
+            resp = api_client.get(
+                f"/api/admin/kpi-calidad/pdf/{quote(orig_norm, safe='')}/{quote(fol_clean, safe='')}",
+                timeout=(10.0, 40.0),
+            )
+            if getattr(resp, "status_code", 0) == 404:
+                raise FileNotFoundError(f"PDF no disponible para {fol_clean}.")
+            if getattr(resp, "status_code", 0) != 200:
+                raise RuntimeError(f"Error descargando PDF KPI (HTTP {getattr(resp, 'status_code', 0)})")
+            content = resp.content or b""
+            if not content.startswith(b"%PDF"):
+                raise RuntimeError(f"El servidor no devolvió un PDF válido para {fol_clean}.")
+            return content
 
         conn = self._get_pg_conn()
         if conn is None:

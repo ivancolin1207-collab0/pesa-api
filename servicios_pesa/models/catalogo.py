@@ -11,6 +11,47 @@ from models.base_model import BaseRepository
 logger = logging.getLogger(__name__)
 
 
+def _use_api() -> bool:
+    try:
+        from services.api_client import api_client
+        return api_client.should_use_api()
+    except Exception:
+        return False
+
+
+def _api_call(method: str, path: str, *, params: dict = None, json_body=None, ok_codes=(200, 201)):
+    from services.api_client import api_client
+    resp = api_client.request(method, path, params=params, json_body=json_body, timeout=(10.0, 35.0))
+    code = int(getattr(resp, "status_code", 0) or 0)
+    if code not in ok_codes:
+        detail = ""
+        try:
+            detail = str((resp.json() or {}).get("detail") or "")
+        except Exception:
+            detail = str(getattr(resp, "text", "") or "")[:240]
+        msg = detail or f"Error API Render (HTTP {code})"
+        if code == 400:
+            raise ValueError(msg)
+        if code == 403:
+            raise PermissionError(msg)
+        raise RuntimeError(msg)
+    if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        try:
+            from services.catalog_cache import catalog_cache
+            catalog_cache.invalidate(refresh=True)
+        except Exception:
+            pass
+    try:
+        return resp.json()
+    except Exception:
+        return {}
+
+
+def _api_resumen() -> dict:
+    data = _api_call("GET", "/api/v1/desktop/catalogos/resumen", ok_codes=(200,))
+    return data if isinstance(data, dict) else {}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 class ClienteRepository(BaseRepository):
     """CRUD para cat_clientes."""
@@ -18,6 +59,12 @@ class ClienteRepository(BaseRepository):
 
     def get_all(self, solo_activos: bool = True) -> list[dict]:
         """Retorna clientes. Tolera activo=NULL (registros legacy) tratándolos como activos."""
+        if _use_api():
+            rows = list(_api_resumen().get("clientes") or [])
+            if solo_activos:
+                rows = [r for r in rows if r.get("activo") is not False]
+            return sorted(rows, key=lambda r: str(r.get("razon_social") or "").lower())
+
         sql = "SELECT * FROM cat_clientes"
         if solo_activos:
             # activo IS NOT FALSE incluye TRUE y NULL (compatibilidad con rows legacy sin activo)
@@ -26,11 +73,20 @@ class ClienteRepository(BaseRepository):
         return self._fetch_all(sql)
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
+        if _use_api():
+            for r in self.get_all(solo_activos=False):
+                if int(r.get("id") or 0) == int(record_id):
+                    return r
+            return None
         return self._fetch_one(
             "SELECT * FROM cat_clientes WHERE id = %s", (record_id,)
         )
 
     def search(self, term: str) -> list[dict]:
+        if _use_api():
+            t = str(term or "").strip().lower()
+            rows = [r for r in self.get_all(solo_activos=True) if t in str(r.get("razon_social") or "").lower()]
+            return rows[:50]
         return self._fetch_all(
             """
             SELECT * FROM cat_clientes
@@ -48,6 +104,17 @@ class ClienteRepository(BaseRepository):
         if not razon_social:
             raise ValueError("La Razón Social es obligatoria y no puede estar vacía.")
         direccion = (data.get("direccion") or "").strip()
+
+        if _use_api():
+            body = {
+                "razon_social": razon_social,
+                "direccion": direccion,
+                "rfc": data.get("rfc"),
+                "telefono": data.get("telefono"),
+                "email": data.get("email") or data.get("correo"),
+                "activo": True,
+            }
+            return _api_call("POST", "/api/clientes", json_body=body, ok_codes=(200, 201)) or {}
 
         row = self._write(
             """
@@ -70,6 +137,16 @@ class ClienteRepository(BaseRepository):
         return dict(row)
 
     def update(self, record_id: int, data: dict) -> dict:
+        if _use_api():
+            body = {
+                "razon_social": (data.get("razon_social") or "").strip(),
+                "direccion": (data.get("direccion") or "").strip(),
+                "rfc": data.get("rfc"),
+                "telefono": data.get("telefono"),
+                "email": data.get("email") or data.get("correo"),
+            }
+            return _api_call("PUT", f"/api/clientes/{int(record_id)}", json_body=body, ok_codes=(200,)) or {}
+
         row = self._write(
             """
             UPDATE cat_clientes SET
@@ -85,6 +162,9 @@ class ClienteRepository(BaseRepository):
 
     def delete(self, record_id: int) -> bool:
         """Soft delete: desactiva el cliente."""
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/clientes/{int(record_id)}", ok_codes=(200,))
+            return True
         result = self._write(
             "UPDATE cat_clientes SET activo = FALSE WHERE id = %s RETURNING id",
             (record_id,), returning=True,
@@ -96,6 +176,9 @@ class ClienteRepository(BaseRepository):
         Eliminación definitiva de un cliente y toda su jerarquía.
         Lanza ValueError si el cliente tiene órdenes de servicio vinculadas.
         """
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/clientes/{int(cliente_id)}", params={"hard": "true"}, ok_codes=(200,))
+            return True
         from psycopg2.extras import RealDictCursor
         with db_pool.transaction() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -139,6 +222,17 @@ class ClienteRepository(BaseRepository):
         Retorna un resumen {'sucursales_movidas': N, 'sucursales_omitidas': K,
                             'os_actualizadas': M}.
         """
+        if _use_api():
+            stats = {"sucursales_movidas": 0, "sucursales_omitidas": 0, "os_actualizadas": 0}
+            for dup_id in (dup_ids or []):
+                _api_call(
+                    "POST",
+                    "/api/v1/desktop/catalogos/clientes/fusionar",
+                    json_body={"keep_id": int(canonico_id), "remove_id": int(dup_id)},
+                    ok_codes=(200,),
+                )
+                stats["sucursales_movidas"] += 1
+            return stats
         from psycopg2.extras import RealDictCursor
         stats = {
             "sucursales_movidas":  0,
@@ -260,6 +354,11 @@ class TecnicoRepository(BaseRepository):
     TABLE = "cat_tecnicos"
 
     def get_all(self, solo_activos: bool = True) -> list[dict]:
+        if _use_api():
+            rows = list(_api_resumen().get("tecnicos") or [])
+            if solo_activos:
+                rows = [r for r in rows if r.get("activo") is not False]
+            return sorted(rows, key=lambda r: str(r.get("nombre_completo") or "").lower())
         sql = "SELECT * FROM cat_tecnicos"
         if solo_activos:
             sql += " WHERE activo = TRUE"
@@ -271,6 +370,11 @@ class TecnicoRepository(BaseRepository):
         Retorna solo los técnicos con roles operativos de campo.
         Usa la función SQL fn_tecnicos_operativos() si está disponible.
         """
+        if _use_api():
+            return [
+                r for r in self.get_all(solo_activos=True)
+                if str(r.get("rol") or "") in ROLES_OPERATIVOS
+            ]
         try:
             return self._fetch_all("SELECT * FROM fn_tecnicos_operativos()")
         except Exception:
@@ -282,6 +386,11 @@ class TecnicoRepository(BaseRepository):
             )
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
+        if _use_api():
+            for r in self.get_all(solo_activos=False):
+                if int(r.get("id") or 0) == int(record_id):
+                    return r
+            return None
         return self._fetch_one(
             "SELECT * FROM cat_tecnicos WHERE id = %s", (record_id,)
         )
@@ -292,6 +401,18 @@ class TecnicoRepository(BaseRepository):
         Incluye la columna 'roles' (JSON) para soporte multi-rol.
         Si la columna no existe aún, el fallback escribe solo 'rol'.
         """
+        if _use_api():
+            body = {
+                "nombre_completo": data.get("nombre_completo") or "",
+                "usuario": data.get("usuario") or "",
+                "rol": data.get("rol") or "Técnico",
+                "roles": data.get("roles"),
+                "password": data.get("password") or None,
+                "telefono": data.get("telefono"),
+                "email": data.get("email"),
+            }
+            return _api_call("POST", "/api/v1/desktop/catalogos/tecnicos", json_body=body, ok_codes=(200, 201)) or {}
+
         roles_json = data.get("roles") or None    # JSON string: '["Técnico", "Técnico Calibrador"]'
         params = {
             "nombre_completo": data.get("nombre_completo") or "",
@@ -345,6 +466,18 @@ class TecnicoRepository(BaseRepository):
         Incluye la columna 'roles' (JSON) si existe; fallback si no.
         Si data contiene 'password' (no vacío), incluye password_hash en la actualización.
         """
+        if _use_api():
+            body = {
+                "nombre_completo": data.get("nombre_completo") or "",
+                "usuario": data.get("usuario") or "",
+                "rol": data.get("rol") or "Técnico",
+                "roles": data.get("roles"),
+                "password": data.get("password") or None,
+                "telefono": data.get("telefono"),
+                "email": data.get("email"),
+            }
+            return _api_call("PUT", f"/api/v1/desktop/catalogos/tecnicos/{int(record_id)}", json_body=body, ok_codes=(200,)) or {}
+
         roles_json = data.get("roles") or None
         params = {
             "id":              record_id,
@@ -437,6 +570,9 @@ class TecnicoRepository(BaseRepository):
 
 
     def delete(self, record_id: int) -> bool:
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/tecnicos/{int(record_id)}", ok_codes=(200,))
+            return True
         result = self._write(
             "UPDATE cat_tecnicos SET activo = FALSE WHERE id = %s RETURNING id",
             (record_id,), returning=True,
@@ -449,6 +585,21 @@ class TecnicoRepository(BaseRepository):
         Si en el futuro existe la tabla 'usuarios', también la actualiza,
         pero cat_tecnicos es siempre la fuente de verdad.
         """
+        if _use_api():
+            cur = self.get_by_id(id_tecnico) or {}
+            self.update(
+                id_tecnico,
+                {
+                    "nombre_completo": cur.get("nombre_completo") or username,
+                    "usuario": username,
+                    "rol": rol,
+                    "roles": cur.get("roles"),
+                    "password": plain_password,
+                    "telefono": cur.get("telefono"),
+                    "email": cur.get("email"),
+                },
+            )
+            return
         pwd_hash = _hash_password(plain_password)
 
         # ── Siempre actualizar cat_tecnicos (tabla principal) ─────────────────
@@ -491,6 +642,11 @@ class TecnicoRepository(BaseRepository):
         Actualiza la contraseña del técnico en cat_tecnicos.
         (La tabla 'usuarios' no existe en este esquema; todo va en cat_tecnicos.)
         """
+        if _use_api():
+            cur = self.get_by_id(id_tecnico) or {}
+            if cur:
+                self.update(id_tecnico, {**cur, "password": plain_password})
+            return
         pwd_hash = _hash_password(plain_password)
         self._write(
             "UPDATE cat_tecnicos SET password_hash = %s WHERE id = %s",
@@ -505,8 +661,16 @@ class CatalogoGenericoRepository(BaseRepository):
     Repositorio genérico para catálogos simples (nombre + descripción).
     Reutilizado por TipoServicio, TipoInstrumento, etc.
     """
+    _API_RESUMEN_KEY: str = ""
+    _API_ENDPOINT: str = ""
 
     def get_all(self, solo_activos: bool = True) -> list[dict]:
+        if _use_api() and self._API_RESUMEN_KEY:
+            rows = list(_api_resumen().get(self._API_RESUMEN_KEY) or [])
+            if solo_activos:
+                rows = [r for r in rows if r.get("activo") is not False]
+            return sorted(rows, key=lambda r: str(r.get("nombre") or "").lower())
+
         sql = f"SELECT * FROM {self.TABLE}"
         if solo_activos:
             # Tolera activo IS NULL tratándolos como activos (compatibilidad legacy)
@@ -515,6 +679,11 @@ class CatalogoGenericoRepository(BaseRepository):
         return self._fetch_all(sql)
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
+        if _use_api() and self._API_RESUMEN_KEY:
+            for r in self.get_all(solo_activos=False):
+                if int(r.get("id") or 0) == int(record_id):
+                    return r
+            return None
         return self._fetch_one(
             f"SELECT * FROM {self.TABLE} WHERE id = %s", (record_id,)
         )
@@ -526,6 +695,9 @@ class CatalogoGenericoRepository(BaseRepository):
         descripcion = (data.get("descripcion") or "").strip()
         if not descripcion:
             descripcion = nombre
+
+        if _use_api() and self._API_ENDPOINT:
+            return _api_call("POST", self._API_ENDPOINT, json_body={"nombre": nombre, "descripcion": descripcion}, ok_codes=(200, 201)) or {}
 
         row = self._write(
             f"""
@@ -539,6 +711,11 @@ class CatalogoGenericoRepository(BaseRepository):
         return dict(row) if row else {}
 
     def update(self, record_id: int, data: dict) -> dict:
+        if _use_api() and self._API_ENDPOINT:
+            nombre = (data.get("nombre") or "").strip()
+            desc = (data.get("descripcion") or "").strip() or nombre
+            return _api_call("PUT", f"{self._API_ENDPOINT}/{int(record_id)}", json_body={"nombre": nombre, "descripcion": desc}, ok_codes=(200,)) or {}
+
         data["id"] = record_id
         if "descripcion" in data and not data["descripcion"]:
             data["descripcion"] = data.get("nombre") or ""
@@ -553,6 +730,10 @@ class CatalogoGenericoRepository(BaseRepository):
         return dict(row) if row else {}
 
     def delete(self, record_id: int) -> bool:
+        if _use_api() and self._API_ENDPOINT:
+            _api_call("DELETE", f"{self._API_ENDPOINT}/{int(record_id)}", ok_codes=(200,))
+            return True
+
         result = self._write(
             f"UPDATE {self.TABLE} SET activo = FALSE WHERE id = %s RETURNING id",
             (record_id,), returning=True,
@@ -562,12 +743,18 @@ class CatalogoGenericoRepository(BaseRepository):
 
 class TipoServicioRepository(CatalogoGenericoRepository):
     TABLE = "cat_tipo_servicio"
+    _API_RESUMEN_KEY = "tipos_servicio"
+    _API_ENDPOINT = "/api/v1/desktop/catalogos/tipos-servicio"
 
 
 class TipoInstrumentoRepository(CatalogoGenericoRepository):
     TABLE = "cat_tipo_instrumento"
+    _API_RESUMEN_KEY = "tipos_instrumento"
+    _API_ENDPOINT = "/api/v1/desktop/catalogos/tipos-instrumento"
 
     def get_all(self, solo_activos: bool = True) -> list[dict]:
+        if _use_api():
+            return super().get_all(solo_activos=solo_activos)
         sql = "SELECT id, nombre, descripcion, activo FROM cat_tipo_instrumento"
         if solo_activos:
             sql += " WHERE activo IS NOT FALSE"
@@ -575,6 +762,8 @@ class TipoInstrumentoRepository(CatalogoGenericoRepository):
         return self._fetch_all(sql)
 
     def create(self, data: dict) -> dict:
+        if _use_api():
+            return super().create(data)
         nombre = (data.get("nombre") or "").strip()
         if not nombre:
             raise ValueError("El nombre del tipo de instrumento es obligatorio.")
@@ -604,6 +793,13 @@ class ClaseExactitudRepository(BaseRepository):
     TABLE = "cat_clase_exactitud"
 
     def get_all(self, **kwargs) -> list[dict]:
+        if _use_api():
+            return [
+                {"id": 1, "codigo": "I", "nombre": "Especial (I)", "simbolo": "I", "orden_display": 1},
+                {"id": 2, "codigo": "II", "nombre": "Fina (II)", "simbolo": "II", "orden_display": 2},
+                {"id": 3, "codigo": "III", "nombre": "Media (III)", "simbolo": "III", "orden_display": 3},
+                {"id": 4, "codigo": "IIII", "nombre": "Ordinaria (IIII)", "simbolo": "IIII", "orden_display": 4},
+            ]
         return self._fetch_all(
             "SELECT * FROM cat_clase_exactitud ORDER BY orden_display"
         )
@@ -774,6 +970,13 @@ class SucursalRepository(BaseRepository):
 
     def get_by_cliente(self, cliente_id: int, solo_activas: bool = True) -> list[dict]:
         """Retorna todas las sucursales/plantas del cliente."""
+        if _use_api():
+            rows = [
+                r for r in (_api_resumen().get("sucursales") or [])
+                if int(r.get("cliente_id") or 0) == int(cliente_id)
+                and (not solo_activas or r.get("activo") is not False)
+            ]
+            return sorted(rows, key=lambda r: str(r.get("nombre_sucursal") or "").lower())
         sql = "SELECT * FROM cliente_sucursales WHERE cliente_id = %s"
         params: list = [cliente_id]
         if solo_activas:
@@ -782,11 +985,21 @@ class SucursalRepository(BaseRepository):
         return self._fetch_all(sql, tuple(params))
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
+        if _use_api():
+            for r in (_api_resumen().get("sucursales") or []):
+                if int(r.get("id") or 0) == int(record_id):
+                    return r
+            return None
         return self._fetch_one(
             "SELECT * FROM cliente_sucursales WHERE id = %s", (record_id,)
         )
 
     def get_all(self, solo_activas: bool = True) -> list[dict]:
+        if _use_api():
+            rows = list(_api_resumen().get("sucursales") or [])
+            if solo_activas:
+                rows = [r for r in rows if r.get("activo") is not False]
+            return rows
         sql = "SELECT cs.*, cc.razon_social FROM cliente_sucursales cs " \
               "JOIN cat_clientes cc ON cc.id = cs.cliente_id"
         if solo_activas:
@@ -802,6 +1015,16 @@ class SucursalRepository(BaseRepository):
             raise ValueError("El ID del cliente es obligatorio para registrar una sucursal.")
         if not nombre:
             raise ValueError("El nombre de la sucursal/planta es obligatorio.")
+
+        if _use_api():
+            body = {
+                "nombre_sucursal": nombre,
+                "direccion": direccion,
+                "contacto_nombre": (data.get("contacto_nombre") or "").strip() or None,
+                "contacto_telefono": (data.get("contacto_telefono") or "").strip() or None,
+                "activo": True,
+            }
+            return _api_call("POST", f"/api/clientes/{int(cliente_id)}/sucursales", json_body=body, ok_codes=(200, 201)) or {}
 
         row = self._write(
             """
@@ -829,6 +1052,21 @@ class SucursalRepository(BaseRepository):
         return dict(row)
 
     def update(self, record_id: int, data: dict) -> dict:
+        if _use_api():
+            cid = data.get("cliente_id")
+            if not cid:
+                cur = self.get_by_id(record_id) or {}
+                cid = cur.get("cliente_id")
+            if not cid:
+                raise RuntimeError("No se encontró cliente_id para actualizar la sucursal.")
+            body = {
+                "nombre_sucursal": data.get("nombre_sucursal", ""),
+                "direccion": data.get("direccion", ""),
+                "contacto_nombre": data.get("contacto_nombre"),
+                "contacto_telefono": data.get("contacto_telefono"),
+            }
+            return _api_call("PUT", f"/api/clientes/{int(cid)}/sucursales/{int(record_id)}", json_body=body, ok_codes=(200,)) or {}
+
         row = self._write(
             """
             UPDATE cliente_sucursales SET
@@ -852,6 +1090,9 @@ class SucursalRepository(BaseRepository):
 
     def delete(self, record_id: int) -> bool:
         """Soft delete: desactiva la sucursal."""
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/sucursales/{int(record_id)}", ok_codes=(200,))
+            return True
         result = self._write(
             "UPDATE cliente_sucursales SET activo = FALSE WHERE id = %s RETURNING id",
             (record_id,), returning=True,
@@ -863,6 +1104,9 @@ class SucursalRepository(BaseRepository):
         Eliminación definitiva de la sucursal y todos sus equipos del catálogo.
         No bloquea si hay OS (las OS se vinculan al cliente, no a sucursal).
         """
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/sucursales/{int(sucursal_id)}", params={"hard": "true"}, ok_codes=(200,))
+            return True
         from psycopg2.extras import RealDictCursor
         with db_pool.transaction() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -881,6 +1125,17 @@ class SucursalRepository(BaseRepository):
         Las OS no se tocan a nivel de sucursal (no existe FK sucursal en OS).
         Retorna {'equipos_movidos': N, 'equipos_omitidos': M}.
         """
+        if _use_api():
+            stats = {"equipos_movidos": 0, "equipos_omitidos": 0}
+            for dup_id in (dup_ids or []):
+                _api_call(
+                    "POST",
+                    "/api/v1/desktop/catalogos/sucursales/fusionar",
+                    json_body={"keep_id": int(canonico_id), "remove_id": int(dup_id)},
+                    ok_codes=(200,),
+                )
+                stats["equipos_movidos"] += 1
+            return stats
         from psycopg2.extras import RealDictCursor
         stats = {"equipos_movidos": 0, "equipos_omitidos": 0}
         with db_pool.transaction() as conn:
@@ -929,6 +1184,9 @@ class EquipoSucursalRepository(BaseRepository):
 
     def get_by_sucursal(self, sucursal_id: int, solo_activos: bool = True) -> list[dict]:
         """Retorna todos los equipos de una sucursal/planta."""
+        if _use_api():
+            rows = _api_call("GET", "/api/v1/desktop/catalogos/equipos-sucursal", params={"sucursal_id": int(sucursal_id)}, ok_codes=(200,))
+            return list(rows or []) if isinstance(rows, list) else []
         sql = "SELECT * FROM cliente_equipos WHERE sucursal_id = %s"
         params: list = [sucursal_id]
         if solo_activos:
@@ -937,11 +1195,21 @@ class EquipoSucursalRepository(BaseRepository):
         return self._fetch_all(sql, tuple(params))
 
     def get_by_id(self, record_id: int) -> Optional[dict]:
+        if _use_api():
+            for r in self.get_all():
+                if int(r.get("id") or 0) == int(record_id):
+                    return r
+            return None
         return self._fetch_one(
             "SELECT * FROM cliente_equipos WHERE id = %s", (record_id,)
         )
 
     def get_all(self, sucursal_id: int = None) -> list[dict]:
+        if _use_api():
+            if sucursal_id is not None:
+                return self.get_by_sucursal(sucursal_id)
+            rows = _api_call("GET", "/api/v1/desktop/catalogos/equipos-sucursal", ok_codes=(200,))
+            return list(rows or []) if isinstance(rows, list) else []
         if sucursal_id is not None:
             return self.get_by_sucursal(sucursal_id)
         return self._fetch_all(
@@ -974,6 +1242,12 @@ class EquipoSucursalRepository(BaseRepository):
         if not numero_serie:
             raise ValueError("El número de serie es obligatorio.")
 
+        if _use_api():
+            prep = self._prepare_data(data)
+            prep["sucursal_id"] = int(sucursal_id)
+            prep["numero_serie"] = numero_serie
+            return _api_call("POST", "/api/v1/desktop/catalogos/equipos-sucursal", json_body=prep, ok_codes=(200, 201)) or {}
+
         prepared = self._prepare_data(data)
         prepared["sucursal_id"] = sucursal_id
         prepared["numero_serie"] = numero_serie
@@ -1002,6 +1276,13 @@ class EquipoSucursalRepository(BaseRepository):
         return dict(row)
 
     def update(self, record_id: int, data: dict) -> dict:
+        if _use_api():
+            prep = self._prepare_data(data)
+            if not prep.get("sucursal_id"):
+                cur = self.get_by_id(record_id) or {}
+                prep["sucursal_id"] = cur.get("sucursal_id") or 0
+            return _api_call("PUT", f"/api/v1/desktop/catalogos/equipos-sucursal/{int(record_id)}", json_body=prep, ok_codes=(200,)) or {}
+
         row = self._write(
             """
             UPDATE cliente_equipos SET
@@ -1024,6 +1305,9 @@ class EquipoSucursalRepository(BaseRepository):
 
     def delete(self, record_id: int) -> bool:
         """Soft delete: desactiva el equipo."""
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/equipos-sucursal/{int(record_id)}", ok_codes=(200,))
+            return True
         result = self._write(
             "UPDATE cliente_equipos SET activo = FALSE WHERE id = %s RETURNING id",
             (record_id,), returning=True,
@@ -1036,6 +1320,9 @@ class EquipoSucursalRepository(BaseRepository):
         Las OS históricas referencian al equipo por número de serie en texto,
         no por FK — por eso la eliminación del catálogo es segura.
         """
+        if _use_api():
+            _api_call("DELETE", f"/api/v1/desktop/catalogos/equipos-sucursal/{int(equipo_id)}", params={"hard": "true"}, ok_codes=(200,))
+            return True
         self._write(
             "DELETE FROM cliente_equipos WHERE id = %s",
             (equipo_id,), returning=False,

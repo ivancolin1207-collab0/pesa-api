@@ -72,6 +72,37 @@ class ScannerService:
                 f"Permitidos: {', '.join(sorted(EXTENSIONES_PERMITIDAS))}"
             )
 
+        # 2. En modo API Render, subir archivo directamente via multipart/form-data
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            md5 = self._calculate_md5(source)
+            tamano = source.stat().st_size
+            nombre_destino = f"{folio_os}-ESCANEADO{ext}"
+            raw_bytes = source.read_bytes()
+            resp = api_client.post(
+                f"/api/ordenes/{int(os_id or 0)}/adjunto",
+                data={
+                    "folio_os": str(folio_os or "").strip(),
+                    "modalidad": "FISICO",
+                    "estatus": "Cerrado",
+                },
+                files={"archivo": (nombre_destino, raw_bytes)},
+                timeout=(15.0, 60.0),
+            )
+            if getattr(resp, "status_code", 0) not in (200, 201):
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:200]
+                raise RuntimeError(detail or f"Error subiendo escaneo a Render (HTTP {getattr(resp, 'status_code', 0)})")
+            return {
+                "nombre_archivo": nombre_destino,
+                "ruta_completa": f"Render:/uploads/{nombre_destino}",
+                "hash_md5": md5,
+                "tamano_bytes": tamano,
+            }
+
         # 2. Construir nombre y ruta de destino
         nombre_destino = f"{folio_os}-ESCANEADO{ext}"
         dest_dir = self._ensure_dest_dir()

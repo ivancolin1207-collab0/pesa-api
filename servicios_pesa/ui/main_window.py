@@ -472,7 +472,7 @@ class ConnectionIndicator(QWidget):
 
 
 class _MainBgSignals(QObject):
-    conn_checked = pyqtSignal(int, object, str)
+    conn_checked = pyqtSignal(int, object, str, str)
     session_checked = pyqtSignal(str, object)
 
 
@@ -486,11 +486,19 @@ class _ConnCheckWorker(QRunnable):
     def run(self) -> None:
         ok = False
         mode_label = ""
-        # 1. Intentar PostgreSQL directo si hay configuración (DATABASE_URL o PESA_DB_PASSWORD)
+        err_detail = ""
+        use_api_only = False
+        try:
+            from services.api_client import api_client
+            use_api_only = api_client.should_use_api()
+        except Exception:
+            api_client = None  # type: ignore[assignment]
+
+        # 1. En desarrollo local con .env, verificar PostgreSQL directo primero
         has_pg_creds = bool(
             os.getenv("DATABASE_URL", "").strip() or os.getenv("PESA_DB_PASSWORD", "").strip()
         )
-        if has_pg_creds:
+        if not use_api_only and has_pg_creds:
             try:
                 from database.connection import db_pool
                 if self._init_pool or not db_pool.is_pool_ready():
@@ -498,22 +506,18 @@ class _ConnCheckWorker(QRunnable):
                 ok = bool(db_pool.test_connection())
                 if ok:
                     mode_label = "PostgreSQL"
-            except Exception:
+            except Exception as exc_pg:
+                err_detail = str(exc_pg)
                 ok = False
 
-        # 2. Fallback ligero vía HTTP Keep-Alive a Render /health (laptops sin .env local)
-        if not ok:
-            try:
-                from services.api_client import api_client
-                resp = api_client.get("/health", timeout=(4.0, 6.0), token="")
-                if getattr(resp, "status_code", 0) == 200:
-                    ok = True
-                    mode_label = "API Render"
-            except Exception:
-                ok = False
+        # 2. Verificar Render /health (clientes portátiles sin .env o fallback)
+        if not ok and api_client is not None:
+            ok, mode_label, render_err = api_client.check_render_health(timeout=(8.0, 20.0))
+            if not ok:
+                err_detail = render_err or err_detail or "Sin respuesta del servidor Render."
 
         try:
-            self._bridge.conn_checked.emit(self._gen_id, ok, mode_label)
+            self._bridge.conn_checked.emit(self._gen_id, ok, mode_label, err_detail)
         except RuntimeError:
             pass
 
@@ -632,6 +636,31 @@ class MainWindow(QMainWindow):
         # Header minimalista con título, estado BD y acción primaria
         self._header = self._build_header()
         cw_lay.addWidget(self._header)
+
+        # Banner de diagnóstico de conexión Render (oculto cuando hay conexión OK)
+        self._conn_error_banner = QFrame()
+        self._conn_error_banner.setObjectName("conn_error_banner")
+        self._conn_error_banner.setStyleSheet(
+            "QFrame#conn_error_banner { background-color: #FEF2F2; border-bottom: 1px solid #FECACA; }"
+        )
+        ceb_lay = QHBoxLayout(self._conn_error_banner)
+        ceb_lay.setContentsMargins(20, 6, 20, 6)
+        ceb_lay.setSpacing(10)
+        self._lbl_conn_err = QLabel("Sin conexión a Render.")
+        self._lbl_conn_err.setWordWrap(True)
+        self._lbl_conn_err.setStyleSheet("color: #991B1B; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+        self._btn_retry_conn = QPushButton("Reintentar")
+        self._btn_retry_conn.setFixedHeight(26)
+        self._btn_retry_conn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_retry_conn.setStyleSheet(
+            "QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { background: #A60D26; }"
+        )
+        self._btn_retry_conn.clicked.connect(self._on_retry_conn_clicked)
+        ceb_lay.addWidget(self._lbl_conn_err, 1)
+        ceb_lay.addWidget(self._btn_retry_conn)
+        self._conn_error_banner.setVisible(False)
+        cw_lay.addWidget(self._conn_error_banner)
 
         # Stack de páginas con tamaño expandible
         self._stack = QStackedWidget()
@@ -1456,22 +1485,53 @@ class MainWindow(QMainWindow):
                 dash.refresh()
         self._navigate("dashboard")
 
-    def _sync_conn_widgets(self, connected: Optional[bool], mode_label: str = "") -> None:
+    def _sync_conn_widgets(self, connected: Optional[bool], mode_label: str = "", error_detail: str = "") -> None:
         self._conn_indicator.set_status(connected)
         if hasattr(self, "_header_conn_badge") and self._header_conn_badge is not None:
             if connected is True:
-                lbl_ok = str(mode_label or "").strip() or "PostgreSQL"
+                lbl_ok = str(mode_label or "").strip() or "API Render"
                 self._header_conn_badge.set_status(lbl_ok, "#34C759")
             elif connected is False:
-                self._header_conn_badge.set_status("Modo Offline", "#FF9500")
+                self._header_conn_badge.set_status("Sin conexión a Render", "#C8102E")
             else:
-                self._header_conn_badge.set_status("Verificando BD…", "#FF9500")
+                self._header_conn_badge.set_status("Conectando…", "#FF9500")
+        if hasattr(self, "_conn_error_banner") and self._conn_error_banner is not None:
+            if connected is False:
+                det = str(error_detail or "").strip()
+                try:
+                    import config as _cfg
+                    log_hint = str(getattr(_cfg, "LOG_FILE", ""))
+                except Exception:
+                    log_hint = ""
+                txt = "Sin conexión con el servidor Render"
+                if det:
+                    txt += f": {det[:180]}"
+                if log_hint:
+                    txt += f"  (Log: {log_hint})"
+                self._lbl_conn_err.setText(txt)
+                self._conn_error_banner.setVisible(True)
+            else:
+                self._conn_error_banner.setVisible(False)
         dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
         if dash is not None and hasattr(dash, "set_connection_status"):
             try:
                 dash.set_connection_status(connected, mode_label)
             except Exception:
                 pass
+
+    def _on_retry_conn_clicked(self) -> None:
+        self._sync_conn_widgets(None)
+        self._check_connection_bg()
+        cur_page = self._pages.get(self._current_key) if hasattr(self, "_pages") else None
+        if cur_page is not None:
+            for m_name in ("refresh", "on_tab_activated"):
+                fn = getattr(cur_page, m_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        break
+                    except Exception:
+                        pass
 
     def _test_connection(self) -> None:
         from database.connection import db_pool
@@ -1507,11 +1567,11 @@ class MainWindow(QMainWindow):
         self._db_initialized = True
         QThreadPool.globalInstance().start(_ConnCheckWorker(self._conn_gen, self._bg_signals, initialize_pool=init_pool))
 
-    def _on_conn_bg_done(self, gen_id: int, ok: object, mode_label: str) -> None:
+    def _on_conn_bg_done(self, gen_id: int, ok: object, mode_label: str, error_detail: str = "") -> None:
         self._conn_busy = False
         if gen_id != getattr(self, "_conn_gen", 0):
             return
-        self._sync_conn_widgets(bool(ok), mode_label)
+        self._sync_conn_widgets(bool(ok), mode_label, error_detail)
 
     def _verify_restored_session_bg(self) -> None:
         saved = self._restored_session

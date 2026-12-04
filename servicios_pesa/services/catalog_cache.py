@@ -23,6 +23,59 @@ class _CatalogWarmupWorker(QThread):
     def run(self) -> None:
         payload: dict[str, Any] = {}
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.get("/api/v1/desktop/catalogos/resumen", timeout=(10.0, 35.0))
+                if getattr(resp, "status_code", 0) != 200:
+                    raise RuntimeError(f"HTTP {getattr(resp, 'status_code', 0)} en /catalogos/resumen")
+                data = resp.json() or {}
+                payload["clientes"] = [
+                    (
+                        c.get("id"),
+                        c.get("razon_social") or "",
+                        c.get("direccion") or "",
+                        c.get("rfc") or "",
+                        c.get("email") or "",
+                    )
+                    for c in (data.get("clientes") or [])
+                ]
+                suc_map: dict[int, list[tuple]] = {}
+                for s in (data.get("sucursales") or []):
+                    cid = s.get("cliente_id")
+                    if cid is not None:
+                        suc_map.setdefault(int(cid), []).append(
+                            (s.get("id"), s.get("nombre_sucursal") or "", s.get("direccion") or "")
+                        )
+                payload["sucursales_by_cliente"] = suc_map
+                payload["tecnicos"] = [
+                    (t.get("id"), t.get("nombre_completo") or "")
+                    for t in (data.get("tecnicos") or [])
+                ]
+                payload["tipos_servicio"] = [
+                    (ts.get("id"), ts.get("nombre") or "")
+                    for ts in (data.get("tipos_servicio") or [])
+                ]
+                payload["tipos_instrumento"] = [
+                    (ti.get("id"), ti.get("nombre") or "")
+                    for ti in (data.get("tipos_instrumento") or [])
+                ]
+                payload["max_consecutivos"] = {
+                    str(k): int(v or 0)
+                    for k, v in (data.get("max_consecutivos") or {}).items()
+                }
+                payload["resumen_raw"] = data
+                self.finished_data.emit(payload)
+                return
+        except Exception as exc_api:
+            logger.warning("[CatalogCache] Warmup API Render falló: %s", exc_api)
+            try:
+                from services.api_client import api_client as _ac
+                if _ac.should_use_api():
+                    return
+            except Exception:
+                pass
+
+        try:
             from database.connection import db_pool
             if db_pool is None:
                 return
@@ -98,11 +151,17 @@ class CatalogCache(QObject):
         self._tipos_servicio: list[tuple] = []
         self._tipos_instrumento: list[tuple] = []
         self._max_consecutivos: dict[str, int] = {}
+        self._resumen_raw: dict[str, Any] = {}
         self._equipos_cache: dict[tuple, list[dict]] = {}
         self._worker: _CatalogWarmupWorker | None = None
         self._ready: bool = False
         self._loaded_at: float = 0.0
-        self._load_sqlite_fallback()
+        try:
+            from services.api_client import api_client
+            if not api_client.should_use_api():
+                self._load_sqlite_fallback()
+        except Exception:
+            self._load_sqlite_fallback()
 
     def _load_sqlite_fallback(self) -> None:
         """Precarga instantánea (< 15 ms) desde SQLite local si existe."""
@@ -165,6 +224,8 @@ class CatalogCache(QObject):
                 self._tipos_instrumento = list(data["tipos_instrumento"])
             if data.get("max_consecutivos"):
                 self._max_consecutivos = dict(data["max_consecutivos"])
+            if data.get("resumen_raw"):
+                self._resumen_raw = dict(data["resumen_raw"])
             self._ready = True
             self._loaded_at = time.monotonic()
         self.catalogs_updated.emit()
@@ -217,6 +278,10 @@ class CatalogCache(QObject):
     def get_max_consecutivo(self, tipo_doc: str) -> int:
         with self._lock:
             return int(self._max_consecutivos.get(str(tipo_doc or "OS").upper(), 0))
+
+    def get_resumen_raw(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._resumen_raw)
 
     def bump_consecutivo(self, tipo_doc: str, nuevo_max: int) -> None:
         key = str(tipo_doc or "OS").upper()

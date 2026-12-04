@@ -1,0 +1,994 @@
+# -*- coding: utf-8 -*-
+"""
+pesa_api/routers/desktop_router.py — Endpoints unificados para cliente portátil Windows (.exe).
+
+Permite que Servicios_PESA.exe opere al 100% contra Render Cloud sin `.env` ni
+PostgreSQL local:
+  - GET  /api/v1/desktop/dashboard
+  - GET  /api/v1/desktop/orden/{ref}
+  - GET  /api/v1/desktop/consecutivos
+  - PUT  /api/v1/desktop/consecutivos                  (ADMIN)
+  - GET  /api/v1/desktop/catalogos/resumen
+  - CRUD /api/v1/desktop/catalogos/tecnicos            (ADMIN)
+  - DEL/POST /api/v1/desktop/catalogos/clientes...     (ADMIN | LOGISTICA)
+  - DEL/POST /api/v1/desktop/catalogos/sucursales...   (ADMIN | LOGISTICA)
+  - CRUD /api/v1/desktop/catalogos/equipos-sucursal    (ADMIN | LOGISTICA)
+  - CRUD /api/v1/desktop/catalogos/tipos-servicio      (ADMIN)
+  - CRUD /api/v1/desktop/catalogos/tipos-instrumento   (ADMIN)
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from datetime import date, datetime
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
+
+from pesa_api.core.database import get_db
+from pesa_api.core.security import (
+    es_admin,
+    es_logistica,
+    es_recepcion,
+    get_current_user,
+    id_tecnico_de,
+    require_roles,
+)
+
+router = APIRouter()
+logger = logging.getLogger("pesa_api.desktop")
+
+_ADMIN_ONLY = Depends(require_roles("admin", "administrador"))
+_ADMIN_OR_LOG = Depends(require_roles("admin", "administrador", "logistica"))
+
+
+def _json_scalar(val: Any) -> Any:
+    if isinstance(val, datetime):
+        return val.isoformat()
+    if isinstance(val, date):
+        return val.isoformat()[:10]
+    return val
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    return {k: _json_scalar(v) for k, v in dict(row).items()}
+
+
+def _es_acceso_global_dash(user: dict) -> bool:
+    return bool(es_admin(user) or es_logistica(user) or es_recepcion(user))
+
+
+# ---------------------------------------------------------------------------
+# 1. Dashboard unificado (KPIs + Técnicos filtro + Entrenamiento + 38 cols)
+# ---------------------------------------------------------------------------
+@router.get("/dashboard", summary="Tablero y búsqueda Dashboard unificada para cliente Windows")
+async def get_desktop_dashboard(
+    fecha_desde: Optional[str] = Query(None),
+    fecha_hasta: Optional[str] = Query(None),
+    tecnico_id: Optional[int] = Query(None),
+    estado: Optional[str] = Query(None),
+    q: str = Query(""),
+    modo_entrenamiento: bool = Query(False),
+    limit: int = Query(500, ge=1, le=1000),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    es_global = _es_acceso_global_dash(current_user)
+    mi_tec_id = id_tecnico_de(current_user) or current_user.get("id")
+
+    fd_obj: Optional[date] = None
+    fh_obj: Optional[date] = None
+    if fecha_desde:
+        try:
+            fd_obj = date.fromisoformat(str(fecha_desde)[:10])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="fecha_desde inválida (YYYY-MM-DD).")
+    if fecha_hasta:
+        try:
+            fh_obj = date.fromisoformat(str(fecha_hasta)[:10])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="fecha_hasta inválida (YYYY-MM-DD).")
+
+    # --- A) KPIs del periodo (mismo universo que tabla) ---
+    kpi_conds: list[str] = []
+    kpi_params: list[Any] = []
+    p_idx = 1
+
+    if fd_obj and fh_obj and not modo_entrenamiento:
+        kpi_conds.append(f"os.fecha >= ${p_idx} AND os.fecha < (${p_idx + 1}::date + INTERVAL '1 day')")
+        kpi_params.extend([fd_obj, fh_obj])
+        p_idx += 2
+
+    if not es_global:
+        if mi_tec_id:
+            kpi_conds.append(f"(os.id_tecnico = ${p_idx} OR os.tecnico_recaba_firma_id = ${p_idx})")
+            kpi_params.append(int(mi_tec_id))
+            p_idx += 1
+    else:
+        if modo_entrenamiento:
+            kpi_conds.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%')")
+        else:
+            kpi_conds.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'")
+
+    if tecnico_id:
+        kpi_conds.append(f"(os.id_tecnico = ${p_idx} OR os.tecnico_recaba_firma_id = ${p_idx})")
+        kpi_params.append(int(tecnico_id))
+        p_idx += 1
+
+    q_clean = str(q or "").strip()
+    if q_clean:
+        pat = f"%{q_clean}%"
+        kpi_conds.append(
+            f"(COALESCE(os.folio_os, '') ILIKE ${p_idx} OR COALESCE(os.cliente, '') ILIKE ${p_idx} "
+            f"OR COALESCE(os.tecnico, '') ILIKE ${p_idx} OR COALESCE(os.ns, '') ILIKE ${p_idx} "
+            f"OR COALESCE(os.marca, '') ILIKE ${p_idx} OR COALESCE(os.modelo, '') ILIKE ${p_idx} "
+            f"OR COALESCE(os.ubicacion, '') ILIKE ${p_idx})"
+        )
+        kpi_params.append(pat)
+        p_idx += 1
+
+    kpi_where = " AND ".join(kpi_conds) if kpi_conds else "TRUE"
+
+    try:
+        ent_count = int(
+            await db.fetchval(
+                "SELECT COUNT(*) FROM ordenes_servicio "
+                "WHERE COALESCE(es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(folio_os, ''))) LIKE 'ENT-%'"
+            )
+            or 0
+        )
+    except Exception:
+        ent_count = 0
+
+    kpi_row = await db.fetchrow(
+        f"""
+        SELECT
+            COUNT(*) AS total_periodo,
+            COUNT(*) FILTER (
+                WHERE UPPER(TRIM(COALESCE(os.estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO')
+                  AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA', 'CANCELADO')
+                  AND (
+                       os.estado ILIKE '%proceso%'
+                    OR os.estado ILIKE 'abiert%'
+                    OR os.estado ILIKE 'pendiente%'
+                    OR os.estado ILIKE 'asignad%'
+                    OR COALESCE(NULLIF(TRIM(os.estado), ''), '') = ''
+                  )
+            ) AS en_proceso,
+            COUNT(*) FILTER (
+                WHERE os.estado ILIKE '%cerrad%' OR os.estado ILIKE '%finaliz%'
+                   OR os.estado ILIKE '%complet%' OR os.estado ILIKE 'escaneada'
+                   OR os.estado ILIKE '%firmad%' OR os.estatus ILIKE '%cerrad%'
+                   OR os.estado ILIKE '%terminad%'
+            ) AS cerrados,
+            COUNT(*) FILTER (WHERE os.modalidad ILIKE '%fisic%') AS formatos_fisicos
+        FROM ordenes_servicio os
+        WHERE {kpi_where}
+        """,
+        *kpi_params,
+    )
+    kpis = {
+        "total": int((kpi_row or {}).get("total_periodo") or 0),
+        "proceso": int((kpi_row or {}).get("en_proceso") or 0),
+        "cerrados": int((kpi_row or {}).get("cerrados") or 0),
+        "fisicos": int((kpi_row or {}).get("formatos_fisicos") or 0),
+    }
+
+    # --- B) Técnicos para combo de filtros ---
+    tec_rows = await db.fetch(
+        "SELECT id, COALESCE(nombre_completo, '') AS nombre_completo "
+        "FROM cat_tecnicos WHERE COALESCE(activo, TRUE) = TRUE ORDER BY nombre_completo"
+    )
+    tecnicos = [{"id": int(r["id"]), "nombre_completo": str(r["nombre_completo"])} for r in tec_rows]
+
+    # --- C) Filas exactas de 38 columnas ---
+    tbl_conds: list[str] = []
+    tbl_params: list[Any] = []
+    t_idx = 1
+
+    if not es_global and mi_tec_id:
+        tbl_conds.append(f"(os.id_tecnico = ${t_idx} OR os.tecnico_recaba_firma_id = ${t_idx})")
+        tbl_params.append(int(mi_tec_id))
+        t_idx += 1
+    elif es_global:
+        if modo_entrenamiento:
+            tbl_conds.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%')")
+        else:
+            tbl_conds.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'")
+
+    if fd_obj and fh_obj and not modo_entrenamiento:
+        tbl_conds.append(f"os.fecha >= ${t_idx} AND os.fecha < (${t_idx + 1}::date + INTERVAL '1 day')")
+        tbl_params.extend([fd_obj, fh_obj])
+        t_idx += 2
+
+    if tecnico_id:
+        tbl_conds.append(f"(os.id_tecnico = ${t_idx} OR os.tecnico_recaba_firma_id = ${t_idx})")
+        tbl_params.append(int(tecnico_id))
+        t_idx += 1
+
+    if estado:
+        ef_up = str(estado).strip().upper()
+        if ef_up == "PENDIENTE_FIRMA":
+            tbl_conds.append("(COALESCE(os.pendiente_firma, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.estado, ''))) = 'PENDIENTE_FIRMA')")
+        else:
+            tbl_conds.append(f"os.estado = ${t_idx}")
+            tbl_params.append(str(estado))
+            t_idx += 1
+
+    if q_clean:
+        pat = f"%{q_clean}%"
+        tbl_conds.append(
+            f"(COALESCE(os.folio_os, '') ILIKE ${t_idx} "
+            f"OR COALESCE(cl.razon_social, os.cliente, '') ILIKE ${t_idx} "
+            f"OR COALESCE(tc.nombre_completo, os.tecnico, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.ns, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.id_equipo::text, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.marca, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.modelo, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.ubicacion, '') ILIKE ${t_idx})"
+        )
+        tbl_params.append(pat)
+        t_idx += 1
+
+    where_sql = ("AND " + " AND ".join(tbl_conds)) if tbl_conds else ""
+    tbl_params.append(int(limit))
+
+    sql = f"""
+        SELECT
+            folio_os, fecha_str, razon_social, ubicacion_final, nombre_completo,
+            tipo_servicio_final, modalidad, estado_final, id, id_lote,
+            tiene_adjunto, sync_status, rango_lote, sync_check_status, db_has_pdf,
+            pdf_path, pdf_url, datos_tecnicos_json, estatus_real, tipo_instrumento,
+            marca, modelo, email_enviado, correo_cliente, fecha_envio_email,
+            ns, id_equipo, ubicacion_equipo, numero_cca, numero_dve,
+            correo_cc, motivo_cancelacion, cancelada_por, fecha_cancelacion,
+            pendiente_firma, tecnico_recaba_firma_id, tecnico_recaba_firma_nombre,
+            firma_recabada_por
+        FROM (
+            SELECT DISTINCT ON (COALESCE(os.id::text, 'F:' || os.folio_os))
+                os.folio_os,
+                os.fecha::text AS fecha_str,
+                COALESCE(
+                    cl.razon_social,
+                    CASE
+                        WHEN os.folio_os ILIKE 'OSOCC-%' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
+                        ELSE NULL
+                    END,
+                    os.cliente,
+                    ''
+                ) AS razon_social,
+                COALESCE(
+                    NULLIF(TRIM(suc.nombre_sucursal || ' — ' || suc.direccion), ' — '),
+                    NULLIF(TRIM(suc.nombre_sucursal), ''),
+                    NULLIF(TRIM(os.ubicacion), ''),
+                    NULLIF(TRIM(cl.direccion || ', ' || cl.municipio || ', ' || cl.estado_rep), ', , '),
+                    NULLIF(TRIM(cl.direccion), ''),
+                    NULLIF(TRIM(cl.municipio || ', ' || cl.estado_rep), ', '),
+                    cl.razon_social,
+                    ''
+                ) AS ubicacion_final,
+                COALESCE(tc.nombre_completo, os.tecnico, '') AS nombre_completo,
+                CASE
+                    WHEN os.folio_os ILIKE 'OSOCC-%' THEN 'Observaciones Celda'
+                    WHEN os.folio_os ILIKE 'OSOB-%' THEN 'Observaciones'
+                    ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
+                END AS tipo_servicio_final,
+                COALESCE(os.modalidad, '') AS modalidad,
+                COALESCE(NULLIF(os.estado, ''), 'Proceso') AS estado_final,
+                os.id,
+                os.id_lote,
+                CASE WHEN adj.id IS NOT NULL THEN TRUE ELSE FALSE END AS tiene_adjunto,
+                COALESCE(os.sync_status, 'SYNCED') AS sync_status,
+                os.rango_lote,
+                COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
+                (COALESCE(os.has_pdf, FALSE) OR os.pdf_generado IS TRUE OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS db_has_pdf,
+                os.pdf_path,
+                os.pdf_url,
+                os.datos_tecnicos_json,
+                COALESCE(os.estatus, os.estado) AS estatus_real,
+                COALESCE(ti.nombre, os.tipo_instrumento, '') AS tipo_instrumento,
+                COALESCE(os.marca, '') AS marca,
+                COALESCE(os.modelo, '') AS modelo,
+                COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
+                COALESCE(NULLIF(os.correo_destino, ''), os.correo_cliente, '') AS correo_cliente,
+                COALESCE(os.fecha_envio_correo, os.fecha_envio_email)::text AS fecha_envio_email,
+                COALESCE(os.ns, '') AS ns,
+                COALESCE(os.id_equipo::text, '') AS id_equipo,
+                COALESCE(os.ubicacion, '') AS ubicacion_equipo,
+                COALESCE(os.numero_cca, '') AS numero_cca,
+                COALESCE(os.numero_dve, '') AS numero_dve,
+                CASE
+                    WHEN COALESCE(os.es_entrenamiento, FALSE) IS TRUE
+                      OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%'
+                    THEN COALESCE(os.correo_cc, '')
+                    ELSE COALESCE(NULLIF(os.correo_cc, ''), 'recepcion@basculaspesa.com.mx')
+                END AS correo_cc,
+                COALESCE(NULLIF(TRIM(os.motivo_no_utilizada), ''), NULLIF(TRIM(os.motivo_cancelacion), ''), '') AS motivo_cancelacion,
+                COALESCE(NULLIF(TRIM(os.motivo_no_utilizada_por), ''), NULLIF(TRIM(os.cancelada_por), ''), '') AS cancelada_por,
+                COALESCE(os.motivo_no_utilizada_fecha, os.fecha_cancelacion)::text AS fecha_cancelacion,
+                COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                os.tecnico_recaba_firma_id AS tecnico_recaba_firma_id,
+                COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
+                COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
+                os.fecha
+            FROM ordenes_servicio os
+            LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+            LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
+            LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+            LEFT JOIN cliente_sucursales suc ON os.sucursal_id = suc.id
+            LEFT JOIN cat_tipo_instrumento ti ON os.id_tipo_instrumento = ti.id
+            LEFT JOIN LATERAL (
+                SELECT id FROM adjuntos_os WHERE id_os = os.id LIMIT 1
+            ) adj ON TRUE
+            WHERE 1=1 {where_sql}
+        ) sub
+        ORDER BY
+            sub.fecha DESC NULLS LAST,
+            sub.id DESC,
+            CASE WHEN sub.folio_os ~ '-[0-9]+$'
+                 THEN CAST(REGEXP_REPLACE(sub.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
+                 ELSE 0
+            END DESC
+        LIMIT ${t_idx}
+    """
+
+    rows_rec = await db.fetch(sql, *tbl_params)
+    col_order = (
+        "folio_os", "fecha_str", "razon_social", "ubicacion_final", "nombre_completo",
+        "tipo_servicio_final", "modalidad", "estado_final", "id", "id_lote",
+        "tiene_adjunto", "sync_status", "rango_lote", "sync_check_status", "db_has_pdf",
+        "pdf_path", "pdf_url", "datos_tecnicos_json", "estatus_real", "tipo_instrumento",
+        "marca", "modelo", "email_enviado", "correo_cliente", "fecha_envio_email",
+        "ns", "id_equipo", "ubicacion_equipo", "numero_cca", "numero_dve",
+        "correo_cc", "motivo_cancelacion", "cancelada_por", "fecha_cancelacion",
+        "pendiente_firma", "tecnico_recaba_firma_id", "tecnico_recaba_firma_nombre",
+        "firma_recabada_por",
+    )
+    rows_out = [[_json_scalar(r[c]) for c in col_order] for r in rows_rec]
+
+    return {
+        "kpis": kpis,
+        "ent_count": ent_count,
+        "tecnicos": tecnicos,
+        "rows": rows_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Detalle de orden (para ScannerWidget / OrdenServicioRepository)
+# ---------------------------------------------------------------------------
+@router.get("/orden/{ref}", summary="Obtener orden por ID o folio para cliente Windows")
+async def get_desktop_orden(
+    ref: str,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    ref_clean = str(ref or "").strip()
+    if not ref_clean:
+        raise HTTPException(status_code=400, detail="Referencia vacía.")
+
+    base_sql = """
+        SELECT os.*,
+               COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente, '') AS cliente,
+               COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico, '') AS tecnico,
+               COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+               COALESCE(cs.nombre_sucursal, '') AS sucursal_nombre
+        FROM ordenes_servicio os
+        LEFT JOIN cat_clientes cl ON cl.id = os.id_cliente
+        LEFT JOIN cat_tecnicos tc ON tc.id = os.id_tecnico
+        LEFT JOIN cat_tipo_servicio ts ON ts.id = os.id_tipo_servicio
+        LEFT JOIN cliente_sucursales cs ON cs.id = os.sucursal_id
+    """
+    if ref_clean.isdigit():
+        row = await db.fetchrow(base_sql + " WHERE os.id = $1 LIMIT 1", int(ref_clean))
+    else:
+        row = await db.fetchrow(
+            base_sql + " WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM($1)) LIMIT 1",
+            ref_clean,
+        )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Orden '{ref_clean}' no encontrada.")
+    d = _row_to_dict(row)
+    for big in ("pdf_base64", "pdf_b64"):
+        d.pop(big, None)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# 3. Consecutivos OS / RE / RMA (control_folios)
+# ---------------------------------------------------------------------------
+@router.get("/consecutivos", summary="Leer consecutivos actuales OS/RE/RMA")
+async def get_consecutivos_desktop(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    anio = datetime.now().year
+    res = {"anio": anio, "OS": 0, "RE": 0, "RMA": 0}
+    try:
+        rows = await db.fetch(
+            "SELECT UPPER(TRIM(tipo_folio)) AS tf, ultimo_consecutivo FROM control_folios WHERE anio = $1",
+            anio,
+        )
+        for r in rows:
+            tf = str(r["tf"] or "")
+            if tf in res:
+                res[tf] = int(r["ultimo_consecutivo"] or 0)
+    except Exception:
+        pass
+    return res
+
+
+class ConsecutivosUpdateBody(BaseModel):
+    OS: int = 0
+    RE: int = 0
+    RMA: int = 0
+
+
+@router.put("/consecutivos", summary="Actualizar consecutivos OS/RE/RMA (Solo Admin)")
+async def put_consecutivos_desktop(
+    body: ConsecutivosUpdateBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    anio = datetime.now().year
+    for tipo, val in (("OS", int(body.OS)), ("RE", int(body.RE)), ("RMA", int(body.RMA))):
+        if val < 0:
+            raise HTTPException(status_code=400, detail=f"El consecutivo {tipo} no puede ser negativo.")
+        await db.execute(
+            """
+            INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (tipo_folio, anio) DO UPDATE
+            SET ultimo_consecutivo = EXCLUDED.ultimo_consecutivo, updated_at = NOW()
+            """,
+            tipo,
+            anio,
+            val,
+        )
+    return {"ok": True, "anio": anio, "OS": int(body.OS), "RE": int(body.RE), "RMA": int(body.RMA)}
+
+
+# ---------------------------------------------------------------------------
+# 4. Resumen completo de catálogos (1 viaje HTTP para Desktop)
+# ---------------------------------------------------------------------------
+@router.get("/catalogos/resumen", summary="Todos los catálogos maestros para cliente Windows")
+async def get_catalogos_resumen_desktop(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    clientes_rows = await db.fetch(
+        """
+        SELECT id, COALESCE(razon_social, '') AS razon_social, COALESCE(rfc, '') AS rfc,
+               COALESCE(direccion, '') AS direccion, COALESCE(municipio, '') AS municipio,
+               COALESCE(estado_rep, '') AS estado_rep, COALESCE(telefono, '') AS telefono,
+               COALESCE(email, '') AS email, COALESCE(activo, TRUE) AS activo
+        FROM cat_clientes
+        WHERE COALESCE(activo, TRUE) = TRUE
+        ORDER BY razon_social ASC
+        """
+    )
+    clientes = [_row_to_dict(r) for r in clientes_rows]
+
+    try:
+        suc_rows = await db.fetch(
+            """
+            SELECT id, cliente_id, COALESCE(nombre_sucursal, '') AS nombre_sucursal,
+                   COALESCE(direccion, '') AS direccion,
+                   COALESCE(contacto_nombre, '') AS contacto_nombre,
+                   COALESCE(telefono, '') AS telefono,
+                   COALESCE(email, '') AS email,
+                   COALESCE(activo, TRUE) AS activo
+            FROM cliente_sucursales
+            WHERE COALESCE(activo, TRUE) = TRUE
+            ORDER BY cliente_id ASC, nombre_sucursal ASC
+            """
+        )
+        sucursales = [_row_to_dict(r) for r in suc_rows]
+    except Exception:
+        sucursales = []
+
+    try:
+        eq_rows = await db.fetch(
+            """
+            SELECT ce.*, cs.cliente_id, COALESCE(cs.nombre_sucursal, '') AS nombre_sucursal
+            FROM cliente_equipos ce
+            LEFT JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
+            WHERE COALESCE(ce.activo, TRUE) = TRUE
+            ORDER BY ce.numero_serie ASC
+            """
+        )
+        equipos_sucursal = [_row_to_dict(r) for r in eq_rows]
+    except Exception:
+        equipos_sucursal = []
+
+    tec_rows = await db.fetch(
+        """
+        SELECT id, COALESCE(nombre_completo, '') AS nombre_completo,
+               COALESCE(usuario, '') AS usuario,
+               COALESCE(rol, 'Técnico') AS rol,
+               to_jsonb(cat_tecnicos)->>'roles' AS roles,
+               COALESCE(telefono, '') AS telefono,
+               COALESCE(email, '') AS email,
+               COALESCE(activo, TRUE) AS activo
+        FROM cat_tecnicos
+        WHERE COALESCE(activo, TRUE) = TRUE
+        ORDER BY nombre_completo ASC
+        """
+    )
+    tecnicos = [_row_to_dict(r) for r in tec_rows]
+
+    ts_rows = await db.fetch(
+        "SELECT DISTINCT ON (id) id, COALESCE(nombre, '') AS nombre, COALESCE(descripcion, '') AS descripcion "
+        "FROM cat_tipo_servicio ORDER BY id ASC"
+    )
+    tipos_servicio = sorted([_row_to_dict(r) for r in ts_rows], key=lambda x: str(x["nombre"]).lower())
+
+    tipos_instrumento: list[dict[str, Any]] = []
+    for tbl in ("cat_tipo_instrumento", "tipos_instrumento"):
+        try:
+            ti_rows = await db.fetch(
+                f"SELECT DISTINCT ON (id) id, COALESCE(nombre, '') AS nombre, COALESCE(descripcion, '') AS descripcion "
+                f"FROM {tbl} WHERE COALESCE(activo, TRUE) = TRUE ORDER BY id ASC"
+            )
+            tipos_instrumento = [_row_to_dict(r) for r in ti_rows]
+            if tipos_instrumento:
+                break
+        except Exception:
+            continue
+
+    marcas_modelos: list[list[str]] = []
+    try:
+        mm_rows = await db.fetch(
+            "SELECT DISTINCT COALESCE(marca, '') AS m, COALESCE(modelo, '') AS md "
+            "FROM catalogo_marcas_modelos WHERE COALESCE(TRIM(marca), '') <> '' ORDER BY m ASC, md ASC"
+        )
+        marcas_modelos = [[str(r["m"]).strip(), str(r["md"]).strip()] for r in mm_rows]
+    except Exception:
+        marcas_modelos = []
+
+    # Correos frecuentes por cliente/sucursal (poka-yoke)
+    rx_em = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+    excl = {"ivancolin1207@gmail.com", "recepcion@basculaspesa.com.mx"}
+    correos_map: dict[str, list[str]] = {}
+
+    def _add_em(k_str: str, raw_em: Any) -> None:
+        if not raw_em or not k_str:
+            return
+        lst = correos_map.setdefault(k_str, [])
+        seen = {x.lower() for x in lst}
+        for tok in re.split(r"[,;\s]+", str(raw_em).strip()):
+            cand = tok.strip().strip("<>\"'()")
+            low = cand.lower()
+            if cand and low not in excl and not low.startswith("pendiente") and rx_em.match(cand) and low not in seen and len(lst) < 8:
+                seen.add(low)
+                lst.append(cand)
+
+    for c in clientes:
+        if c.get("id") and c.get("email"):
+            _add_em(f"cli:{c['id']}", c["email"])
+    for s in sucursales:
+        if s.get("email"):
+            if s.get("id"):
+                _add_em(f"suc:{s['id']}", s["email"])
+            if s.get("cliente_id"):
+                _add_em(f"cli:{s['cliente_id']}", s["email"])
+    try:
+        os_em = await db.fetch(
+            """
+            SELECT id_cliente, sucursal_id,
+                   COALESCE(NULLIF(TRIM(correo_destino), ''), NULLIF(TRIM(correo_cliente), '')) AS em
+            FROM ordenes_servicio
+            WHERE (correo_destino LIKE '%@%' OR correo_cliente LIKE '%@%')
+            ORDER BY id DESC LIMIT 1000
+            """
+        )
+        for r in os_em:
+            if r["sucursal_id"]:
+                _add_em(f"suc:{int(r['sucursal_id'])}", r["em"])
+            if r["id_cliente"]:
+                _add_em(f"cli:{int(r['id_cliente'])}", r["em"])
+    except Exception:
+        pass
+
+    max_consecutivos: dict[str, int] = {}
+    try:
+        mc_rows = await db.fetch(
+            """
+            SELECT UPPER(COALESCE(tipo_documento, 'OS')) AS td, COALESCE(MAX(consecutivo), 0) AS mx
+            FROM ordenes_servicio
+            WHERE EXTRACT(YEAR FROM fecha) = EXTRACT(YEAR FROM CURRENT_DATE)
+            GROUP BY UPPER(COALESCE(tipo_documento, 'OS'))
+            """
+        )
+        max_consecutivos = {str(r["td"]): int(r["mx"] or 0) for r in mc_rows}
+    except Exception:
+        max_consecutivos = {}
+
+    return {
+        "clientes": clientes,
+        "sucursales": sucursales,
+        "equipos_sucursal": equipos_sucursal,
+        "tecnicos": tecnicos,
+        "tipos_servicio": tipos_servicio,
+        "tipos_instrumento": tipos_instrumento,
+        "marcas_modelos": marcas_modelos,
+        "correos": correos_map,
+        "max_consecutivos": max_consecutivos,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. CRUD Catálogos para modo portátil Windows (con RBAC)
+# ---------------------------------------------------------------------------
+class TecnicoUpsertBody(BaseModel):
+    nombre_completo: str
+    usuario: str
+    rol: str = "Técnico"
+    roles: Optional[str] = None
+    password: Optional[str] = None
+    telefono: Optional[str] = None
+    email: Optional[str] = None
+
+
+def _hash_sha256(plain: str) -> str:
+    return hashlib.sha256(plain.encode("utf-8")).hexdigest()
+
+
+@router.post("/catalogos/tecnicos", status_code=201, summary="Crear técnico/usuario (Solo Admin)")
+async def post_tecnico_desktop(
+    body: TecnicoUpsertBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre_completo or "").strip()
+    usr = str(body.usuario or "").strip()
+    if not nom or not usr:
+        raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    pwd_hash = _hash_sha256(body.password) if body.password else None
+    try:
+        if pwd_hash:
+            row = await db.fetchrow(
+                """
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, password_hash, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+                RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                """,
+                nom, usr, body.rol or "Técnico", body.roles, pwd_hash, body.telefono, body.email,
+            )
+        else:
+            row = await db.fetchrow(
+                """
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                """,
+                nom, usr, body.rol or "Técnico", body.roles, body.telefono, body.email,
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"No se pudo crear usuario: {exc}")
+
+    try:
+        from services.kpi_global_service import sincronizar_tecnicos_default_kpi_global_async
+        await sincronizar_tecnicos_default_kpi_global_async(db)
+    except Exception:
+        pass
+    return _row_to_dict(row) if row else {}
+
+
+@router.put("/catalogos/tecnicos/{tid}", summary="Actualizar técnico/usuario (Solo Admin)")
+async def put_tecnico_desktop(
+    tid: int,
+    body: TecnicoUpsertBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre_completo or "").strip()
+    usr = str(body.usuario or "").strip()
+    if not nom or not usr:
+        raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    if body.password:
+        row = await db.fetchrow(
+            """
+            UPDATE cat_tecnicos
+            SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
+                password_hash = $5, telefono = $6, email = $7
+            WHERE id = $8
+            RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+            """,
+            nom, usr, body.rol or "Técnico", body.roles,
+            _hash_sha256(body.password), body.telefono, body.email, int(tid),
+        )
+    else:
+        row = await db.fetchrow(
+            """
+            UPDATE cat_tecnicos
+            SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
+                telefono = $5, email = $6
+            WHERE id = $7
+            RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+            """,
+            nom, usr, body.rol or "Técnico", body.roles,
+            body.telefono, body.email, int(tid),
+        )
+    if not row:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    try:
+        from services.kpi_global_service import sincronizar_tecnicos_default_kpi_global_async
+        await sincronizar_tecnicos_default_kpi_global_async(db)
+    except Exception:
+        pass
+    return _row_to_dict(row)
+
+
+@router.delete("/catalogos/tecnicos/{tid}", summary="Desactivar técnico/usuario (Solo Admin)")
+async def delete_tecnico_desktop(
+    tid: int,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await db.execute("UPDATE cat_tecnicos SET activo = FALSE WHERE id = $1", int(tid))
+    return {"ok": True}
+
+
+class FusionBody(BaseModel):
+    keep_id: int
+    remove_id: int
+
+
+@router.delete("/catalogos/clientes/{cid}", summary="Desactivar o eliminar cliente")
+async def delete_cliente_desktop(
+    cid: int,
+    hard: bool = Query(False),
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    if hard:
+        if not es_admin(current_user):
+            raise HTTPException(status_code=403, detail="Solo Admin puede eliminar definitivamente.")
+        await db.execute("DELETE FROM cat_clientes WHERE id = $1", int(cid))
+    else:
+        await db.execute("UPDATE cat_clientes SET activo = FALSE WHERE id = $1", int(cid))
+    return {"ok": True}
+
+
+@router.post("/catalogos/clientes/fusionar", summary="Fusionar clientes duplicados")
+async def merge_clientes_desktop(
+    body: FusionBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    keep_id, rem_id = int(body.keep_id), int(body.remove_id)
+    if keep_id == rem_id:
+        raise HTTPException(status_code=400, detail="IDs idénticos.")
+    await db.execute("UPDATE ordenes_servicio SET id_cliente = $1 WHERE id_cliente = $2", keep_id, rem_id)
+    await db.execute("UPDATE cliente_sucursales SET cliente_id = $1 WHERE cliente_id = $2", keep_id, rem_id)
+    await db.execute("UPDATE cat_clientes SET activo = FALSE WHERE id = $1", rem_id)
+    return {"ok": True, "keep_id": keep_id, "removed_id": rem_id}
+
+
+@router.delete("/catalogos/sucursales/{sid}", summary="Desactivar o eliminar sucursal")
+async def delete_sucursal_desktop(
+    sid: int,
+    hard: bool = Query(False),
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    if hard:
+        if not es_admin(current_user):
+            raise HTTPException(status_code=403, detail="Solo Admin puede eliminar definitivamente.")
+        await db.execute("DELETE FROM cliente_sucursales WHERE id = $1", int(sid))
+    else:
+        await db.execute("UPDATE cliente_sucursales SET activo = FALSE WHERE id = $1", int(sid))
+    return {"ok": True}
+
+
+@router.post("/catalogos/sucursales/fusionar", summary="Fusionar sucursales duplicadas")
+async def merge_sucursales_desktop(
+    body: FusionBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    keep_id, rem_id = int(body.keep_id), int(body.remove_id)
+    if keep_id == rem_id:
+        raise HTTPException(status_code=400, detail="IDs idénticos.")
+    await db.execute("UPDATE ordenes_servicio SET sucursal_id = $1 WHERE sucursal_id = $2", keep_id, rem_id)
+    try:
+        await db.execute("UPDATE cliente_equipos SET sucursal_id = $1 WHERE sucursal_id = $2", keep_id, rem_id)
+    except Exception:
+        pass
+    await db.execute("UPDATE cliente_sucursales SET activo = FALSE WHERE id = $1", rem_id)
+    return {"ok": True, "keep_id": keep_id, "removed_id": rem_id}
+
+
+class EquipoSucursalBody(BaseModel):
+    sucursal_id: int
+    tipo_bascula: Optional[str] = None
+    id_indicador_equipo: Optional[str] = None
+    tipo_instrumento: Optional[str] = None
+    marca: Optional[str] = None
+    modelo: Optional[str] = None
+    numero_serie: Optional[str] = None
+    capacidad_maxima: Optional[float] = None
+    division_minima: Optional[float] = None
+    div_verificacion: Optional[float] = None
+    unidad: str = "kg"
+    ubicacion_interna: Optional[str] = None
+
+
+@router.get("/catalogos/equipos-sucursal", summary="Listar equipos registrados en cliente_equipos")
+async def get_equipos_sucursal_desktop(
+    sucursal_id: Optional[int] = Query(None),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    try:
+        if sucursal_id is not None:
+            rows = await db.fetch(
+                "SELECT * FROM cliente_equipos WHERE sucursal_id = $1 AND COALESCE(activo, TRUE) = TRUE ORDER BY numero_serie",
+                int(sucursal_id),
+            )
+        else:
+            rows = await db.fetch("SELECT * FROM cliente_equipos WHERE COALESCE(activo, TRUE) = TRUE ORDER BY numero_serie")
+        return [_row_to_dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+@router.post("/catalogos/equipos-sucursal", status_code=201, summary="Crear equipo de sucursal")
+async def post_equipo_sucursal_desktop(
+    body: EquipoSucursalBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    row = await db.fetchrow(
+        """
+        INSERT INTO cliente_equipos (
+            sucursal_id, tipo_bascula, id_indicador_equipo, tipo_instrumento,
+            marca, modelo, numero_serie, capacidad_maxima, division_minima,
+            div_verificacion, unidad, ubicacion_interna, activo
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE)
+        RETURNING *
+        """,
+        int(body.sucursal_id), body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+        body.marca, body.modelo, body.numero_serie, body.capacidad_maxima, body.division_minima,
+        body.div_verificacion, body.unidad or "kg", body.ubicacion_interna,
+    )
+    return _row_to_dict(row) if row else {}
+
+
+@router.put("/catalogos/equipos-sucursal/{eid}", summary="Actualizar equipo de sucursal")
+async def put_equipo_sucursal_desktop(
+    eid: int,
+    body: EquipoSucursalBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    row = await db.fetchrow(
+        """
+        UPDATE cliente_equipos
+        SET tipo_bascula = $1, id_indicador_equipo = $2, tipo_instrumento = $3,
+            marca = $4, modelo = $5, numero_serie = $6, capacidad_maxima = $7,
+            division_minima = $8, div_verificacion = $9, unidad = $10, ubicacion_interna = $11
+        WHERE id = $12
+        RETURNING *
+        """,
+        body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+        body.marca, body.modelo, body.numero_serie, body.capacidad_maxima,
+        body.division_minima, body.div_verificacion, body.unidad or "kg",
+        body.ubicacion_interna, int(eid),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Equipo no encontrado.")
+    return _row_to_dict(row)
+
+
+@router.delete("/catalogos/equipos-sucursal/{eid}", summary="Desactivar equipo de sucursal")
+async def delete_equipo_sucursal_desktop(
+    eid: int,
+    hard: bool = Query(False),
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_OR_LOG,
+):
+    if hard and es_admin(current_user):
+        await db.execute("DELETE FROM cliente_equipos WHERE id = $1", int(eid))
+    else:
+        await db.execute("UPDATE cliente_equipos SET activo = FALSE WHERE id = $1", int(eid))
+    return {"ok": True}
+
+
+class SimpleCatalogBody(BaseModel):
+    nombre: str
+    descripcion: Optional[str] = None
+
+
+@router.post("/catalogos/tipos-servicio", status_code=201, summary="Crear tipo de servicio (Solo Admin)")
+async def post_tipo_servicio_desktop(
+    body: SimpleCatalogBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre or "").strip()
+    if not nom:
+        raise HTTPException(status_code=400, detail="Nombre obligatorio.")
+    row = await db.fetchrow(
+        "INSERT INTO cat_tipo_servicio (nombre, descripcion) VALUES ($1, $2) RETURNING id, nombre, descripcion",
+        nom, body.descripcion,
+    )
+    return _row_to_dict(row) if row else {}
+
+
+@router.put("/catalogos/tipos-servicio/{item_id}", summary="Editar tipo de servicio (Solo Admin)")
+async def put_tipo_servicio_desktop(
+    item_id: int,
+    body: SimpleCatalogBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre or "").strip()
+    if not nom:
+        raise HTTPException(status_code=400, detail="Nombre obligatorio.")
+    row = await db.fetchrow(
+        "UPDATE cat_tipo_servicio SET nombre = $1, descripcion = $2 WHERE id = $3 RETURNING id, nombre, descripcion",
+        nom, body.descripcion, int(item_id),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Tipo de servicio no encontrado.")
+    return _row_to_dict(row)
+
+
+@router.delete("/catalogos/tipos-servicio/{item_id}", summary="Eliminar tipo de servicio (Solo Admin)")
+async def delete_tipo_servicio_desktop(
+    item_id: int,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await db.execute("DELETE FROM cat_tipo_servicio WHERE id = $1", int(item_id))
+    return {"ok": True}
+
+
+@router.post("/catalogos/tipos-instrumento", status_code=201, summary="Crear tipo de instrumento (Solo Admin)")
+async def post_tipo_instrumento_desktop(
+    body: SimpleCatalogBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre or "").strip()
+    if not nom:
+        raise HTTPException(status_code=400, detail="Nombre obligatorio.")
+    row = await db.fetchrow(
+        "INSERT INTO cat_tipo_instrumento (nombre, descripcion, activo) VALUES ($1, $2, TRUE) RETURNING id, nombre, descripcion",
+        nom, body.descripcion,
+    )
+    return _row_to_dict(row) if row else {}
+
+
+@router.put("/catalogos/tipos-instrumento/{item_id}", summary="Editar tipo de instrumento (Solo Admin)")
+async def put_tipo_instrumento_desktop(
+    item_id: int,
+    body: SimpleCatalogBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    nom = str(body.nombre or "").strip()
+    if not nom:
+        raise HTTPException(status_code=400, detail="Nombre obligatorio.")
+    row = await db.fetchrow(
+        "UPDATE cat_tipo_instrumento SET nombre = $1, descripcion = $2 WHERE id = $3 RETURNING id, nombre, descripcion",
+        nom, body.descripcion, int(item_id),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Tipo de instrumento no encontrado.")
+    return _row_to_dict(row)
+
+
+@router.delete("/catalogos/tipos-instrumento/{item_id}", summary="Desactivar tipo de instrumento (Solo Admin)")
+async def delete_tipo_instrumento_desktop(
+    item_id: int,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    await db.execute("UPDATE cat_tipo_instrumento SET activo = FALSE WHERE id = $1", int(item_id))
+    return {"ok": True}
