@@ -9,6 +9,7 @@ pudiendo mostrar únicamente `% Calidad PDF` como referencia informativa externa
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import unicodedata
@@ -39,6 +40,53 @@ def normalizar_nombre_clave(texto: str) -> str:
         return ""
     nfkd = unicodedata.normalize("NFKD", raw)
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+_CONNECTOR_TOKENS = frozenset({"de", "del", "la", "las", "los", "y"})
+
+
+def _es_rol_tecnico(rol: Any, roles_raw: Any = None) -> bool:
+    """Determina si el usuario tiene rol Técnico (maneja escapes JSON como `T\\u00e9cnico`)."""
+    candidatos: List[str] = []
+    if rol:
+        candidatos.append(str(rol))
+    if isinstance(roles_raw, (list, tuple, set)):
+        candidatos.extend(str(x) for x in roles_raw if x)
+    elif isinstance(roles_raw, str):
+        s = roles_raw.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    candidatos.extend(str(x) for x in parsed if x)
+            except Exception:
+                candidatos.append(s)
+        elif s:
+            candidatos.extend(part.strip() for part in s.split(",") if part.strip())
+    return any("tecnico" in normalizar_nombre_clave(c) for c in candidatos if c)
+
+
+def _tokens_significativos_nombre(texto: str) -> set[str]:
+    norm = normalizar_nombre_clave(texto)
+    return {
+        tok for tok in norm.split()
+        if len(tok) >= 2 and tok not in _CONNECTOR_TOKENS
+    }
+
+
+def _nombre_coincide_inequivocamente(nombre_a: str, nombre_b: str) -> bool:
+    """Coincide si son exactamente iguales o si uno es subconjunto >=2 tokens del otro."""
+    na = normalizar_nombre_clave(nombre_a)
+    nb = normalizar_nombre_clave(nombre_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ta = _tokens_significativos_nombre(na)
+    tb = _tokens_significativos_nombre(nb)
+    if len(ta) < 2 or len(tb) < 2:
+        return False
+    return ta.issubset(tb) or tb.issubset(ta)
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +392,19 @@ def calcular_resumen_kpi_global(
         if ev.get("id") is not None:
             eval_ids_validos.add(int(ev["id"]))
 
-    pdf_lookup = {normalizar_nombre_clave(k): v for k, v in (calidad_pdf_map or {}).items()}
+    pdf_lookup: Dict[str, Dict[str, Any]] = {}
+    pdf_name_keys: List[str] = []
+    for k, v in (calidad_pdf_map or {}).items():
+        raw_k = str(k or "").strip()
+        if not raw_k:
+            continue
+        if raw_k.startswith("uid:"):
+            pdf_lookup[raw_k] = v
+        else:
+            nk = normalizar_nombre_clave(raw_k)
+            if nk:
+                pdf_lookup[nk] = v
+                pdf_name_keys.append(nk)
 
     ranking: List[Dict[str, Any]] = []
     for eid, kpi_map in emp_kpi_scores.items():
@@ -380,10 +440,20 @@ def calcular_resumen_kpi_global(
         calif = calcular_calificacion_global(proms_kpi, pesos_kpi)
         sem = calcular_semaforo(calif, 90.0, 75.0)
 
-        pdf_ref = pdf_lookup.get(normalizar_nombre_clave(emp.get("nombre_completo") or ""))
+        uid_val = emp.get("usuario_id")
+        pdf_ref = pdf_lookup.get(f"uid:{int(uid_val)}") if uid_val is not None else None
+        if not isinstance(pdf_ref, dict):
+            norm_emp_name = normalizar_nombre_clave(emp.get("nombre_completo") or "")
+            pdf_ref = pdf_lookup.get(norm_emp_name)
+            if not isinstance(pdf_ref, dict) and norm_emp_name:
+                matches = [nk for nk in pdf_name_keys if _nombre_coincide_inequivocamente(norm_emp_name, nk)]
+                if len(matches) == 1:
+                    pdf_ref = pdf_lookup.get(matches[0])
+
         ranking.append(
             {
                 "empleado_id": eid,
+                "usuario_id": int(uid_val) if uid_val is not None else None,
                 "codigo_empleado": str(emp.get("codigo_empleado") or ""),
                 "nombre_completo": str(emp.get("nombre_completo") or ""),
                 "area_id": int(emp.get("area_id") or 0),
@@ -665,6 +735,9 @@ KPI_GLOBAL_DDL_STATEMENTS: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_kpi_global_eval_emp_periodo ON kpi_global_evaluaciones (empleado_id, anio, mes)",
     "CREATE INDEX IF NOT EXISTS idx_kpi_global_eval_kpi ON kpi_global_evaluaciones (kpi_id)",
     "CREATE INDEX IF NOT EXISTS idx_kpi_global_det_eval ON kpi_global_evaluacion_detalle (evaluacion_id)",
+    "ALTER TABLE kpi_global_evaluaciones ADD COLUMN IF NOT EXISTS origen TEXT NOT NULL DEFAULT 'MANUAL'",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS usuario_id INTEGER",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_kpi_global_personal_usuario_id ON kpi_global_personal (usuario_id) WHERE usuario_id IS NOT NULL",
 )
 
 
@@ -803,13 +876,230 @@ async def _ejecutar_seed_inicial_async(conn) -> None:
                 )
 
 
+def _planear_sync_tecnicos_default(
+    usuarios: List[Dict[str, Any]],
+    personal: List[Dict[str, Any]],
+) -> Tuple[List[Tuple[int, int]], List[Dict[str, Any]], int]:
+    """Calcula vínculos (persona_id, usuario_id) e inserciones faltantes sin duplicados."""
+    claimed_user_ids = {int(p["usuario_id"]) for p in personal if p.get("usuario_id") is not None}
+    unlinked = [p for p in personal if p.get("usuario_id") is None]
+    assigned_pids: set[int] = set()
+
+    vinculos: List[Tuple[int, int]] = []
+    # Paso A: Vincular usuarios existentes en kpi_global_personal sin crear duplicados
+    for u in usuarios:
+        uid = int(u["id"])
+        if uid in claimed_user_ids:
+            continue
+        unom = str(u.get("nombre_completo") or "").strip()
+        if not unom:
+            continue
+        unorm = normalizar_nombre_clave(unom)
+        exact = [
+            p for p in unlinked
+            if int(p["id"]) not in assigned_pids
+            and normalizar_nombre_clave(p.get("nombre_completo") or "") == unorm
+        ]
+        candidato = exact[0] if len(exact) == 1 else None
+        if candidato is None:
+            fuzzy = [
+                p for p in unlinked
+                if int(p["id"]) not in assigned_pids
+                and _nombre_coincide_inequivocamente(unom, p.get("nombre_completo") or "")
+            ]
+            if len(fuzzy) == 1:
+                candidato = fuzzy[0]
+        if candidato is not None:
+            pid = int(candidato["id"])
+            vinculos.append((pid, uid))
+            claimed_user_ids.add(uid)
+            assigned_pids.add(pid)
+
+    # Paso B: Insertar técnicos activos que todavía no existían en kpi_global_personal
+    inserciones: List[Dict[str, Any]] = []
+    n_tecnicos = 0
+    for u in usuarios:
+        if not _es_rol_tecnico(u.get("rol"), u.get("roles")):
+            continue
+        n_tecnicos += 1
+        uid = int(u["id"])
+        if uid in claimed_user_ids:
+            continue
+        unom = str(u.get("nombre_completo") or u.get("usuario") or f"Técnico {uid}").strip()
+        inserciones.append(
+            {
+                "usuario_id": uid,
+                "codigo_empleado": f"TEC-{uid:03d}",
+                "nombre_completo": unom,
+                "puesto": "Técnico",
+            }
+        )
+        claimed_user_ids.add(uid)
+
+    return vinculos, inserciones, n_tecnicos
+
+
+async def sincronizar_tecnicos_default_kpi_global_async(conn) -> Dict[str, int]:
+    """Sincroniza idempotente todos los usuarios TECNICO activos hacia `kpi_global_personal`."""
+    try:
+        area_row = await conn.fetchrow(
+            "SELECT id FROM kpi_global_areas WHERE LOWER(TRIM(nombre)) = 'servicio' ORDER BY id LIMIT 1"
+        )
+        if not area_row:
+            area_row = await conn.fetchrow(
+                """
+                INSERT INTO kpi_global_areas (nombre, descripcion, activa)
+                VALUES ('Servicio', 'Soporte técnico y mantenimiento en campo', TRUE)
+                ON CONFLICT (nombre) DO UPDATE SET activa = TRUE
+                RETURNING id
+                """
+            )
+        servicio_area_id = int(area_row["id"]) if area_row else 1
+
+        try:
+            u_rows = await conn.fetch(
+                """
+                SELECT id, COALESCE(usuario, '') AS usuario,
+                       COALESCE(nombre_completo, '') AS nombre_completo,
+                       COALESCE(rol, '') AS rol,
+                       COALESCE(to_jsonb(cat_tecnicos)->>'roles', '') AS roles
+                FROM cat_tecnicos
+                WHERE COALESCE(activo, TRUE) = TRUE
+                ORDER BY id
+                """
+            )
+        except Exception:
+            return {"vinculados": 0, "insertados": 0, "total_tecnicos_activos": 0}
+
+        p_rows = await conn.fetch(
+            "SELECT id, area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo FROM kpi_global_personal ORDER BY id"
+        )
+        usuarios = [dict(r) for r in u_rows]
+        personal = [dict(r) for r in p_rows]
+        vinculos, inserciones, n_tecnicos = _planear_sync_tecnicos_default(usuarios, personal)
+
+        for pid, uid in vinculos:
+            await conn.execute(
+                "UPDATE kpi_global_personal SET usuario_id = $1 WHERE id = $2 AND usuario_id IS NULL",
+                uid,
+                pid,
+            )
+
+        for ins in inserciones:
+            await conn.execute(
+                """
+                INSERT INTO kpi_global_personal (
+                    area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo
+                )
+                VALUES ($1, $2, $3, $4, $5, TRUE)
+                ON CONFLICT DO NOTHING
+                """,
+                servicio_area_id,
+                ins["codigo_empleado"],
+                ins["nombre_completo"],
+                ins["puesto"],
+                ins["usuario_id"],
+            )
+
+        return {
+            "vinculados": len(vinculos),
+            "insertados": len(inserciones),
+            "total_tecnicos_activos": n_tecnicos,
+        }
+    except Exception as exc:
+        logger.debug("sincronizar_tecnicos_default_kpi_global_async omitido: %s", exc)
+        return {"vinculados": 0, "insertados": 0, "total_tecnicos_activos": 0}
+
+
+def sincronizar_tecnicos_default_kpi_global_sync(conn) -> Dict[str, int]:
+    """Versión síncrona psycopg2 de sincronización idempotente de técnicos por default."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM kpi_global_areas WHERE LOWER(TRIM(nombre)) = 'servicio' ORDER BY id LIMIT 1")
+            row_a = cur.fetchone()
+            if not row_a:
+                cur.execute(
+                    """
+                    INSERT INTO kpi_global_areas (nombre, descripcion, activa)
+                    VALUES ('Servicio', 'Soporte técnico y mantenimiento en campo', TRUE)
+                    ON CONFLICT (nombre) DO UPDATE SET activa = TRUE
+                    RETURNING id
+                    """
+                )
+                row_a = cur.fetchone()
+            servicio_area_id = int(row_a[0]) if row_a else 1
+
+            try:
+                cur.execute(
+                    """
+                    SELECT id, COALESCE(usuario, '') AS usuario,
+                           COALESCE(nombre_completo, '') AS nombre_completo,
+                           COALESCE(rol, '') AS rol,
+                           COALESCE(to_jsonb(cat_tecnicos)->>'roles', '') AS roles
+                    FROM cat_tecnicos
+                    WHERE COALESCE(activo, TRUE) = TRUE
+                    ORDER BY id
+                    """
+                )
+                u_cols = [d[0] for d in cur.description]
+                usuarios = [dict(zip(u_cols, r)) for r in cur.fetchall()]
+            except Exception:
+                return {"vinculados": 0, "insertados": 0, "total_tecnicos_activos": 0}
+
+            cur.execute(
+                "SELECT id, area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo FROM kpi_global_personal ORDER BY id"
+            )
+            p_cols = [d[0] for d in cur.description]
+            personal = [dict(zip(p_cols, r)) for r in cur.fetchall()]
+
+            vinculos, inserciones, n_tecnicos = _planear_sync_tecnicos_default(usuarios, personal)
+            for pid, uid in vinculos:
+                cur.execute(
+                    "UPDATE kpi_global_personal SET usuario_id = %s WHERE id = %s AND usuario_id IS NULL",
+                    (uid, pid),
+                )
+            for ins in inserciones:
+                cur.execute(
+                    """
+                    INSERT INTO kpi_global_personal (
+                        area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo
+                    )
+                    VALUES (%s, %s, %s, %s, %s, TRUE)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (
+                        servicio_area_id,
+                        ins["codigo_empleado"],
+                        ins["nombre_completo"],
+                        ins["puesto"],
+                        ins["usuario_id"],
+                    ),
+                )
+            return {
+                "vinculados": len(vinculos),
+                "insertados": len(inserciones),
+                "total_tecnicos_activos": n_tecnicos,
+            }
+    except Exception as exc:
+        logger.debug("sincronizar_tecnicos_default_kpi_global_sync omitido: %s", exc)
+        return {"vinculados": 0, "insertados": 0, "total_tecnicos_activos": 0}
+
+
+def sincronizar_tecnicos_default_kpi_global(conn):
+    """Ejecuta sincronización idempotente (retorna corrutina en asyncpg o dict en psycopg2)."""
+    if hasattr(conn, "fetch") and hasattr(conn, "fetchrow"):
+        return sincronizar_tecnicos_default_kpi_global_async(conn)
+    return sincronizar_tecnicos_default_kpi_global_sync(conn)
+
+
 async def asegurar_tablas_kpi_global_async(conn) -> None:
-    """Crea tablas `kpi_global_*` e índices, y ejecuta seed inicial si no hay áreas."""
+    """Crea tablas `kpi_global_*` e índices, ejecuta seed inicial y sincroniza técnicos."""
     for ddl in KPI_GLOBAL_DDL_STATEMENTS:
         await conn.execute(ddl)
     count_areas = await conn.fetchval("SELECT COUNT(*) FROM kpi_global_areas")
     if int(count_areas or 0) == 0:
         await _ejecutar_seed_inicial_async(conn)
+    await sincronizar_tecnicos_default_kpi_global_async(conn)
 
 
 def _ejecutar_seed_inicial_sync(cur) -> None:
@@ -936,7 +1226,7 @@ def _ejecutar_seed_inicial_sync(cur) -> None:
 
 
 def asegurar_tablas_kpi_global_sync(conn) -> None:
-    """Versión síncrona psycopg2 del DDL + seed inicial idempotente."""
+    """Versión síncrona psycopg2 del DDL + seed inicial idempotente + sync técnicos."""
     with conn.cursor() as cur:
         for ddl in KPI_GLOBAL_DDL_STATEMENTS:
             cur.execute(ddl)
@@ -944,6 +1234,7 @@ def asegurar_tablas_kpi_global_sync(conn) -> None:
         total = int((cur.fetchone() or [0])[0] or 0)
         if total == 0:
             _ejecutar_seed_inicial_sync(cur)
+    sincronizar_tecnicos_default_kpi_global_sync(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -1038,6 +1329,32 @@ class KpiGlobalDesktopRepo:
                 criterios = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
                 cur.execute("SELECT DISTINCT anio, mes FROM kpi_global_evaluaciones ORDER BY anio DESC, mes DESC")
                 periodos = [f"{int(r[0]):04d}-{int(r[1]):02d}" for r in cur.fetchall()]
+                usuarios_pesa: List[Dict[str, Any]] = []
+                try:
+                    cur.execute(
+                        """
+                        SELECT id, COALESCE(usuario, '') AS usuario,
+                               COALESCE(nombre_completo, '') AS nombre_completo,
+                               COALESCE(rol, '') AS rol,
+                               COALESCE(to_jsonb(cat_tecnicos)->>'roles', '') AS roles
+                        FROM cat_tecnicos
+                        WHERE COALESCE(activo, TRUE) = TRUE
+                        ORDER BY nombre_completo
+                        """
+                    )
+                    for uid, usr, unom, urol, uroles in cur.fetchall():
+                        usuarios_pesa.append(
+                            {
+                                "id": int(uid),
+                                "usuario": usr,
+                                "nombre_completo": unom,
+                                "rol": urol,
+                                "roles": uroles,
+                                "es_tecnico": _es_rol_tecnico(urol, uroles),
+                            }
+                        )
+                except Exception:
+                    usuarios_pesa = []
 
             crit_by_kpi: Dict[int, List[Dict[str, Any]]] = {}
             for c in criterios:
@@ -1056,6 +1373,7 @@ class KpiGlobalDesktopRepo:
                 "areas": areas,
                 "personal": personal,
                 "kpis": kpis,
+                "usuarios_pesa": usuarios_pesa,
                 "periodos_disponibles": periodos,
                 "permisos": {"puede_configurar": is_admin, "puede_eliminar": is_admin, "rol": rol},
             }
@@ -1066,21 +1384,31 @@ class KpiGlobalDesktopRepo:
         try:
             cur.execute(
                 """
-                SELECT COALESCE(NULLIF(TRIM(tecnico_nombre), ''), '') AS tec, estatus_auditoria
-                FROM auditoria_pdf_kpi
-                WHERE COALESCE(es_entrenamiento, FALSE) = FALSE
-                  AND estatus_auditoria IN ('BIEN', 'CON_FALLAS')
+                SELECT a.tecnico_id,
+                       COALESCE(NULLIF(TRIM(a.tecnico_nombre), ''), '') AS tec,
+                       COALESCE(NULLIF(TRIM(t.nombre_completo), ''), '') AS tec_cat,
+                       a.estatus_auditoria
+                FROM auditoria_pdf_kpi a
+                LEFT JOIN cat_tecnicos t ON t.id = a.tecnico_id
+                WHERE COALESCE(a.es_entrenamiento, FALSE) = FALSE
+                  AND a.estatus_auditoria IN ('BIEN', 'CON_FALLAS')
                 """
             )
             buckets: Dict[str, Dict[str, int]] = {}
-            for tec, est in cur.fetchall():
-                key = normalizar_nombre_clave(tec)
-                if not key:
-                    continue
-                b = buckets.setdefault(key, {"bien": 0, "total": 0})
-                b["total"] += 1
-                if str(est).upper() == "BIEN":
-                    b["bien"] += 1
+            for tid, tec, tec_cat, est in cur.fetchall():
+                is_bien = str(est).upper() == "BIEN"
+                keys: set[str] = set()
+                if tid is not None:
+                    keys.add(f"uid:{int(tid)}")
+                for raw_n in (tec, tec_cat):
+                    nk = normalizar_nombre_clave(raw_n)
+                    if nk:
+                        keys.add(nk)
+                for key in keys:
+                    b = buckets.setdefault(key, {"bien": 0, "total": 0})
+                    b["total"] += 1
+                    if is_bien:
+                        b["bien"] += 1
             return {
                 k: {
                     "auditados": v["total"],
@@ -1223,7 +1551,8 @@ class KpiGlobalDesktopRepo:
                            p.nombre_completo AS empleado_nombre, e.kpi_id, k.codigo AS kpi_codigo,
                            k.nombre AS kpi_nombre, e.anio, e.mes, e.fecha_evento,
                            e.referencia_externa, e.puntaje_normalizado, e.comentario,
-                           e.evaluado_por_nombre, e.evaluado_por_rol
+                           e.evaluado_por_nombre, e.evaluado_por_rol,
+                           COALESCE(NULLIF(TRIM(e.origen), ''), 'MANUAL') AS origen
                     FROM kpi_global_evaluaciones e
                     JOIN kpi_global_areas a ON a.id = e.area_id
                     JOIN kpi_global_personal p ON p.id = e.empleado_id
@@ -1272,13 +1601,24 @@ class KpiGlobalDesktopRepo:
             self._raise_api_error(resp)
         raise RuntimeError("La edición requiere sesión HTTP autenticada.")
 
-    def eliminar_evaluacion(self, eval_id: int) -> Dict[str, Any]:
+    def eliminar_evaluacion(self, eval_id: Any) -> Dict[str, Any]:
+        eid_str = str(eval_id or "").strip()
         if self._has_jwt() or self._api is not None:
-            resp = self._get_api().delete(f"/api/kpi-global/evaluaciones/{int(eval_id)}")
+            resp = self._get_api().delete(f"/api/kpi-global/evaluaciones/{eid_str}")
             if resp.status_code == 200:
                 return resp.json()
             self._raise_api_error(resp)
-        raise RuntimeError("La eliminación requiere sesión HTTP autenticada.")
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("La eliminación requiere sesión HTTP autenticada.")
+        try:
+            with conn.cursor() as cur:
+                if eid_str.isdigit():
+                    cur.execute("DELETE FROM kpi_global_evaluaciones WHERE id = %s", (int(eid_str),))
+                conn.commit()
+            return {"ok": True, "deleted_id": eid_str, "already_deleted": False}
+        finally:
+            self._put_pg_conn(conn)
 
     def guardar_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._has_jwt() or self._api is not None:
@@ -1287,6 +1627,31 @@ class KpiGlobalDesktopRepo:
                 return resp.json()
             self._raise_api_error(resp)
         raise RuntimeError("Guardar configuración requiere sesión HTTP autenticada.")
+
+    def crear_area(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self._has_jwt() or self._api is not None:
+            resp = self._get_api().post("/api/kpi-global/areas", json_body=payload)
+            if resp.status_code in (200, 201):
+                return resp.json()
+            self._raise_api_error(resp)
+        raise RuntimeError("Gestionar áreas requiere sesión HTTP autenticada.")
+
+    def actualizar_area(self, area_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self._has_jwt() or self._api is not None:
+            resp = self._get_api().put(f"/api/kpi-global/areas/{int(area_id)}", json_body=payload)
+            if resp.status_code == 200:
+                return resp.json()
+            self._raise_api_error(resp)
+        raise RuntimeError("Gestionar áreas requiere sesión HTTP autenticada.")
+
+    def eliminar_area(self, area_id: int, reasignar_a_area_id: Optional[int] = None) -> Dict[str, Any]:
+        if self._has_jwt() or self._api is not None:
+            params = {"reasignar_a_area_id": int(reasignar_a_area_id)} if reasignar_a_area_id is not None else None
+            resp = self._get_api().delete(f"/api/kpi-global/areas/{int(area_id)}", params=params)
+            if resp.status_code == 200:
+                return resp.json()
+            self._raise_api_error(resp)
+        raise RuntimeError("Gestionar áreas requiere sesión HTTP autenticada.")
 
     def guardar_personal(self, payload: Dict[str, Any], empleado_id: Optional[int] = None) -> Dict[str, Any]:
         if self._has_jwt() or self._api is not None:
@@ -1298,6 +1663,31 @@ class KpiGlobalDesktopRepo:
                 return resp.json()
             self._raise_api_error(resp)
         raise RuntimeError("Gestionar personal requiere sesión HTTP autenticada.")
+
+    def eliminar_personal(self, empleado_id: int) -> Dict[str, Any]:
+        if self._has_jwt() or self._api is not None:
+            resp = self._get_api().delete(f"/api/kpi-global/personal/{int(empleado_id)}")
+            if resp.status_code == 200:
+                return resp.json()
+            self._raise_api_error(resp)
+        raise RuntimeError("Gestionar personal requiere sesión HTTP autenticada.")
+
+    def sincronizar_tecnicos(self) -> Dict[str, Any]:
+        if self._has_jwt() or self._api is not None:
+            resp = self._get_api().post("/api/kpi-global/personal/sincronizar-tecnicos", json_body={})
+            if resp.status_code == 200:
+                return resp.json()
+            self._raise_api_error(resp)
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Sin sesión API ni conexión PostgreSQL.")
+        try:
+            conn.autocommit = True
+            sync = sincronizar_tecnicos_default_kpi_global_sync(conn)
+            conn.autocommit = False
+            return {"ok": True, "sync": sync, "config": self.obtener_config()}
+        finally:
+            self._put_pg_conn(conn)
 
     def descargar_pdf_bytes(
         self,

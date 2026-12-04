@@ -336,6 +336,7 @@ class TecnicoRepository(BaseRepository):
                 row = self._write(query_without_roles, params, returning=True)
             else:
                 raise
+        self._sync_kpi_global_tecnicos_best_effort()
         return dict(row) if row else {}
 
     def update(self, record_id: int, data: dict) -> dict:
@@ -412,7 +413,27 @@ class TecnicoRepository(BaseRepository):
                 row = self._write(query_without_roles, params, returning=True)
             else:
                 raise
+        self._sync_kpi_global_tecnicos_best_effort()
         return dict(row) if row else {}
+
+    @staticmethod
+    def _sync_kpi_global_tecnicos_best_effort() -> None:
+        """Sincroniza en segundo plano/best-effort a los técnicos activos hacia KPI Global."""
+        try:
+            from database.connection import db_pool
+            from services.kpi_global_service import sincronizar_tecnicos_default_kpi_global_sync
+
+            if not db_pool.is_pool_ready():
+                return
+            conn = db_pool.get_connection()
+            try:
+                conn.autocommit = True
+                sincronizar_tecnicos_default_kpi_global_sync(conn)
+                conn.autocommit = False
+            finally:
+                db_pool.release_connection(conn)
+        except Exception:
+            pass
 
 
     def delete(self, record_id: int) -> bool:

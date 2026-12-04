@@ -351,14 +351,20 @@ class TestPyQtOffscreenV4(unittest.TestCase):
                 idx_cfg_a = tab_adm.subtabs.indexOf(tab_adm.tab_config_widget)
                 self.assertTrue(tab_adm.subtabs.isTabVisible(idx_cfg_a))
 
-                # Verificar combos sin recorte (>= 150 px)
+                # Verificar combos sin recorte (>= 150 px) y diseño Tablero/Ranking sin colapsar COLABORADOR ni ESTADO
                 self.assertGreaterEqual(tab_adm.cmb_periodo.width(), 150)
                 self.assertGreaterEqual(tab_adm.cmb_area.width(), 150)
+                from PyQt6.QtWidgets import QScrollArea
+                self.assertIsInstance(tab_adm.right_scroll, QScrollArea)
+                self.assertGreaterEqual(tab_adm.tbl_ranking.columnWidth(1), 180)
+                idx_est = tab_adm.tbl_ranking.columnCount() - 2
+                self.assertGreaterEqual(tab_adm.tbl_ranking.columnWidth(idx_est), 75)
 
-                # Verificar Historial: fila >= 44px, columna ACCIONES >= 168px y botones Editar/Eliminar sin recorte
+                # Verificar Historial: fila >= 44px, KPI >= 175px, ACCIONES >= 168px y botones Editar/Eliminar sin recorte
                 tab_adm.subtabs.setCurrentIndex(2)
                 _APP.processEvents()
                 self.assertGreaterEqual(tab_adm.tbl_historial.rowHeight(0), 44)
+                self.assertGreaterEqual(tab_adm.tbl_historial.columnWidth(2), 175)
                 self.assertGreaterEqual(tab_adm.tbl_historial.columnWidth(7), 168)
                 acc_widget = tab_adm.tbl_historial.cellWidget(0, 7)
                 self.assertIsNotNone(acc_widget)
@@ -367,15 +373,42 @@ class TestPyQtOffscreenV4(unittest.TestCase):
                 for b in btns_hist:
                     self.assertLessEqual(b.sizeHint().width(), b.width(), f"Botón recortado: {b.text()} {b.width()} < {b.sizeHint().width()}")
 
-                # Verificar Ponderaciones y 23 faltas cargadas + bloqueo si suma != 100%
+                # Verificar Ponderaciones, ancho UMBRAL AMARILLO (%) >= 130px, 0 borde rojo hardcoded en QTableWidget QLineEdit y bloqueo si suma != 100%
+                from ui.styles.theme import generate_stylesheet
+                qss_mode = generate_stylesheet(mode)
+                qss_tbl_le = qss_mode.split("QTableWidget QLineEdit")[1].split("}")[0]
+                self.assertNotIn("#C8102E", qss_tbl_le.upper())
+                self.assertNotIn("#F03E55", qss_tbl_le.upper())
+
                 tab_adm.subtabs.setCurrentIndex(3)
                 _APP.processEvents()
                 self.assertEqual(tab_adm.tbl_cfg_kpis.rowCount(), 4)
+                self.assertGreaterEqual(tab_adm.tbl_cfg_kpis.columnWidth(4), 130)
                 self.assertTrue(tab_adm.btn_guardar_pesos.isEnabled())
                 first_kid = next(iter(tab_adm._cfg_weight_inputs))
+                self.assertEqual(tab_adm._cfg_weight_inputs[first_kid][0].styleSheet(), "")
                 tab_adm._cfg_weight_inputs[first_kid][1].setValue(10.0)
                 _APP.processEvents()
                 self.assertFalse(tab_adm.btn_guardar_pesos.isEnabled())
+
+                # Verificar Catálogo de Personal Evaluado (7 columnas y 3 botones sin recorte)
+                tab_adm.cfg_subtabs.setCurrentIndex(2)
+                _APP.processEvents()
+                self.assertEqual(tab_adm.tbl_personal.columnCount(), 7)
+                acc_per = tab_adm.tbl_personal.cellWidget(0, 6)
+                self.assertIsNotNone(acc_per)
+                btns_per = [acc_per.layout().itemAt(i).widget() for i in range(acc_per.layout().count())]
+                self.assertEqual([b.text() for b in btns_per], ["Editar", "Baja", "Eliminar"])
+                for b in btns_per:
+                    self.assertLessEqual(b.sizeHint().width(), b.width(), f"Botón Personal recortado: {b.text()} {b.width()} < {b.sizeHint().width()}")
+
+                # Verificar resolución HD 1366x768 y FHD 1920x1080 manteniendo COLABORADOR >= 180px
+                for w_res, h_res in ((1366, 768), (1920, 1080)):
+                    tab_adm.subtabs.setCurrentIndex(0)
+                    tab_adm.resize(w_res, h_res)
+                    _APP.processEvents()
+                    self.assertGreaterEqual(tab_adm.tbl_ranking.columnWidth(1), 180)
+                    self.assertGreaterEqual(tab_adm.tbl_ranking.columnWidth(idx_est), 75)
 
                 total_crit_loaded = sum(len(k.get("criterios") or []) for k in cfg_full["kpis"])
                 self.assertEqual(total_crit_loaded, 23)

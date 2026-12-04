@@ -7331,5 +7331,341 @@ class TestV446NoFreezePonderacionesAppKPIsYRedisenioUI(unittest.TestCase):
         self.assertEqual(r_after.json()["ranking"][0]["calificacion"], 86.67)
 
 
+class TestV447KpiGlobalSyncCrudDeleteYDiseno(unittest.TestCase):
+    """Pruebas v4.4.7: Sync por default de técnicos, cruce % Calidad PDF, CRUD completo y DELETE sin 404."""
+
+    def test_01_planear_sync_tecnicos_default_sin_duplicados_y_cruce_pdf(self) -> None:
+        from services.kpi_global_service import (
+            _es_rol_tecnico,
+            _planear_sync_tecnicos_default,
+            calcular_resumen_kpi_global,
+        )
+
+        # Soporta escape JSON Unicode en `roles` (ej. '["T\\u00e9cnico"]')
+        self.assertTrue(_es_rol_tecnico("Técnico", '["T\\u00e9cnico"]'))
+        self.assertFalse(_es_rol_tecnico("Recepción", '["Recepción"]'))
+
+        usuarios = [
+            {"id": 1, "usuario": "jessica.colin", "nombre_completo": "Jessica Colin", "rol": "Logística", "roles": '["Logística"]'},
+            {"id": 4, "usuario": "fernando.arias", "nombre_completo": "Fernando Arias", "rol": "Técnico", "roles": '["Técnico"]'},
+            {"id": 7, "usuario": "alessandro.segovia", "nombre_completo": "Alessandro Segovia", "rol": "Técnico", "roles": '["Técnico"]'},
+            {"id": 8, "usuario": "Daikki19", "nombre_completo": "Alan Guevara", "rol": "Administrador", "roles": '["Administrador"]'},
+            {"id": 9, "usuario": "nestor.arias", "nombre_completo": "Néstor Arias", "rol": "Técnico", "roles": '["T\\u00e9cnico"]'},
+            {"id": 10, "usuario": "alan.terrazas", "nombre_completo": "Alan Terrazas", "rol": "Técnico", "roles": '["Técnico"]'},
+            {"id": 44, "usuario": "jhonny.jimenez", "nombre_completo": "Jhonny Jimenez", "rol": "Técnico", "roles": '["Técnico"]'},
+            {"id": 171, "usuario": "jose.landaverde", "nombre_completo": "José Landaverde", "rol": "Técnico", "roles": '["Técnico"]'},
+            {"id": 199, "usuario": "nuevo.tecnico", "nombre_completo": "Luis Nuevo Técnico", "rol": "Técnico", "roles": '["Técnico"]'},
+        ]
+        personal = [
+            {"id": 1, "area_id": 1, "codigo_empleado": "EMP-1", "nombre_completo": "Alessandro Segovia Romo", "puesto": "Técnico", "usuario_id": None, "activo": True},
+            {"id": 2, "area_id": 1, "codigo_empleado": "EMP-2", "nombre_completo": "Alan Alexis Guevara Villanueva", "puesto": "Jefe", "usuario_id": None, "activo": True},
+            {"id": 3, "area_id": 1, "codigo_empleado": "EMP-3", "nombre_completo": "Nestor Gabriel Orduña Arias", "puesto": "Técnico", "usuario_id": None, "activo": True},
+            {"id": 4, "area_id": 1, "codigo_empleado": "EMP-4", "nombre_completo": "Jhonny Jimenez de Jesús", "puesto": "Técnico", "usuario_id": None, "activo": True},
+            {"id": 5, "area_id": 1, "codigo_empleado": "EMP-5", "nombre_completo": "Alan Terrazas Terrazas", "puesto": "Técnico", "usuario_id": None, "activo": True},
+            {"id": 6, "area_id": 1, "codigo_empleado": "EMP-6", "nombre_completo": "José Landaverde", "puesto": "Técnico", "usuario_id": None, "activo": True},
+            {"id": 8, "area_id": 1, "codigo_empleado": "EMP-8", "nombre_completo": "Luis Fernando Orduña Arias", "puesto": "Programador", "usuario_id": None, "activo": True},
+        ]
+
+        vinculos, inserciones, n_tec = _planear_sync_tecnicos_default(usuarios, personal)
+        self.assertEqual(n_tec, 7)
+        vinc_map = {uid: pid for pid, uid in vinculos}
+        # Todos los 6 técnicos existentes + Alan Guevara vinculados sin duplicar
+        for uid_esp in (4, 7, 8, 9, 10, 44, 171):
+            self.assertIn(uid_esp, vinc_map)
+        self.assertEqual([ins["usuario_id"] for ins in inserciones], [199])
+
+        # Re-ejecución idempotente tras aplicar -> 0 vínculos y 0 inserciones
+        personal_post = [dict(p) for p in personal]
+        v_by_pid = {pid: uid for pid, uid in vinculos}
+        for p in personal_post:
+            if p["id"] in v_by_pid:
+                p["usuario_id"] = v_by_pid[p["id"]]
+        for idx, ins in enumerate(inserciones, start=20):
+            personal_post.append({"id": idx, "area_id": 1, **ins, "activo": True})
+
+        vinculos2, inserciones2, n_tec2 = _planear_sync_tecnicos_default(usuarios, personal_post)
+        self.assertEqual((vinculos2, inserciones2, n_tec2), ([], [], 7))
+
+        # Cruce exacto de % Calidad PDF por usuario_id y por nombre corto
+        res = calcular_resumen_kpi_global(
+            evaluaciones=[{
+                "id": 1, "area_id": 1, "empleado_id": 2, "kpi_id": 1,
+                "anio": 2026, "mes": 12, "fecha_evento": "2026-12-03", "puntaje_normalizado": 100.0,
+            }],
+            personal=personal_post,
+            kpis=[{"id": 1, "area_id": 1, "codigo": "DOC", "nombre": "Doc", "peso_porcentaje": 100.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True}],
+            areas=[{"id": 1, "nombre": "Servicio", "activa": True}],
+            calidad_pdf_map={"uid:8": {"porcentaje_calidad": 92.5, "auditados": 4}},
+        )
+        self.assertEqual(res["ranking"][0]["calidad_pdf_pct"], 92.5)
+        self.assertEqual(res["ranking"][0]["calidad_pdf_auditados"], 4)
+
+    def test_02_crud_areas_personal_delete_idempotente_y_rbac(self) -> None:
+        import types
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        if "asyncpg" not in sys.modules:
+            sys.modules["asyncpg"] = types.ModuleType("asyncpg")
+        if "jose" not in sys.modules:
+            jm = types.ModuleType("jose")
+            jm.JWTError = Exception
+            jm.jwt = types.SimpleNamespace(encode=lambda *a, **k: "tok", decode=lambda *a, **k: {})
+            sys.modules["jose"] = jm
+        if "passlib.context" not in sys.modules:
+            pm = types.ModuleType("passlib")
+            pc = types.ModuleType("passlib.context")
+            pc.CryptContext = lambda *a, **k: types.SimpleNamespace(verify=lambda *a: True, hash=lambda x: x)
+            sys.modules["passlib"] = pm
+            sys.modules["passlib.context"] = pc
+        if "pydantic_settings" not in sys.modules:
+            ps = types.ModuleType("pydantic_settings")
+            ps.BaseSettings = object
+            sys.modules["pydantic_settings"] = ps
+
+        from pesa_api.core.database import get_db
+        from pesa_api.core.security import get_current_user
+        from pesa_api.routers import kpi_global_router
+
+        class _MockCrudDb:
+            def __init__(self) -> None:
+                self.areas = [{"id": 1, "nombre": "Servicio", "descripcion": "Soporte", "activa": True}]
+                self.cat_tecnicos = [
+                    {"id": 4, "usuario": "fernando.arias", "nombre_completo": "Fernando Arias", "rol": "Técnico", "roles": '["Técnico"]', "activo": True},
+                    {"id": 9, "usuario": "nestor.arias", "nombre_completo": "Néstor Arias", "rol": "Técnico", "roles": '["T\\u00e9cnico"]', "activo": True},
+                ]
+                self.personal = [
+                    {"id": 1, "area_id": 1, "codigo_empleado": "EMP-1", "nombre_completo": "Luis Fernando Orduña Arias", "puesto": "Técnico", "usuario_id": None, "activo": True},
+                ]
+                self.kpis = [
+                    {"id": 1, "area_id": 1, "codigo": "DOC", "nombre": "Documentación", "descripcion": "", "tipo_medicion": "PORCENTAJE", "unidad": "%", "direccion": "MAYOR_MEJOR", "peso_porcentaje": 100.0, "meta_objetivo": 90.0, "umbral_amarillo": 75.0, "activo": True},
+                ]
+                self.criterios = [{"id": 1, "kpi_id": 1, "nombre_criterio": "Ortografía", "puntos_maximos": 10.0, "es_penalizacion": True, "activo": True}]
+                self.evals = [
+                    {
+                        "id": 25, "area_id": 1, "area_nombre": "Servicio", "empleado_id": 1,
+                        "empleado_nombre": "Luis Fernando Orduña Arias", "kpi_id": 1, "kpi_codigo": "DOC",
+                        "kpi_nombre": "Documentación", "anio": 2026, "mes": 12, "fecha_evento": "2026-12-03",
+                        "referencia_externa": "OS-26-900", "valor_objetivo": 100.0, "valor_real": 90.0,
+                        "puntaje_normalizado": 90.0, "comentario": "Faltas: Ortografía", "evaluado_por_id": 1,
+                        "evaluado_por_nombre": "Admin", "evaluado_por_rol": "ADMIN", "origen": "MANUAL", "seed_ref": None,
+                    },
+                    {
+                        "id": 26, "area_id": 1, "area_nombre": "Servicio", "empleado_id": 1,
+                        "empleado_nombre": "Luis Fernando Orduña Arias", "kpi_id": 1, "kpi_codigo": "DOC",
+                        "kpi_nombre": "Documentación", "anio": 2026, "mes": 12, "fecha_evento": "2026-12-03",
+                        "referencia_externa": "RE-26-631", "valor_objetivo": 100.0, "valor_real": 100.0,
+                        "puntaje_normalizado": 100.0, "comentario": "Sync", "evaluado_por_id": 1,
+                        "evaluado_por_nombre": "Admin", "evaluado_por_rol": "ADMIN", "origen": "AUDITORIA_PDF", "seed_ref": "AUD-77",
+                    },
+                ]
+                self.detalles = []
+
+            async def fetchval(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "count(*) from kpi_global_areas" in s:
+                    return len(self.areas)
+                if "count(*) from kpi_global_personal where area_id" in s:
+                    return sum(1 for p in self.personal if p["area_id"] == int(args[0]))
+                if "count(*) from kpi_global_evaluaciones where area_id" in s:
+                    return sum(1 for e in self.evals if e["area_id"] == int(args[0]))
+                if "count(*) from kpi_global_evaluaciones where empleado_id" in s:
+                    return sum(1 for e in self.evals if e["empleado_id"] == int(args[0]))
+                return 0
+
+            async def execute(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if s.startswith("update kpi_global_personal set usuario_id = $1 where id = $2"):
+                    for p in self.personal:
+                        if p["id"] == int(args[1]) and p["usuario_id"] is None:
+                            p["usuario_id"] = int(args[0])
+                elif s.startswith("insert into kpi_global_personal"):
+                    nid = max([p["id"] for p in self.personal] or [0]) + 1
+                    self.personal.append({
+                        "id": nid, "area_id": int(args[0]), "codigo_empleado": args[1],
+                        "nombre_completo": args[2], "puesto": args[3], "usuario_id": args[4], "activo": True,
+                    })
+                elif s.startswith("update kpi_global_areas set nombre ="):
+                    for a in self.areas:
+                        if a["id"] == int(args[2]):
+                            a["nombre"] = args[0]
+                            a["descripcion"] = args[1]
+                elif s.startswith("update kpi_global_areas set activa = false"):
+                    for a in self.areas:
+                        if a["id"] == int(args[0]):
+                            a["activa"] = False
+                elif s.startswith("delete from kpi_global_criterios where kpi_id in"):
+                    kids = {k["id"] for k in self.kpis if k["area_id"] == int(args[0])}
+                    self.criterios = [c for c in self.criterios if c["kpi_id"] not in kids]
+                elif s.startswith("delete from kpi_global_kpis where area_id"):
+                    self.kpis = [k for k in self.kpis if k["area_id"] != int(args[0])]
+                elif s.startswith("delete from kpi_global_areas where id"):
+                    self.areas = [a for a in self.areas if a["id"] != int(args[0])]
+                elif s.startswith("update kpi_global_personal set area_id = $1, nombre_completo ="):
+                    for p in self.personal:
+                        if p["id"] == int(args[5]):
+                            p["area_id"] = int(args[0])
+                            p["nombre_completo"] = args[1]
+                            p["puesto"] = args[2]
+                            p["usuario_id"] = args[3]
+                            p["activo"] = bool(args[4])
+                elif s.startswith("delete from kpi_global_personal where id"):
+                    self.personal = [p for p in self.personal if p["id"] != int(args[0])]
+                elif s.startswith("update kpi_global_personal set activo = false where id"):
+                    for p in self.personal:
+                        if p["id"] == int(args[0]):
+                            p["activo"] = False
+                elif s.startswith("delete from kpi_global_evaluaciones where id"):
+                    self.evals = [e for e in self.evals if e["id"] != int(args[0])]
+                elif s.startswith("insert into kpi_global_criterios"):
+                    nid = max([c["id"] for c in self.criterios] or [0]) + 1
+                    self.criterios.append({"id": nid, "kpi_id": int(args[0]), "nombre_criterio": args[1], "puntos_maximos": float(args[2]), "es_penalizacion": True, "activo": True})
+                return "OK"
+
+            async def fetchrow(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "from kpi_global_areas where lower(trim(nombre)) = 'servicio'" in s:
+                    return next((a for a in self.areas if a["nombre"].lower() == "servicio"), None)
+                if "from kpi_global_areas where id =" in s:
+                    return next((a for a in self.areas if a["id"] == int(args[0])), None)
+                if "insert into kpi_global_areas" in s:
+                    nid = max([a["id"] for a in self.areas] or [0]) + 1
+                    row = {"id": nid, "nombre": args[0], "descripcion": args[1], "activa": True}
+                    self.areas.append(row)
+                    return {"id": nid}
+                if "insert into kpi_global_kpis" in s:
+                    nid = max([k["id"] for k in self.kpis] or [0]) + 1
+                    row = {
+                        "id": nid, "area_id": int(args[0]), "codigo": args[1], "nombre": args[2],
+                        "descripcion": args[3], "tipo_medicion": args[4], "unidad": args[5],
+                        "direccion": args[6], "peso_porcentaje": float(args[7]),
+                        "meta_objetivo": float(args[8]), "umbral_amarillo": float(args[9]), "activo": True,
+                    }
+                    self.kpis.append(row)
+                    return {"id": nid}
+                if "from kpi_global_personal where usuario_id = $1 and id <> $2" in s:
+                    return next((p for p in self.personal if p["usuario_id"] == int(args[0]) and p["id"] != int(args[1])), None)
+                if "from kpi_global_personal where usuario_id = $1" in s:
+                    return next((p for p in self.personal if p["usuario_id"] == int(args[0])), None)
+                if "from kpi_global_personal where id =" in s:
+                    return next((p for p in self.personal if p["id"] == int(args[0])), None)
+                if "insert into kpi_global_personal" in s:
+                    nid = max([p["id"] for p in self.personal] or [0]) + 1
+                    row = {
+                        "id": nid, "area_id": int(args[0]), "codigo_empleado": args[1],
+                        "nombre_completo": args[2], "puesto": args[3], "usuario_id": args[4], "activo": bool(args[5]),
+                    }
+                    self.personal.append(row)
+                    return {"id": nid}
+                if "from kpi_global_kpis where id =" in s:
+                    return next((k for k in self.kpis if k["id"] == int(args[0])), None)
+                if "from kpi_global_evaluaciones" in s and "origen" in s and "seed_ref" in s:
+                    return next((e for e in self.evals if e.get("origen") == "AUDITORIA_PDF" and (e.get("referencia_externa") == args[0] or e.get("seed_ref") in (args[0], args[1]))), None)
+                if "from kpi_global_evaluaciones where id =" in s:
+                    return next((e for e in self.evals if e["id"] == int(args[0])), None)
+                if "insert into kpi_global_evaluaciones" in s:
+                    nid = max([e["id"] for e in self.evals] or [0]) + 1
+                    self.evals.append({
+                        "id": nid, "area_id": int(args[0]), "area_nombre": "Servicio",
+                        "empleado_id": int(args[1]), "empleado_nombre": "Colaborador",
+                        "kpi_id": int(args[2]), "kpi_codigo": "DOC", "kpi_nombre": "Documentación",
+                        "anio": int(args[3]), "mes": int(args[4]), "fecha_evento": args[5],
+                        "referencia_externa": args[6], "valor_objetivo": 100.0,
+                        "valor_real": float(args[7]), "puntaje_normalizado": float(args[7]),
+                        "comentario": args[8], "evaluado_por_id": args[9],
+                        "evaluado_por_nombre": args[10], "evaluado_por_rol": args[11],
+                        "origen": "MANUAL", "seed_ref": None,
+                    })
+                    return {"id": nid}
+                return None
+
+            async def fetch(self, sql: str, *args):
+                s = " ".join(sql.split()).lower()
+                if "from cat_tecnicos" in s:
+                    return list(self.cat_tecnicos)
+                if "from kpi_global_areas" in s:
+                    return list(self.areas)
+                if "from kpi_global_personal" in s:
+                    return list(self.personal)
+                if "from kpi_global_kpis" in s:
+                    return list(self.kpis)
+                if "from kpi_global_criterios" in s:
+                    return list(self.criterios)
+                if "distinct anio, mes" in s:
+                    return [{"anio": 2026, "mes": 12}]
+                if "from kpi_global_evaluaciones" in s:
+                    return list(self.evals)
+                if "from kpi_global_evaluacion_detalle" in s:
+                    return list(self.detalles)
+                if "from auditoria_pdf_kpi" in s:
+                    return []
+                return []
+
+        mock_db = _MockCrudDb()
+        active_user = {"id": 1, "username": "admin", "nombre_completo": "Admin", "role": "admin"}
+        app = FastAPI()
+        app.include_router(kpi_global_router.router, prefix="/api/kpi-global")
+        app.dependency_overrides[get_db] = lambda: mock_db
+        app.dependency_overrides[get_current_user] = lambda: active_user
+        client = TestClient(app)
+
+        # 1. GET /config sincroniza automáticamente ambos técnicos activos (uid 4 ligado, uid 9 insertado)
+        r_cfg = client.get("/api/kpi-global/config")
+        self.assertEqual(r_cfg.status_code, 200)
+        cfg_data = r_cfg.json()
+        linked_uids = {p["usuario_id"] for p in cfg_data["personal"] if p["usuario_id"] is not None}
+        self.assertEqual(linked_uids, {4, 9})
+        self.assertEqual(len(cfg_data["personal"]), 2)
+
+        # 2. CRUD completo de Áreas (con copia de KPIs base = 100%)
+        r_area = client.post("/api/kpi-global/areas", json={"nombre": "Metrología", "copiar_kpis_base": True})
+        self.assertEqual(r_area.status_code, 201)
+        new_aid = r_area.json()["id"]
+        self.assertEqual(
+            round(sum(k["peso_porcentaje"] for k in r_area.json()["config"]["kpis"] if k["area_id"] == new_aid), 2),
+            100.0,
+        )
+        self.assertEqual(client.put(f"/api/kpi-global/areas/{new_aid}", json={"nombre": "Metrología Cal."}).status_code, 200)
+
+        # 3. CRUD Personal (crear, editar y eliminar sin historial)
+        r_emp = client.post(
+            "/api/kpi-global/personal",
+            json={"area_id": new_aid, "nombre_completo": "Colaborador Temporal", "puesto": "Auxiliar", "activo": True},
+        )
+        self.assertEqual(r_emp.status_code, 201)
+        emp_tmp_id = r_emp.json()["id"]
+        self.assertEqual(
+            client.put(
+                f"/api/kpi-global/personal/{emp_tmp_id}",
+                json={"area_id": new_aid, "nombre_completo": "Colaborador Editado", "puesto": "Metrólogo", "activo": True},
+            ).status_code,
+            200,
+        )
+        r_del_emp = client.delete(f"/api/kpi-global/personal/{emp_tmp_id}")
+        self.assertEqual(r_del_emp.status_code, 200)
+        self.assertEqual(r_del_emp.json()["modo"], "eliminado")
+
+        # 4. Eliminar área creada
+        self.assertEqual(client.delete(f"/api/kpi-global/areas/{new_aid}").status_code, 200)
+
+        # 5. Fix definitivo DELETE /evaluaciones: jamás HTTP 404 (manual, doble clic o AUDITORIA_PDF)
+        r_d1 = client.delete("/api/kpi-global/evaluaciones/25")
+        self.assertEqual(r_d1.status_code, 200)
+        self.assertFalse(r_d1.json()["already_deleted"])
+        r_d2 = client.delete("/api/kpi-global/evaluaciones/25")
+        self.assertEqual(r_d2.status_code, 200)
+        self.assertTrue(r_d2.json()["already_deleted"])
+        r_daud = client.delete("/api/kpi-global/evaluaciones/AUD-77")
+        self.assertEqual(r_daud.status_code, 200)
+
+        # 6. RBAC: TECNICO=403 en todo; LOGISTICA/RECEPCION=403 en áreas/personal/delete
+        for rol in ("tecnico", "logistica", "recepcion"):
+            active_user["role"] = rol
+            self.assertEqual(client.post("/api/kpi-global/areas", json={"nombre": "X"}).status_code, 403)
+            self.assertEqual(client.delete("/api/kpi-global/evaluaciones/26").status_code, 403)
+            if rol == "tecnico":
+                self.assertEqual(client.get("/api/kpi-global/config").status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1213,9 +1213,16 @@ QTableWidget::item:selected, QTableView::item:selected {{
 QTableWidget QLineEdit {{
     color: {text_primary};
     background-color: {c["bg_input"]};
-    border: 1.5px solid {brand_active};
+    border: 1px solid {input_border};
     border-radius: 6px;
-    font-weight: 600;
+    padding: 2px 8px;
+    font-weight: 500;
+}}
+QTableWidget QLineEdit:hover {{
+    border-color: {border_hover};
+}}
+QTableWidget QLineEdit:focus {{
+    border: 1.5px solid {brand_active};
 }}
 QTableWidget QTableCornerButton::section {{ background: {table_hdr}; border: none; }}
 

@@ -166,8 +166,12 @@ async def lifespan(app: FastAPI):
                 from services.kpi_calidad_service import asegurar_tabla_auditoria_kpi_async
                 await asegurar_tabla_auditoria_kpi_async(conn)
                 try:
-                    from services.kpi_global_service import asegurar_tablas_kpi_global_async
+                    from services.kpi_global_service import (
+                        asegurar_tablas_kpi_global_async,
+                        sincronizar_tecnicos_default_kpi_global_async,
+                    )
                     await asegurar_tablas_kpi_global_async(conn)
+                    await sincronizar_tecnicos_default_kpi_global_async(conn)
                 except Exception as _kg_err:
                     logger.warning("⚠️  DDL kpi_global en lifespan omitido: %s", _kg_err)
             except Exception as _eq_err:

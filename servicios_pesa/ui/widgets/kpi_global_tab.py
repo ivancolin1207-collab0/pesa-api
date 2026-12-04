@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -261,9 +262,11 @@ class _KpiGlobalExportWorker(QRunnable):
 class KpiGlobalTab(QWidget):
     """Módulo independiente KPI Global (ADMIN, LOGISTICA y RECEPCION)."""
 
+    _ROW_H_RANKING = 42
     _ROW_H_HISTORIAL = 44
-    _ROW_H_CONFIG = 42
+    _ROW_H_CONFIG = 46
     _W_ACCIONES_COL = 248
+    _W_ACCIONES_PERSONAL = 332
 
     def __init__(self, parent=None, repo: Optional[KpiGlobalDesktopRepo] = None, auto_load: bool = True) -> None:
         t0 = time.perf_counter()
@@ -276,8 +279,16 @@ class KpiGlobalTab(QWidget):
         self._total_pages = 1
         self._editing_eval_id: Optional[int] = None
         self._editing_emp_id: Optional[int] = None
+        self._deleting_eval_ids: set[int] = set()
+        self._pending_action_meta: Dict[int, Dict[str, Any]] = {}
 
-        self._config: Dict[str, Any] = {"areas": [], "personal": [], "kpis": [], "periodos_disponibles": []}
+        self._config: Dict[str, Any] = {
+            "areas": [],
+            "personal": [],
+            "kpis": [],
+            "usuarios_pesa": [],
+            "periodos_disponibles": [],
+        }
         self._resumen: Dict[str, Any] = {}
         self._evaluaciones: List[Dict[str, Any]] = []
         self._ranking_kpi_cols: List[Dict[str, Any]] = []
@@ -464,6 +475,7 @@ class KpiGlobalTab(QWidget):
 
         left = QFrame()
         left.setProperty("card", True)
+        left.setMinimumWidth(520)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(12, 10, 12, 10)
         ll.setSpacing(6)
@@ -471,38 +483,56 @@ class KpiGlobalTab(QWidget):
         lbl_rk.setProperty("role", "subSectionTitle")
         ll.addWidget(lbl_rk)
 
-        self.tbl_ranking = QTableWidget(0, 7)
+        self.tbl_ranking = QTableWidget(0, 8)
         self.tbl_ranking.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_ranking.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tbl_ranking.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_ranking.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.tbl_ranking.verticalHeader().setVisible(False)
-        self.tbl_ranking.verticalHeader().setDefaultSectionSize(38)
+        self.tbl_ranking.verticalHeader().setDefaultSectionSize(self._ROW_H_RANKING)
         self.tbl_ranking.setShowGrid(False)
         self.tbl_ranking.cellClicked.connect(self._on_ranking_clicked)
         self._configurar_columnas_ranking([])
         ll.addWidget(self.tbl_ranking, 1)
         split.addWidget(left)
 
-        right = QFrame()
-        right.setProperty("card", True)
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(14, 12, 14, 12)
+        right_card = QFrame()
+        right_card.setProperty("card", True)
+        rc_lay = QVBoxLayout(right_card)
+        rc_lay.setContentsMargins(0, 0, 0, 0)
+        rc_lay.setSpacing(0)
+
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_scroll.setMinimumWidth(340)
+
+        right_content = QWidget()
+        rl = QVBoxLayout(right_content)
+        rl.setContentsMargins(14, 12, 14, 14)
         rl.setSpacing(10)
 
         top_ficha = QHBoxLayout()
-        self.ring_persona = KpiRingGauge(124)
+        self.ring_persona = KpiRingGauge(118)
         top_ficha.addWidget(self.ring_persona)
         meta_col = QVBoxLayout()
         meta_col.setSpacing(4)
         self.lbl_det_nombre = QLabel("Selecciona un colaborador")
+        self.lbl_det_nombre.setWordWrap(True)
         self.lbl_det_nombre.setStyleSheet("font-size: 15px; font-weight: 700; background: transparent; border: none;")
         self.lbl_det_sub = QLabel("Haz clic en un colaborador del ranking para ver su desglose ponderado.")
         self.lbl_det_sub.setProperty("role", "muted")
         self.lbl_det_sub.setWordWrap(True)
+        self.lbl_det_vinculo = QLabel("")
+        self.lbl_det_vinculo.setProperty("role", "muted")
+        self.lbl_det_vinculo.setVisible(False)
         self.lbl_det_pdf = QLabel("% Calidad PDF (Revisión Formatos): —")
         self.lbl_det_pdf.setProperty("role", "muted")
+        self.lbl_det_pdf.setWordWrap(True)
         meta_col.addWidget(self.lbl_det_nombre)
         meta_col.addWidget(self.lbl_det_sub)
+        meta_col.addWidget(self.lbl_det_vinculo)
         meta_col.addWidget(self.lbl_det_pdf)
         meta_col.addStretch()
         top_ficha.addLayout(meta_col, 1)
@@ -516,8 +546,9 @@ class KpiGlobalTab(QWidget):
         self.tbl_desglose_kpi.setHorizontalHeaderLabels(["KPI", "Peso", "Evals.", "Promedio", "Estado"])
         self.tbl_desglose_kpi.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_desglose_kpi.verticalHeader().setVisible(False)
-        self.tbl_desglose_kpi.verticalHeader().setDefaultSectionSize(32)
-        self.tbl_desglose_kpi.setMaximumHeight(176)
+        self.tbl_desglose_kpi.verticalHeader().setDefaultSectionSize(34)
+        self.tbl_desglose_kpi.setMinimumHeight(140)
+        self.tbl_desglose_kpi.setMaximumHeight(220)
         dh = self.tbl_desglose_kpi.horizontalHeader()
         dh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for ci in (1, 2, 3, 4):
@@ -531,40 +562,68 @@ class KpiGlobalTab(QWidget):
         self.tbl_faltas_freq.setHorizontalHeaderLabels(["Falta / Criterio", "Veces", "Descuento"])
         self.tbl_faltas_freq.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_faltas_freq.verticalHeader().setVisible(False)
-        self.tbl_faltas_freq.verticalHeader().setDefaultSectionSize(30)
+        self.tbl_faltas_freq.verticalHeader().setDefaultSectionSize(32)
+        self.tbl_faltas_freq.setMinimumHeight(140)
         fh = self.tbl_faltas_freq.horizontalHeader()
         fh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         fh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         fh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         rl.addWidget(self.tbl_faltas_freq, 1)
 
-        split.addWidget(right)
-        split.setSizes([720, 440])
+        self.right_scroll.setWidget(right_content)
+        rc_lay.addWidget(self.right_scroll, 1)
+
+        split.addWidget(right_card)
+        split.setStretchFactor(0, 58)
+        split.setStretchFactor(1, 42)
+        split.setSizes([740, 480])
         lay.addWidget(split, 1)
         return w
 
     def _configurar_columnas_ranking(self, kpis_activos: List[Dict[str, Any]]) -> None:
         self._ranking_kpi_cols = list(kpis_activos or [])
-        headers = ["#", "Colaborador", "Puesto / Área"]
+        headers = ["#", "Colaborador", "Área / Puesto"]
+        tooltips = ["Posición", "Nombre completo del colaborador", "Área y puesto del colaborador"]
         for k in self._ranking_kpi_cols:
-            headers.append(f"{k.get('nombre') or k.get('codigo')} ({float(k.get('peso_porcentaje') or 0):g}%)")
-        headers.extend(["Calif. Final", "Progreso", "Semáforo", "% Calidad PDF"])
+            cod = str(k.get("codigo") or k.get("nombre") or "KPI").strip()
+            nom = str(k.get("nombre") or cod).strip()
+            peso = float(k.get("peso_porcentaje") or 0.0)
+            headers.append(f"{cod}\n({peso:g}%)")
+            tooltips.append(f"{nom} ({peso:g}%)")
+        headers.extend(["Final", "Progreso", "Estado", "Cal. PDF"])
+        tooltips.extend(["Calificación Final Ponderada", "Barra de Progreso", "Semáforo de Desempeño", "% Calidad PDF (Revisión Formatos)"])
 
         self.tbl_ranking.setColumnCount(len(headers))
         self.tbl_ranking.setHorizontalHeaderLabels(headers)
+        for ci, tip in enumerate(tooltips):
+            it_h = self.tbl_ranking.horizontalHeaderItem(ci)
+            if it_h is not None:
+                it_h.setToolTip(tip)
+
         hdr = self.tbl_ranking.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setFixedHeight(38)
+        hdr.setMinimumSectionSize(36)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_ranking.setColumnWidth(0, 36)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.tbl_ranking.setColumnWidth(1, 205)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.tbl_ranking.setColumnWidth(2, 150)
+
         idx_kpi_start = 3
         for offset in range(len(self._ranking_kpi_cols)):
-            hdr.setSectionResizeMode(idx_kpi_start + offset, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(idx_kpi_start + offset, QHeaderView.ResizeMode.Fixed)
+            self.tbl_ranking.setColumnWidth(idx_kpi_start + offset, 82)
+
         idx_calif = idx_kpi_start + len(self._ranking_kpi_cols)
-        hdr.setSectionResizeMode(idx_calif, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(idx_calif, QHeaderView.ResizeMode.Fixed)
+        self.tbl_ranking.setColumnWidth(idx_calif, 78)
         hdr.setSectionResizeMode(idx_calif + 1, QHeaderView.ResizeMode.Fixed)
-        self.tbl_ranking.setColumnWidth(idx_calif + 1, 118)
-        hdr.setSectionResizeMode(idx_calif + 2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(idx_calif + 3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_ranking.setColumnWidth(idx_calif + 1, 92)
+        hdr.setSectionResizeMode(idx_calif + 2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_ranking.setColumnWidth(idx_calif + 2, 88)
+        hdr.setSectionResizeMode(idx_calif + 3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_ranking.setColumnWidth(idx_calif + 3, 78)
 
     def _build_tab_captura(self) -> QWidget:
         w = QWidget()
@@ -705,15 +764,16 @@ class KpiGlobalTab(QWidget):
         hh = self.tbl_historial.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(0, 96)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.tbl_historial.setColumnWidth(1, 190)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_historial.setColumnWidth(2, 165)
+        self.tbl_historial.setColumnWidth(2, 190)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(3, 115)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_historial.setColumnWidth(4, 86)
+        self.tbl_historial.setColumnWidth(4, 82)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_historial.setColumnWidth(5, 165)
+        self.tbl_historial.setColumnWidth(5, 155)
         hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(7, self._W_ACCIONES_COL)
@@ -756,15 +816,27 @@ class KpiGlobalTab(QWidget):
         ba_l.setSpacing(8)
         ba_l.addWidget(QLabel("Área:"))
         self.cmb_cfg_area = QComboBox()
-        self.cmb_cfg_area.setMinimumWidth(175)
+        self.cmb_cfg_area.setMinimumWidth(165)
         self.cmb_cfg_area.currentIndexChanged.connect(lambda _i=0: self._render_cfg_kpis_area())
         ba_l.addWidget(self.cmb_cfg_area)
-        ba_l.addSpacing(12)
+        self.btn_renombrar_area = SecondaryButton("Renombrar")
+        self.btn_renombrar_area.setMinimumWidth(96)
+        self.btn_renombrar_area.clicked.connect(self._renombrar_area)
+        ba_l.addWidget(self.btn_renombrar_area)
+        self.btn_eliminar_area = SecondaryButton("Eliminar Área")
+        self.btn_eliminar_area.setMinimumWidth(112)
+        self.btn_eliminar_area.clicked.connect(self._eliminar_area)
+        ba_l.addWidget(self.btn_eliminar_area)
+        ba_l.addSpacing(8)
         self.ed_nueva_area = QLineEdit()
         self.ed_nueva_area.setPlaceholderText("Nueva área (ej. Almacén, Metrología)")
-        self.ed_nueva_area.setMinimumWidth(210)
+        self.ed_nueva_area.setMinimumWidth(185)
         ba_l.addWidget(self.ed_nueva_area, 1)
-        self.btn_agregar_area = SecondaryButton("+ Agregar Área")
+        self.chk_copiar_kpis_area = QCheckBox("Copiar KPIs base")
+        self.chk_copiar_kpis_area.setChecked(True)
+        ba_l.addWidget(self.chk_copiar_kpis_area)
+        self.btn_agregar_area = SecondaryButton("+ Nueva Área")
+        self.btn_agregar_area.setMinimumWidth(112)
         self.btn_agregar_area.clicked.connect(self._agregar_area)
         ba_l.addWidget(self.btn_agregar_area)
         la.addWidget(bar_area)
@@ -803,11 +875,12 @@ class KpiGlobalTab(QWidget):
         ])
         self.tbl_cfg_kpis.verticalHeader().setVisible(False)
         self.tbl_cfg_kpis.verticalHeader().setDefaultSectionSize(self._ROW_H_CONFIG)
+        self.tbl_cfg_kpis.setMinimumHeight(210)
         kh = self.tbl_cfg_kpis.horizontalHeader()
         kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_cfg_kpis.setColumnWidth(0, 115)
+        self.tbl_cfg_kpis.setColumnWidth(0, 95)
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for ci, w_c in ((2, 125), (3, 125), (4, 135), (5, 110)):
+        for ci, w_c in ((2, 135), (3, 130), (4, 155), (5, 110)):
             kh.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
             self.tbl_cfg_kpis.setColumnWidth(ci, w_c)
         la.addWidget(self.tbl_cfg_kpis, 1)
@@ -880,22 +953,38 @@ class KpiGlobalTab(QWidget):
         lc.setContentsMargins(8, 10, 8, 8)
         lc.setSpacing(10)
 
-        self.tbl_personal = QTableWidget(0, 6)
-        self.tbl_personal.setHorizontalHeaderLabels(["Código", "Nombre Completo", "Área", "Puesto", "Estado", "ACCIONES"])
+        top_per_bar = QHBoxLayout()
+        self.lbl_personal_stats = QLabel("Personal registrado: 0 · Técnicos PESA vinculados: 0")
+        self.lbl_personal_stats.setProperty("role", "muted")
+        self.btn_sync_tecnicos = SecondaryButton("Sincronizar Técnicos")
+        self.btn_sync_tecnicos.setMinimumWidth(160)
+        self.btn_sync_tecnicos.clicked.connect(self._sincronizar_tecnicos)
+        top_per_bar.addWidget(self.lbl_personal_stats, 1)
+        top_per_bar.addWidget(self.btn_sync_tecnicos)
+        lc.addLayout(top_per_bar)
+
+        self.tbl_personal = QTableWidget(0, 7)
+        self.tbl_personal.setHorizontalHeaderLabels([
+            "Código", "Nombre Completo", "Área", "Puesto", "Usuario PESA", "Estado", "ACCIONES",
+        ])
         self.tbl_personal.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_personal.verticalHeader().setVisible(False)
-        self.tbl_personal.verticalHeader().setDefaultSectionSize(40)
+        self.tbl_personal.verticalHeader().setDefaultSectionSize(self._ROW_H_CONFIG)
         ph = self.tbl_personal.horizontalHeader()
         ph.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_personal.setColumnWidth(0, 120)
-        ph.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_personal.setColumnWidth(0, 108)
+        ph.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.tbl_personal.setColumnWidth(1, 195)
         ph.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_personal.setColumnWidth(2, 125)
-        ph.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl_personal.setColumnWidth(2, 110)
+        ph.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_personal.setColumnWidth(3, 135)
         ph.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_personal.setColumnWidth(4, 92)
+        self.tbl_personal.setColumnWidth(4, 155)
         ph.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_personal.setColumnWidth(5, self._W_ACCIONES_COL)
+        self.tbl_personal.setColumnWidth(5, 78)
+        ph.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.tbl_personal.setColumnWidth(6, self._W_ACCIONES_PERSONAL)
         lc.addWidget(self.tbl_personal, 1)
 
         add_per_card = QFrame()
@@ -906,10 +995,13 @@ class KpiGlobalTab(QWidget):
         self.ed_nuevo_emp_nom = QLineEdit()
         self.ed_nuevo_emp_nom.setPlaceholderText("Nombre completo del colaborador")
         self.cmb_nuevo_emp_area = QComboBox()
-        self.cmb_nuevo_emp_area.setMinimumWidth(145)
+        self.cmb_nuevo_emp_area.setMinimumWidth(140)
         self.ed_nuevo_emp_puesto = QLineEdit()
         self.ed_nuevo_emp_puesto.setPlaceholderText("Puesto")
-        self.btn_agregar_emp = PrimaryButton("+ Guardar Colaborador")
+        self.cmb_nuevo_emp_usuario = QComboBox()
+        self.cmb_nuevo_emp_usuario.setMinimumWidth(195)
+        self.cmb_nuevo_emp_usuario.addItem("Sin cuenta PESA", None)
+        self.btn_agregar_emp = PrimaryButton("+ Agregar Colaborador")
         self.btn_agregar_emp.clicked.connect(self._guardar_colaborador)
         self.btn_cancel_emp = SecondaryButton("Cancelar")
         self.btn_cancel_emp.setVisible(False)
@@ -917,11 +1009,12 @@ class KpiGlobalTab(QWidget):
         ap_l.addWidget(self.ed_nuevo_emp_nom, 2)
         ap_l.addWidget(self.cmb_nuevo_emp_area)
         ap_l.addWidget(self.ed_nuevo_emp_puesto, 1)
+        ap_l.addWidget(self.cmb_nuevo_emp_usuario)
         ap_l.addWidget(self.btn_cancel_emp)
         ap_l.addWidget(self.btn_agregar_emp)
         lc.addWidget(add_per_card)
 
-        self.cfg_subtabs.addTab(sub_a, "Ponderaciones de KPIs y Metas")
+        self.cfg_subtabs.addTab(sub_a, "Áreas y Ponderaciones")
         self.cfg_subtabs.addTab(sub_b, "Faltas y Sub-criterios")
         self.cfg_subtabs.addTab(sub_c, "Catálogo de Personal Evaluado")
         lay.addWidget(self.cfg_subtabs, 1)
@@ -1017,36 +1110,67 @@ class KpiGlobalTab(QWidget):
             )
         )
 
-    def _ejecutar_accion_async(self, action_name: str, fn: Callable[[], Any], status_msg: str = "Guardando...") -> None:
+    def _ejecutar_accion_async(
+        self,
+        action_name: str,
+        fn: Callable[[], Any],
+        status_msg: str = "Guardando...",
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self._action_seq += 1
+        seq = self._action_seq
+        if meta:
+            self._pending_action_meta[seq] = dict(meta)
         self.lbl_status.setText(status_msg)
-        QThreadPool.globalInstance().start(_KpiGlobalActionWorker(self._action_seq, action_name, fn, self._bridge))
+        QThreadPool.globalInstance().start(_KpiGlobalActionWorker(seq, action_name, fn, self._bridge))
 
     def _on_action_done(self, seq: int, action_name: str, result: object) -> None:
-        if seq != self._action_seq:
-            return
+        meta = self._pending_action_meta.pop(seq, {})
         self.lbl_status.setText("Listo")
         if isinstance(result, dict) and result.get("config"):
             self._aplicar_config(result["config"])
         if action_name in ("crear_eval", "actualizar_eval"):
             self._limpiar_formulario_captura()
+            self._swr.invalidate(drop_data=True)
             show_toast(self, "Evaluación guardada correctamente.", level="success")
             self.subtabs.setCurrentIndex(0)
             self.recargar_todo(force_config=False)
         elif action_name == "eliminar_eval":
+            eid = meta.get("eval_id")
+            if eid is not None:
+                self._deleting_eval_ids.discard(int(eid))
+                self._evaluaciones = [e for e in self._evaluaciones if str(e.get("id")) != str(eid)]
+            self._swr.invalidate(drop_data=True)
+            self._render_historial()
             show_toast(self, "Evaluación eliminada.", level="success")
             self.recargar_todo(force_config=False)
         elif action_name == "guardar_config":
+            self._swr.invalidate(drop_data=True)
             show_toast(self, "Ponderaciones y configuración guardadas.", level="success")
             self.recargar_todo(force_config=True)
-        elif action_name == "guardar_personal":
+        elif action_name in ("crear_area", "renombrar_area", "eliminar_area"):
+            self._swr.invalidate(drop_data=True)
+            show_toast(self, "Áreas actualizadas correctamente.", level="success")
+            self.recargar_todo(force_config=True)
+        elif action_name in ("guardar_personal", "eliminar_personal"):
             self._limpiar_form_personal()
+            self._swr.invalidate(drop_data=True)
             show_toast(self, "Catálogo de personal actualizado.", level="success")
+            self.recargar_todo(force_config=True)
+        elif action_name == "sync_tecnicos":
+            self._swr.invalidate(drop_data=True)
+            sync_info = result.get("sync") if isinstance(result, dict) else {}
+            n_ins = int((sync_info or {}).get("insertados") or 0)
+            n_vinc = int((sync_info or {}).get("vinculados") or 0)
+            show_toast(self, f"Técnicos sincronizados ({n_vinc} vinculados, {n_ins} nuevos).", level="success")
             self.recargar_todo(force_config=True)
 
     def _on_action_err(self, seq: int, _action_name: str, err_msg: str) -> None:
-        if seq != self._action_seq:
-            return
+        meta = self._pending_action_meta.pop(seq, {})
+        eid = meta.get("eval_id")
+        if eid is not None:
+            self._deleting_eval_ids.discard(int(eid))
+            self._render_historial()
         self.lbl_status.setText(f"Error: {err_msg}")
         QMessageBox.warning(self, "Operación rechazada", err_msg)
 
@@ -1151,6 +1275,20 @@ class KpiGlobalTab(QWidget):
             self.cmb_cfg_area.blockSignals(False)
             self.cmb_nuevo_emp_area.blockSignals(False)
 
+        prev_usr = self.cmb_nuevo_emp_usuario.currentData()
+        self.cmb_nuevo_emp_usuario.blockSignals(True)
+        try:
+            self.cmb_nuevo_emp_usuario.clear()
+            self.cmb_nuevo_emp_usuario.addItem("Sin cuenta PESA", None)
+            for u in (cfg.get("usuarios_pesa") or []):
+                uid = int(u["id"])
+                lbl = f"{u.get('nombre_completo') or u.get('usuario')} (@{u.get('usuario','')}) · {u.get('rol','')}"
+                self.cmb_nuevo_emp_usuario.addItem(lbl, uid)
+            idx_u = self.cmb_nuevo_emp_usuario.findData(prev_usr)
+            self.cmb_nuevo_emp_usuario.setCurrentIndex(idx_u if idx_u >= 0 else 0)
+        finally:
+            self.cmb_nuevo_emp_usuario.blockSignals(False)
+
         self._on_cap_area_changed()
         self._render_config_all()
         self._sync_role_permissions()
@@ -1173,6 +1311,7 @@ class KpiGlobalTab(QWidget):
             self.tbl_ranking.setRowCount(0)
             for row_idx, r in enumerate(ranking):
                 self.tbl_ranking.insertRow(row_idx)
+                self.tbl_ranking.setRowHeight(row_idx, self._ROW_H_RANKING)
                 calif = float(r.get("calificacion") or 0.0)
                 sem = str(r.get("semaforo") or "ROJO")
                 pdf_pct = r.get("calidad_pdf_pct")
@@ -1183,7 +1322,7 @@ class KpiGlobalTab(QWidget):
                 it_pos.setData(Qt.ItemDataRole.UserRole, r)
                 self.tbl_ranking.setItem(row_idx, 0, it_pos)
                 self.tbl_ranking.setItem(row_idx, 1, QTableWidgetItem(str(r.get("nombre_completo") or "")))
-                self.tbl_ranking.setItem(row_idx, 2, QTableWidgetItem(f"{r.get('puesto','')} · {r.get('area','')}"))
+                self.tbl_ranking.setItem(row_idx, 2, QTableWidgetItem(f"{r.get('area','')} · {r.get('puesto','')}"))
 
                 desglose = r.get("desglose_kpis") or {}
                 col_c = 3
@@ -1243,6 +1382,14 @@ class KpiGlobalTab(QWidget):
             f"{person.get('puesto','')} · Área: {person.get('area','')} · "
             f"{int(person.get('total_evaluaciones') or 0)} evaluaciones"
         )
+        uid_p = person.get("usuario_id")
+        if uid_p is not None:
+            usr_meta = next((u for u in (self._config.get("usuarios_pesa") or []) if int(u["id"]) == int(uid_p)), None)
+            u_txt = f"@{usr_meta.get('usuario')}" if usr_meta else f"ID #{uid_p}"
+            self.lbl_det_vinculo.setText(f"Cuenta PESA vinculada ({u_txt})")
+            self.lbl_det_vinculo.setVisible(True)
+        else:
+            self.lbl_det_vinculo.setVisible(False)
         pdf_pct = person.get("calidad_pdf_pct")
         pdf_aud = person.get("calidad_pdf_auditados")
         if pdf_pct is not None:
@@ -1297,12 +1444,18 @@ class KpiGlobalTab(QWidget):
                 acc_l = QHBoxLayout(acc_box)
                 acc_l.setContentsMargins(4, 4, 4, 4)
                 acc_l.setSpacing(6)
+                eid_val = int(ev["id"])
+                is_deleting = eid_val in self._deleting_eval_ids
                 btn_ed = self._make_table_btn("Editar", min_w=72)
-                btn_ed.clicked.connect(lambda _c=False, item=ev: self._cargar_para_editar(item))
+                btn_ed.setEnabled(not is_deleting)
+                btn_ed.clicked.connect(lambda _c=False, item=dict(ev): self._cargar_para_editar(item))
                 acc_l.addWidget(btn_ed)
                 if is_adm:
-                    btn_del = self._make_table_btn("Eliminar", min_w=80)
-                    btn_del.clicked.connect(lambda _c=False, eid=int(ev["id"]): self._eliminar_evaluacion(eid))
+                    btn_del = self._make_table_btn("..." if is_deleting else "Eliminar", min_w=80)
+                    btn_del.setEnabled(not is_deleting)
+                    btn_del.clicked.connect(
+                        lambda _c=False, eid=eid_val, bd=btn_del, be=btn_ed: self._eliminar_evaluacion(eid, bd, be)
+                    )
                     acc_l.addWidget(btn_del)
                 else:
                     acc_l.addStretch()
@@ -1456,29 +1609,52 @@ class KpiGlobalTab(QWidget):
 
     def _render_cfg_personal(self) -> None:
         area_by_id = {int(a["id"]): str(a.get("nombre") or "") for a in (self._config.get("areas") or [])}
+        usr_by_id = {int(u["id"]): u for u in (self._config.get("usuarios_pesa") or []) if u.get("id") is not None}
+        personal = list(self._config.get("personal") or [])
+        n_activos = sum(1 for p in personal if p.get("activo", True))
+        n_vinc = sum(1 for p in personal if p.get("activo", True) and p.get("usuario_id") is not None)
+        if hasattr(self, "lbl_personal_stats"):
+            self.lbl_personal_stats.setText(
+                f"Personal registrado: {len(personal)} ({n_activos} activos) · Cuentas PESA vinculadas: {n_vinc}"
+            )
+
         self.tbl_personal.setRowCount(0)
-        for idx, emp in enumerate(self._config.get("personal") or []):
+        for idx, emp in enumerate(personal):
             eid = int(emp["id"])
             act = bool(emp.get("activo", True))
+            uid_emp = emp.get("usuario_id")
+            usr_meta = usr_by_id.get(int(uid_emp)) if uid_emp is not None else None
+            if usr_meta:
+                badge_usr = "Técnico · Auto" if usr_meta.get("es_tecnico") else str(usr_meta.get("rol") or "PESA")
+                usr_txt = f"@{usr_meta.get('usuario')} ({badge_usr})"
+            elif uid_emp is not None:
+                usr_txt = f"ID #{uid_emp}"
+            else:
+                usr_txt = "—"
+
             self.tbl_personal.insertRow(idx)
-            self.tbl_personal.setRowHeight(idx, 40)
+            self.tbl_personal.setRowHeight(idx, self._ROW_H_CONFIG)
             self.tbl_personal.setItem(idx, 0, QTableWidgetItem(str(emp.get("codigo_empleado") or "")))
             self.tbl_personal.setItem(idx, 1, QTableWidgetItem(str(emp.get("nombre_completo") or "")))
             self.tbl_personal.setItem(idx, 2, QTableWidgetItem(area_by_id.get(int(emp.get("area_id") or 0), "")))
             self.tbl_personal.setItem(idx, 3, QTableWidgetItem(str(emp.get("puesto") or "")))
-            self.tbl_personal.setItem(idx, 4, QTableWidgetItem("Activo" if act else "Inactivo"))
+            self.tbl_personal.setItem(idx, 4, QTableWidgetItem(usr_txt))
+            self.tbl_personal.setItem(idx, 5, QTableWidgetItem("Activo" if act else "Inactivo"))
 
             acc = QWidget()
             al = QHBoxLayout(acc)
             al.setContentsMargins(4, 4, 4, 4)
             al.setSpacing(6)
             btn_ed = self._make_table_btn("Editar", min_w=72)
-            btn_ed.clicked.connect(lambda _c=False, item=emp: self._cargar_emp_editar(item))
-            btn_tog = self._make_table_btn("Baja" if act else "Alta", min_w=72)
-            btn_tog.clicked.connect(lambda _c=False, item=emp: self._toggle_emp_activo(item))
+            btn_ed.clicked.connect(lambda _c=False, item=dict(emp): self._cargar_emp_editar(item))
+            btn_tog = self._make_table_btn("Baja" if act else "Alta", min_w=68)
+            btn_tog.clicked.connect(lambda _c=False, item=dict(emp): self._toggle_emp_activo(item))
+            btn_del = self._make_table_btn("Eliminar", min_w=78)
+            btn_del.clicked.connect(lambda _c=False, xid=eid, nom=str(emp.get("nombre_completo") or ""): self._eliminar_colaborador(xid, nom))
             al.addWidget(btn_ed)
             al.addWidget(btn_tog)
-            self.tbl_personal.setCellWidget(idx, 5, acc)
+            al.addWidget(btn_del)
+            self.tbl_personal.setCellWidget(idx, 6, acc)
 
     # =========================================================================
     # Captura y Edición de Evaluaciones
@@ -1641,22 +1817,37 @@ class KpiGlobalTab(QWidget):
                 "Guardando evaluación...",
             )
 
-    def _eliminar_evaluacion(self, eval_id: int) -> None:
+    def _eliminar_evaluacion(
+        self,
+        eval_id: int,
+        btn_del: Optional[QPushButton] = None,
+        btn_ed: Optional[QPushButton] = None,
+    ) -> None:
         if not self._is_admin():
             QMessageBox.warning(self, "Acceso denegado", "Solo Administrador puede eliminar evaluaciones.")
+            return
+        eid = int(eval_id)
+        if eid in self._deleting_eval_ids:
             return
         resp = QMessageBox.question(
             self,
             "Eliminar evaluación",
-            f"¿Eliminar permanentemente la evaluación #{eval_id}?",
+            f"¿Eliminar permanentemente la evaluación #{eid}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if resp != QMessageBox.StandardButton.Yes:
             return
+        self._deleting_eval_ids.add(eid)
+        if btn_del is not None:
+            btn_del.setEnabled(False)
+            btn_del.setText("...")
+        if btn_ed is not None:
+            btn_ed.setEnabled(False)
         self._ejecutar_accion_async(
             "eliminar_eval",
-            lambda: self._repo.eliminar_evaluacion(eval_id),
-            f"Eliminando evaluación #{eval_id}...",
+            lambda xid=eid: self._repo.eliminar_evaluacion(xid),
+            f"Eliminando evaluación #{eid}...",
+            meta={"eval_id": eid},
         )
 
     # =========================================================================
@@ -1693,11 +1884,50 @@ class KpiGlobalTab(QWidget):
         if not nom:
             QMessageBox.warning(self, "Dato requerido", "Escribe el nombre de la nueva área.")
             return
+        copiar_base = bool(self.chk_copiar_kpis_area.isChecked())
         self.ed_nueva_area.clear()
         self._ejecutar_accion_async(
-            "guardar_config",
-            lambda: self._repo.guardar_config({"nueva_area": {"nombre": nom}}),
-            "Agregando área...",
+            "crear_area",
+            lambda: self._repo.crear_area({"nombre": nom, "copiar_kpis_base": copiar_base}),
+            f"Creando área '{nom}'...",
+        )
+
+    def _renombrar_area(self) -> None:
+        if not self._is_admin():
+            return
+        area_id = self.cmb_cfg_area.currentData()
+        cur_nom = self.cmb_cfg_area.currentText().strip()
+        if not area_id:
+            return
+        nuevo_nom, ok = QInputDialog.getText(self, "Renombrar Área", "Nuevo nombre del área:", text=cur_nom)
+        nuevo_nom = str(nuevo_nom or "").strip()
+        if not ok or not nuevo_nom or nuevo_nom == cur_nom:
+            return
+        self._ejecutar_accion_async(
+            "renombrar_area",
+            lambda aid=int(area_id), n=nuevo_nom: self._repo.actualizar_area(aid, {"nombre": n}),
+            f"Renombrando área '{cur_nom}'...",
+        )
+
+    def _eliminar_area(self) -> None:
+        if not self._is_admin():
+            return
+        area_id = self.cmb_cfg_area.currentData()
+        cur_nom = self.cmb_cfg_area.currentText().strip()
+        if not area_id:
+            return
+        resp = QMessageBox.question(
+            self,
+            "Eliminar Área",
+            f"¿Eliminar o desactivar el área '{cur_nom}'?\nSi tiene personal o evaluaciones registradas se marcará como inactiva.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        self._ejecutar_accion_async(
+            "eliminar_area",
+            lambda aid=int(area_id): self._repo.eliminar_area(aid),
+            f"Eliminando área '{cur_nom}'...",
         )
 
     def _agregar_kpi_area(self) -> None:
@@ -1787,6 +2017,8 @@ class KpiGlobalTab(QWidget):
         idx = self.cmb_nuevo_emp_area.findData(int(emp.get("area_id") or 1))
         if idx >= 0:
             self.cmb_nuevo_emp_area.setCurrentIndex(idx)
+        idx_u = self.cmb_nuevo_emp_usuario.findData(emp.get("usuario_id"))
+        self.cmb_nuevo_emp_usuario.setCurrentIndex(idx_u if idx_u >= 0 else 0)
         self.btn_agregar_emp.setText("Actualizar Colaborador")
         self.btn_cancel_emp.setVisible(True)
 
@@ -1794,7 +2026,8 @@ class KpiGlobalTab(QWidget):
         self._editing_emp_id = None
         self.ed_nuevo_emp_nom.clear()
         self.ed_nuevo_emp_puesto.clear()
-        self.btn_agregar_emp.setText("+ Guardar Colaborador")
+        self.cmb_nuevo_emp_usuario.setCurrentIndex(0)
+        self.btn_agregar_emp.setText("+ Agregar Colaborador")
         self.btn_cancel_emp.setVisible(False)
 
     def _toggle_emp_activo(self, emp: Dict[str, Any]) -> None:
@@ -1804,13 +2037,40 @@ class KpiGlobalTab(QWidget):
             "area_id": int(emp.get("area_id") or 1),
             "nombre_completo": str(emp.get("nombre_completo") or ""),
             "puesto": str(emp.get("puesto") or ""),
+            "usuario_id": emp.get("usuario_id"),
             "activo": not bool(emp.get("activo", True)),
         }
         eid = int(emp["id"])
         self._ejecutar_accion_async(
             "guardar_personal",
-            lambda: self._repo.guardar_personal(payload, empleado_id=eid),
+            lambda p=payload, xid=eid: self._repo.guardar_personal(p, empleado_id=xid),
             "Actualizando estado...",
+        )
+
+    def _eliminar_colaborador(self, empleado_id: int, nombre: str) -> None:
+        if not self._is_admin():
+            return
+        resp = QMessageBox.question(
+            self,
+            "Eliminar colaborador",
+            f"¿Eliminar a '{nombre}' del catálogo de KPI Global?\nSi ya tiene evaluaciones históricas se dará de baja lógica.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        self._ejecutar_accion_async(
+            "eliminar_personal",
+            lambda xid=int(empleado_id): self._repo.eliminar_personal(xid),
+            f"Eliminando colaborador '{nombre}'...",
+        )
+
+    def _sincronizar_tecnicos(self) -> None:
+        if not self._is_admin():
+            return
+        self._ejecutar_accion_async(
+            "sync_tecnicos",
+            lambda: self._repo.sincronizar_tecnicos(),
+            "Sincronizando técnicos activos de Servicios PESA...",
         )
 
     def _guardar_colaborador(self) -> None:
@@ -1822,11 +2082,18 @@ class KpiGlobalTab(QWidget):
             QMessageBox.warning(self, "Dato requerido", "Escribe el nombre completo del colaborador.")
             return
         area_id = self.cmb_nuevo_emp_area.currentData() or (self._config.get("areas") or [{}])[0].get("id") or 1
-        payload = {"area_id": int(area_id), "nombre_completo": nom, "puesto": puesto, "activo": True}
+        uid = self.cmb_nuevo_emp_usuario.currentData()
+        payload = {
+            "area_id": int(area_id),
+            "nombre_completo": nom,
+            "puesto": puesto,
+            "usuario_id": int(uid) if uid is not None else None,
+            "activo": True,
+        }
         edit_eid = self._editing_emp_id
         self._ejecutar_accion_async(
             "guardar_personal",
-            lambda: self._repo.guardar_personal(payload, empleado_id=edit_eid),
+            lambda p=payload, xid=edit_eid: self._repo.guardar_personal(p, empleado_id=xid),
             "Guardando colaborador...",
         )
 
