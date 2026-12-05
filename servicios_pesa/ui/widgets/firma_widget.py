@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import base64
 import logging
+import weakref
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QPointF, QRectF, QThread, pyqtSignal, QByteArray, QBuffer, QIODevice
+from PyQt6.QtCore import Qt, QPointF, QRectF, QThread, QRunnable, QThreadPool, QTimer, QObject, pyqtSignal, QByteArray, QBuffer, QIODevice
 from PyQt6.QtGui import QPainter, QPen, QColor, QImage, QPixmap, QPainterPath
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -36,8 +37,33 @@ _RED_HOVER = "#A60D26"
 _SURFACE = "#F2F2F7"
 
 
+class _AsyncResultSignal(QObject):
+    finished = pyqtSignal(object, object)
+
+
+_ACTIVE_FIRMA_SIGNALS: set[_AsyncResultSignal] = set()
+
+
+class _AsyncFnTask(QRunnable):
+    """Ejecuta una llamada de red/repositorio en QThreadPool sin bloquear la UI."""
+
+    def __init__(self, fn, sig: _AsyncResultSignal):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._fn = fn
+        self._sig = sig
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self._sig.finished.emit(res, None)
+        except Exception as exc:
+            self._sig.finished.emit(None, str(exc))
+
+
 class _LoadFirmaWorker(QThread):
     loaded = pyqtSignal(str)
+    loaded_meta = pyqtSignal(dict)
     empty = pyqtSignal()
     failed = pyqtSignal(str)
 
@@ -47,32 +73,16 @@ class _LoadFirmaWorker(QThread):
 
     def run(self) -> None:
         try:
-            from services.api_client import api_client
-            if api_client.should_use_api():
-                resp = api_client.get("/api/usuarios/mi-firma", timeout=(10.0, 30.0))
-                if getattr(resp, "status_code", 0) != 200:
-                    raise RuntimeError(f"Error cargando firma desde Render (HTTP {getattr(resp, 'status_code', 0)})")
-                data = resp.json() or {}
-                b64 = str(data.get("firma_base64") or "").strip()
-                if b64:
-                    self.loaded.emit(b64)
-                else:
-                    self.empty.emit()
-                return
-
-            with db_pool.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') FROM cat_tecnicos WHERE id = %s",
-                        (self._uid,),
-                    )
-                    row = cur.fetchone()
-                    if row and row[0] and str(row[0]).strip():
-                        self.loaded.emit(str(row[0]).strip())
-                        return
-            self.empty.emit()
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            meta = InformeAjusteDesktopRepo().obtener_mi_firma() or {}
+            b64 = str(meta.get("firma_base64") or "").strip()
+            self.loaded_meta.emit(meta)
+            if b64:
+                self.loaded.emit(b64)
+            else:
+                self.empty.emit()
         except Exception as exc:
-            logger.error("Error cargando firma desde BD: %s", exc)
+            logger.error("Error cargando firma desde servidor: %s", exc)
             self.failed.emit(str(exc))
 
 
@@ -89,10 +99,13 @@ class _SaveFirmaWorker(QThread):
         closed_orders: list[tuple] = []
         try:
             from services.api_client import api_client
+            from services.informe_ajuste_service import sanear_firma_png_b64
+
+            b64_clean = sanear_firma_png_b64(self._b64)
             if api_client.should_use_api():
                 resp = api_client.put(
                     "/api/usuarios/mi-firma",
-                    json_body={"firma_base64": self._b64},
+                    json_body={"firma_base64": b64_clean},
                     timeout=(10.0, 30.0),
                 )
                 if getattr(resp, "status_code", 0) != 200:
@@ -102,18 +115,27 @@ class _SaveFirmaWorker(QThread):
                     except Exception:
                         detail = str(getattr(resp, "text", "") or "")[:200]
                     raise RuntimeError(detail or f"Error guardando firma (HTTP {getattr(resp, 'status_code', 0)})")
-                self.saved_ok.emit(self._b64, 0)
+                self.saved_ok.emit(b64_clean, 0)
                 return
 
             with db_pool.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE cat_tecnicos SET firma_digital = %s, firma_base64 = %s, firma_actualizada_at = CURRENT_TIMESTAMP WHERE id = %s RETURNING id",
-                        (self._b64, self._b64, self._uid),
+                        """
+                        UPDATE cat_tecnicos
+                        SET firma_digital = %s,
+                            firma_base64 = %s,
+                            firma_actualizada_at = CURRENT_TIMESTAMP,
+                            firma_solicitada_tablet = FALSE,
+                            firma_solicitada_at = NULL
+                        WHERE id = %s
+                        RETURNING id
+                        """,
+                        (b64_clean, b64_clean, self._uid),
                     )
                     upd_tec = cur.fetchone()
                     if not upd_tec:
-                        raise RuntimeError(f"No existe el perfil de técnico id={self._uid} en PostgreSQL.")
+                        raise RuntimeError(f"No existe el perfil de usuario id={self._uid} en PostgreSQL.")
 
                     cur.execute(
                         """
@@ -141,11 +163,11 @@ class _SaveFirmaWorker(QThread):
                                 OR estatus IN ('Cerrado', 'CERRADO', 'Cerrada')
                               )
                             """,
-                            (self._b64, self._b64, self._uid),
+                            (b64_clean, b64_clean, self._uid),
                         )
                 conn.commit()
 
-            # Regenerar PDFs fuera de la transacción SQLite/PG en segundo plano
+            # Regenerar PDFs fuera de la transacción PG en segundo plano
             if closed_orders:
                 try:
                     from services.pdf_router import regenerar_pdf
@@ -157,9 +179,9 @@ class _SaveFirmaWorker(QThread):
                 except Exception as exc_router:
                     logger.warning("pdf_router no disponible: %s", exc_router)
 
-            self.saved_ok.emit(self._b64, len(closed_orders))
+            self.saved_ok.emit(b64_clean, len(closed_orders))
         except Exception as exc:
-            logger.error("Error guardando firma en BD: %s", exc)
+            logger.error("Error guardando firma en servidor: %s", exc)
             self.failed.emit(str(exc))
 
 
@@ -297,14 +319,25 @@ class DrawingCanvas(QWidget):
         return len(self._strokes) == 0 or total_pts < 2
 
     def get_base64(self, min_width: int = 560, min_height: int = 220) -> str:
-        """Retorna la firma como imagen PNG transparente nítida en Base64."""
+        """Retorna la firma como imagen PNG RGB opaca sobre fondo blanco (#FFFFFF) en Base64."""
         if self.is_empty():
             return ""
         if self._preloaded_pixmap is not None and not self._strokes:
+            out_w = max(min_width, self._preloaded_pixmap.width())
+            out_h = max(min_height, self._preloaded_pixmap.height())
+            img_pre = QImage(out_w, out_h, QImage.Format.Format_RGB32)
+            img_pre.fill(QColor("#FFFFFF"))
+            p_pre = QPainter(img_pre)
+            p_pre.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            scaled = self._preloaded_pixmap.scaled(
+                out_w, out_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            p_pre.drawPixmap((out_w - scaled.width()) // 2, (out_h - scaled.height()) // 2, scaled)
+            p_pre.end()
             ba = QByteArray()
             buf = QBuffer(ba)
             buf.open(QIODevice.OpenModeFlag.WriteOnly)
-            self._preloaded_pixmap.save(buf, "PNG")
+            img_pre.save(buf, "PNG")
             return bytes(ba.toBase64()).decode("ascii")
 
         src_w = max(1, self.width())
@@ -312,8 +345,8 @@ class DrawingCanvas(QWidget):
         out_w = max(min_width, src_w)
         out_h = max(min_height, src_h)
 
-        img = QImage(out_w, out_h, QImage.Format.Format_ARGB32)
-        img.fill(Qt.GlobalColor.transparent)
+        img = QImage(out_w, out_h, QImage.Format.Format_RGB32)
+        img.fill(QColor("#FFFFFF"))
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -495,17 +528,49 @@ class PesaSignatureDialog(QDialog):
 
 
 class FirmaWidget(QWidget):
-    """Pantalla Mi Firma para gestionar la firma digital del perfil de usuario."""
+    """Pantalla Mi Firma conectada 100% a Render PostgreSQL con sincronización Windows ↔ Tablet."""
 
     firma_guardada = pyqtSignal(str)
+    _POLL_INTERVAL_MS = 3500
+    _MAX_POLL_TICKS = 90
 
     def __init__(self, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._current_b64: str = ""
+        self._current_meta: dict = {}
         self._current_pixmap: Optional[QPixmap] = None
         self._load_worker: Optional[_LoadFirmaWorker] = None
         self._save_worker: Optional[_SaveFirmaWorker] = None
+        self._tablet_requested: bool = False
+        self._poll_count: int = 0
+        self._poll_in_flight: bool = False
+        self._req_in_flight: bool = False
+        self._is_closed: bool = False
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(self._POLL_INTERVAL_MS)
+        self._poll_timer.timeout.connect(self._on_poll_tick)
+
         self._setup_ui()
+
+    def _run_async(self, fn, callback) -> None:
+        sig = _AsyncResultSignal()
+        _ACTIVE_FIRMA_SIGNALS.add(sig)
+        weak_self = weakref.ref(self)
+
+        def _done(res, err):
+            _ACTIVE_FIRMA_SIGNALS.discard(sig)
+            sig.deleteLater()
+            w = weak_self()
+            if w is None or w._is_closed:
+                return
+            try:
+                callback(res, err)
+            except RuntimeError:
+                pass
+
+        sig.finished.connect(_done)
+        QThreadPool.globalInstance().start(_AsyncFnTask(fn, sig))
 
     def _setup_ui(self):
         self.setObjectName("firma_widget_root")
@@ -520,8 +585,8 @@ class FirmaWidget(QWidget):
         main_lay.addWidget(hdr)
 
         sub = QLabel(
-            "Registra o actualiza tu firma autógrafa digital. Se inserta automáticamente "
-            "en tus Órdenes de Servicio, formatos de campo y certificados PDF."
+            "Registra o actualiza tu firma autógrafa digital. Se sincroniza con Render y se inserta "
+            "automáticamente en Órdenes de Servicio, formatos de campo e Informes de Ajuste PDF."
         )
         sub.setWordWrap(True)
         sub.setProperty("role", "muted")
@@ -535,16 +600,51 @@ class FirmaWidget(QWidget):
         card_lay.setSpacing(14)
 
         status_row = QHBoxLayout()
+        status_row.setSpacing(8)
         self._status_dot = QFrame()
         self._status_dot.setFixedSize(6, 6)
         self._status_dot.setStyleSheet("background: #6E6E73; border-radius: 3px; border: none;")
         status_row.addWidget(self._status_dot)
 
-        self._lbl_status = QLabel("Consultando perfil de firma...")
+        self._lbl_status = QLabel("Consultando perfil de firma en Render...")
         self._lbl_status.setProperty("role", "muted")
         status_row.addWidget(self._lbl_status)
         status_row.addStretch()
+
+        self._lbl_meta = QLabel("")
+        self._lbl_meta.setProperty("role", "muted")
+        self._lbl_meta.setStyleSheet("font-size: 12px; color: #6E6E73; background: transparent;")
+        status_row.addWidget(self._lbl_meta)
         card_lay.addLayout(status_row)
+
+        # Banner no bloqueante cuando hay solicitud activa hacia Tablet
+        self._tablet_banner = QFrame()
+        self._tablet_banner.setObjectName("pesa_tablet_wait_banner")
+        self._tablet_banner.setStyleSheet(
+            "QFrame#pesa_tablet_wait_banner { "
+            "background: rgba(200, 16, 46, 0.08); border: 1px solid #C8102E; border-radius: 10px; }"
+        )
+        banner_lay = QHBoxLayout(self._tablet_banner)
+        banner_lay.setContentsMargins(14, 10, 14, 10)
+        banner_lay.setSpacing(10)
+        b_dot = QFrame()
+        b_dot.setFixedSize(8, 8)
+        b_dot.setStyleSheet("background: #C8102E; border-radius: 4px; border: none;")
+        banner_lay.addWidget(b_dot)
+        self._lbl_banner = QLabel(
+            "Solicitud enviada a la Tablet — firma ahí en Mi Firma o Recabar Firmas; "
+            "se sincronizará automáticamente aquí."
+        )
+        self._lbl_banner.setWordWrap(True)
+        self._lbl_banner.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        banner_lay.addWidget(self._lbl_banner, 1)
+        self._btn_cancelar_solicitud = QPushButton("Cancelar solicitud")
+        self._btn_cancelar_solicitud.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_cancelar_solicitud.setFixedHeight(30)
+        self._btn_cancelar_solicitud.clicked.connect(self._on_cancelar_solicitud_tablet)
+        banner_lay.addWidget(self._btn_cancelar_solicitud)
+        self._tablet_banner.hide()
+        card_lay.addWidget(self._tablet_banner)
 
         self._img_preview = QLabel("Sin firma registrada")
         self._img_preview.setObjectName("pesa_signature_preview")
@@ -566,15 +666,27 @@ class FirmaWidget(QWidget):
         btn_lay = QHBoxLayout()
         btn_lay.setSpacing(10)
 
-        self._btn_modal = QPushButton("Capturar en Modal")
+        self._btn_tablet = QPushButton("Capturar Firma en Tablet")
+        self._btn_tablet.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_tablet.setFixedHeight(38)
+        self._btn_tablet.setProperty("variant", "primary")
+        self._btn_tablet.clicked.connect(self._on_solicitar_tablet)
+
+        self._btn_sincronizar = QPushButton("Sincronizar Firma")
+        self._btn_sincronizar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_sincronizar.setFixedHeight(38)
+        self._btn_sincronizar.clicked.connect(self._on_sincronizar_clicked)
+
+        self._btn_modal = QPushButton("Capturar en PC (Modal)")
         self._btn_modal.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_modal.setFixedHeight(38)
         self._btn_modal.clicked.connect(self._on_abrir_modal)
 
-        self._btn_reemplazar = QPushButton("Reemplazar Firma")
+        self._btn_reemplazar = QPushButton("Reemplazar en PC")
         self._btn_reemplazar.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_reemplazar.setFixedHeight(38)
         self._btn_reemplazar.clicked.connect(self._on_reemplazar_clicked)
+        self._btn_reemplazar.hide()
 
         self._btn_limpiar = QPushButton("Limpiar")
         self._btn_limpiar.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -595,8 +707,10 @@ class FirmaWidget(QWidget):
         self._btn_guardar.clicked.connect(self._on_guardar_clicked)
         self._btn_guardar.hide()
 
-        btn_lay.addWidget(self._btn_modal)
+        btn_lay.addWidget(self._btn_tablet)
+        btn_lay.addWidget(self._btn_sincronizar)
         btn_lay.addStretch()
+        btn_lay.addWidget(self._btn_modal)
         btn_lay.addWidget(self._btn_reemplazar)
         btn_lay.addWidget(self._btn_cancelar)
         btn_lay.addWidget(self._btn_limpiar)
@@ -607,8 +721,21 @@ class FirmaWidget(QWidget):
         main_lay.addStretch()
 
     def showEvent(self, event):
+        self._is_closed = False
         super().showEvent(event)
         self._load_signature()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._stop_polling()
+
+    def closeEvent(self, event):
+        self._is_closed = True
+        self._stop_polling()
+        for w in (self._load_worker, self._save_worker):
+            if w is not None and w.isRunning():
+                w.wait(400)
+        super().closeEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -622,11 +749,13 @@ class FirmaWidget(QWidget):
     def _load_signature(self):
         uid = self._current_uid()
         if not uid:
-            self._set_status("Usuario sin perfil de técnico activo.", "#D97706")
+            self._set_status("Sin usuario autenticado activo.", "#D97706")
+            self._sync_action_buttons(tiene_firma=False)
             return
         if self._load_worker is not None and self._load_worker.isRunning():
             return
         self._load_worker = _LoadFirmaWorker(int(uid), self)
+        self._load_worker.loaded_meta.connect(self._on_firma_meta_loaded)
         self._load_worker.loaded.connect(self._on_firma_loaded)
         self._load_worker.empty.connect(self._on_firma_empty)
         self._load_worker.failed.connect(self._on_firma_load_error)
@@ -638,31 +767,88 @@ class FirmaWidget(QWidget):
         self._lbl_status.setStyleSheet(
             f"font-size: 13px; font-weight: 600; color: {_P['text_primary']}; background: transparent;"
         )
-        self._status_dot.setStyleSheet(f"background: {dot_color}; border-radius: 4px; border: none;")
+        self._status_dot.setStyleSheet(f"background: {dot_color}; border-radius: 3px; border: none;")
+
+    def _sync_action_buttons(self, tiene_firma: bool) -> None:
+        if self._canvas.isVisible():
+            self._btn_tablet.hide()
+            self._btn_sincronizar.hide()
+            self._btn_modal.hide()
+            self._btn_reemplazar.hide()
+            self._btn_cancelar.show()
+            self._btn_limpiar.show()
+            self._btn_guardar.show()
+            return
+
+        self._btn_cancelar.hide()
+        self._btn_limpiar.hide()
+        self._btn_guardar.hide()
+        self._btn_tablet.show()
+        self._btn_sincronizar.show()
+        self._btn_modal.show()
+
+        if tiene_firma:
+            self._btn_tablet.setText("Actualizar en Tablet")
+            self._btn_tablet.setProperty("variant", "")
+            self._btn_reemplazar.show()
+        else:
+            self._btn_tablet.setText("Capturar Firma en Tablet")
+            self._btn_tablet.setProperty("variant", "primary")
+            # Sin firma registrada no debe mostrarse "Reemplazar Firma"
+            self._btn_reemplazar.hide()
+        try:
+            self._btn_tablet.style().unpolish(self._btn_tablet)
+            self._btn_tablet.style().polish(self._btn_tablet)
+        except Exception:
+            pass
+
+    def _update_meta_label(self, meta: dict) -> None:
+        parts = []
+        puesto = str(meta.get("puesto_firma") or "").strip()
+        if puesto:
+            parts.append(f"Cargo: {puesto}")
+        upd = str(meta.get("firma_actualizada_at") or "").strip()
+        if upd:
+            parts.append(f"Actualizada: {upd[:16].replace('T', ' ')}")
+        self._lbl_meta.setText(" · ".join(parts))
+
+    def _on_firma_meta_loaded(self, meta: dict) -> None:
+        self._current_meta = dict(meta or {})
+        self._update_meta_label(self._current_meta)
+        solicitada = bool(self._current_meta.get("firma_solicitada_tablet"))
+        self._tablet_requested = solicitada
+        if solicitada:
+            self._tablet_banner.show()
+            if self.isVisible():
+                self._start_polling()
+        else:
+            self._tablet_banner.hide()
+            self._stop_polling()
 
     def _on_firma_loaded(self, b64: str) -> None:
         self._show_preview(b64)
 
     def _on_firma_empty(self) -> None:
-        self._set_status("Sin firma registrada — captura tu firma para comenzar.", "#D97706")
+        self._current_b64 = ""
+        self._current_pixmap = None
+        self._img_preview.show()
+        self._canvas.hide()
         self._img_preview.setPixmap(QPixmap())
-        self._img_preview.setText("Sin firma registrada")
+        self._img_preview.setText("Sin firma registrada — usa Tablet o Capturar en PC")
+        self._set_status("Sin firma registrada — captura tu firma para comenzar.", "#D97706")
+        self._sync_action_buttons(tiene_firma=False)
 
     def _on_firma_load_error(self, err: str) -> None:
-        self._set_status("No se pudo consultar la firma en el servidor.", "#C8102E")
-        self._img_preview.setText(f"Error de conexión: {err}")
+        self._set_status("No se pudo consultar la firma en Render.", "#C8102E")
+        self._img_preview.setText(f"Error de conexión con Render: {err}")
+        self._sync_action_buttons(tiene_firma=bool(self._current_b64))
 
     def _show_preview(self, b64_data: str):
         self._current_b64 = b64_data
         self._img_preview.show()
         self._canvas.hide()
-        self._btn_modal.show()
-        self._btn_reemplazar.show()
-        self._btn_cancelar.hide()
-        self._btn_limpiar.hide()
-        self._btn_guardar.hide()
-
-        self._set_status("Firma Registrada en Servidor", "#16A34A")
+        self._sync_action_buttons(tiene_firma=True)
+        self._set_status("Firma registrada y sincronizada en Render", "#16A34A")
 
         clean = b64_data
         if clean.startswith("data:image") and "base64," in clean:
@@ -694,44 +880,158 @@ class FirmaWidget(QWidget):
             )
         )
 
+    def _start_polling(self) -> None:
+        if not self._poll_timer.isActive():
+            self._poll_count = 0
+            self._poll_timer.start()
+
+    def _stop_polling(self) -> None:
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+
+    def _on_poll_tick(self) -> None:
+        if not self.isVisible() or not self._current_uid():
+            self._stop_polling()
+            return
+        if self._poll_in_flight:
+            return
+        self._poll_count += 1
+        if self._poll_count > self._MAX_POLL_TICKS:
+            self._stop_polling()
+            self._lbl_banner.setText(
+                "Espera automática pausada (5 min). Firma en la Tablet y pulsa «Sincronizar Firma»."
+            )
+            return
+        self._poll_in_flight = True
+        prev_b64 = self._current_b64
+        prev_upd = str(self._current_meta.get("firma_actualizada_at") or "")
+
+        def _fetch():
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            return InformeAjusteDesktopRepo().obtener_mi_firma()
+
+        def _done(res, err):
+            self._poll_in_flight = False
+            if err or not isinstance(res, dict):
+                return
+            b64 = str(res.get("firma_base64") or "").strip()
+            sol = bool(res.get("firma_solicitada_tablet"))
+            upd = str(res.get("firma_actualizada_at") or "")
+            self._current_meta = dict(res)
+            self._update_meta_label(res)
+            arrived = bool(b64) and (not sol or b64 != prev_b64 or (upd and upd != prev_upd))
+            if arrived:
+                self._tablet_requested = False
+                self._tablet_banner.hide()
+                self._stop_polling()
+                self._show_preview(b64)
+                self.firma_guardada.emit(b64)
+                self._notify_saved("Firma recibida y sincronizada desde la Tablet")
+
+        self._run_async(_fetch, _done)
+
+    def _on_solicitar_tablet(self) -> None:
+        if self._req_in_flight or not self._current_uid():
+            return
+        self._req_in_flight = True
+        self._btn_tablet.setEnabled(False)
+        self._btn_tablet.setText("Enviando a Tablet...")
+
+        def _call():
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            return InformeAjusteDesktopRepo().solicitar_firma_tablet()
+
+        def _done(res, err):
+            self._req_in_flight = False
+            self._btn_tablet.setEnabled(True)
+            self._sync_action_buttons(tiene_firma=bool(self._current_b64))
+            if err:
+                QMessageBox.warning(self, "Solicitud a Tablet", f"No se pudo enviar la solicitud:\n{err}")
+                return
+            self._tablet_requested = True
+            self._lbl_banner.setText(
+                "Solicitud enviada a la Tablet — firma ahí en Mi Firma o Recabar Firmas; "
+                "se sincronizará automáticamente aquí."
+            )
+            self._tablet_banner.show()
+            self._start_polling()
+            self._notify_saved("Solicitud enviada a la Tablet Android")
+
+        self._run_async(_call, _done)
+
+    def _on_cancelar_solicitud_tablet(self) -> None:
+        if self._req_in_flight:
+            return
+        self._stop_polling()
+        self._tablet_banner.hide()
+        self._tablet_requested = False
+
+        def _call():
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            return InformeAjusteDesktopRepo().cancelar_solicitud_tablet()
+
+        self._run_async(_call, lambda _r, _e: None)
+
+    def _on_sincronizar_clicked(self) -> None:
+        if self._req_in_flight or not self._current_uid():
+            return
+        self._req_in_flight = True
+        self._btn_sincronizar.setEnabled(False)
+        self._btn_sincronizar.setText("Sincronizando...")
+
+        def _call():
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            return InformeAjusteDesktopRepo().obtener_mi_firma()
+
+        def _done(res, err):
+            self._req_in_flight = False
+            self._btn_sincronizar.setEnabled(True)
+            self._btn_sincronizar.setText("Sincronizar Firma")
+            if err or not isinstance(res, dict):
+                self._on_firma_load_error(str(err or "Respuesta inválida"))
+                return
+            self._on_firma_meta_loaded(res)
+            b64 = str(res.get("firma_base64") or "").strip()
+            if b64:
+                self._show_preview(b64)
+                self.firma_guardada.emit(b64)
+                self._notify_saved("Firma sincronizada desde Render")
+            else:
+                self._on_firma_empty()
+
+        self._run_async(_call, _done)
+
     def _on_abrir_modal(self):
         uid = self._current_uid()
         b64 = PesaSignatureDialog.capturar(
             parent=self,
-            title="Actualizar Firma Digital",
+            title="Capturar Firma Digital en PC",
             uid_tecnico=uid,
             save_to_db=bool(uid),
         )
         if b64:
+            self._tablet_requested = False
+            self._tablet_banner.hide()
+            self._stop_polling()
             self._show_preview(b64)
             self.firma_guardada.emit(b64)
-            self._notify_saved("Firma guardada correctamente")
+            self._notify_saved("Firma guardada y sincronizada en Render")
 
     def _on_reemplazar_clicked(self):
         self._img_preview.hide()
         self._canvas.show()
         self._canvas.clear()
 
-        self._btn_modal.hide()
-        self._btn_reemplazar.hide()
-        self._btn_cancelar.show()
-        self._btn_limpiar.show()
-        self._btn_guardar.show()
+        self._sync_action_buttons(tiene_firma=bool(self._current_b64))
         self._btn_guardar.setEnabled(False)
-
         self._set_status("Traza tu nueva firma en el recuadro:", "#111827")
 
     def _on_cancelar_edicion(self):
+        self._canvas.hide()
         if self._current_b64:
             self._show_preview(self._current_b64)
         else:
-            self._canvas.hide()
-            self._img_preview.show()
-            self._btn_modal.show()
-            self._btn_reemplazar.show()
-            self._btn_cancelar.hide()
-            self._btn_limpiar.hide()
-            self._btn_guardar.hide()
+            self._on_firma_empty()
 
     def _on_signature_changed(self):
         self._btn_guardar.setEnabled(not self._canvas.is_empty())
@@ -739,7 +1039,7 @@ class FirmaWidget(QWidget):
     def _on_guardar_clicked(self):
         uid = self._current_uid()
         if not uid:
-            QMessageBox.warning(self, "Error", "No se identificó el ID del técnico en sesión.")
+            QMessageBox.warning(self, "Error", "No se identificó el ID de usuario en sesión.")
             return
 
         b64 = self._canvas.get_base64()
@@ -761,9 +1061,12 @@ class FirmaWidget(QWidget):
         self._btn_guardar.setText("Guardar y Sincronizar Firma")
         self._btn_limpiar.setEnabled(True)
         self._btn_cancelar.setEnabled(True)
+        self._tablet_requested = False
+        self._tablet_banner.hide()
+        self._stop_polling()
         self._show_preview(b64)
         self.firma_guardada.emit(b64)
-        msg = "Firma guardada correctamente"
+        msg = "Firma guardada correctamente en Render"
         if regen_count:
             msg = f"Firma guardada correctamente ({regen_count} PDF(s) actualizados)"
         self._notify_saved(msg)

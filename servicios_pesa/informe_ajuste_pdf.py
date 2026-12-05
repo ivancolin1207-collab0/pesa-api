@@ -1101,11 +1101,13 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     rev_nom = _clean_pdf_txt(datos.get("reviso_nombre") or "Control de Calidad") if esta_aprobado else "Revisó y Autorizó"
     c.drawCentredString(right_cx, line_y - 3.8 * mm, rev_nom)
     c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica", 7.0)
+    c.setFont("Helvetica", 6.6)
     if esta_aprobado:
         puesto_txt = _clean_pdf_txt(datos.get("reviso_puesto") or "Control de Calidad")
         rev_fecha = _fmt_fecha(datos.get("reviso_fecha")) if datos.get("reviso_fecha") else ""
-        sub_rev = f"{puesto_txt} - Pesaje Sistemas y Automatización" + (f" | {rev_fecha}" if rev_fecha else "")
+        sub_rev = f"Revisó y Autorizó - {puesto_txt} - Pesaje Sistemas y Automatización"
+        if rev_fecha:
+            sub_rev = f"{sub_rev} | {rev_fecha}"
     else:
         sub_rev = "Control de Calidad - Pesaje Sistemas y Automatización"
     c.drawCentredString(right_cx, line_y - sub_drop, sub_rev)

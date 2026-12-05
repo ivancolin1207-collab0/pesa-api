@@ -18,6 +18,7 @@ import '../services/local_db_service.dart';
 import '../services/metrology_helper.dart';
 import '../services/mi_calidad_service.dart';
 import '../services/pdf_storage_service.dart';
+import '../services/solicitudes_firma_service.dart';
 import '../services/sync_service.dart';
 import '../services/tipo_servicio_rules.dart';
 import '../theme/foldable_layout.dart';
@@ -179,7 +180,7 @@ class OsListScreen extends StatefulWidget {
   State<OsListScreen> createState() => _OsListScreenState();
 }
 
-class _OsListScreenState extends State<OsListScreen> {
+class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver {
   List<Map<String, dynamic>> _all      = [];
   List<Map<String, dynamic>> _filtered = [];
   bool _loading = true;
@@ -431,6 +432,7 @@ class _OsListScreenState extends State<OsListScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final auth = context.read<AuthService>();
     final usuario = AuthService.usuarioActual;
     final isAdmin = auth.isAdmin || (usuario != null && usuario.isAdmin);
@@ -461,7 +463,19 @@ class _OsListScreenState extends State<OsListScreen> {
           if (mounted) qSvc.sincronizarResumenYObservaciones(incluirLista: false);
         });
       } catch (_) {}
+      try {
+        context.read<SolicitudesFirmaService>().refrescar(force: true);
+      } catch (_) {}
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      try {
+        context.read<SolicitudesFirmaService>().refrescar(force: true);
+      } catch (_) {}
+    }
   }
 
   Future<void> _comprobarFirmaYDescargar() async {
@@ -534,6 +548,11 @@ class _OsListScreenState extends State<OsListScreen> {
         try {
           if (mounted) {
             await context.read<MiCalidadService>().sincronizarResumenYObservaciones(incluirLista: false);
+          }
+        } catch (_) {}
+        try {
+          if (mounted) {
+            await context.read<SolicitudesFirmaService>().refrescar(force: true);
           }
         } catch (_) {}
 
@@ -673,6 +692,7 @@ class _OsListScreenState extends State<OsListScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _searchDebounceTimer?.cancel();
     _remoteSearchDebounceTimer?.cancel();
     context.read<SyncService>().removeListener(_onSyncChanged);
@@ -3845,6 +3865,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
               color: _kCarmineRed,
               backgroundColor: c.border,
             ),
+          const _SolicitudFirmaWindowsBanner(),
           const _MiCalidadAlertCard(),
 
           // ── 2. KPI SUMMARY (Grid 2x2 Corporativo — cifras en tabular) ───
@@ -5012,6 +5033,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
           onToggleRepositorio: onToggleRepositorio,
         ),
         state._buildAdminEntrenamientoBar(context),
+        const _SolicitudFirmaWindowsBanner(),
         const _MiCalidadAlertCard(),
         if (state._searchingRemote)
           LinearProgressIndicator(
@@ -6599,6 +6621,94 @@ class _MiCalidadBellButton extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+class _SolicitudFirmaWindowsBanner extends StatelessWidget {
+  const _SolicitudFirmaWindowsBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    SolicitudesFirmaService? sigSvc;
+    AuthService? auth;
+    try {
+      sigSvc = context.watch<SolicitudesFirmaService>();
+      auth = context.watch<AuthService>();
+    } catch (_) {
+      return const SizedBox.shrink();
+    }
+    final username = auth.username ?? '';
+    final uid = auth.idTecnico ?? AuthService.usuarioActual?.id ?? AuthService.resolveKnownIdTecnico(username);
+    final sol = sigSvc.solicitudPrincipal(currentUserId: uid, isAdmin: auth.isAdmin);
+    if (sol == null) return const SizedBox.shrink();
+
+    final c = PesaColors.of(context);
+    final solId = int.tryParse('${sol['id'] ?? ''}');
+    final esPropia = uid != null && solId == uid;
+    final nombre = (sol['nombre_completo'] ?? sol['usuario'] ?? '').toString().trim();
+    final rol = (sol['rol'] ?? '').toString().trim();
+    final extraPend = sigSvc.count > 1 ? ' (+${sigSvc.count - 1} más)' : '';
+    final titulo = esPropia
+        ? 'Firma solicitada desde Windows · $nombre$extraPend'
+        : 'Firma solicitada desde Windows para $nombre ($rol)$extraPend';
+
+    return InkWell(
+      onTap: () {
+        if (esPropia || !auth!.isAdmin) {
+          context.go('/mi-firma', extra: {'solicitado_desde_pc': true});
+        } else {
+          context.go('/recabar-firmas', extra: {'usuario_id': solId});
+        }
+      },
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: _kCarmineRed, width: 1.2),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: const BoxDecoration(color: _kCarmineRed, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                titulo,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: _kCarmineRed,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Text(
+                'Firmar y Sincronizar',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

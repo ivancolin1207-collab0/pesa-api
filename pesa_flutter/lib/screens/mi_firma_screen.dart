@@ -10,6 +10,7 @@ import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/firma_tecnico_service.dart';
 import '../services/local_db_service.dart';
+import '../services/solicitudes_firma_service.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/captura_firma_tecnico_dialog.dart';
@@ -18,7 +19,8 @@ import '../widgets/signature_shield.dart';
 import '../utils/signature_png_exporter.dart';
 
 class MiFirmaScreen extends StatefulWidget {
-  const MiFirmaScreen({super.key});
+  final bool solicitadoDesdePc;
+  const MiFirmaScreen({super.key, this.solicitadoDesdePc = false});
   @override
   State<MiFirmaScreen> createState() => _MiFirmaScreenState();
 }
@@ -30,10 +32,12 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
     exportPenColor: PesaColors.signatureInk,
     exportBackgroundColor: Colors.transparent,
   );
+  final TextEditingController _puestoCtrl = TextEditingController();
 
   bool _cargando = false;
   bool _guardando = false;
   bool _isSigning = false;
+  bool _solicitadoDesdePc = false;
   String? _firmaActual;
   int _firmaPreviewRevision = 0;
   String? _statusMsg;
@@ -42,11 +46,13 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
   @override
   void initState() {
     super.initState();
+    _solicitadoDesdePc = widget.solicitadoDesdePc;
     _cargarFirmaActual();
   }
 
   @override
   void dispose() {
+    _puestoCtrl.dispose();
     _ctrl.dispose();
     super.dispose();
   }
@@ -71,13 +77,33 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
         });
       }
 
-      // 2. Sincronizar desde PostgreSQL / Render en segundo plano para reflejar paridad con Windows
-      final cloud = await FirmaTecnicoService.instance.syncFirmaFromCloud(username, idTec);
-      if (mounted && cloud != null && cloud.isNotEmpty && cloud != _firmaActual) {
+      // 2. Sincronizar desde PostgreSQL / Render (incluyendo puesto_firma y bandera de solicitud Windows)
+      final perfil = await ApiService.instance.getMiFirmaPerfil();
+      if (mounted && perfil != null) {
+        final cloudB64 = (perfil['firma_base64'] ?? '').toString().trim();
+        final puesto = (perfil['puesto_firma'] ?? '').toString().trim();
+        final solPc = perfil['firma_solicitada_tablet'] == true;
+        if (cloudB64.isNotEmpty) {
+          await FirmaTecnicoService.instance.saveFirma(username, cloudB64, idTecnico: idTec);
+        }
         setState(() {
-          _firmaActual = cloud;
-          _firmaPreviewRevision++;
+          if (puesto.isNotEmpty && _puestoCtrl.text.trim().isEmpty) {
+            _puestoCtrl.text = puesto;
+          }
+          _solicitadoDesdePc = solPc || widget.solicitadoDesdePc;
+          if (cloudB64.isNotEmpty && cloudB64 != _firmaActual) {
+            _firmaActual = cloudB64;
+            _firmaPreviewRevision++;
+          }
         });
+      } else {
+        final cloud = await FirmaTecnicoService.instance.syncFirmaFromCloud(username, idTec);
+        if (mounted && cloud != null && cloud.isNotEmpty && cloud != _firmaActual) {
+          setState(() {
+            _firmaActual = cloud;
+            _firmaPreviewRevision++;
+          });
+        }
       }
     } catch (e) {
       debugPrint('[MiFirma] Error cargando firma: $e');
@@ -174,11 +200,15 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
         } catch (_) {}
       }
 
-      // 2. Persistir en PostgreSQL / Render enviando Content-Type: application/json + Bearer token
+      // 2. Persistir en PostgreSQL / Render enviando Content-Type: application/json + Bearer token + puesto_firma
       bool serverOk = false;
       String? syncErr;
       try {
-        final confirmedB64 = await ApiService.instance.guardarFirmaPerfilConRespuesta(idTec, b64);
+        final res = await ApiService.instance.guardarMiFirmaConPuesto(
+          firmaBase64: b64,
+          puestoFirma: _puestoCtrl.text.trim(),
+        );
+        final confirmedB64 = (res['firma_base64'] ?? '').toString().trim();
         if (confirmedB64.isNotEmpty) {
           b64 = confirmedB64;
           await FirmaTecnicoService.instance.saveFirma(
@@ -189,19 +219,28 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
         }
         serverOk = true;
       } catch (e) {
-        syncErr = e.toString().replaceFirst('Exception: ', '');
+        final rawErr = e.toString().replaceFirst('Exception: ', '');
+        syncErr = rawErr.contains('SocketException') || rawErr.contains('TimeoutException')
+            ? 'Sin conexión a Render ($rawErr). Conéctate a internet y vuelve a pulsar Guardar para sincronizar hacia Windows.'
+            : rawErr;
         debugPrint('[MiFirma] Error sync servidor: $syncErr');
       }
 
       if (!mounted) return;
+      if (serverOk && idTec > 0) {
+        try {
+          context.read<SolicitudesFirmaService>().marcarCompletadaLocal(idTec);
+        } catch (_) {}
+      }
       setState(() {
         _firmaActual = b64;
         _firmaPreviewRevision++;
         _ctrl.clear();
+        if (serverOk) _solicitadoDesdePc = false;
         _statusIsError = !serverOk;
         _statusMsg = serverOk
-            ? 'Firma actualizada correctamente en el dispositivo y en el servidor.'
-            : 'Guardada localmente, error en servidor: $syncErr';
+            ? 'Firma guardada y sincronizada en Render (lista en Windows).'
+            : 'Guardada localmente; pendiente sync con Render: $syncErr';
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
@@ -308,8 +347,42 @@ class _MiFirmaScreenState extends State<MiFirmaScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     _buildHeader(c, auth, isWide),
+                    if (_solicitadoDesdePc) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: c.surface,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.brandAccent, width: 1.2),
+                        ),
+                        child: Row(
+                          children: [
+                            PesaSemanticDot(color: c.brandAccent),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Solicitud activa desde Windows: traza tu firma y pulsa «Guardar y Sincronizar» para reflejarla en la PC.',
+                                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     _buildFirmaActual(c),
+                    const SizedBox(height: 16),
+                    PesaCard(
+                      padding: const EdgeInsets.all(14),
+                      child: TextField(
+                        controller: _puestoCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Cargo en firma (ej. Jefe de Servicio, Control de Calidad)',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
                     const SizedBox(height: 16),
                     _buildCanvas(c),
                     const SizedBox(height: 14),

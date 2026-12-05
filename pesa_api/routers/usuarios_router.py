@@ -148,24 +148,33 @@ async def _guardar_firma_impl(target_id: int, request: Request, db, current_user
             detail="La firma digital en Base64 está vacía o es demasiado corta.",
         )
 
-    # Validar que sea Base64 decodificable válido (normalizando padding si falta)
-    pad = (-len(firma_b64)) % 4
-    if pad:
-        firma_b64 = firma_b64 + ("=" * pad)
+    # Validar PNG mágico y sanear sobre fondo blanco #FFFFFF RGB
+    import sys as _sys
+    from pathlib import Path as _Path
+    _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+    if _srv_dir not in _sys.path:
+        _sys.path.insert(0, _srv_dir)
     try:
-        decoded_bytes = base64.b64decode(firma_b64, validate=False)
-        if len(decoded_bytes) < 32:
-            raise ValueError(f"Imagen decodificada demasiado pequeña ({len(decoded_bytes)} bytes)")
-    except (binascii.Error, ValueError) as exc_b64:
-        logger.warning("[USUARIOS FIRMA] Base64 inválido para id=%s: %s", real_id, exc_b64)
+        from services.informe_ajuste_service import sanear_firma_png_b64
+        firma_b64 = sanear_firma_png_b64(firma_b64)
+    except ValueError as exc_png:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Formato Base64 de firma inválido: {exc_b64}",
-        ) from exc_b64
+            detail=str(exc_png),
+        ) from exc_png
 
     try:
         row = await db.fetchrow(
-            "UPDATE cat_tecnicos SET firma_digital = $1, firma_base64 = $1, firma_actualizada_at = NOW() WHERE id = $2 RETURNING id",
+            """
+            UPDATE cat_tecnicos
+            SET firma_digital = $1,
+                firma_base64 = $1,
+                firma_actualizada_at = NOW(),
+                firma_solicitada_tablet = FALSE,
+                firma_solicitada_at = NULL
+            WHERE id = $2
+            RETURNING id
+            """,
             firma_b64,
             real_id,
         )
@@ -173,7 +182,16 @@ async def _guardar_firma_impl(target_id: int, request: Request, db, current_user
             username = str(current_user.get("username") or "").strip()
             if username and real_id == (id_tecnico_de(current_user) or real_id):
                 row = await db.fetchrow(
-                    "UPDATE cat_tecnicos SET firma_digital = $1, firma_base64 = $1, firma_actualizada_at = NOW() WHERE LOWER(TRIM(usuario)) = LOWER(TRIM($2)) RETURNING id",
+                    """
+                    UPDATE cat_tecnicos
+                    SET firma_digital = $1,
+                        firma_base64 = $1,
+                        firma_actualizada_at = NOW(),
+                        firma_solicitada_tablet = FALSE,
+                        firma_solicitada_at = NULL
+                    WHERE LOWER(TRIM(usuario)) = LOWER(TRIM($2))
+                    RETURNING id
+                    """,
                     firma_b64,
                     username,
                 )

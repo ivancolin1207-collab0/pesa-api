@@ -13,6 +13,7 @@ import 'services/local_db_service.dart';
 import 'services/config_service.dart';
 import 'services/api_service.dart';
 import 'services/mi_calidad_service.dart';
+import 'services/solicitudes_firma_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/os_list_screen.dart';
 import 'screens/captura_screen.dart';
@@ -95,6 +96,7 @@ class PesaTabletApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => AuthService()),
         ChangeNotifierProvider(create: (_) => SyncService()),
         ChangeNotifierProvider(create: (_) => MiCalidadService()),
+        ChangeNotifierProvider(create: (_) => SolicitudesFirmaService()),
       ],
       child: ValueListenableBuilder<ThemeMode>(
         valueListenable: ThemeController.instance,
@@ -221,11 +223,21 @@ final _router = GoRouter(
     ),
     GoRoute(
       path: '/mi-firma',
-      builder: (ctx, state) => const MiFirmaScreen(),
+      builder: (ctx, state) {
+        final extra = state.extra is Map ? state.extra as Map : null;
+        return MiFirmaScreen(
+          solicitadoDesdePc: extra?['solicitado_desde_pc'] == true,
+        );
+      },
     ),
     GoRoute(
       path: '/recabar-firmas',
-      builder: (ctx, state) => const RecabarFirmasScreen(),
+      builder: (ctx, state) {
+        final extra = state.extra is Map ? state.extra as Map : null;
+        final rawId = extra?['usuario_id'];
+        final uid = rawId is int ? rawId : int.tryParse('${rawId ?? ''}');
+        return RecabarFirmasScreen(initialUsuarioId: uid);
+      },
     ),
     GoRoute(
       path: '/informes-ajuste',

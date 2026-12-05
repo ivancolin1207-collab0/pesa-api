@@ -10,6 +10,7 @@ import 'package:signature/signature.dart';
 
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/solicitudes_firma_service.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/pesa_components.dart';
@@ -17,7 +18,8 @@ import '../widgets/signature_shield.dart';
 import '../utils/signature_png_exporter.dart';
 
 class RecabarFirmasScreen extends StatefulWidget {
-  const RecabarFirmasScreen({super.key});
+  final int? initialUsuarioId;
+  const RecabarFirmasScreen({super.key, this.initialUsuarioId});
 
   @override
   State<RecabarFirmasScreen> createState() => _RecabarFirmasScreenState();
@@ -70,6 +72,12 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
     });
     try {
       final list = await ApiService.instance.getAdminUsuariosFirmas();
+      list.sort((a, b) {
+        final sa = a['firma_solicitada_tablet'] == true ? 1 : 0;
+        final sb = b['firma_solicitada_tablet'] == true ? 1 : 0;
+        if (sa != sb) return sb.compareTo(sa);
+        return (a['nombre_completo'] ?? '').toString().compareTo((b['nombre_completo'] ?? '').toString());
+      });
       if (!mounted) return;
       setState(() {
         _usuarios = list;
@@ -81,14 +89,24 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
             orElse: () => list.isNotEmpty ? list.first : _seleccionado!,
           );
         } else if (list.isNotEmpty) {
-          _seleccionarUsuario(list.first);
+          Map<String, dynamic> target = list.first;
+          if (widget.initialUsuarioId != null) {
+            target = list.firstWhere(
+              (u) => int.tryParse('${u['id'] ?? ''}') == widget.initialUsuarioId,
+              orElse: () => list.first,
+            );
+          }
+          _seleccionarUsuario(target);
         }
       });
     } catch (e) {
       if (!mounted) return;
+      final raw = e.toString().replaceFirst('Exception: ', '');
       setState(() {
         _loading = false;
-        _errorMsg = e.toString().replaceFirst('Exception: ', '');
+        _errorMsg = raw.contains('SocketException') || raw.contains('TimeoutException')
+            ? 'Sin conexión a Render. Verifica internet e intenta recargar.'
+            : raw;
       });
     }
   }
@@ -126,9 +144,12 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
       );
       if (!mounted) return;
       _ctrl.clear();
+      try {
+        context.read<SolicitudesFirmaService>().marcarCompletadaLocal(uid);
+      } catch (_) {}
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Firma de ${u['nombre_completo']} guardada en su perfil.'),
+          content: Text('Firma de ${u['nombre_completo']} guardada y sincronizada hacia Windows.'),
           backgroundColor: const Color(0xFF16A34A),
         ),
       );
@@ -137,9 +158,13 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
       }
     } catch (e) {
       if (!mounted) return;
+      final raw = e.toString().replaceFirst('Exception: ', '');
+      final msg = raw.contains('SocketException') || raw.contains('TimeoutException')
+          ? 'Sin conexión a Render: verifica WiFi/datos para sincronizar la firma.'
+          : 'Error al guardar firma: $raw';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Error al guardar firma: ${e.toString().replaceFirst('Exception: ', '')}'),
+          content: Text(msg),
           backgroundColor: const Color(0xFFC8102E),
         ),
       );
@@ -299,10 +324,30 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
               padding: EdgeInsets.all(24),
               child: Center(child: CircularProgressIndicator()),
             )
+          else if (_errorMsg != null)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _errorMsg!,
+                    style: TextStyle(color: c.brandAccent, fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _cargarUsuarios,
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('Reintentar'),
+                  ),
+                ],
+              ),
+            )
           else
             ...filtrados.map((u) {
               final selected = _seleccionado?['id'] == u['id'];
               final tiene = u['tiene_firma'] == true;
+              final solicitada = u['firma_solicitada_tablet'] == true;
               final rol = (u['rol'] ?? '').toString();
               return InkWell(
                 borderRadius: BorderRadius.circular(8),
@@ -314,7 +359,7 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
                     color: selected ? c.surfaceElevated : c.surface,
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(
-                      color: selected ? c.brandAccent : c.border,
+                      color: selected ? c.brandAccent : (solicitada ? c.brandAccent.withOpacity(0.55) : c.border),
                       width: selected ? 1.4 : 1.0,
                     ),
                   ),
@@ -325,7 +370,7 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
                         height: 7,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: tiene ? c.dotGreen : c.dotAmber,
+                          color: solicitada ? const Color(0xFFC8102E) : (tiene ? c.dotGreen : c.dotAmber),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -333,13 +378,35 @@ class _RecabarFirmasScreenState extends State<RecabarFirmasScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              (u['nombre_completo'] ?? '').toString(),
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                                fontSize: 13.5,
-                              ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    (u['nombre_completo'] ?? '').toString(),
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textPrimary,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                ),
+                                if (solicitada)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFC8102E),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: const Text(
+                                      'Solicitada desde PC',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                             Text(
                               '$rol · ${tiene ? "Firma guardada" : "Sin firma"}',

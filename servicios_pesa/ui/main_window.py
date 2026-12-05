@@ -1219,12 +1219,15 @@ class MainWindow(QMainWindow):
                 return w
 
             elif key == "mi_firma":
-                from ui.widgets.firma_widget import FirmaWidget
-                return FirmaWidget()
+                from ui.tabs.mi_firma_tab import MiFirmaTab
+                return MiFirmaTab()
 
             elif key == "informes_ajuste":
                 from ui.widgets.informes_ajuste_tab import InformesAjusteTab
-                return InformesAjusteTab()
+                w = InformesAjusteTab()
+                if hasattr(w, "navegar_a"):
+                    w.navegar_a.connect(self._navigate)
+                return w
 
             elif key == "basculas_celdas":
                 from ui.widgets.basculas_celdas_tab import BasculasCeldasTab

@@ -2412,6 +2412,85 @@ class ApiService {
     return null;
   }
 
+  Future<List<Map<String, dynamic>>> getSolicitudesFirmaTablet() async {
+    if (_token == null) {
+      await loadSavedToken();
+    }
+    for (final path in ['/api/tablet/solicitudes-firma', '/api/v1/tablet/solicitudes-firma']) {
+      try {
+        final uri = Uri.parse('$_baseUrl$path');
+        var resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        if (resp.statusCode == 401) {
+          final ok = await silentRefresh();
+          if (ok) resp = await _getWithRetry(uri, timeout: const Duration(seconds: 15));
+        }
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true));
+          if (decoded is List) {
+            return decoded.whereType<Map<String, dynamic>>().toList();
+          }
+          if (decoded is Map) {
+            final rawList = decoded['solicitudes'] ?? decoded['items'];
+            if (rawList is List) {
+              return rawList.whereType<Map<String, dynamic>>().toList();
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('[API] getSolicitudesFirmaTablet error: $e');
+      }
+    }
+    return <Map<String, dynamic>>[];
+  }
+
+  Future<Map<String, dynamic>> guardarMiFirmaConPuesto({
+    required String firmaBase64,
+    String? puestoFirma,
+  }) async {
+    if (_token == null) {
+      await loadSavedToken();
+      if (_token == null) {
+        await _renovarSesionSilenciosa();
+      }
+    }
+    final cleanB64 = firmaBase64.contains(',')
+        ? firmaBase64.split(',').last.trim().replaceAll(RegExp(r'\s+'), '')
+        : firmaBase64.trim().replaceAll(RegExp(r'\s+'), '');
+    if (cleanB64.length < 32) {
+      throw Exception('La imagen de firma está vacía o corrupta');
+    }
+    final body = jsonEncode({
+      'firma_base64': cleanB64,
+      if (puestoFirma != null && puestoFirma.trim().isNotEmpty)
+        'puesto_firma': puestoFirma.trim(),
+    });
+    int lastStatus = 0;
+    String lastDetail = '';
+    for (final path in ['/api/usuarios/mi-firma', '/api/v1/usuarios/mi-firma']) {
+      final uri = Uri.parse('$_baseUrl$path');
+      var resp = await _putWithRetry(uri, body, timeout: const Duration(seconds: 20));
+      if (resp.statusCode == 401) {
+        final ok = await silentRefresh();
+        if (ok) resp = await _putWithRetry(uri, body, timeout: const Duration(seconds: 20));
+      }
+      if (resp.statusCode == 405 || resp.statusCode == 404) {
+        resp = await _postWithRetry(uri, body, timeout: const Duration(seconds: 20));
+      }
+      lastStatus = resp.statusCode;
+      final respText = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      lastDetail = _detalleError(respText);
+      if (resp.statusCode == 200 || resp.statusCode == 201) {
+        final decoded = jsonDecode(respText);
+        if (decoded is Map<String, dynamic>) return decoded;
+        return {'ok': true, 'firma_base64': cleanB64};
+      }
+      if (resp.statusCode != 404) {
+        throw Exception('HTTP $lastStatus - $lastDetail');
+      }
+    }
+    throw Exception('HTTP $lastStatus - $lastDetail');
+  }
+
   Future<List<Map<String, dynamic>>> getInformesAjuste({String filtro = ''}) async {
     final qs = filtro.trim().isNotEmpty ? '?filtro=${Uri.encodeQueryComponent(filtro.trim())}' : '';
     for (final path in ['/api/informes-ajuste$qs', '/api/v1/informes-ajuste$qs']) {

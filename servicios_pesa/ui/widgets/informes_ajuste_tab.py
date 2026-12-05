@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import weakref
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -70,6 +71,7 @@ from services.informe_ajuste_service import (
     ESTADO_PENDIENTE_REVISION,
     ESTADO_SIN_INFORME,
     InformeAjusteDesktopRepo,
+    SinFirmaRevisorError,
     coincide_tecnico_usuario,
     es_admin_informes,
     formatear_folio_consecutivo,
@@ -632,9 +634,183 @@ class SeleccionarOSDailog(QDialog):
         self.accept()
 
 
+class _TabletPollSignal(QObject):
+    finished = pyqtSignal(object, object)
+
+
+_ACTIVE_TABLET_POLL_SIGS: set[_TabletPollSignal] = set()
+
+
+class _TabletPollTask(QRunnable):
+    def __init__(self, fn, sig: _TabletPollSignal):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._fn = fn
+        self._sig = sig
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self._sig.finished.emit(res, None)
+        except Exception as exc:
+            self._sig.finished.emit(None, str(exc))
+
+
+class EsperandoFirmaTabletDialog(QDialog):
+    """Diálogo no bloqueante que envía solicitud a Tablet y espera firma del revisor para aprobar."""
+
+    def __init__(self, repo: InformeAjusteDesktopRepo, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._repo = repo
+        self.firma_lista: bool = False
+        self.ir_a_mi_firma: bool = False
+        self._in_flight: bool = False
+        self._ticks: int = 0
+        self._closed: bool = False
+
+        self.setWindowTitle("Firma requerida en Tablet")
+        self.setMinimumWidth(480)
+        self.setModal(True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 22)
+        lay.setSpacing(14)
+
+        lbl_title = QLabel("Capturar firma en Tablet para aprobar PDF")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        lay.addWidget(lbl_title)
+
+        lbl_desc = QLabel(
+            "Se envió la solicitud a la Tablet Android. Firma ahí en «Mi Firma» o «Recabar Firmas»; "
+            "esta ventana detectará tu firma automáticamente y aprobará el informe."
+        )
+        lbl_desc.setWordWrap(True)
+        lbl_desc.setProperty("role", "muted")
+        lay.addWidget(lbl_desc)
+
+        status_box = QFrame()
+        status_box.setProperty("card", True)
+        s_lay = QHBoxLayout(status_box)
+        s_lay.setContentsMargins(14, 12, 14, 12)
+        s_lay.setSpacing(10)
+        self._dot = QFrame()
+        self._dot.setFixedSize(8, 8)
+        self._dot.setStyleSheet("background: #C8102E; border-radius: 4px; border: none;")
+        s_lay.addWidget(self._dot)
+        self._lbl_status = QLabel("Enviando solicitud a Render...")
+        self._lbl_status.setWordWrap(True)
+        self._lbl_status.setStyleSheet("font-size: 13px; font-weight: 600;")
+        s_lay.addWidget(self._lbl_status, 1)
+        lay.addWidget(status_box)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self._btn_cancelar = QPushButton("Cancelar")
+        self._btn_cancelar.clicked.connect(self._on_cancelar)
+        self._btn_mi_firma = QPushButton("Ir a Mi Firma")
+        self._btn_mi_firma.clicked.connect(self._on_ir_mi_firma)
+        self._btn_sync = QPushButton("Ya firmé en Tablet — Sincronizar y Aprobar")
+        self._btn_sync.setProperty("variant", "primary")
+        self._btn_sync.clicked.connect(self._check_now)
+
+        btn_row.addWidget(self._btn_cancelar)
+        btn_row.addWidget(self._btn_mi_firma)
+        btn_row.addStretch()
+        btn_row.addWidget(self._btn_sync)
+        lay.addLayout(btn_row)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(3500)
+        self._timer.timeout.connect(self._check_now)
+
+        self._enviar_solicitud()
+
+    def _run_bg(self, fn, cb) -> None:
+        sig = _TabletPollSignal()
+        _ACTIVE_TABLET_POLL_SIGS.add(sig)
+        weak_self = weakref.ref(self)
+
+        def _done(res, err):
+            _ACTIVE_TABLET_POLL_SIGS.discard(sig)
+            sig.deleteLater()
+            dlg = weak_self()
+            if dlg is None or dlg._closed:
+                return
+            try:
+                cb(res, err)
+            except RuntimeError:
+                pass
+
+        sig.finished.connect(_done)
+        QThreadPool.globalInstance().start(_TabletPollTask(fn, sig))
+
+    def _enviar_solicitud(self) -> None:
+        def _call():
+            return self._repo.solicitar_firma_tablet()
+
+        def _done(res, err):
+            if err:
+                self._lbl_status.setText(f"No se pudo enviar solicitud automática: {err}")
+                return
+            self._lbl_status.setText("Solicitud activa en Tablet · esperando firma (cada 3.5 s)...")
+            if not self._timer.isActive():
+                self._timer.start()
+
+        self._run_bg(_call, _done)
+
+    def _check_now(self) -> None:
+        if self._in_flight:
+            return
+        self._ticks += 1
+        if self._ticks > 85:
+            self._timer.stop()
+            self._lbl_status.setText(
+                "Espera automática pausada. Firma en Tablet y pulsa «Ya firmé en Tablet — Sincronizar y Aprobar»."
+            )
+            return
+        self._in_flight = True
+        self._btn_sync.setEnabled(False)
+
+        def _call():
+            return self._repo.obtener_mi_firma()
+
+        def _done(res, err):
+            self._in_flight = False
+            self._btn_sync.setEnabled(True)
+            if err or not isinstance(res, dict):
+                self._lbl_status.setText(f"Esperando confirmación en Render... ({err or 'reintentando'})")
+                return
+            if bool(res.get("tiene_firma")) and str(res.get("firma_base64") or "").strip():
+                self._timer.stop()
+                self.firma_lista = True
+                self._dot.setStyleSheet("background: #16A34A; border-radius: 4px; border: none;")
+                self._lbl_status.setText("Firma sincronizada correctamente. Aprobando informe...")
+                self.accept()
+
+        self._run_bg(_call, _done)
+
+    def _on_ir_mi_firma(self) -> None:
+        self._closed = True
+        self._timer.stop()
+        self.ir_a_mi_firma = True
+        self.reject()
+
+    def _on_cancelar(self) -> None:
+        self._closed = True
+        self._timer.stop()
+        self._run_bg(self._repo.cancelar_solicitud_tablet, lambda _r, _e: None)
+        self.reject()
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        self._timer.stop()
+        super().closeEvent(event)
+
+
 class InformesAjusteTab(QWidget):
     """Módulo Apple/Linear de Informes de Servicio (Ajuste) con Preview PDF embebida."""
 
+    navegar_a = pyqtSignal(str)
     _PAGE_SIZE = 35
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -2958,6 +3134,41 @@ class InformesAjusteTab(QWidget):
                 f"Informe {updated.get('numero_informe')} APROBADO con firma de {updated.get('reviso_nombre')}.",
                 level="success",
             )
+        except SinFirmaRevisorError as exc:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Firma requerida para aprobar")
+            box.setText(str(exc))
+            box.setInformativeText(
+                "Puedes enviar la solicitud a tu Tablet Android para firmar ahí y sincronizar "
+                "automáticamente, o abrir la pestaña «Mi Firma» en esta PC."
+            )
+            btn_tablet = box.addButton("Enviar solicitud a la Tablet", QMessageBox.ButtonRole.AcceptRole)
+            btn_mi_firma = box.addButton("Ir a Mi Firma", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+
+            clicked = box.clickedButton()
+            if clicked == btn_mi_firma:
+                self.navegar_a.emit("mi_firma")
+                return
+            if clicked == btn_tablet:
+                dlg = EsperandoFirmaTabletDialog(self._repo, parent=self)
+                if dlg.exec() == QDialog.DialogCode.Accepted and dlg.firma_lista:
+                    try:
+                        updated = self._repo.revisar_y_firmar_informe(int(self._current_id), int(uid), rol)
+                        self._cargar_en_formulario(updated)
+                        self.recargar_todo()
+                        self._trigger_preview_now()
+                        show_toast(
+                            self,
+                            f"Firma recibida e Informe {updated.get('numero_informe')} APROBADO.",
+                            level="success",
+                        )
+                    except Exception as exc_retry:
+                        QMessageBox.warning(self, "Aprobación y Firma", str(exc_retry))
+                elif dlg.ir_a_mi_firma:
+                    self.navegar_a.emit("mi_firma")
         except Exception as exc:
             QMessageBox.warning(self, "Aprobación y Firma", str(exc))
 

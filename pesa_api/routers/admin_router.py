@@ -576,6 +576,8 @@ async def _asegurar_cols_firma_admin(db) -> None:
         "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_actualizada_at TIMESTAMP",
         "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT",
         "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_solicitada_tablet BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_solicitada_at TIMESTAMP",
     ):
         try:
             await db.execute(ddl)
@@ -596,16 +598,21 @@ async def ejecutar_listar_firmas_usuarios_admin(db, current_user: dict) -> dict:
                COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
                COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') AS firma_b64,
                firma_actualizada_at, COALESCE(firma_recabada_por, ''),
-               COALESCE(activo, TRUE) AS activo
+               COALESCE(activo, TRUE) AS activo,
+               COALESCE(firma_solicitada_tablet, FALSE) AS firma_solicitada_tablet,
+               firma_solicitada_at
         FROM cat_tecnicos
         WHERE COALESCE(activo, TRUE) = TRUE
-        ORDER BY nombre_completo ASC
+        ORDER BY COALESCE(firma_solicitada_tablet, FALSE) DESC,
+                 firma_solicitada_at DESC NULLS LAST,
+                 nombre_completo ASC
         """
     )
     usuarios = []
     for r in rows:
         firma_b64 = r["firma_b64"] or ""
         upd = r["firma_actualizada_at"]
+        sol_at = r["firma_solicitada_at"]
         usuarios.append({
             "id": r["id"],
             "nombre_completo": r["nombre_completo"],
@@ -616,6 +623,8 @@ async def ejecutar_listar_firmas_usuarios_admin(db, current_user: dict) -> dict:
             "firma_base64": firma_b64,
             "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
             "firma_recabada_por": r[7],
+            "firma_solicitada_tablet": bool(r["firma_solicitada_tablet"]),
+            "firma_solicitada_at": sol_at.isoformat() if hasattr(sol_at, "isoformat") else sol_at,
         })
     return {"ok": True, "usuarios": usuarios, "total": len(usuarios)}
 
@@ -634,20 +643,19 @@ async def ejecutar_guardar_firma_usuario_admin(
     await _asegurar_cols_firma_admin(db)
     body = payload or {}
     raw_firma = body.get("firma_base64") or body.get("firma_digital") or body.get("firma") or ""
-    firma_b64 = _limpiar_firma_b64(raw_firma)
-    if not firma_b64:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Se requiere una firma válida en formato Base64 PNG.",
-        )
+    import sys as _sys
+    _srv_dir = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+    if _srv_dir not in _sys.path:
+        _sys.path.insert(0, _srv_dir)
+    from services.informe_ajuste_service import sanear_firma_png_b64
+
     try:
-        raw_bytes = base64.b64decode(firma_b64, validate=True)
-        if len(raw_bytes) > 2 * 1024 * 1024:
-            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="La firma excede 2 MB.")
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Firma Base64 inválida.")
+        firma_b64 = sanear_firma_png_b64(raw_firma)
+    except ValueError as exc:
+        msg = str(exc)
+        if "excede 2 MB" in msg:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=msg)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
 
     puesto = (body.get("puesto_firma") or "").strip() or None
     recabada_por = str(current_user.get("username") or current_user.get("nombre") or "Admin")
@@ -659,7 +667,9 @@ async def ejecutar_guardar_firma_usuario_admin(
             firma_base64 = $1,
             firma_actualizada_at = NOW(),
             firma_recabada_por = $2,
-            puesto_firma = COALESCE($3, puesto_firma)
+            puesto_firma = COALESCE($3, puesto_firma),
+            firma_solicitada_tablet = FALSE,
+            firma_solicitada_at = NULL
         WHERE id = $4
         RETURNING id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Técnico'),
                   COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
@@ -685,6 +695,8 @@ async def ejecutar_guardar_firma_usuario_admin(
         "firma_base64": firma_b64,
         "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
         "firma_recabada_por": row[6],
+        "firma_solicitada_tablet": False,
+        "firma_solicitada_at": None,
     }
 
 

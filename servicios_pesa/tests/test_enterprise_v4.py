@@ -7925,5 +7925,390 @@ class TestV448PortableRenderSinEnv(unittest.TestCase):
         self.assertEqual(r_ok.status_code, 200)
 
 
+class TestV449FlujoFirmasWindowsTablet(unittest.TestCase):
+    """Pruebas E2E v4.4.9: firma unificada Windows <-> Tablet, saneamiento PNG blanco y PyQt6 offscreen."""
+
+    def _make_rgba_signature_b64(self, size=(160, 60)) -> str:
+        import base64
+        import io
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.line([(10, 35), (80, 15), (145, 42)], fill=(0, 0, 0, 255), width=4)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def test_sanear_firma_png_b64_rgba_a_rgb_blanco_y_valida_formato(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+        from services.informe_ajuste_service import sanear_firma_png_b64
+
+        rgba_b64 = self._make_rgba_signature_b64()
+        clean_b64 = sanear_firma_png_b64("data:image/png;base64," + rgba_b64)
+        raw = base64.b64decode(clean_b64)
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        out_img = Image.open(io.BytesIO(raw))
+        self.assertEqual(out_img.mode, "RGB")
+        # Esquina transparente original ahora es blanco sólido #FFFFFF y hay píxeles oscuros del trazo
+        self.assertEqual(out_img.getpixel((0, 0)), (255, 255, 255))
+        self.assertTrue(any((r + g + b) < 120 for (r, g, b) in out_img.getdata()))
+
+        with self.assertRaises(ValueError):
+            sanear_firma_png_b64("")
+        with self.assertRaises(ValueError):
+            sanear_firma_png_b64(base64.b64encode(b"NOT_A_PNG_DATA" * 10).decode("ascii"))
+
+    def test_flujo_e2e_sin_firma_solicitud_tablet_firma_y_aprobacion_pdf(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        import fitz
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from pydantic import BaseModel
+
+        class _MockBaseSettings(BaseModel):
+            model_config = {"extra": "allow"}
+
+        stubs = {}
+        for mod_name, mod_stub in (
+            ("asyncpg", SimpleNamespace(Pool=object, Record=dict)),
+            ("jose", SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "tok", decode=lambda *a, **k: {}))),
+            ("passlib", SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False)))),
+            ("passlib.context", SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: False))),
+            ("pydantic_settings", SimpleNamespace(BaseSettings=_MockBaseSettings)),
+            ("aiosmtplib", SimpleNamespace()),
+        ):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = mod_stub
+
+        with mock.patch.dict(sys.modules, stubs):
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import admin_router, informes_ajuste_router
+            from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        class _FlexRow(dict):
+            def __init__(self, mapping: dict, seq: list):
+                super().__init__(mapping)
+                self._seq = list(seq)
+
+            def __getitem__(self, key):
+                if isinstance(key, int):
+                    return self._seq[key]
+                return super().__getitem__(key)
+
+        user_state = {
+            "id": 1,
+            "nombre_completo": "Iván Colín",
+            "usuario": "admin",
+            "rol": "ADMIN",
+            "puesto_firma": "Administrador",
+            "firma_base64": "",
+            "firma_digital": "",
+            "firma_actualizada_at": None,
+            "firma_recabada_por": "",
+            "firma_solicitada_tablet": False,
+            "firma_solicitada_at": None,
+            "activo": True,
+        }
+        informe_row = {
+            "id": 101,
+            "numero_informe": "P2950",
+            "folio_bloqueado": True,
+            "os_id": 500,
+            "folio_os": "OS-26-950",
+            "cliente_nombre": "Cliente Metrología S.A.",
+            "cliente_direccion": "Parque Industrial",
+            "fecha_servicio": "2026-12-04",
+            "fecha_emision": "2026-12-04",
+            "fecha_proximo_servicio": None,
+            "marca": "Rice Lake",
+            "modelo": "880-2A",
+            "numero_serie": "SN-950",
+            "id_instrumento": "BP-01",
+            "ubicacion": "Recibo",
+            "tipo_instrumento": "Plataforma",
+            "capacidad_maxima": 1000.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "tramos_emt_json": "[]",
+            "patrones_json": __import__("json").dumps([SEED_PATRONES_OFICIALES[0]]),
+            "metodo_ajuste": "Ajuste y verificación",
+            "norma_aplicable": "NOM-010-SCFI-1994",
+            "trazabilidad_nota": "CENAM",
+            "mediciones_json": "[]",
+            "repetibilidad_json": "[]",
+            "excentricidad_json": "[]",
+            "aplica_excentricidad": True,
+            "observaciones": "",
+            "dictamen": "CONFORME",
+            "max_error_inicial": 0.5,
+            "max_error_final": 0.0,
+            "tecnico_id": 9,
+            "tecnico_nombre": "Alan Terrazas",
+            "firma_tecnico_b64": "",
+            "estado": "PENDIENTE_REVISION",
+            "nota_correccion": "",
+            "es_entrenamiento": False,
+            "reviso_usuario_id": None,
+            "reviso_nombre": None,
+            "reviso_puesto": None,
+            "reviso_firma_b64": None,
+            "reviso_fecha": None,
+            "pdf_base64": "",
+        }
+
+        class _FlowMockDB:
+            def _make_mi_firma_row(self):
+                u = user_state
+                return _FlexRow(
+                    {
+                        "id": u["id"],
+                        "nombre_completo": u["nombre_completo"],
+                        "puesto_firma": u["puesto_firma"],
+                        "fb64": u["firma_base64"],
+                        "fdig": u["firma_digital"],
+                        "firma_actualizada_at": u["firma_actualizada_at"],
+                        "firma_solicitada_tablet": u["firma_solicitada_tablet"],
+                        "firma_solicitada_at": u["firma_solicitada_at"],
+                    },
+                    [
+                        u["id"], u["nombre_completo"], u["usuario"], u["rol"],
+                        u["puesto_firma"], u["firma_base64"], u["firma_digital"],
+                        u["firma_actualizada_at"], u["firma_recabada_por"],
+                        u["firma_solicitada_tablet"], u["firma_solicitada_at"],
+                    ],
+                )
+
+            def _make_admin_row(self):
+                u = user_state
+                return _FlexRow(
+                    {
+                        "id": u["id"],
+                        "nombre_completo": u["nombre_completo"],
+                        "firma_b64": u["firma_base64"] or u["firma_digital"],
+                        "firma_actualizada_at": u["firma_actualizada_at"],
+                        "activo": True,
+                        "firma_solicitada_tablet": u["firma_solicitada_tablet"],
+                        "firma_solicitada_at": u["firma_solicitada_at"],
+                    },
+                    [
+                        u["id"], u["nombre_completo"], u["usuario"], u["rol"],
+                        u["puesto_firma"], u["firma_base64"],
+                        u["firma_actualizada_at"], u["firma_recabada_por"],
+                        True, u["firma_solicitada_tablet"], u["firma_solicitada_at"],
+                    ],
+                )
+
+            async def fetch(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "from cat_tecnicos" in sl and "where coalesce(activo, true) = true" in sl:
+                    if "firma_solicitada_tablet, false) = true" in sl and "order by firma_solicitada_at" in sl:
+                        if not user_state["firma_solicitada_tablet"]:
+                            return []
+                        u = user_state
+                        return [
+                            _FlexRow(
+                                {
+                                    "id": u["id"],
+                                    "nombre_completo": u["nombre_completo"],
+                                    "firma_b64": u["firma_base64"],
+                                    "firma_solicitada_tablet": u["firma_solicitada_tablet"],
+                                    "firma_solicitada_at": u["firma_solicitada_at"],
+                                },
+                                [
+                                    u["id"], u["nombre_completo"], u["usuario"], u["rol"],
+                                    u["puesto_firma"], u["firma_base64"],
+                                    u["firma_solicitada_tablet"], u["firma_solicitada_at"],
+                                ],
+                            )
+                        ]
+                    return [self._make_admin_row()]
+                return []
+
+            async def fetchrow(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "update cat_tecnicos set firma_solicitada_tablet = true" in sl:
+                    user_state["firma_solicitada_tablet"] = True
+                    user_state["firma_solicitada_at"] = args[0]
+                    return _FlexRow(
+                        {"id": user_state["id"], "nombre_completo": user_state["nombre_completo"], "firma_solicitada_at": args[0]},
+                        [user_state["id"], user_state["nombre_completo"], user_state["usuario"], user_state["rol"], user_state["puesto_firma"], args[0]],
+                    )
+                if "update cat_tecnicos set firma_digital = $1" in sl and "firma_solicitada_tablet = false" in sl:
+                    from datetime import datetime as _dt
+                    now_ts = _dt(2026, 12, 4, 18, 40)
+                    user_state["firma_digital"] = args[0]
+                    user_state["firma_base64"] = args[0]
+                    user_state["firma_recabada_por"] = args[1]
+                    if args[2]:
+                        user_state["puesto_firma"] = args[2]
+                    user_state["firma_actualizada_at"] = now_ts
+                    user_state["firma_solicitada_tablet"] = False
+                    user_state["firma_solicitada_at"] = None
+                    return _FlexRow(
+                        {"id": user_state["id"], "nombre_completo": user_state["nombre_completo"], "firma_actualizada_at": now_ts},
+                        [user_state["id"], user_state["nombre_completo"], user_state["rol"], user_state["puesto_firma"], now_ts],
+                    )
+                if "from cat_tecnicos" in sl and "as fb64" in sl:
+                    return self._make_mi_firma_row()
+                if "from cat_tecnicos" in sl and "as firma_b64" in sl:
+                    return {
+                        "id": user_state["id"],
+                        "nombre_completo": user_state["nombre_completo"],
+                        "rol": user_state["rol"],
+                        "puesto": user_state["puesto_firma"],
+                        "firma_b64": user_state["firma_base64"] or user_state["firma_digital"],
+                    }
+                if "from informes_servicio where id = $1" in sl:
+                    return dict(informe_row)
+                return None
+
+            async def execute(self, sql, *args):
+                sl = " ".join(sql.lower().split())
+                if "update informes_servicio set reviso_usuario_id = $1" in sl:
+                    informe_row["reviso_usuario_id"] = args[0]
+                    informe_row["reviso_nombre"] = args[1]
+                    informe_row["reviso_puesto"] = args[2]
+                    informe_row["reviso_firma_b64"] = args[3]
+                    informe_row["reviso_fecha"] = args[4]
+                    informe_row["estado"] = args[5]
+                    informe_row["pdf_base64"] = args[6]
+                return "OK"
+
+        mock_db = _FlowMockDB()
+        active_user = {"id": 1, "username": "admin", "nombre_completo": "Iván Colín", "role": "admin"}
+        app = FastAPI()
+        app.include_router(informes_ajuste_router.router, prefix="/api")
+        app.include_router(admin_router.router, prefix="/api/admin")
+        app.dependency_overrides[get_db] = lambda: mock_db
+        app.dependency_overrides[get_current_user] = lambda: active_user
+        client = TestClient(app)
+
+        # 1) Aprobar sin firma -> 400 SIN_FIRMA_REVISOR
+        with mock.patch.object(informes_ajuste_router, "asegurar_tablas_informes_async", return_value=None), \
+             mock.patch.object(admin_router, "_asegurar_cols_firma_admin", return_value=None):
+            r_no_sig = client.post("/api/informes-ajuste/101/revisar-firmar")
+            self.assertEqual(r_no_sig.status_code, 400)
+            self.assertEqual(r_no_sig.json().get("error_code"), "SIN_FIRMA_REVISOR")
+
+            # 2) Enviar solicitud a Tablet -> aparece en /tablet/solicitudes-firma y primero en /admin/usuarios/firmas
+            r_sol = client.post("/api/usuarios/mi-firma/solicitar-tablet")
+            self.assertEqual(r_sol.status_code, 200)
+            self.assertTrue(r_sol.json().get("firma_solicitada_tablet"))
+
+            r_tab = client.get("/api/tablet/solicitudes-firma")
+            self.assertEqual(r_tab.status_code, 200)
+            self.assertEqual(r_tab.json().get("total"), 1)
+
+            r_adm = client.get("/api/admin/usuarios/firmas")
+            self.assertEqual(r_adm.status_code, 200)
+            self.assertTrue(r_adm.json()["usuarios"][0]["firma_solicitada_tablet"])
+
+            # 3) Tablet firma (PNG RGBA transparente) y guarda puesto_firma
+            r_put = client.put(
+                "/api/usuarios/mi-firma",
+                json={
+                    "firma_base64": self._make_rgba_signature_b64(),
+                    "puesto_firma": "Director de Operaciones",
+                },
+            )
+            self.assertEqual(r_put.status_code, 200)
+            self.assertFalse(r_put.json().get("firma_solicitada_tablet"))
+            self.assertEqual(r_put.json().get("puesto_firma"), "Director de Operaciones")
+
+            # Solicitud ya limpiada
+            r_tab2 = client.get("/api/tablet/solicitudes-firma")
+            self.assertEqual(r_tab2.json().get("total"), 0)
+
+            # 4) Reintentar aprobar informe -> 200 APROBADO + PDF con firma real y cargo
+            r_ok = client.post("/api/informes-ajuste/101/revisar-firmar")
+            self.assertEqual(r_ok.status_code, 200)
+            out_inf = r_ok.json()
+            self.assertEqual(out_inf.get("estado"), "APROBADO")
+            self.assertEqual(out_inf.get("reviso_puesto"), "Director de Operaciones")
+            self.assertTrue(len(out_inf.get("reviso_firma_b64") or "") > 100)
+
+        import base64 as _b64
+        pdf_bytes = _b64.b64decode(informe_row["pdf_base64"])
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            self.assertGreaterEqual(len(doc), 1)
+            p1_text = doc[0].get_text("text")
+            self.assertIn("Iván Colín", p1_text)
+            self.assertIn("Revisó y Autorizó - Director de Operaciones", p1_text)
+            self.assertGreater(len(doc[0].get_images(full=True)), 0)
+        finally:
+            doc.close()
+
+    def test_windows_mi_firma_ui_offscreen_sin_y_con_firma_light_y_dark(self) -> None:
+        from unittest import mock
+        from PyQt6.QtWidgets import QApplication, QDialog
+        from ui.tabs.mi_firma_tab import MiFirmaTab
+        from ui.widgets.informes_ajuste_tab import EsperandoFirmaTabletDialog
+        from ui.theme import theme_manager
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                fw = MiFirmaTab()
+                # Evitar llamadas reales de red en _LoadFirmaWorker durante show()
+                with mock.patch.object(fw, "_load_signature", lambda: None):
+                    fw.resize(900, 620)
+                    fw.show()
+                    app.processEvents()
+
+                    fw._on_firma_empty()
+                    app.processEvents()
+                    self.assertTrue(fw._btn_reemplazar.isHidden())
+                    self.assertEqual(fw._btn_tablet.text(), "Capturar Firma en Tablet")
+                    self.assertIn("#FFFFFF", fw._img_preview.styleSheet())
+
+                    fw._on_firma_meta_loaded({"firma_solicitada_tablet": True, "puesto_firma": "Admin"})
+                    app.processEvents()
+                    self.assertFalse(fw._tablet_banner.isHidden())
+                    self.assertTrue(fw._poll_timer.isActive())
+
+                    fw.hide()
+                    app.processEvents()
+                    self.assertFalse(fw._poll_timer.isActive())
+
+                    fw.show()
+                    fw._show_preview(self._make_rgba_signature_b64())
+                    app.processEvents()
+                    self.assertFalse(fw._btn_reemplazar.isHidden())
+                    self.assertEqual(fw._btn_tablet.text(), "Actualizar en Tablet")
+                    fw.close()
+
+            class _MockRepo:
+                def solicitar_firma_tablet(self):
+                    return {"ok": True, "firma_solicitada_tablet": True}
+                def obtener_mi_firma(self):
+                    return {"ok": True, "tiene_firma": False, "firma_base64": ""}
+                def cancelar_solicitud_tablet(self):
+                    return {"ok": True}
+
+            dlg = EsperandoFirmaTabletDialog(_MockRepo())
+            dlg.show()
+            app.processEvents()
+            dlg.close()
+            self.assertFalse(dlg._timer.isActive())
+            from PyQt6.QtCore import QThreadPool
+            QThreadPool.globalInstance().waitForDone(1500)
+            app.processEvents()
+        finally:
+            try:
+                theme_manager.apply(prev_theme, persist=False)
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

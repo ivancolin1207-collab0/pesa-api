@@ -91,6 +91,51 @@ def ahora_mexico_naive() -> datetime:
     return datetime.now(timezone(timedelta(hours=-6))).replace(tzinfo=None)
 
 
+class SinFirmaRevisorError(ValueError):
+    """Error explícito cuando el revisor (Admin/Logística/Recepción) aún no tiene firma."""
+
+    error_code = "SIN_FIRMA_REVISOR"
+
+
+def sanear_firma_png_b64(raw_b64: Any, *, max_bytes: int = 2 * 1024 * 1024) -> str:
+    """Valida encabezado PNG (\\x89PNG) y aplana alfa sobre fondo #FFFFFF RGB."""
+    s = str(raw_b64 or "").strip()
+    if not s:
+        raise ValueError("Se requiere una firma válida en formato Base64 PNG.")
+    if "," in s and s.lower().startswith("data:"):
+        s = s.split(",", 1)[1].strip()
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        raise ValueError("La imagen de firma está vacía.")
+    pad = (-len(s)) % 4
+    if pad:
+        s = s + ("=" * pad)
+    try:
+        raw_bytes = base64.b64decode(s, validate=False)
+    except Exception as exc:
+        raise ValueError(f"Firma Base64 inválida: {exc}") from exc
+    if len(raw_bytes) > max_bytes:
+        raise ValueError("La firma excede 2 MB.")
+    if len(raw_bytes) < 24 or not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("La firma debe ser una imagen PNG válida (\\x89PNG).")
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im.load()
+            if im.mode != "RGB":
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                flat = Image.alpha_composite(bg, rgba).convert("RGB")
+            else:
+                flat = im.copy()
+            out_buf = io.BytesIO()
+            flat.save(out_buf, format="PNG", optimize=True)
+            return base64.b64encode(out_buf.getvalue()).decode("ascii")
+    except Exception as exc:
+        raise ValueError(f"No se pudo procesar el PNG de firma: {exc}") from exc
+
+
 def parsear_fecha_iso(valor: Any) -> Optional[str]:
     """Convierte fecha/datetime o texto ('YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', ISO) a 'YYYY-MM-DD' seguro sin int(cadena)."""
     if valor is None:
@@ -518,6 +563,8 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_actualizada_at TIMESTAMP;",
     "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_recabada_por TEXT;",
     "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT;",
+    "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_solicitada_tablet BOOLEAN NOT NULL DEFAULT FALSE;",
+    "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS firma_solicitada_at TIMESTAMP;",
     """UPDATE cat_tecnicos
        SET firma_base64 = firma_digital
        WHERE (firma_base64 IS NULL OR TRIM(firma_base64) = '')
@@ -2417,11 +2464,16 @@ class InformeAjusteDesktopRepo:
     def _raise_api_error(resp, default_msg: str) -> None:
         code = int(getattr(resp, "status_code", 0) or 0)
         detail = ""
+        err_code = ""
         try:
-            detail = str((resp.json() or {}).get("detail") or "")
+            j = resp.json() or {}
+            detail = str(j.get("detail") or "")
+            err_code = str(j.get("error_code") or "").strip().upper()
         except Exception:
             detail = str(getattr(resp, "text", "") or "")[:240]
         msg = detail or f"{default_msg} (HTTP {code})"
+        if code == 400 and (err_code == "SIN_FIRMA_REVISOR" or "no tiene firma" in msg.lower()):
+            raise SinFirmaRevisorError(msg)
         if code == 400:
             raise ValueError(msg)
         if code == 403:
@@ -3397,9 +3449,13 @@ class InformeAjusteDesktopRepo:
                     raise ValueError("Usuario revisor no encontrado.")
                 firma_b64 = u[4] or ""
                 if not firma_b64.strip():
-                    raise ValueError(
-                        "Tu perfil no tiene firma registrada. Registra tu firma en 'Mi Firma' o solicita al Administrador recabarla."
+                    raise SinFirmaRevisorError(
+                        "Tu usuario aún no tiene firma registrada. Solicítala en la tablet para firmar y sincronizar antes de autorizar el informe."
                     )
+                try:
+                    firma_b64 = sanear_firma_png_b64(firma_b64)
+                except Exception:
+                    pass
                 inf = self.obtener_informe(informe_id)
                 if not inf:
                     raise ValueError("Informe no encontrado.")
@@ -3508,3 +3564,110 @@ class InformeAjusteDesktopRepo:
             finally:
                 self._put_pg_conn(conn)
         return {"ok": True, "mensaje": msg, "cc": cc_final, "informe": self.obtener_informe(informe_id)}
+
+    # ── Handoff Mi Firma <-> Tablet ──────────────────────────────────────────
+    def obtener_mi_firma(self, uid: Optional[int] = None) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get("/api/usuarios/mi-firma", timeout=(10.0, 25.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error consultando firma en Render")
+            return resp.json() or {}
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Sin conexión a PostgreSQL.")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Usuario'),
+                           COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                           COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), ''),
+                           firma_actualizada_at, COALESCE(firma_recabada_por, ''),
+                           COALESCE(firma_solicitada_tablet, FALSE), firma_solicitada_at
+                    FROM cat_tecnicos
+                    WHERE id = %s
+                    """,
+                    (int(uid or 0),),
+                )
+                r = cur.fetchone()
+                if not r:
+                    raise ValueError("Usuario no encontrado.")
+                b64 = str(r[5] or "").strip()
+                return {
+                    "ok": True,
+                    "usuario_id": r[0],
+                    "id": r[0],
+                    "nombre": r[1],
+                    "nombre_completo": r[1],
+                    "usuario": r[2],
+                    "rol": r[3],
+                    "puesto_firma": r[4],
+                    "tiene_firma": bool(b64),
+                    "firma_base64": b64,
+                    "firma_actualizada_at": r[6].isoformat() if hasattr(r[6], "isoformat") else r[6],
+                    "firma_recabada_por": r[7],
+                    "firma_solicitada_tablet": bool(r[8]),
+                    "firma_solicitada_at": r[9].isoformat() if hasattr(r[9], "isoformat") else r[9],
+                }
+        finally:
+            self._put_pg_conn(conn)
+
+    def solicitar_firma_tablet(self, uid: Optional[int] = None) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post("/api/usuarios/mi-firma/solicitar-tablet", timeout=(10.0, 25.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "No se pudo enviar la solicitud a la Tablet")
+            return resp.json() or {}
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Sin conexión a PostgreSQL.")
+        try:
+            now_mx = ahora_mexico_naive()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE cat_tecnicos
+                    SET firma_solicitada_tablet = TRUE,
+                        firma_solicitada_at = %s
+                    WHERE id = %s
+                    RETURNING id, nombre_completo, COALESCE(rol, 'Usuario')
+                    """,
+                    (now_mx, int(uid or 0)),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                if not r:
+                    raise ValueError("Usuario no encontrado.")
+                return {
+                    "ok": True,
+                    "usuario_id": r[0],
+                    "nombre": r[1],
+                    "rol": r[2],
+                    "firma_solicitada_tablet": True,
+                    "firma_solicitada_at": now_mx.isoformat(),
+                }
+        finally:
+            self._put_pg_conn(conn)
+
+    def cancelar_solicitud_tablet(self, uid: Optional[int] = None) -> Dict[str, Any]:
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.delete("/api/usuarios/mi-firma/solicitar-tablet", timeout=(10.0, 25.0))
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "No se pudo cancelar la solicitud")
+            return resp.json() or {}
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Sin conexión a PostgreSQL.")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE cat_tecnicos SET firma_solicitada_tablet = FALSE, firma_solicitada_at = NULL WHERE id = %s",
+                    (int(uid or 0),),
+                )
+                conn.commit()
+            return {"ok": True, "usuario_id": uid, "firma_solicitada_tablet": False}
+        finally:
+            self._put_pg_conn(conn)
