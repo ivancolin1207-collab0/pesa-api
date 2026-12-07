@@ -75,9 +75,12 @@ new_sync = '''    def _on_sync_clicked(self) -> None:
     def _on_sync_offline(self) -> None:
         self._btn_sync.setEnabled(True)
         self._btn_sync.setText("Sincronizar todo")
-        QMessageBox.warning(self, "Sin Conexion",
-                            "No hay conexion al servidor.\\n"
-                            "Conectate a la red de oficina e intenta de nuevo.")
+        QMessageBox.warning(
+            self,
+            "Sin Conexión a Render",
+            "No hay conexión con el servidor Render.\n"
+            "Verifica tu conexión a internet e intenta de nuevo.",
+        )
 
     def _on_no_pending_sync(self) -> None:
         self._btn_sync.setEnabled(True)

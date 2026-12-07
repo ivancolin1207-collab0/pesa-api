@@ -673,7 +673,15 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         sb = QWidget()
         sb.setObjectName("sidebar")
-        sb.setFixedWidth(232)
+        avail_w = 1366
+        try:
+            scr = self.screen() or (QApplication.primaryScreen() if QApplication.instance() else None)
+            if scr is not None:
+                avail_w = int(scr.availableGeometry().width() or 1366)
+        except Exception:
+            avail_w = 1366
+        self._sidebar_expanded_width = 210 if avail_w <= 1440 else 224
+        sb.setFixedWidth(self._sidebar_expanded_width)
 
         lay = QVBoxLayout(sb)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -919,8 +927,8 @@ class MainWindow(QMainWindow):
                 font-size: 10.5px;
                 font-weight: 700;
                 border-radius: 8px;
-                padding: 0 12px;
-                letter-spacing: 0.5px;
+                padding: 0 9px;
+                letter-spacing: 0.4px;
             """)
         if hasattr(self, "_header_conn_badge") and self._header_conn_badge is not None:
             self._header_conn_badge.update()
@@ -950,7 +958,7 @@ class MainWindow(QMainWindow):
 
         self._sidebar_mode = (self._sidebar_mode + 1) % 3
         
-        target_w = 220
+        target_w = getattr(self, "_sidebar_expanded_width", 210)
         if self._sidebar_mode == 1:
             target_w = 54
         elif self._sidebar_mode == 2:
@@ -1014,13 +1022,14 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(56)
 
         lay = QHBoxLayout(header)
-        lay.setContentsMargins(24, 0, 24, 0)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 0, 16, 0)
+        lay.setSpacing(8)
 
         # Título / Breadcrumb de la vista activa
         self._lbl_breadcrumb = QLabel("Dashboard")
         self._lbl_breadcrumb.setObjectName("breadcrumb")
         self._lbl_breadcrumb.setProperty("role", "sectionTitle")
+        self._lbl_breadcrumb.setMinimumWidth(0)
         lay.addWidget(self._lbl_breadcrumb)
         lay.addStretch()
 
@@ -1537,6 +1546,27 @@ class MainWindow(QMainWindow):
                         pass
 
     def _test_connection(self) -> None:
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                self._sync_conn_widgets(None)
+                ok, label, err = api_client.check_render_health()
+                self._sync_conn_widgets(ok, label if ok else "", err)
+                if ok:
+                    QMessageBox.information(
+                        self, "Conexión Exitosa",
+                        f"Conexión con {label} establecida.\n\nURL: {api_client.base_url()}"
+                    )
+                else:
+                    QMessageBox.warning(
+                        self, "Sin Conexión a Render",
+                        f"No se pudo conectar al servidor Render ({api_client.base_url()}).\n\n"
+                        f"Detalle: {err or 'Sin respuesta'}"
+                    )
+                return
+        except Exception:
+            pass
+
         from database.connection import db_pool
         self._sync_conn_widgets(None)
         ok = db_pool.test_connection()
@@ -1549,7 +1579,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Sin Conexión",
                                 "No se pudo conectar a la base de datos.\n\n"
                                 "Verifique:\n"
-                                "  • La VPN/LAN esté activa\n"
+                                "  • La conexión a internet o servidor esté activa\n"
                                 "  • El servidor PostgreSQL esté iniciado\n"
                                 "  • Las credenciales en .env sean correctas")
 
@@ -1595,6 +1625,9 @@ class MainWindow(QMainWindow):
                     new_tok = str(payload.get("access_token") or "").strip()
                     if payload.get("renewed") and new_tok:
                         _session.update_tokens(new_tok)
+                        dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
+                        if dash is not None and not getattr(dash, "_cache_valid", False) and hasattr(dash, "refresh"):
+                            dash.refresh(force=True)
                     eff_tok = _session.jwt_token or new_tok or str((self._restored_session or {}).get("token") or "")
                     roles_upd = [payload.get("rol") or payload.get("role") or _session.role]
                     save_session(

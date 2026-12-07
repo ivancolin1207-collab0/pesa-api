@@ -1568,7 +1568,7 @@ class _CatalogLoader(QThread):
             pass
 
         if not _HAS_DB or not _db_pool:
-            self.error.emit("Sin conexion a BD")
+            self.error.emit("Sin conexión al servidor")
             return
         try:
             conn = _db_pool.get_connection()

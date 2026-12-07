@@ -301,10 +301,17 @@ class SyncManager:
 
     def is_online(self) -> bool:
         """
-        Intenta conectar al pool de PostgreSQL.
-        Retorna True si hay conectividad, False en cualquier otro caso.
+        Verifica conectividad al servidor central.
+        En modo API Render consulta /health vía api_client sin inicializar db_pool local.
         NO lanza excepciones.
         """
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                ok, _, _ = api_client.check_render_health()
+                return bool(ok)
+        except Exception:
+            pass
         try:
             from database.connection import db_pool
             conn = db_pool.get_connection()

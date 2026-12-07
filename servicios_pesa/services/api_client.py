@@ -120,17 +120,95 @@ class ApiClient:
 
         attempts = max(1, 1 + int(retries))
         last_exc: Optional[BaseException] = None
+        last_resp = None
+        allow_refresh = bool(extra_kwargs.pop("_allow_refresh", True))
+        _retry_statuses = {502, 503, 504}
         for idx in range(attempts):
             try:
-                return sess.request(method.upper(), url, **kwargs)
+                resp = sess.request(method.upper(), url, **kwargs)
+                last_resp = resp
+                if getattr(resp, "status_code", 0) in _retry_statuses and idx + 1 < attempts:
+                    logger.warning(
+                        "Reintentando %s %s tras HTTP %s (cold start Render)",
+                        method.upper(), url, resp.status_code,
+                    )
+                    time.sleep(1.5)
+                    continue
+                if (
+                    getattr(resp, "status_code", 0) == 401
+                    and allow_refresh
+                    and token is None
+                    and "/api/auth/" not in str(path_or_url)
+                    and self._try_refresh_access_token(api_url=api_url)
+                ):
+                    try:
+                        from auth.session_context import session as ctx_session
+                        new_tok = getattr(ctx_session, "jwt_token", None)
+                    except Exception:
+                        new_tok = None
+                    if new_tok:
+                        req_headers["Authorization"] = f"Bearer {new_tok}"
+                        kwargs["headers"] = req_headers
+                        return sess.request(method.upper(), url, **kwargs)
+                return resp
             except retry_excs as exc:
                 last_exc = exc
                 if idx + 1 < attempts:
                     logger.warning("Reintentando %s %s tras error transitorio/cold start: %s", method.upper(), url, exc)
-                    time.sleep(1.2)
+                    time.sleep(1.5)
                     continue
                 raise
+        if last_resp is not None:
+            return last_resp
         raise last_exc  # pragma: no cover
+
+    def _try_refresh_access_token(self, *, api_url: Optional[str] = None) -> bool:
+        """Renueva el access_token silenciosamente con refresh_token tras HTTP 401."""
+        try:
+            from auth.session_context import session as ctx_session
+            ref_tok = str(getattr(ctx_session, "refresh_token", "") or "").strip()
+            if not ref_tok:
+                return False
+            url = _resolve_api_url("/api/auth/refresh", api_url or self.base_url())
+            ca_path = get_ca_bundle_path()
+            kw: dict[str, Any] = {
+                "json": {"refresh_token": ref_tok},
+                "timeout": _normalize_timeout((8.0, 20.0)),
+            }
+            if ca_path:
+                kw["verify"] = ca_path
+            resp = self.session.post(url, **kw)
+            if getattr(resp, "status_code", 0) != 200:
+                return False
+            data = resp.json() or {}
+            new_access = str(data.get("access_token") or "").strip()
+            new_refresh = str(data.get("refresh_token") or "").strip() or ref_tok
+            if not new_access:
+                return False
+            ctx_session.update_tokens(new_access, new_refresh)
+            try:
+                from auth.session_store import save_session
+                save_session(
+                    token=new_access,
+                    refresh_token=new_refresh,
+                    api_url=api_url or self.base_url(),
+                    usuario={
+                        "id": ctx_session.user_id,
+                        "username": ctx_session.username,
+                        "nombre": ctx_session.nombre_completo,
+                        "nombre_completo": ctx_session.nombre_completo,
+                        "rol": ctx_session.role,
+                        "roles": ctx_session.roles,
+                        "id_tecnico": ctx_session.id_tecnico,
+                    },
+                )
+            except Exception:
+                pass
+            logger.info("Access token renovado silenciosamente vía /api/auth/refresh.")
+            return True
+        except Exception as exc:
+            logger.debug("No se pudo renovar token vía /api/auth/refresh: %s", exc)
+            return False
 
     def get(self, path_or_url: str, **kwargs):
         return self.request("GET", path_or_url, **kwargs)

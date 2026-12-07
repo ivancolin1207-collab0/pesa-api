@@ -296,7 +296,7 @@ def _is_shielded_widget(w: QWidget) -> bool:
     try:
         if w.objectName() in _SHIELDED_NAMES:
             return True
-        if bool(w.property("pesa_force_light")):
+        if bool(w.property("pesa_force_light")) or bool(w.property("pesa_skip_qss_adapt")):
             return True
     except Exception:
         pass

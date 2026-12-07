@@ -1001,7 +1001,7 @@ class KPICard(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"Filtrar tabla por: {title}")
 
-        self.setMinimumSize(140, 96)
+        self.setMinimumSize(115, 92)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         lay = QVBoxLayout(self)
@@ -1163,14 +1163,14 @@ class _DashboardLoader(QThread):
         if self._estado_filt:
             params["estado"] = str(self._estado_filt)
 
-        resp = api_client.get("/api/v1/desktop/dashboard", params=params, timeout=(10.0, 40.0))
+        resp = api_client.get("/api/v1/desktop/dashboard", params=params, timeout=(10.0, 45.0), retries=2)
         if getattr(resp, "status_code", 0) != 200:
             detail = ""
             try:
                 detail = str((resp.json() or {}).get("detail") or "")
             except Exception:
                 detail = str(getattr(resp, "text", "") or "")[:200]
-            raise RuntimeError(f"Error API Render (HTTP {getattr(resp, 'status_code', 0)}): {detail}")
+            raise RuntimeError(f"Error API Render (HTTP {getattr(resp, 'status_code', 0)}): {detail or 'Sin respuesta del servidor'}")
 
         data = resp.json() or {}
         self.ent_count_ready.emit(int(data.get("ent_count", 0) or 0))
@@ -1203,11 +1203,11 @@ class _DashboardLoader(QThread):
                 try:
                     self._run_api()
                 except Exception as exc:
-                    logger.warning("[DashboardLoader API] Error: %s", exc)
+                    logger.exception("[DashboardLoader API] Error cargando dashboard desde Render: %s", exc)
                     self.error.emit(str(exc))
                 return
-        except Exception:
-            pass
+        except Exception as exc_chk:
+            logger.exception("[DashboardLoader] Error verificando modo API: %s", exc_chk)
 
         if not _DEPS_OK or _db_pool is None:
             self._run_offline()
@@ -2058,6 +2058,7 @@ class DashboardWidget(QWidget):
         self._swr = SwrCache(ttl_seconds=20.0)
         self._data_cache: dict = {}
         self._cache_valid: bool = False
+        self._sync_in_progress_api: bool = False
         self._last_conn_online: Optional[bool] = None
         self._last_conn_label: str = ""
 
@@ -2097,8 +2098,8 @@ class DashboardWidget(QWidget):
         scroll.setWidget(inner)
 
         self._inner_lay = QVBoxLayout(inner)
-        self._inner_lay.setContentsMargins(24, 18, 24, 24)
-        self._inner_lay.setSpacing(16)
+        self._inner_lay.setContentsMargins(18, 16, 18, 20)
+        self._inner_lay.setSpacing(12)
 
         # 1. Header de bienvenida
         self._inner_lay.addWidget(self._build_header())
@@ -2110,7 +2111,7 @@ class DashboardWidget(QWidget):
 
         # 2. KPI Cards (4 tarjetas interactivas con filtro rápido al clic)
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(16)
+        kpi_row.setSpacing(12)
         self._card_total    = KPICard("Total Periodo",    "--", subtitle="del periodo seleccionado", value_color="#1D1D1F", filter_key="all")
         self._card_proceso  = KPICard("En Proceso",       "--", subtitle="activos actualmente",      value_color="#1D1D1F", filter_key="proceso",  dot_color="#FF9500")
         self._card_cerrados = KPICard("Cerrados",         "--", subtitle="finalizados",              value_color="#1D1D1F", filter_key="cerrado",  dot_color="#34C759")
@@ -2131,6 +2132,34 @@ class DashboardWidget(QWidget):
 
         # 4. Barra de estado de conexion / sync
         self._inner_lay.addWidget(self._build_sync_bar())
+
+        # 4b. Banner inline de error real de API Render / red (sin popups engañosos)
+        self._dash_err_banner = QFrame()
+        self._dash_err_banner.setObjectName("dash_error_banner")
+        self._dash_err_banner.setProperty("pesa_skip_qss_adapt", True)
+        self._dash_err_banner.setStyleSheet(
+            "QFrame#dash_error_banner { background: rgba(200, 16, 46, 0.10);"
+            " border: 1px solid #C8102E; border-radius: 8px; }"
+        )
+        deb_lay = QHBoxLayout(self._dash_err_banner)
+        deb_lay.setContentsMargins(14, 8, 14, 8)
+        deb_lay.setSpacing(10)
+        self._lbl_dash_err = QLabel("")
+        self._lbl_dash_err.setWordWrap(True)
+        self._lbl_dash_err.setStyleSheet("color: #C8102E; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+        self._btn_dash_retry = QPushButton("Reintentar")
+        self._btn_dash_retry.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_dash_retry.setFixedHeight(28)
+        self._btn_dash_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_dash_retry.setStyleSheet(
+            "QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { background: #A60D26; }"
+        )
+        self._btn_dash_retry.clicked.connect(self._on_refresh_clicked)
+        deb_lay.addWidget(self._lbl_dash_err, 1)
+        deb_lay.addWidget(self._btn_dash_retry)
+        self._dash_err_banner.setVisible(False)
+        self._inner_lay.addWidget(self._dash_err_banner)
 
         # 5. Tabla principal
         self._inner_lay.addWidget(self._build_table_panel(), stretch=1)
@@ -2225,6 +2254,7 @@ class DashboardWidget(QWidget):
 
         lbl_title = QLabel("Resumen Operativo de Servicios")
         lbl_title.setProperty("role", "pageTitle")
+        lbl_title.setMinimumWidth(0)
         col.addWidget(lbl_title)
 
         sub_text = "Órdenes de Servicio, Remisiones, Revisiones y Levantamientos"
@@ -2233,13 +2263,13 @@ class DashboardWidget(QWidget):
         elif self._rbac_filter == "inspector":
             sub_text = "OS con componente de Inspección asignadas o completadas."
         lbl_sub = QLabel(sub_text)
+        lbl_sub.setMinimumWidth(0)
         lbl_sub.setStyleSheet(
             "font-size: 13px; color: #86868B; background: transparent;"
         )
         col.addWidget(lbl_sub)
 
-        lay.addLayout(col)
-        lay.addStretch()
+        lay.addLayout(col, stretch=1)
 
         # Botones de accion en la cabecera
         role = ""
@@ -2248,18 +2278,18 @@ class DashboardWidget(QWidget):
 
         btn_refresh_header = QPushButton("Actualizar")
         btn_refresh_header.setObjectName("btn_refresh_header")
-        btn_refresh_header.setFixedHeight(36)
+        btn_refresh_header.setFixedHeight(34)
         btn_refresh_header.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_refresh_header.setProperty("variant", "secondary")
         btn_refresh_header.clicked.connect(self._on_refresh_clicked)
         lay.addWidget(btn_refresh_header)
 
-        btn_sync_header = QPushButton("Sincronizar")
+        btn_sync_header = QPushButton("Sincronizar todo")
         btn_sync_header.setObjectName("btn_sync_header")
         self._btn_sync = btn_sync_header
         self.btn_sincronizar = btn_sync_header
         self.btn_sync = btn_sync_header
-        btn_sync_header.setFixedHeight(36)
+        btn_sync_header.setFixedHeight(34)
         btn_sync_header.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_sync_header.setProperty("variant", "secondary")
         btn_sync_header.clicked.connect(self._on_sync_clicked)
@@ -2269,13 +2299,13 @@ class DashboardWidget(QWidget):
         if role in ("admin", "logistica", ""):
             self.btn_nueva_os = QPushButton("+ Nuevo Documento")
             self.btn_nueva_os.setObjectName("btn_nueva_os")
-            self.btn_nueva_os.setFixedHeight(36)
+            self.btn_nueva_os.setFixedHeight(34)
             self.btn_nueva_os.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_nueva_os.setProperty("variant", "primary")
             self.btn_nueva_os.setStyleSheet(
                 "QPushButton#btn_nueva_os {"
                 " background-color: #C8102E; color: #FFFFFF; border: 1px solid #C8102E;"
-                " border-radius: 8px; padding: 0 16px; font-weight: 700; font-size: 13px;"
+                " border-radius: 8px; padding: 0 13px; font-weight: 700; font-size: 12.5px;"
                 "}"
                 "QPushButton#btn_nueva_os:hover { background-color: #A60D26; border-color: #A60D26; }"
                 "QPushButton#btn_nueva_os:pressed { background-color: #880B20; border-color: #880B20; }"
@@ -2320,6 +2350,7 @@ class DashboardWidget(QWidget):
         lay.setSpacing(8)
 
         self._btn_seg_operacion = QPushButton("Operación")
+        self._btn_seg_operacion.setProperty("pesa_skip_qss_adapt", True)
         self._btn_seg_operacion.setCheckable(True)
         self._btn_seg_operacion.setChecked(True)
         self._btn_seg_operacion.setFixedHeight(32)
@@ -2328,6 +2359,7 @@ class DashboardWidget(QWidget):
         lay.addWidget(self._btn_seg_operacion)
 
         self._btn_seg_entrenamiento = QPushButton("Entrenamiento (0)")
+        self._btn_seg_entrenamiento.setProperty("pesa_skip_qss_adapt", True)
         self._btn_seg_entrenamiento.setCheckable(True)
         self._btn_seg_entrenamiento.setChecked(False)
         self._btn_seg_entrenamiento.setFixedHeight(32)
@@ -2348,35 +2380,59 @@ class DashboardWidget(QWidget):
 
         self._style_entrenamiento_seg()
         try:
+            import weakref as _wr_t
             from ui.theme import theme_manager as _tm_d
-            _tm_d.theme_changed.connect(lambda _d=False: self._style_entrenamiento_seg())
+            _wself = _wr_t.ref(self)
+
+            def _on_tm_changed(_d: bool = False) -> None:
+                obj = _wself()
+                if obj is not None:
+                    obj._style_entrenamiento_seg()
+
+            self._tm_seg_cb = _on_tm_changed
+            _tm_d.subscribe(_on_tm_changed)
         except Exception:
             pass
         return bar
 
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        self._style_entrenamiento_seg()
+
     def _style_entrenamiento_seg(self) -> None:
         if not hasattr(self, "_btn_seg_operacion"):
             return
+        is_dark = False
         try:
-            from ui.theme import PALETTE as _P
+            from ui.theme import theme_manager as _tm_d
+            is_dark = bool(getattr(_tm_d, "is_dark", False))
         except Exception:
-            return
+            pass
+
+        if is_dark:
+            act_bg, act_fg, act_brd, act_hov = "#F5F5F7", "#1D1D1F", "#F5F5F7", "#FFFFFF"
+            ina_bg, ina_fg, ina_brd, ina_hov = "#2C2C2E", "#F5F5F7", "#48484A", "#3A3A3C"
+        else:
+            act_bg, act_fg, act_brd, act_hov = "#1D1D1F", "#FFFFFF", "#1D1D1F", "#2C2C2E"
+            ina_bg, ina_fg, ina_brd, ina_hov = "#FFFFFF", "#1D1D1F", "#D2D2D7", "#F2F2F7"
+
         for btn, active in (
             (self._btn_seg_operacion, not self._modo_entrenamiento),
             (self._btn_seg_entrenamiento, self._modo_entrenamiento),
         ):
+            btn.setProperty("pesa_skip_qss_adapt", True)
             if active:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {_P['text_primary']}; color: {_P['surface']};"
-                    f" border: 1px solid {_P['text_primary']}; border-radius: 7px;"
+                    f"QPushButton {{ background-color: {act_bg}; color: {act_fg};"
+                    f" border: 1px solid {act_brd}; border-radius: 7px;"
                     f" font-size: 12px; font-weight: 600; padding: 0 14px; }}"
+                    f"QPushButton:hover {{ background-color: {act_hov}; }}"
                 )
             else:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_primary']};"
-                    f" border: 1px solid {_P['border']}; border-radius: 7px;"
+                    f"QPushButton {{ background-color: {ina_bg}; color: {ina_fg};"
+                    f" border: 1px solid {ina_brd}; border-radius: 7px;"
                     f" font-size: 12px; font-weight: 500; padding: 0 14px; }}"
-                    f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+                    f"QPushButton:hover {{ background-color: {ina_hov}; }}"
                 )
 
     def _set_vista_entrenamiento(self, activo: bool) -> None:
@@ -2495,9 +2551,17 @@ class DashboardWidget(QWidget):
         sh.setColor(QColor(0, 0, 0, 10))
         bar.setGraphicsEffect(sh)
 
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(10)
+        outer_lay = QVBoxLayout(bar)
+        outer_lay.setContentsMargins(12, 10, 12, 10)
+        outer_lay.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(10)
+
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(8)
 
         # -- Segmented Control de periodos (Píldoras Apple) ------------
         seg = QFrame()
@@ -2525,7 +2589,7 @@ class DashboardWidget(QWidget):
             self._btn_grp_preset.addButton(b)
             seg_lay.addWidget(b)
 
-        lay.addWidget(seg)
+        row1.addWidget(seg)
 
         # -- Fechas personalizadas (ocultas por defecto) ----------------------
         self._widget_custom_dates = QWidget()
@@ -2539,14 +2603,14 @@ class DashboardWidget(QWidget):
         self._dte_desde.setCalendarPopup(True)
         self._dte_desde.setDate(QDate.currentDate().addDays(-30))
         self._dte_desde.setDisplayFormat("dd/MM/yy")
-        self._dte_desde.setFixedHeight(36)
+        self._dte_desde.setFixedHeight(34)
         self._dte_desde.dateChanged.connect(lambda _: self._on_filter_changed())
 
         self._dte_hasta = QDateEdit()
         self._dte_hasta.setCalendarPopup(True)
         self._dte_hasta.setDate(QDate.currentDate())
         self._dte_hasta.setDisplayFormat("dd/MM/yy")
-        self._dte_hasta.setFixedHeight(36)
+        self._dte_hasta.setFixedHeight(34)
         self._dte_hasta.dateChanged.connect(lambda _: self._on_filter_changed())
 
         lbl_de = QLabel("De:")
@@ -2559,18 +2623,24 @@ class DashboardWidget(QWidget):
         cd.addWidget(lbl_a)
         cd.addWidget(self._dte_hasta)
         self._widget_custom_dates.setVisible(False)
-        lay.addWidget(self._widget_custom_dates)
+        row1.addWidget(self._widget_custom_dates)
 
-        # ── Separador vertical ─────────────────────────────────────────────
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setProperty("role", "separator")
-        lay.addWidget(sep)
+        # -- Buscador rapido estilo Spotlight (Row 1 derecha) -----------------
+        self._search_global = QLineEdit()
+        self._search_global.setPlaceholderText(
+            "Buscar por folio, cliente, sucursal, técnico, marca, modelo, serie, ID, CCA o DVE..."
+        )
+        self._search_global.setFixedHeight(34)
+        self._search_global.setMinimumWidth(180)
+        self._search_global.textChanged.connect(self._on_search_changed)
+        row1.addWidget(self._search_global, stretch=1)
 
-        # ── Filtro de Modalidad (NUEVO) — Todas / Solo Digitales / Solo Físicos ──
+        # ── Filtro de Modalidad — Todas / Solo Digitales / Solo Físicos ──
         self._combo_modal_bar = QComboBox()
-        self._combo_modal_bar.setFixedHeight(36)
-        self._combo_modal_bar.setMinimumWidth(165)
+        self._combo_modal_bar.setFixedHeight(34)
+        self._combo_modal_bar.setMinimumWidth(115)
+        self._combo_modal_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo_modal_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._combo_modal_bar.setToolTip("")
         for texto, valor in [
             ("Todas las Modalidades", ""),
@@ -2579,15 +2649,17 @@ class DashboardWidget(QWidget):
         ]:
             self._combo_modal_bar.addItem(texto, valor)
         self._combo_modal_bar.currentIndexChanged.connect(self._on_filter_changed)
-        lay.addWidget(self._combo_modal_bar)
+        row2.addWidget(self._combo_modal_bar, stretch=1)
 
         # ── Filtro de Técnicos ───────────────────────────────────────────────
         self._combo_tec_bar = QComboBox()
-        self._combo_tec_bar.setFixedHeight(36)
-        self._combo_tec_bar.setMinimumWidth(160)
+        self._combo_tec_bar.setFixedHeight(34)
+        self._combo_tec_bar.setMinimumWidth(115)
+        self._combo_tec_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo_tec_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._combo_tec_bar.setToolTip("")
         self._combo_tec_bar.currentIndexChanged.connect(self._on_filter_changed)
-        lay.addWidget(self._combo_tec_bar)
+        row2.addWidget(self._combo_tec_bar, stretch=1)
 
         # Ocultar si el usuario logueado es un técnico de campo
         _is_field_tech = False
@@ -2599,8 +2671,10 @@ class DashboardWidget(QWidget):
 
         # ── Filtro de Estado ──────────────────────────────────────────────────
         self._combo_estado_global = QComboBox()
-        self._combo_estado_global.setFixedHeight(36)
-        self._combo_estado_global.setMinimumWidth(150)
+        self._combo_estado_global.setFixedHeight(34)
+        self._combo_estado_global.setMinimumWidth(115)
+        self._combo_estado_global.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo_estado_global.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._combo_estado_global.setToolTip("")
         for texto, valor in [
             ("Todos los Estados", ""),
@@ -2612,12 +2686,14 @@ class DashboardWidget(QWidget):
         ]:
             self._combo_estado_global.addItem(texto, valor)
         self._combo_estado_global.currentIndexChanged.connect(self._on_filter_changed)
-        lay.addWidget(self._combo_estado_global)
+        row2.addWidget(self._combo_estado_global, stretch=1)
 
         # ── Filtro de Tipo de Servicio / Formato ──────────────────────────────
         self._combo_tipo_servicio_bar = QComboBox()
-        self._combo_tipo_servicio_bar.setFixedHeight(36)
-        self._combo_tipo_servicio_bar.setMinimumWidth(175)
+        self._combo_tipo_servicio_bar.setFixedHeight(34)
+        self._combo_tipo_servicio_bar.setMinimumWidth(115)
+        self._combo_tipo_servicio_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo_tipo_servicio_bar.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._combo_tipo_servicio_bar.setToolTip("Filtrar por Tipo de Servicio / Formato")
         for texto, valor in [
             ("Todos los Servicios", ""),
@@ -2630,17 +2706,10 @@ class DashboardWidget(QWidget):
         ]:
             self._combo_tipo_servicio_bar.addItem(texto, valor)
         self._combo_tipo_servicio_bar.currentIndexChanged.connect(self._on_filter_changed)
-        lay.addWidget(self._combo_tipo_servicio_bar)
+        row2.addWidget(self._combo_tipo_servicio_bar, stretch=1)
 
-        # -- Buscador rapido estilo Spotlight ---------------------------------
-        self._search_global = QLineEdit()
-        self._search_global.setPlaceholderText(
-            "Buscar por folio, cliente, sucursal, técnico, marca, modelo, serie, ID, CCA o DVE..."
-        )
-        self._search_global.setFixedHeight(38)
-        self._search_global.textChanged.connect(self._on_search_changed)
-        lay.addWidget(self._search_global, stretch=1)
-
+        outer_lay.addLayout(row1)
+        outer_lay.addLayout(row2)
         return bar
 
     # -------------------------------------------------------------------------
@@ -2987,10 +3056,14 @@ class DashboardWidget(QWidget):
             self._search_refresh_from_db(text)
 
     def _search_refresh_from_db(self, search_text: str) -> None:
-        """Lanza una query SQL con ILIKE cuando el texto no se encontró en el
-        caché local. Cancela resultados obsoletos mediante token _search_seq.
-        """
-        if not search_text or not _DEPS_OK or _db_pool is None:
+        """Lanza búsqueda remota (API Render o SQL ILIKE) cuando no se encontró en caché local."""
+        use_api = False
+        try:
+            from services.api_client import api_client
+            use_api = api_client.should_use_api()
+        except Exception:
+            pass
+        if not search_text or (not use_api and (not _DEPS_OK or _db_pool is None)):
             return
 
         self._search_seq += 1
@@ -3047,13 +3120,19 @@ class DashboardWidget(QWidget):
             dot_c = "#16A34A" if is_online else "#D97706"
             self._sync_conn_dot.setStyleSheet(f"background-color: {dot_c}; border-radius: 3px;")
         if is_online:
-            txt = f"Conectado · {lbl_ovr}" if lbl_ovr else "Conectado · PostgreSQL"
+            txt = f"Conectado · {lbl_ovr}" if lbl_ovr else "Conectado · API Render"
             self._lbl_conn_mode.setText(txt)
             self._lbl_conn_mode.setStyleSheet(
                 "font-size: 12px; font-weight: 600; background: transparent;"
             )
         else:
-            self._lbl_conn_mode.setText("Modo Offline · SQLite Local")
+            use_api = False
+            try:
+                from services.api_client import api_client
+                use_api = api_client.should_use_api()
+            except Exception:
+                pass
+            self._lbl_conn_mode.setText("Sin conexión · API Render" if use_api else "Modo Offline · SQLite Local")
             self._lbl_conn_mode.setStyleSheet(
                 "font-size: 12px; font-weight: 600; color: #8E8E93; background: transparent;"
             )
@@ -3061,6 +3140,14 @@ class DashboardWidget(QWidget):
     def _refresh_pending_count(self) -> None:
         if not hasattr(self, "_lbl_pending_count"):
             return
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                self._lbl_pending_count.setText("")
+                self._lbl_pending_count.setVisible(False)
+                return
+        except Exception:
+            pass
         if _HAS_SYNC and _sync_manager:
             n = _sync_manager.get_pending_count()
             if n > 0:
@@ -3075,14 +3162,27 @@ class DashboardWidget(QWidget):
     # =========================================================================
     # Sincronizacion
     # =========================================================================
+    @staticmethod
+    def _is_api_render_mode() -> bool:
+        try:
+            from services.api_client import api_client
+            return bool(api_client.should_use_api())
+        except Exception:
+            return False
+
     def _on_download_assignments(self) -> None:
+        if self._is_api_render_mode():
+            self._on_sync_clicked()
+            return
         if not _HAS_SYNC or _sync_manager is None:
             QMessageBox.information(self, "Sin Sync", "El modulo de sincronizacion no esta disponible.")
             return
         if not _sync_manager.is_online():
-            QMessageBox.warning(self, "Sin Conexion",
-                                "No hay conexion al servidor.\n"
-                                "Conectate a la red de oficina e intenta de nuevo.")
+            QMessageBox.warning(
+                self,
+                "Sin Conexión",
+                "No hay conexión al servidor central. Verifica tu acceso a internet o PostgreSQL e intenta de nuevo.",
+            )
             return
 
         id_tec = None
@@ -3116,27 +3216,45 @@ class DashboardWidget(QWidget):
             self._btn_download.setText("Descargar Asignaciones")
 
     def _on_refresh_clicked(self) -> None:
-        """Fuerza la recarga directa desde PostgreSQL/BD central e invalida la caché en memoria."""
+        """Fuerza la recarga directa desde Render/BD central e invalida la caché en memoria."""
+        if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
+            self._dash_err_banner.setVisible(False)
         self._cache_valid = False
+        self._swr.invalidate()
         self._data_cache.clear()
         self._refresh_pending_count()
-        self._async_refresh(load_filters=False, force=True)
+        self._async_refresh(load_filters=not self._filters_loaded, force=True)
 
     def _on_sync_clicked(self) -> None:
+        btn = getattr(self, "_btn_sync", None) or getattr(self, "btn_sincronizar", None) or getattr(self, "btn_sync", None)
+        if self._is_api_render_mode():
+            if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
+                self._dash_err_banner.setVisible(False)
+            self._sync_in_progress_api = True
+            if btn:
+                btn.setEnabled(False)
+                btn.setText("Sincronizando…")
+            self._cache_valid = False
+            self._filters_loaded = False
+            self._swr.invalidate(drop_data=True)
+            self._data_cache.clear()
+            try:
+                from services.catalog_cache import catalog_cache
+                catalog_cache.invalidate()
+                catalog_cache.warm_up_async()
+            except Exception as exc_cat:
+                logger.debug("Catalog cache refresh omitido: %s", exc_cat)
+            self._refresh_pending_count()
+            self._async_refresh(load_filters=True, force=True)
+            return
+
         if not _HAS_SYNC or _sync_manager is None:
             self._on_refresh_clicked()
             return
 
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
         if btn:
             btn.setEnabled(False)
-
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
-        if btn:
             btn.setText("Conectando...")
-
 
         self._sync_worker = _SyncWorker()
         self._sync_worker.progress.connect(self._on_sync_progress)
@@ -3148,19 +3266,20 @@ class DashboardWidget(QWidget):
         self._sync_worker.start()
 
     def _on_sync_offline(self) -> None:
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
+        btn = getattr(self, "_btn_sync", None) or getattr(self, "btn_sincronizar", None) or getattr(self, "btn_sync", None)
         if btn:
             btn.setEnabled(True)
-
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
-        if btn:
             btn.setText("Sincronizar todo")
 
-        QMessageBox.warning(self, "Sin Conexion",
-                            "No hay conexion al servidor.\n"
-                            "Conectate a la red de oficina e intenta de nuevo.")
+        try:
+            import config as _cfg
+            log_hint = str(getattr(_cfg, "LOG_FILE", ""))
+        except Exception:
+            log_hint = ""
+        err_msg = "No hay conexión con el servidor central. Verifica tu conexión a internet e intenta de nuevo."
+        if log_hint:
+            err_msg += f"\n\nDetalle técnico registrado en: {log_hint}"
+        QMessageBox.warning(self, "Sin Conexión", err_msg)
 
     def _on_no_pending_sync(self) -> None:
         
@@ -3212,11 +3331,7 @@ class DashboardWidget(QWidget):
         btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
         if btn:
             btn.setEnabled(True)
-
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
-        if btn:
-            btn.setText("Sincronizar")
+            btn.setText("Sincronizar todo")
 
         self._cache_valid = False
         self._data_cache.clear()
@@ -3233,20 +3348,18 @@ class DashboardWidget(QWidget):
     def _on_sync_error(self, msg: str) -> None:
         if hasattr(self, "_progress_dlg") and self._progress_dlg:
             self._progress_dlg.close()
-        
+
         btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
         if btn:
             btn.setEnabled(True)
-
-        
-        btn = getattr(self, '_btn_sync', None) or getattr(self, 'btn_sincronizar', None) or getattr(self, 'btn_sync', None)
-        if btn:
-            btn.setText("Sincronizar")
+            btn.setText("Sincronizar todo")
 
         QMessageBox.critical(self, "Error de Sincronizacion", f"Error:\n{msg}")
 
     def _auto_sync(self) -> None:
         """Auto-sync silencioso en background cada N minutos."""
+        if self._is_api_render_mode():
+            return
         if not _HAS_SYNC or _sync_manager is None:
             return
         if self._sync_worker and self._sync_worker.isRunning():
@@ -3391,6 +3504,10 @@ class DashboardWidget(QWidget):
         self._card_cerrados.set_value(str(terminadas))
         self._card_fisicos.set_value(str(fisicos))
         self._refresh_pending_count()
+        if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
+            self._dash_err_banner.setVisible(False)
+        if self._is_api_render_mode():
+            self.set_connection_status(True, "API Render")
         # Actualizar caché de KPIs
         self._data_cache['kpis'] = (total, proceso, terminadas, fisicos)
         self._data_cache['preset'] = self._date_preset
@@ -3409,13 +3526,43 @@ class DashboardWidget(QWidget):
 
     @pyqtSlot(list)
     def _on_rows_ready(self, rows: list) -> None:
+        if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
+            self._dash_err_banner.setVisible(False)
         self._all_loaded_rows = rows
         self._apply_active_filters_to_loaded_rows()
+        if getattr(self, "_sync_in_progress_api", False):
+            self._sync_in_progress_api = False
+            btn = getattr(self, "_btn_sync", None) or getattr(self, "btn_sincronizar", None) or getattr(self, "btn_sync", None)
+            if btn:
+                btn.setEnabled(True)
+                btn.setText("Sincronizar todo")
+            if _show_toast:
+                _show_toast(self, "✓ Datos actualizados desde API Render", level="success")
 
     @pyqtSlot(str)
     def _on_load_error(self, msg: str) -> None:
         logger.warning("[Dashboard] Error de carga: %s", msg)
         self._show_loading(False)
+        if getattr(self, "_sync_in_progress_api", False):
+            self._sync_in_progress_api = False
+            btn = getattr(self, "_btn_sync", None) or getattr(self, "btn_sincronizar", None) or getattr(self, "btn_sync", None)
+            if btn:
+                btn.setEnabled(True)
+                btn.setText("Sincronizar todo")
+        if self._is_api_render_mode():
+            self.set_connection_status(False, "Sin conexión a Render")
+        if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
+            try:
+                import config as _cfg
+                log_hint = str(getattr(_cfg, "LOG_FILE", ""))
+            except Exception:
+                log_hint = ""
+            det = str(msg or "Error consultando servidor").strip()
+            txt = f"No se pudieron cargar los datos desde API Render: {det}"
+            if log_hint:
+                txt += f"  (Ver log: {log_hint})"
+            self._lbl_dash_err.setText(txt)
+            self._dash_err_banner.setVisible(True)
 
     def _show_loading(self, visible: bool) -> None:
         """Muestra/oculta la barra lineal superior de 3px y el texto discreto de estado."""

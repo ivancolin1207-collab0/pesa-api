@@ -8310,5 +8310,157 @@ class TestV449FlujoFirmasWindowsTablet(unittest.TestCase):
                 pass
 
 
+class TestV450PortableDashboardApiRenderYResponsive1366(unittest.TestCase):
+    """Pruebas v4.5.0: 0 mensajes red de oficina, Sincronizar todo sobre API Render y layout 1366x768."""
+
+    def test_cero_ocurrencias_red_de_oficina_en_servicios_pesa(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        skip = {"__pycache__", "build", "dist", "venv", ".venv", "tests"}
+        hits: list[str] = []
+        for p in sorted(root.rglob("*.py")):
+            if any(part in skip for part in p.parts) or p.name.endswith(".bak"):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            for idx, line in enumerate(txt.splitlines(), 1):
+                low = line.lower()
+                if "red de oficina" in low or "conectate a la red" in low or '"sin conexion"' in low:
+                    hits.append(f"{p.relative_to(root).as_posix()}:{idx}: {line.strip()}")
+        self.assertEqual(hits, [], f"Referencias legadas encontradas: {hits}")
+
+    def test_api_client_retry_503_y_refresh_401(self) -> None:
+        from unittest import mock
+        from services.api_client import ApiClient
+
+        class _Resp:
+            def __init__(self, code: int, data=None):
+                self.status_code = code
+                self._data = data or {}
+                self.text = ""
+
+            def json(self):
+                return self._data
+
+        client = ApiClient("https://pesa-api-za9i.onrender.com")
+        seq = [_Resp(503), _Resp(401), _Resp(200, {"ok": True})]
+        calls = []
+
+        def _fake_req(method, url, **kwargs):
+            calls.append((method, url))
+            return seq.pop(0)
+
+        from auth.session_context import SessionContext
+        with mock.patch.object(client.session, "request", side_effect=_fake_req), \
+             mock.patch.object(client, "_try_refresh_access_token", return_value=True) as m_ref, \
+             mock.patch("time.sleep", return_value=None):
+            with mock.patch.object(SessionContext, "jwt_token", new_callable=mock.PropertyMock, return_value="new_tok"):
+                r = client.get("/api/v1/desktop/dashboard", retries=2)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(m_ref.called)
+                self.assertEqual(len(calls), 3)
+
+    def test_dashboard_sync_api_render_y_contraste_operacion_1366(self) -> None:
+        import json
+        import os
+        from unittest import mock
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QApplication, QFrame, QMessageBox
+        from services.api_client import api_client
+        from ui.tabs.dashboard_tab import DashboardTab
+        from ui.main_window import MainWindow
+        from ui.theme import retheme_widget_tree, theme_manager
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+
+        class _Resp:
+            def __init__(self, code: int, data: dict):
+                self.status_code = code
+                self._data = data
+                self.text = json.dumps(data)
+
+            def json(self):
+                return self._data
+
+        sample_row = [
+            "OS-26-999", "2026-12-07", "Cliente Prueba S.A.", "Planta Central", "Alan Terrazas",
+            "Calibración", "Digital", "Cerrado", 999, None,
+            False, "SYNCED", None, "ASIGNADA", True,
+            None, None, None, "Cerrado", "Plataforma",
+            "Rice Lake", "880", False, "", None,
+            "SN-999", "BP-1", "Planta Central", "", "",
+            "recepcion@basculaspesa.com.mx", "", "", "",
+            False, None, "", "",
+        ]
+        payload = {
+            "kpis": {"total": 12, "proceso": 4, "cerrados": 8, "fisicos": 0},
+            "ent_count": 1,
+            "tecnicos": [{"id": 1, "nombre_completo": "Alan Terrazas"}],
+            "rows": [sample_row],
+        }
+
+        def _fake_get(path, **kwargs):
+            if "/api/v1/desktop/dashboard" in str(path):
+                return _Resp(200, payload)
+            return _Resp(200, {"ok": True})
+
+        popups: list[str] = []
+        try:
+            with mock.patch.dict(os.environ, {"PESA_FORCE_API_MODE": "1"}, clear=False), \
+                 mock.patch.object(api_client, "get", side_effect=_fake_get), \
+                 mock.patch.object(api_client, "check_render_health", return_value=(True, "API Render", "")), \
+                 mock.patch("ui.widgets.dashboard_widget._SyncWorker", side_effect=AssertionError("No debe usar _SyncWorker en API Render")), \
+                 mock.patch.object(QMessageBox, "warning", side_effect=lambda *a, **k: popups.append(str(a))), \
+                 mock.patch.object(QMessageBox, "critical", side_effect=lambda *a, **k: popups.append(str(a))):
+
+                theme_manager.apply("dark", persist=False)
+                dash = DashboardTab()
+                dash.resize(1120, 700)
+                dash.show()
+
+                for _ in range(30):
+                    app.processEvents()
+                    if dash._card_total.lbl_value.text() != "--":
+                        break
+                    import time as _t
+                    _t.sleep(0.03)
+
+                self.assertEqual(dash._card_total.lbl_value.text(), "12")
+                self.assertEqual(dash._card_proceso.lbl_value.text(), "4")
+                self.assertEqual(dash._card_cerrados.lbl_value.text(), "8")
+                self.assertEqual(len(dash._all_loaded_rows), 1)
+                self.assertEqual(dash._btn_sync.text(), "Sincronizar todo")
+
+                # Reaplicar árbol de tema oscuro y confirmar que Operación mantiene contraste claro-oscuro
+                retheme_widget_tree(dash, True)
+                qss_op = dash._btn_seg_operacion.styleSheet()
+                self.assertIn("background-color: #F5F5F7", qss_op)
+                self.assertIn("color: #1D1D1F", qss_op)
+
+                # Disparar "Sincronizar todo" en modo API Render
+                dash._on_sync_clicked()
+                for _ in range(30):
+                    app.processEvents()
+                    if not getattr(dash, "_sync_in_progress_api", False) and dash._btn_sync.isEnabled():
+                        break
+                    import time as _t
+                    _t.sleep(0.03)
+
+                self.assertEqual(popups, [])
+                self.assertEqual(dash._btn_sync.text(), "Sincronizar todo")
+                self.assertTrue(dash._btn_sync.isEnabled())
+                fbar = dash.findChild(QFrame, "filter_bar")
+                self.assertIsNotNone(fbar)
+                self.assertLessEqual(fbar.minimumSizeHint().width(), 1120)
+
+                if dash._loader and dash._loader.isRunning():
+                    dash._loader.wait(1000)
+                dash.close()
+        finally:
+            try:
+                theme_manager.apply(prev_theme, persist=False)
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

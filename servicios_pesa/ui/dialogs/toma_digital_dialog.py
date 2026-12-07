@@ -1575,7 +1575,7 @@ class TomDigitalDialog(QDialog):
             self,
             "Guardado",
             f"Orden {folio}: {mode_msg}.{pdf_msg}\n\n"
-            f"{'Los datos se sincronizarán al conectarse a la red de oficina.' if not draft else ''}"
+            f"{'Los datos se sincronizarán al restablecer la conexión con el servidor Render.' if not draft else ''}"
         )
         if not draft:
             self.servicio_completado.emit(folio)
