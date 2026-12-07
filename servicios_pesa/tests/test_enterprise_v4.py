@@ -9554,22 +9554,23 @@ class TestV452ModalSinSolapamientoYLotesEnviados(unittest.TestCase):
                 self.assertEqual(tab.tbl_bandeja.item(0, 1).text(), "P2965")
                 self.assertEqual(tab.tbl_bandeja.item(1, 1).text(), "P2964")
 
-                # Pestaña "Aprobados y Enviados" muestra los 2 lotes (8 y 4) y filtra por P2960 y ptmexico.com
+                # Pestaña "Aprobados y Enviados" muestra Workspace Master-Detail con los 2 lotes (8 y 4) y filtra por P2960 y ptmexico.com
+                from PyQt6.QtWidgets import QLabel as _QLbl
                 tab._set_filtro_estado(ESTADO_APROBADOS_Y_ENVIADOS, manual=True)
                 app.processEvents()
-                self.assertIs(tab._bandeja_table_stack.currentWidget(), tab.tbl_lotes)
+                self.assertIs(tab._bandeja_table_stack.currentWidget(), tab._lotes_workspace)
                 self.assertEqual(tab.tbl_lotes.rowCount(), 2)
-                self.assertIn("ENV-26-0001", tab.tbl_lotes.item(0, 0).text())
-                self.assertIn("8 inf.", tab.tbl_lotes.item(0, 0).text())
-                self.assertEqual(tab.tbl_lotes.item(0, 1).text(), "P2963 al P2956")
-                self.assertIn("ENV-26-0002", tab.tbl_lotes.item(1, 0).text())
-                self.assertIn("4 inf.", tab.tbl_lotes.item(1, 0).text())
+                self.assertEqual(tab.tbl_lotes.cellWidget(0, 0).findChild(_QLbl, "cell_l1").text(), "ENV-26-0001")
+                self.assertIn("8 informes", tab.tbl_lotes.cellWidget(0, 0).findChild(_QLbl, "cell_l2").text())
+                self.assertEqual(tab.tbl_lotes.cellWidget(0, 1).findChild(_QLbl, "cell_l2").text(), "P2963 al P2956")
+                self.assertEqual(tab.tbl_lotes.cellWidget(1, 0).findChild(_QLbl, "cell_l1").text(), "ENV-26-0002")
+                self.assertIn("4 informes", tab.tbl_lotes.cellWidget(1, 0).findChild(_QLbl, "cell_l2").text())
 
                 tab.ed_buscar.setText("P2960")
                 tab._on_debounced_search()
                 app.processEvents()
                 self.assertEqual(tab.tbl_lotes.rowCount(), 1)
-                self.assertIn("ENV-26-0001", tab.tbl_lotes.item(0, 0).text())
+                self.assertEqual(tab.tbl_lotes.cellWidget(0, 0).findChild(_QLbl, "cell_l1").text(), "ENV-26-0001")
 
                 tab.ed_buscar.setText("ptmexico.com")
                 tab._on_debounced_search()
@@ -9607,6 +9608,207 @@ class TestV452ModalSinSolapamientoYLotesEnviados(unittest.TestCase):
                 self.assertEqual(dlg_re.ed_para.text(), "calidad@ptmexico.com")
                 dlg_re.close()
                 tab.close()
+        finally:
+            TestV451InformesPreviewFirmasYEnvioCorreoAdmin._restore_session_state(snap_sess)
+            theme_manager.apply(prev_theme, persist=False)
+
+
+class TestV453LotesMasterDetailResponsiveYBotones(unittest.TestCase):
+    """Pruebas v4.5.3: Master-Detail en Aprobados y Enviados, 1366x768 y 2560x1080 Claro/Oscuro, botones alineados."""
+
+    def test_01_master_detail_responsive_1366_y_2560_light_dark(self) -> None:
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
+        from auth.session_context import session
+        from services.informe_ajuste_service import ESTADO_APROBADO, ESTADO_APROBADOS_Y_ENVIADOS
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        snap_sess = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._save_session_state()
+
+        lote_4 = {
+            "id": 20,
+            "codigo_lote": "ENV-26-0002",
+            "cliente_resumen": "Plastics Technology de México S. de R.L. de C.V.",
+            "total_informes": 4,
+            "folios_resumen": "P2955, P2954, P2953, P2952",
+            "informes_ids": [109, 110, 111, 112],
+            "para_correos": "admin@basculaspesa.com.mx, jessi.arias@basculaspesa.com.mx",
+            "cc_correos": "recepcion@basculaspesa.com.mx",
+            "asunto": "Informes de Ajuste (P2955, P2954, P2953, P2952) — Plastics Technology",
+            "mensaje": "Buen día, adjuntamos lote.",
+            "enviado_por": "Iván Colín",
+            "enviado_at": "2026-12-07T14:40:00",
+            "total_reenvios": 0,
+            "informes": [
+                {
+                    "id": 108 + i,
+                    "numero_informe": f"P{2956 - i}",
+                    "folio_os": f"OS-26-{848 - i}",
+                    "cliente": "Plastics Technology de México S. de R.L. de C.V.",
+                    "equipo_serie": "Rice Lake 680-2A · S/N 190190011",
+                    "tecnico": "Néstor Arias",
+                    "fecha_servicio": "2026-11-23",
+                    "estado": "APROBADO",
+                }
+                for i in range(1, 5)
+            ],
+        }
+        lote_8 = {
+            "id": 19,
+            "codigo_lote": "ENV-26-0001",
+            "cliente_resumen": "Plastics Technology de México S. de R.L. de C.V.",
+            "total_informes": 8,
+            "folios_resumen": "P2963 al P2956",
+            "informes_ids": list(range(101, 109)),
+            "para_correos": "admin@basculaspesa.com.mx, jessi.arias@basculaspesa.com.mx",
+            "cc_correos": "recepcion@basculaspesa.com.mx",
+            "asunto": "Informes de Ajuste (P2963 al P2956) — Plastics Technology",
+            "mensaje": "Adjuntamos lote de 8.",
+            "enviado_por": "Iván Colín",
+            "enviado_at": "2026-12-07T14:37:00",
+            "total_reenvios": 1,
+            "ultimo_reenvio_at": "2026-12-07T14:45:00",
+            "informes": [
+                {
+                    "id": 100 + i,
+                    "numero_informe": f"P{2964 - i}",
+                    "folio_os": f"OS-26-{856 - i}",
+                    "cliente": "Plastics Technology de México S. de R.L. de C.V.",
+                    "equipo_serie": "Rice Lake 920i-4A · S/N 2006500030",
+                    "tecnico": "Alan Terrazas",
+                    "fecha_servicio": "2026-11-23",
+                    "estado": "APROBADO",
+                }
+                for i in range(1, 9)
+            ],
+        }
+        infs_band = [
+            {
+                "id": 301, "numero_informe": "P2965", "folio_os": "OS-26-860",
+                "cliente_nombre": "Cliente A", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-12-07", "estado": "APROBADO", "enviado_correo_at": None,
+            },
+        ]
+
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                for win_w, win_h in ((1366, 768), (2560, 1080)):
+                    session.set(user_id=1, username="icolin", nombre_completo="Iván Colín", roles=["ADMIN"], id_tecnico=1)
+                    with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                        repo = RepoCls.return_value
+                        repo._use_api.return_value = True
+                        repo.listar_patrones.return_value = []
+                        repo.listar_bandeja.return_value = {"items": infs_band, "conteos": {"aprobados_pendientes_envio": 1, "todos": 1}}
+                        repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2966"}
+                        repo.listar_lotes_enviados.return_value = {
+                            "items": [lote_4, lote_8],
+                            "total": 2,
+                            "total_informes_enviados": 12,
+                            "correo_recepcion": "recepcion@basculaspesa.com.mx",
+                        }
+
+                        tab = InformesAjusteTab()
+                        tab.resize(win_w, win_h)
+                        tab.show()
+                        QThreadPool.globalInstance().waitForDone(2000)
+                        app.processEvents()
+
+                        # Verificar botón de tabla en pestaña normal no recortado
+                        tab._set_filtro_estado(ESTADO_APROBADO, manual=True)
+                        app.processEvents()
+                        self.assertEqual(tab.lbl_bandeja_status.text(), "1 registro")
+                        act_w = tab.tbl_bandeja.cellWidget(0, 8)
+                        btn_normal = act_w.findChild(QPushButton)
+                        self.assertIsNotNone(btn_normal)
+                        self.assertGreaterEqual(btn_normal.height(), 28)
+
+                        # Activar "Aprobados y Enviados"
+                        tab._set_filtro_estado(ESTADO_APROBADOS_Y_ENVIADOS, manual=True)
+                        app.processEvents()
+
+                        self.assertEqual(tab.lbl_bandeja_status.text(), "2 lotes · 12 informes")
+                        self.assertIs(tab._bandeja_table_stack.currentWidget(), tab._lotes_workspace)
+                        self.assertEqual(tab.tbl_lotes.columnCount(), 5)
+                        self.assertEqual(tab.tbl_lotes.rowCount(), 2)
+                        self.assertGreaterEqual(tab.tbl_lotes.rowHeight(0), 56)
+
+                        # Cero botones rojos "Reenviar Lote" repetidos dentro de filas de la tabla
+                        for r_i in range(tab.tbl_lotes.rowCount()):
+                            cell_btn = tab.tbl_lotes.cellWidget(r_i, 4).findChild(QPushButton)
+                            self.assertIsNotNone(cell_btn)
+                            self.assertEqual(cell_btn.text(), "Ver")
+                            self.assertGreaterEqual(cell_btn.height(), 28)
+                            self.assertGreaterEqual(cell_btn.width(), cell_btn.fontMetrics().horizontalAdvance("Ver"))
+
+                        # Línea 1 y línea 2 limpias sin salto huérfano "inf."
+                        l1_0 = tab.tbl_lotes.cellWidget(0, 0).findChild(QLabel, "cell_l1").text()
+                        l2_0 = tab.tbl_lotes.cellWidget(0, 0).findChild(QLabel, "cell_l2").text()
+                        self.assertEqual(l1_0, "ENV-26-0002")
+                        self.assertEqual(l2_0, "4 informes")
+
+                        # Auto-selección del lote más reciente (ENV-26-0002) en el panel derecho
+                        self.assertFalse(tab._lote_detail_body.isHidden())
+                        self.assertTrue(tab._lote_detail_empty.isHidden())
+                        self.assertEqual(tab.lbl_det_codigo.text(), "ENV-26-0002")
+                        self.assertEqual(tab.lbl_det_count.text(), "4 informes")
+                        self.assertEqual(tab.lbl_det_infs_title.text(), "Informes incluidos en este lote (4)")
+                        self.assertIn("admin@basculaspesa.com.mx", tab.lbl_det_para.text())
+                        self.assertIn("recepcion@basculaspesa.com.mx", tab.lbl_det_cc.text())
+                        self.assertFalse(tab.btn_det_reenviar_lote.isHidden())
+                        self.assertGreaterEqual(tab.btn_det_reenviar_lote.height(), 32)
+                        self.assertGreaterEqual(
+                            tab.btn_det_reenviar_lote.width(),
+                            tab.btn_det_reenviar_lote.fontMetrics().horizontalAdvance("Reenviar Lote"),
+                        )
+                        self.assertEqual(tab._det_infs_layout.count(), 4)
+                        first_open_btn = tab._det_infs_layout.itemAt(0).widget().findChild(QPushButton)
+                        self.assertIsNotNone(first_open_btn)
+                        self.assertEqual(first_open_btn.text(), "Abrir")
+                        self.assertGreaterEqual(first_open_btn.height(), 28)
+
+                        # Cambiar selección al lote de 8 informes (ENV-26-0001)
+                        tab.tbl_lotes.selectRow(1)
+                        app.processEvents()
+                        self.assertEqual(tab.lbl_det_codigo.text(), "ENV-26-0001")
+                        self.assertEqual(tab.lbl_det_count.text(), "8 informes")
+                        self.assertEqual(tab._det_infs_layout.count(), 8)
+                        self.assertFalse(tab.lbl_det_reenvios.isHidden())
+                        self.assertIn("Reenviado ×1", tab.lbl_det_reenvios.text())
+
+                        # Búsqueda sin coincidencias muestra estado vacío limpio
+                        tab.ed_buscar.setText("NO_EXISTE_XYZ")
+                        tab._on_debounced_search()
+                        app.processEvents()
+                        self.assertEqual(tab.tbl_lotes.rowCount(), 0)
+                        self.assertEqual(tab.lbl_bandeja_status.text(), "0 lotes · 0 informes")
+                        self.assertTrue(tab._lote_detail_body.isHidden())
+                        self.assertFalse(tab._lote_detail_empty.isHidden())
+
+                        tab.close()
+
+            # RBAC: para LOGISTICA / RECEPCION / TECNICO el botón Reenviar Lote en el panel derecho permanece oculto
+            for rol_ro in ("LOGISTICA", "RECEPCION"):
+                session.set(user_id=2, username="rev", nombre_completo="Revisor", roles=[rol_ro], id_tecnico=2)
+                with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                    repo = RepoCls.return_value
+                    repo._use_api.return_value = True
+                    repo.listar_patrones.return_value = []
+                    repo.listar_bandeja.return_value = {"items": infs_band, "conteos": {"aprobados_pendientes_envio": 1, "todos": 1}}
+                    repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2966"}
+                    repo.listar_lotes_enviados.return_value = {"items": [lote_4, lote_8], "total": 2, "total_informes_enviados": 12}
+
+                    tab_ro = InformesAjusteTab()
+                    QThreadPool.globalInstance().waitForDone(2000)
+                    app.processEvents()
+                    tab_ro._set_filtro_estado(ESTADO_APROBADOS_Y_ENVIADOS, manual=True)
+                    app.processEvents()
+                    self.assertTrue(tab_ro.btn_det_reenviar_lote.isHidden())
+                    tab_ro.close()
         finally:
             TestV451InformesPreviewFirmasYEnvioCorreoAdmin._restore_session_state(snap_sess)
             theme_manager.apply(prev_theme, persist=False)

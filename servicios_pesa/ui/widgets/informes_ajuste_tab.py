@@ -22,6 +22,7 @@ from PyQt6.QtCore import QObject, QRect, QRunnable, QSize, Qt, QThreadPool, QTim
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -141,6 +142,79 @@ def _estado_badge_meta(estado: str) -> tuple[str, str]:
     if est == ESTADO_PENDIENTE_REVISION:
         return ("En Revisión", PALETTE.get("brand", "#C8102E"))
     return ("Borrador", PALETTE.get("dot_neutral", "#8E8E93"))
+
+
+def _make_two_line_cell(
+    line1: str,
+    line2: str,
+    *,
+    bold_l1: bool = True,
+    tooltip: str = "",
+) -> QWidget:
+    """Crea celda de 2 líneas limpias sin saltos huérfanos para tablas Apple/Linear."""
+    wrap = QWidget()
+    wrap.setObjectName("inf_two_line_cell")
+    wrap.setStyleSheet("QWidget#inf_two_line_cell { background: transparent; border: none; }")
+    lay = QVBoxLayout(wrap)
+    lay.setContentsMargins(10, 6, 10, 6)
+    lay.setSpacing(2)
+    lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+    l1 = QLabel(str(line1 or "—"))
+    l1.setObjectName("cell_l1")
+    l1.setWordWrap(False)
+    l1.setStyleSheet(
+        f"color: {PALETTE['text_primary']}; font-size: 12px; "
+        f"font-weight: {'700' if bold_l1 else '600'}; background: transparent; border: none;"
+    )
+    l2 = QLabel(str(line2 or ""))
+    l2.setObjectName("cell_l2")
+    l2.setWordWrap(False)
+    l2.setStyleSheet(
+        f"color: {PALETTE['text_secondary']}; font-size: 11px; font-weight: 500; "
+        f"background: transparent; border: none;"
+    )
+    lay.addWidget(l1)
+    if str(line2 or "").strip():
+        lay.addWidget(l2)
+    if tooltip:
+        wrap.setToolTip(tooltip)
+        l1.setToolTip(tooltip)
+        l2.setToolTip(tooltip)
+    return wrap
+
+
+def _apply_compact_table_btn_style(btn: QPushButton, *, height: int = 30) -> None:
+    """Fuerza padding vertical 0 para centrado vertical exacto en botones dentro de celdas."""
+    is_dark = PALETTE["canvas"] == "#121214"
+    bg = "#242426" if is_dark else "#FFFFFF"
+    fg = "#F5F5F7" if is_dark else "#1D1D1F"
+    bd = "#38383A" if is_dark else "#D2D2D7"
+    hover_bg = "#2C2C2E" if is_dark else "#F2F2F7"
+    hover_bd = "#636366" if is_dark else "#8E8E93"
+    btn.setFixedHeight(int(height))
+    btn.setStyleSheet(
+        f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
+        f"border-radius: 7px; padding: 0px 12px; min-height: {int(height) - 2}px; "
+        f"font-size: 11.5px; font-weight: 600; }}"
+        f"QPushButton:hover {{ background-color: {hover_bg}; border-color: {hover_bd}; }}"
+        f"QPushButton:pressed {{ background-color: {hover_bd}; }}"
+    )
+
+
+def _apply_primary_action_btn_style(btn: QPushButton, *, height: int = 34, min_width: int = 0) -> None:
+    """Botón primario #C8102E con padding vertical 0 y centrado limpio."""
+    btn.setFixedHeight(int(height))
+    if min_width > 0:
+        btn.setMinimumWidth(int(min_width))
+    btn.setStyleSheet(
+        f"QPushButton {{ background-color: #C8102E; color: #FFFFFF; border: 1px solid #C8102E; "
+        f"border-radius: 8px; padding: 0px 16px; min-height: {int(height) - 2}px; "
+        f"font-size: 12px; font-weight: 600; }}"
+        f"QPushButton:hover {{ background-color: #A60D26; border-color: #A60D26; }}"
+        f"QPushButton:pressed {{ background-color: #880B20; border-color: #880B20; }}"
+        f"QPushButton:disabled {{ background-color: {PALETTE['surface']}; color: {PALETTE['text_secondary']}; border-color: {PALETTE['border']}; }}"
+    )
 
 
 def _patron_key(p: Dict[str, Any]) -> str:
@@ -1162,14 +1236,14 @@ class DetalleLoteEnvioDialog(QDialog):
             al.setAlignment(Qt.AlignmentFlag.AlignCenter)
             btn_prev = QPushButton("Abrir Preview")
             btn_prev.setProperty("variant", "tableBtn")
-            btn_prev.setFixedHeight(28)
+            _apply_compact_table_btn_style(btn_prev, height=28)
             btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_prev.clicked.connect(lambda _c, d=inf: self._abrir_preview_item(d))
             al.addWidget(btn_prev)
 
             btn_dl = QPushButton("Descargar")
             btn_dl.setProperty("variant", "tableBtn")
-            btn_dl.setFixedHeight(28)
+            _apply_compact_table_btn_style(btn_dl, height=28)
             btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_dl.clicked.connect(lambda _c, d=inf: self._descargar_pdf_item(d))
             al.addWidget(btn_dl)
@@ -1181,13 +1255,14 @@ class DetalleLoteEnvioDialog(QDialog):
         footer.setSpacing(10)
         footer.addStretch()
         self.btn_cerrar = QPushButton("Cerrar")
-        self.btn_cerrar.setFixedHeight(34)
+        self.btn_cerrar.setProperty("variant", "tableBtn")
+        _apply_compact_table_btn_style(self.btn_cerrar, height=34)
         self.btn_cerrar.clicked.connect(self.accept)
         footer.addWidget(self.btn_cerrar)
 
         self.btn_reenviar_lote = QPushButton("Reenviar este Lote")
         self.btn_reenviar_lote.setProperty("variant", "primary")
-        self.btn_reenviar_lote.setFixedHeight(34)
+        _apply_primary_action_btn_style(self.btn_reenviar_lote, height=34, min_width=145)
         self.btn_reenviar_lote.setVisible(self._es_admin)
         self.btn_reenviar_lote.clicked.connect(self._on_click_reenviar)
         footer.addWidget(self.btn_reenviar_lote)
@@ -1563,6 +1638,8 @@ class InformesAjusteTab(QWidget):
         self._preview_seq: int = 0
         self._ws_dirty: bool = False
         self._lotes_enviados: List[Dict[str, Any]] = []
+        self._lotes_visibles: List[Dict[str, Any]] = []
+        self._selected_lote_id: Optional[int] = None
         self._seleccionados_envio: set[int] = set()
         self._correo_recepcion: str = obtener_correo_recepcion()
         self._bandeja_has_checkbox_col: bool = False
@@ -1721,13 +1798,13 @@ class InformesAjusteTab(QWidget):
         ebl.addStretch()
         self.btn_limpiar_sel_envio = QPushButton("Limpiar selección")
         self.btn_limpiar_sel_envio.setProperty("variant", "tableBtn")
-        self.btn_limpiar_sel_envio.setFixedHeight(30)
+        _apply_compact_table_btn_style(self.btn_limpiar_sel_envio, height=30)
         self.btn_limpiar_sel_envio.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_limpiar_sel_envio.clicked.connect(self._limpiar_seleccion_envio)
         ebl.addWidget(self.btn_limpiar_sel_envio)
         self.btn_enviar_correo_masivo = QPushButton("Enviar por Correo (0)")
         self.btn_enviar_correo_masivo.setProperty("variant", "primary")
-        self.btn_enviar_correo_masivo.setFixedHeight(32)
+        _apply_primary_action_btn_style(self.btn_enviar_correo_masivo, height=32)
         self.btn_enviar_correo_masivo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_enviar_correo_masivo.clicked.connect(self._abrir_modal_envio_masivo)
         ebl.addWidget(self.btn_enviar_correo_masivo)
@@ -1758,32 +1835,198 @@ class InformesAjusteTab(QWidget):
         self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
         self._bandeja_table_stack.addWidget(self.tbl_bandeja)
 
-        # Tabla exclusiva de historial agrupado por Lote ("Aprobados y Enviados")
-        self.tbl_lotes = QTableWidget(0, 7)
+        # Workspace Master-Detail exclusivo de historial agrupado por Lote ("Aprobados y Enviados")
+        self._lotes_workspace = QWidget()
+        self._lotes_workspace.setObjectName("lotes_master_detail_ws")
+        lws_lay = QHBoxLayout(self._lotes_workspace)
+        lws_lay.setContentsMargins(0, 0, 0, 0)
+        lws_lay.setSpacing(0)
+
+        self._lotes_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._lotes_splitter.setChildrenCollapsible(False)
+        self._lotes_splitter.setHandleWidth(8)
+
+        # Panel izquierdo (58%): Tabla limpia de 5 columnas sin pared de botones rojos
+        self.tbl_lotes = QTableWidget(0, 5)
         self.tbl_lotes.setHorizontalHeaderLabels([
-            "Lote", "Informes del Lote", "Cliente", "Fecha de Envío", "Correo Destino (Para / CC)", "Envió", "Acciones",
+            "Lote", "Cliente y Folios", "Destinatario", "Envío", "Acción",
         ])
         self.tbl_lotes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_lotes.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tbl_lotes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_lotes.verticalHeader().setVisible(False)
         self.tbl_lotes.setShowGrid(False)
-        self.tbl_lotes.verticalHeader().setMinimumSectionSize(48)
-        self.tbl_lotes.verticalHeader().setDefaultSectionSize(52)
+        self.tbl_lotes.verticalHeader().setMinimumSectionSize(58)
+        self.tbl_lotes.verticalHeader().setDefaultSectionSize(58)
         lh = self.tbl_lotes.horizontalHeader()
         lh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_lotes.setColumnWidth(0, 150)
+        self.tbl_lotes.setColumnWidth(0, 165)
         lh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         lh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         lh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.tbl_lotes.setColumnWidth(3, 145)
-        lh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        lh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_lotes.setColumnWidth(5, 125)
-        lh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.tbl_lotes.setColumnWidth(6, 224)
+        lh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_lotes.setColumnWidth(4, 84)
         self.tbl_lotes.doubleClicked.connect(self._on_lote_double_click)
-        self._bandeja_table_stack.addWidget(self.tbl_lotes)
+        self.tbl_lotes.itemSelectionChanged.connect(self._on_lote_selection_changed)
+        self._lotes_splitter.addWidget(self.tbl_lotes)
+
+        # Panel derecho (42%): Tarjeta fija de detalle completo del lote seleccionado
+        self._lote_detail_card = QFrame()
+        self._lote_detail_card.setObjectName("lote_detail_card")
+        self._lote_detail_card.setMinimumWidth(370)
+        dc_outer = QVBoxLayout(self._lote_detail_card)
+        dc_outer.setContentsMargins(0, 0, 0, 0)
+        dc_outer.setSpacing(0)
+
+        self._lote_detail_scroll = QScrollArea()
+        self._lote_detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._lote_detail_scroll.setWidgetResizable(True)
+
+        self._lote_detail_content = QWidget()
+        self._lote_detail_content.setObjectName("lote_detail_scroll_body")
+        dc_lay = QVBoxLayout(self._lote_detail_content)
+        dc_lay.setContentsMargins(20, 18, 20, 18)
+        dc_lay.setSpacing(12)
+
+        self._lote_detail_empty = QLabel("Sin lotes que coincidan con tu búsqueda")
+        self._lote_detail_empty.setProperty("role", "muted")
+        self._lote_detail_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lote_detail_empty.setWordWrap(True)
+        dc_lay.addWidget(self._lote_detail_empty)
+
+        self._lote_detail_body = QWidget()
+        db_lay = QVBoxLayout(self._lote_detail_body)
+        db_lay.setContentsMargins(0, 0, 0, 0)
+        db_lay.setSpacing(12)
+
+        # Encabezado del lote seleccionado
+        det_hdr = QHBoxLayout()
+        det_hdr.setSpacing(10)
+        det_h_left = QVBoxLayout()
+        det_h_left.setSpacing(4)
+        det_h_top = QHBoxLayout()
+        det_h_top.setSpacing(8)
+        self.lbl_det_codigo = QLabel("ENV-26-0001")
+        self.lbl_det_codigo.setProperty("role", "sectionTitle")
+        det_h_top.addWidget(self.lbl_det_codigo)
+        self.lbl_det_count = QLabel("0 informes")
+        self.lbl_det_count.setProperty("role", "chip")
+        det_h_top.addWidget(self.lbl_det_count)
+        det_h_top.addStretch()
+        det_h_left.addLayout(det_h_top)
+
+        self.lbl_det_reenvios = QLabel("")
+        self.lbl_det_reenvios.setProperty("role", "muted")
+        self.lbl_det_reenvios.setVisible(False)
+        det_h_left.addWidget(self.lbl_det_reenvios)
+        det_hdr.addLayout(det_h_left, 1)
+
+        self.btn_det_reenviar_lote = QPushButton("Reenviar Lote")
+        self.btn_det_reenviar_lote.setProperty("variant", "primary")
+        self.btn_det_reenviar_lote.setCursor(Qt.CursorShape.PointingHandCursor)
+        _apply_primary_action_btn_style(self.btn_det_reenviar_lote, height=34, min_width=130)
+        self.btn_det_reenviar_lote.clicked.connect(self._on_click_reenviar_lote_actual)
+        det_hdr.addWidget(self.btn_det_reenviar_lote, 0, Qt.AlignmentFlag.AlignTop)
+        db_lay.addLayout(det_hdr)
+
+        self._lote_sep1 = QFrame()
+        self._lote_sep1.setFrameShape(QFrame.Shape.HLine)
+        self._lote_sep1.setFixedHeight(1)
+        db_lay.addWidget(self._lote_sep1)
+
+        # Metadatos del envío en grid limpio
+        meta_grid = QGridLayout()
+        meta_grid.setContentsMargins(0, 0, 0, 0)
+        meta_grid.setHorizontalSpacing(14)
+        meta_grid.setVerticalSpacing(8)
+
+        lbl_k_cli = QLabel("CLIENTE")
+        lbl_k_cli.setProperty("role", "metaKey")
+        self.lbl_det_cliente = QLabel("—")
+        self.lbl_det_cliente.setWordWrap(True)
+        meta_grid.addWidget(lbl_k_cli, 0, 0, 1, 2)
+        meta_grid.addWidget(self.lbl_det_cliente, 1, 0, 1, 2)
+
+        lbl_k_fecha = QLabel("FECHA Y HORA")
+        lbl_k_fecha.setProperty("role", "metaKey")
+        lbl_k_actor = QLabel("ENVIADO POR")
+        lbl_k_actor.setProperty("role", "metaKey")
+        self.lbl_det_fecha = QLabel("—")
+        self.lbl_det_actor = QLabel("—")
+        meta_grid.addWidget(lbl_k_fecha, 2, 0)
+        meta_grid.addWidget(lbl_k_actor, 2, 1)
+        meta_grid.addWidget(self.lbl_det_fecha, 3, 0)
+        meta_grid.addWidget(self.lbl_det_actor, 3, 1)
+
+        para_hdr = QHBoxLayout()
+        para_hdr.setContentsMargins(0, 0, 0, 0)
+        para_hdr.setSpacing(8)
+        lbl_k_para = QLabel("PARA")
+        lbl_k_para.setProperty("role", "metaKey")
+        para_hdr.addWidget(lbl_k_para)
+        para_hdr.addStretch()
+        self.btn_det_copiar_para = QPushButton("Copiar")
+        self.btn_det_copiar_para.setProperty("variant", "tableBtn")
+        _apply_compact_table_btn_style(self.btn_det_copiar_para, height=24)
+        self.btn_det_copiar_para.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_det_copiar_para.clicked.connect(self._copiar_para_lote_actual)
+        para_hdr.addWidget(self.btn_det_copiar_para)
+        meta_grid.addLayout(para_hdr, 4, 0, 1, 2)
+
+        self.lbl_det_para = QLabel("—")
+        self.lbl_det_para.setWordWrap(True)
+        self.lbl_det_para.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        meta_grid.addWidget(self.lbl_det_para, 5, 0, 1, 2)
+
+        lbl_k_cc = QLabel("COPIA (CC)")
+        lbl_k_cc.setProperty("role", "metaKey")
+        self.lbl_det_cc = QLabel("—")
+        self.lbl_det_cc.setWordWrap(True)
+        self.lbl_det_cc.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        meta_grid.addWidget(lbl_k_cc, 6, 0, 1, 2)
+        meta_grid.addWidget(self.lbl_det_cc, 7, 0, 1, 2)
+
+        lbl_k_asunto = QLabel("ASUNTO")
+        lbl_k_asunto.setProperty("role", "metaKey")
+        self.lbl_det_asunto = QLabel("—")
+        self.lbl_det_asunto.setWordWrap(True)
+        meta_grid.addWidget(lbl_k_asunto, 8, 0, 1, 2)
+        meta_grid.addWidget(self.lbl_det_asunto, 9, 0, 1, 2)
+        meta_grid.setColumnStretch(0, 1)
+        meta_grid.setColumnStretch(1, 1)
+        db_lay.addLayout(meta_grid)
+
+        self._lote_sep2 = QFrame()
+        self._lote_sep2.setFrameShape(QFrame.Shape.HLine)
+        self._lote_sep2.setFixedHeight(1)
+        db_lay.addWidget(self._lote_sep2)
+
+        self.lbl_det_infs_title = QLabel("Informes incluidos en este lote (0)")
+        self.lbl_det_infs_title.setProperty("role", "subSectionTitle")
+        db_lay.addWidget(self.lbl_det_infs_title)
+
+        self._det_infs_container = QWidget()
+        self._det_infs_layout = QVBoxLayout(self._det_infs_container)
+        self._det_infs_layout.setContentsMargins(0, 0, 0, 0)
+        self._det_infs_layout.setSpacing(6)
+        db_lay.addWidget(self._det_infs_container)
+        db_lay.addStretch()
+
+        self._lote_detail_body.setVisible(False)
+        dc_lay.addWidget(self._lote_detail_body)
+        dc_lay.addStretch()
+
+        self._lote_detail_scroll.setWidget(self._lote_detail_content)
+        dc_outer.addWidget(self._lote_detail_scroll, 1)
+
+        self._lotes_splitter.addWidget(self._lote_detail_card)
+        self._lotes_splitter.setStretchFactor(0, 58)
+        self._lotes_splitter.setStretchFactor(1, 42)
+        self._lotes_splitter.setSizes([720, 520])
+        lws_lay.addWidget(self._lotes_splitter, 1)
+
+        self._bandeja_table_stack.addWidget(self._lotes_workspace)
         self._bandeja_table_stack.setCurrentWidget(self.tbl_bandeja)
 
         tl.addWidget(self._bandeja_table_stack, 1)
@@ -2425,11 +2668,33 @@ class InformesAjusteTab(QWidget):
         is_dark = PALETTE["canvas"] == "#121214"
         canvas_bg = "#0E0E10" if is_dark else "#EAEAEF"
         sheet_border = "#38383A" if is_dark else "#D2D2D7"
+        detail_bg = PALETTE["surface"]
+        detail_bd = "#2C2C2E" if is_dark else "#E5E5EA"
         if hasattr(self, "preview_canvas"):
             self.preview_canvas.setStyleSheet(f"QWidget#pdf_preview_canvas {{ background-color: {canvas_bg}; }}")
         for pg in (getattr(self, "lbl_page_1", None), getattr(self, "lbl_page_2", None)):
             if pg is not None:
                 pg.setStyleSheet(f"QLabel#pdf_page_sheet {{ border: 1px solid {sheet_border}; background-color: transparent; }}")
+        if hasattr(self, "_lote_detail_card"):
+            self._lote_detail_card.setStyleSheet(
+                f"QFrame#lote_detail_card {{ background-color: {detail_bg}; border: 1px solid {detail_bd}; border-radius: 12px; }}"
+                f"QWidget#lote_detail_scroll_body {{ background-color: transparent; }}"
+                f"QLabel[role='metaKey'] {{ color: {PALETTE['text_secondary']}; font-size: 10.5px; font-weight: 700; letter-spacing: 0.4px; }}"
+                f"QLabel[role='sectionTitle'] {{ color: {PALETTE['text_primary']}; font-size: 17px; font-weight: 700; }}"
+                f"QLabel[role='subSectionTitle'] {{ color: {PALETTE['text_primary']}; font-size: 13px; font-weight: 700; }}"
+                f"QLabel[role='chip'] {{ background-color: {'#252529' if is_dark else '#F2F2F7'}; color: {PALETTE['text_primary']}; border: 1px solid {detail_bd}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 600; }}"
+            )
+        for sep in (getattr(self, "_lote_sep1", None), getattr(self, "_lote_sep2", None)):
+            if sep is not None:
+                sep.setStyleSheet(f"background-color: {detail_bd}; border: none;")
+        if hasattr(self, "btn_det_reenviar_lote"):
+            _apply_primary_action_btn_style(self.btn_det_reenviar_lote, height=34, min_width=130)
+        if hasattr(self, "btn_enviar_correo_masivo"):
+            _apply_primary_action_btn_style(self.btn_enviar_correo_masivo, height=32)
+        if hasattr(self, "btn_limpiar_sel_envio"):
+            _apply_compact_table_btn_style(self.btn_limpiar_sel_envio, height=30)
+        if hasattr(self, "btn_det_copiar_para"):
+            _apply_compact_table_btn_style(self.btn_det_copiar_para, height=24)
         if hasattr(self, "btn_consecutivo"):
             self.btn_consecutivo.setVisible(es_admin_informes(self._session_rol_efectivo()))
         if hasattr(self, "_informes") and self._stack.currentWidget() == self._page_bandeja:
@@ -2737,6 +3002,8 @@ class InformesAjusteTab(QWidget):
             ]
 
         total = len(filtrados)
+        if hasattr(self, "lbl_bandeja_status"):
+            self.lbl_bandeja_status.setText(f"{total} registro{'s' if total != 1 else ''}")
         self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
         self._current_page = max(1, min(self._current_page, self._total_pages))
         start = (self._current_page - 1) * self._PAGE_SIZE
@@ -2854,7 +3121,7 @@ class InformesAjusteTab(QWidget):
                 act_wrap.setObjectName("inf_act_cell")
                 act_wrap.setStyleSheet("QWidget#inf_act_cell { background: transparent; border: none; }")
                 al = QHBoxLayout(act_wrap)
-                al.setContentsMargins(8, 0, 8, 0)
+                al.setContentsMargins(6, 0, 6, 0)
                 al.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 if es_sin:
                     lbl_act = "Realizar Informe"
@@ -2864,7 +3131,7 @@ class InformesAjusteTab(QWidget):
                     lbl_act = "Abrir Informe"
                 btn_act = QPushButton(lbl_act)
                 btn_act.setProperty("variant", "tableBtn")
-                btn_act.setFixedHeight(30)
+                _apply_compact_table_btn_style(btn_act, height=30)
                 btn_act.setCursor(Qt.CursorShape.PointingHandCursor)
                 if es_sin:
                     btn_act.clicked.connect(lambda _c, f_os=fol_os: self.cargar_desde_os(f_os))
@@ -2879,18 +3146,24 @@ class InformesAjusteTab(QWidget):
         self._actualizar_barra_envio_masivo()
 
     def _render_lotes_bandeja(self, q_low: str = "") -> None:
-        if hasattr(self, "_bandeja_table_stack") and hasattr(self, "tbl_lotes"):
-            self._bandeja_table_stack.setCurrentWidget(self.tbl_lotes)
+        if hasattr(self, "_bandeja_table_stack") and hasattr(self, "_lotes_workspace"):
+            self._bandeja_table_stack.setCurrentWidget(self._lotes_workspace)
         if hasattr(self, "_bar_envio_masivo"):
             self._bar_envio_masivo.setVisible(False)
         if hasattr(self, "ed_buscar"):
             self.ed_buscar.setPlaceholderText("Buscar por lote, folio (ej. P2960), correo destino o cliente...")
 
-        is_admin = es_admin_informes(self._session_rol_efectivo())
+        tf_norm = normalizar_nombre_tecnico(self._filtro_tecnico_nombre)
         filtrados: List[Dict[str, Any]] = []
         for lt in self._lotes_enviados:
+            infs_lt = lt.get("informes") or []
+            if tf_norm:
+                if not any(
+                    normalizar_nombre_tecnico(x.get("tecnico") or x.get("tecnico_nombre") or "") == tf_norm
+                    for x in infs_lt
+                ):
+                    continue
             if q_low:
-                infs_lt = lt.get("informes") or []
                 hay = " ".join([
                     str(lt.get("codigo_lote") or ""),
                     str(lt.get("cliente_resumen") or ""),
@@ -2908,17 +3181,22 @@ class InformesAjusteTab(QWidget):
             filtrados.append(lt)
 
         total = len(filtrados)
+        tot_infs_all = sum(int(x.get("total_informes") or len(x.get("informes") or [])) for x in filtrados)
+        if hasattr(self, "lbl_bandeja_status"):
+            self.lbl_bandeja_status.setText(
+                f"{total} lote{'s' if total != 1 else ''} · {tot_infs_all} informe{'s' if tot_infs_all != 1 else ''}"
+            )
         self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
         self._current_page = max(1, min(self._current_page, self._total_pages))
         start = (self._current_page - 1) * self._PAGE_SIZE
         vis = filtrados[start:start + self._PAGE_SIZE]
+        self._lotes_visibles = vis
 
         if total == 0:
             self.lbl_page_summary.setText("Sin lotes enviados que coincidan")
         else:
-            tot_infs = sum(int(x.get("total_informes") or len(x.get("informes") or [])) for x in filtrados)
             self.lbl_page_summary.setText(
-                f"Mostrando {start + 1}–{start + len(vis)} de {total} lote(s) ({tot_infs} informes enviados)"
+                f"Mostrando {start + 1}–{start + len(vis)} de {total} lote(s) ({tot_infs_all} informes enviados)"
             )
         self.lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
         self.btn_page_prev.setEnabled(self._current_page > 1)
@@ -2926,72 +3204,208 @@ class InformesAjusteTab(QWidget):
 
         self.tbl_lotes.setUpdatesEnabled(False)
         self.tbl_lotes.blockSignals(True)
+        selected_row_idx = -1
         try:
             self.tbl_lotes.setRowCount(len(vis))
             for i, lt in enumerate(vis):
-                self.tbl_lotes.setRowHeight(i, 52)
+                self.tbl_lotes.setRowHeight(i, 58)
                 cod = str(lt.get("codigo_lote") or f"LOTE-{lt.get('id') or i + 1}")
                 tot_i = int(lt.get("total_informes") or len(lt.get("informes") or []))
                 tot_r = int(lt.get("total_reenvios") or 0)
-                lote_lbl = f"{cod}  ·  {tot_i} inf."
+                sub_lote = f"{tot_i} informe{'s' if tot_i != 1 else ''}"
                 if tot_r > 0:
-                    lote_lbl += f" (Reenv ×{tot_r})"
+                    sub_lote += f" · Reenviado ×{tot_r}"
 
+                cli_res = str(lt.get("cliente_resumen") or "—")
                 folios_res = str(lt.get("folios_resumen") or "—")
                 infs_full = ", ".join(str(x.get("numero_informe") or "") for x in (lt.get("informes") or []) if x.get("numero_informe"))
-                cli_res = str(lt.get("cliente_resumen") or "—")
+
+                para_raw = str(lt.get("para_correos") or "—")
+                para_parts = [p.strip() for p in para_raw.replace(";", ",").split(",") if p.strip()]
+                para_l1 = para_parts[0] if para_parts else "—"
+                if len(para_parts) > 1:
+                    para_l1 = f"{para_l1} (+{len(para_parts) - 1} más)"
+                cc_c = str(lt.get("cc_correos") or "").strip()
+                cc_l2 = f"CC: {cc_c}" if cc_c else f"CC: {self._correo_recepcion}"
 
                 f_env = str(lt.get("enviado_at") or "").strip().replace("T", " ")[:16] or "—"
                 ult_r = str(lt.get("ultimo_reenvio_at") or "").strip().replace("T", " ")[:16]
+                envio_por = str(lt.get("enviado_por") or "—")
                 fecha_tip = f"Envío inicial: {f_env}" + (f"\nÚltimo reenvío: {ult_r}" if ult_r else "")
 
-                para_c = str(lt.get("para_correos") or "—")
-                cc_c = str(lt.get("cc_correos") or "")
-                correo_lbl = f"Para: {para_c}" + (f"\nCC: {cc_c}" if cc_c else "")
-                envio_por = str(lt.get("enviado_por") or "—")
+                # Item oculto con UserRole en col 0 para selección sin duplicar texto visual
+                it_meta = QTableWidgetItem("")
+                it_meta.setData(Qt.ItemDataRole.UserRole, lt)
+                self.tbl_lotes.setItem(i, 0, it_meta)
 
-                for c_i, val in enumerate((lote_lbl, folios_res, cli_res, f_env, correo_lbl, envio_por)):
-                    it = QTableWidgetItem(val)
-                    it.setData(Qt.ItemDataRole.UserRole, lt)
-                    if c_i == 0:
-                        f = it.font()
-                        f.setBold(True)
-                        it.setFont(f)
-                    elif c_i == 1 and infs_full:
-                        it.setToolTip(f"Informes incluidos:\n{infs_full}")
-                    elif c_i == 3:
-                        it.setToolTip(fecha_tip)
-                    elif c_i == 4:
-                        it.setToolTip(correo_lbl)
-                    self.tbl_lotes.setItem(i, c_i, it)
+                self.tbl_lotes.setCellWidget(i, 0, _make_two_line_cell(cod, sub_lote, bold_l1=True))
+                self.tbl_lotes.setCellWidget(
+                    i, 1,
+                    _make_two_line_cell(cli_res, folios_res, bold_l1=True, tooltip=f"{cli_res}\nInformes: {infs_full or folios_res}"),
+                )
+                self.tbl_lotes.setCellWidget(
+                    i, 2,
+                    _make_two_line_cell(para_l1, cc_l2, bold_l1=False, tooltip=f"Para: {para_raw}\n{cc_l2}"),
+                )
+                self.tbl_lotes.setCellWidget(
+                    i, 3,
+                    _make_two_line_cell(f_env, f"Por {envio_por}", bold_l1=False, tooltip=fecha_tip),
+                )
 
                 act_w = QWidget()
                 act_w.setObjectName("inf_lote_act_cell")
                 act_w.setStyleSheet("QWidget#inf_lote_act_cell { background: transparent; border: none; }")
                 al = QHBoxLayout(act_w)
                 al.setContentsMargins(6, 0, 6, 0)
-                al.setSpacing(6)
                 al.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                btn_ver = QPushButton("Ver Lote")
+                btn_ver = QPushButton("Ver")
                 btn_ver.setProperty("variant", "tableBtn")
-                btn_ver.setFixedHeight(30)
+                _apply_compact_table_btn_style(btn_ver, height=30)
                 btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_ver.clicked.connect(lambda _c, d=lt: self._ver_detalle_lote(d))
+                btn_ver.clicked.connect(lambda _c, r_idx=i, d=lt: self._on_click_ver_lote_row(r_idx, d))
                 al.addWidget(btn_ver)
+                self.tbl_lotes.setCellWidget(i, 4, act_w)
 
-                if is_admin:
-                    btn_re = QPushButton("Reenviar Lote")
-                    btn_re.setProperty("variant", "primary")
-                    btn_re.setFixedHeight(30)
-                    btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
-                    btn_re.clicked.connect(lambda _c, d=lt: self._reenviar_lote(d))
-                    al.addWidget(btn_re)
+                if self._selected_lote_id is not None and lt.get("id") == self._selected_lote_id:
+                    selected_row_idx = i
 
-                self.tbl_lotes.setCellWidget(i, 6, act_w)
+            if vis and selected_row_idx < 0:
+                selected_row_idx = 0
+            if selected_row_idx >= 0:
+                self.tbl_lotes.selectRow(selected_row_idx)
         finally:
             self.tbl_lotes.blockSignals(False)
             self.tbl_lotes.setUpdatesEnabled(True)
+
+        if 0 <= selected_row_idx < len(vis):
+            self._selected_lote_id = vis[selected_row_idx].get("id")
+            self._render_lote_detail_panel(vis[selected_row_idx])
+        else:
+            self._selected_lote_id = None
+            self._render_lote_detail_panel(None)
+
+    def _on_click_ver_lote_row(self, row_idx: int, lote: Dict[str, Any]) -> None:
+        if hasattr(self, "tbl_lotes") and 0 <= row_idx < self.tbl_lotes.rowCount():
+            self.tbl_lotes.selectRow(row_idx)
+        self._selected_lote_id = lote.get("id")
+        self._render_lote_detail_panel(lote)
+
+    def _on_lote_selection_changed(self, *_args: Any) -> None:
+        if not hasattr(self, "tbl_lotes"):
+            return
+        row = self.tbl_lotes.currentRow()
+        if row < 0 and self.tbl_lotes.selectedIndexes():
+            row = self.tbl_lotes.selectedIndexes()[0].row()
+        if 0 <= row < len(self._lotes_visibles):
+            lt = self._lotes_visibles[row]
+            self._selected_lote_id = lt.get("id")
+            self._render_lote_detail_panel(lt)
+
+    def _render_lote_detail_panel(self, lote: Optional[Dict[str, Any]]) -> None:
+        if not hasattr(self, "_lote_detail_body") or not hasattr(self, "_lote_detail_empty"):
+            return
+        if not isinstance(lote, dict):
+            self._lote_detail_body.setVisible(False)
+            self._lote_detail_empty.setVisible(True)
+            return
+
+        self._lote_detail_empty.setVisible(False)
+        self._lote_detail_body.setVisible(True)
+        is_admin = es_admin_informes(self._session_rol_efectivo())
+        is_dark = PALETTE["canvas"] == "#121214"
+
+        cod = str(lote.get("codigo_lote") or f"LOTE-{lote.get('id') or ''}")
+        infs = list(lote.get("informes") or [])
+        tot_i = int(lote.get("total_informes") or len(infs))
+        tot_r = int(lote.get("total_reenvios") or 0)
+        self.lbl_det_codigo.setText(cod)
+        self.lbl_det_count.setText(f"{tot_i} informe{'s' if tot_i != 1 else ''}")
+
+        ult_r = str(lote.get("ultimo_reenvio_at") or "").strip().replace("T", " ")[:16]
+        if tot_r > 0:
+            r_txt = f"Reenviado ×{tot_r}" + (f" · Último reenvío: {ult_r}" if ult_r else "")
+            self.lbl_det_reenvios.setText(r_txt)
+            self.lbl_det_reenvios.setVisible(True)
+        else:
+            self.lbl_det_reenvios.setText("")
+            self.lbl_det_reenvios.setVisible(False)
+
+        self.btn_det_reenviar_lote.setVisible(is_admin)
+        self.lbl_det_cliente.setText(str(lote.get("cliente_resumen") or "—"))
+        self.lbl_det_fecha.setText(str(lote.get("enviado_at") or "").strip().replace("T", " ")[:16] or "—")
+        self.lbl_det_actor.setText(str(lote.get("enviado_por") or "—"))
+        self.lbl_det_para.setText(str(lote.get("para_correos") or "—"))
+        self.lbl_det_cc.setText(str(lote.get("cc_correos") or self._correo_recepcion))
+        self.lbl_det_asunto.setText(str(lote.get("asunto") or "—"))
+        self.lbl_det_infs_title.setText(f"Informes incluidos en este lote ({len(infs)})")
+
+        while self._det_infs_layout.count():
+            item = self._det_infs_layout.takeAt(0)
+            w = item.widget() if item else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        row_bg = "#1D1D20" if is_dark else "#F9F9FB"
+        row_bd = "#2C2C2E" if is_dark else "#E5E5EA"
+        for inf in infs:
+            row_card = QFrame()
+            row_card.setObjectName("lote_det_inf_row")
+            row_card.setMinimumHeight(52)
+            row_card.setStyleSheet(
+                f"QFrame#lote_det_inf_row {{ background-color: {row_bg}; border: 1px solid {row_bd}; border-radius: 8px; }}"
+            )
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(12, 7, 10, 7)
+            rl.setSpacing(10)
+
+            left_col = QVBoxLayout()
+            left_col.setContentsMargins(0, 0, 0, 0)
+            left_col.setSpacing(2)
+            num_i = str(inf.get("numero_informe") or f"INF-{inf.get('id') or ''}")
+            fol_os = str(inf.get("folio_os") or "—")
+            lbl_top = QLabel(f"{num_i}  ·  {fol_os}")
+            lbl_top.setStyleSheet(f"color: {PALETTE['text_primary']}; font-size: 12px; font-weight: 700; background: transparent; border: none;")
+            eq_txt = str(inf.get("equipo_serie") or "—")
+            tec_txt = str(inf.get("tecnico") or inf.get("tecnico_nombre") or "").strip()
+            sub_txt = f"{eq_txt} · {tec_txt}" if tec_txt else eq_txt
+            lbl_sub = QLabel(sub_txt)
+            lbl_sub.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11px; background: transparent; border: none;")
+            left_col.addWidget(lbl_top)
+            left_col.addWidget(lbl_sub)
+            rl.addLayout(left_col, 1)
+
+            btn_open = QPushButton("Abrir")
+            btn_open.setProperty("variant", "tableBtn")
+            _apply_compact_table_btn_style(btn_open, height=30)
+            btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_open.clicked.connect(lambda _c, d=inf: self._abrir_informe_desde_lote(d))
+            rl.addWidget(btn_open, 0, Qt.AlignmentFlag.AlignCenter)
+
+            self._det_infs_layout.addWidget(row_card)
+
+    def _abrir_informe_desde_lote(self, inf_item: Dict[str, Any]) -> None:
+        iid = inf_item.get("id")
+        match = next((x for x in self._informes if x.get("id") == iid), None)
+        payload_open = dict(match or inf_item)
+        payload_open["estado"] = ESTADO_APROBADO
+        self._abrir_informe_en_workspace(payload_open, is_new=False)
+
+    def _on_click_reenviar_lote_actual(self) -> None:
+        lt = next((x for x in self._lotes_visibles if x.get("id") == self._selected_lote_id), None)
+        if not lt and self._lotes_visibles:
+            lt = self._lotes_visibles[0]
+        if lt:
+            self._reenviar_lote(lt)
+
+    def _copiar_para_lote_actual(self) -> None:
+        txt = self.lbl_det_para.text().strip() if hasattr(self, "lbl_det_para") else ""
+        if not txt or txt == "—":
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(txt)
+            show_toast(self, "Destinatarios copiados al portapapeles.", level="success")
 
     def _on_lote_double_click(self, index) -> None:
         row = index.row()
