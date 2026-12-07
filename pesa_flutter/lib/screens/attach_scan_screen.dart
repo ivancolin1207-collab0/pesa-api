@@ -12,6 +12,7 @@ import '../services/auth_service.dart';
 import '../services/local_db_service.dart';
 import '../services/tipo_servicio_rules.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../widgets/app_shell.dart';
 
 class AttachScanScreen extends StatefulWidget {
@@ -171,6 +172,7 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
         : auth.displayName;
     final fechaOriginal = _campo(['fecha_creacion_logistica', 'fecha', 'fecha_servicio']);
     final fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final firmadoAtIso = capturarFirmadoAtIsoLocal();
     return {
       'folio_os':      _folioOs,
       'cliente':       _campo(['cliente', 'cliente_nombre', 'razon_social']),
@@ -179,6 +181,7 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
       'fecha':         fechaEjecucionHoy,
       'fecha_servicio': fechaEjecucionHoy,
       'fecha_cierre':  DateTime.now().toIso8601String(),
+      'firmado_at':    firmadoAtIso,
       if (fechaOriginal.isNotEmpty) 'fecha_creacion_logistica': fechaOriginal.split(' ').first,
       'modalidad':     'FISICO',
       'estatus':       'Cerrado',
@@ -278,6 +281,7 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
         fechaEjecucionHoy,
         fechaCierre: payload['fecha_cierre']?.toString(),
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: payload['firmado_at']?.toString(),
       );
       final pdfFile = await _imagenAPdf(_capturedImage!, folio);
 
@@ -298,6 +302,7 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
         folio,
         pdfPath: pdfFile.path,
         estado: estadoLocal,
+        firmadoAt: payload['firmado_at']?.toString(),
       );
 
       if (mounted) {

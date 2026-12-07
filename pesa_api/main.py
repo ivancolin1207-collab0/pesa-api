@@ -150,8 +150,43 @@ async def lifespan(app: FastAPI):
                 # v4.3.5: Formato OSOCC multi-celda (1..50 celdas en 1 folio/PDF)
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT",
+                # v4.5.7: Trazabilidad de descargas en Recepción y fechas Creación vs Realizado/Firmado
+                """CREATE TABLE IF NOT EXISTS recepcion_descargas (
+                    id SERIAL PRIMARY KEY,
+                    folio TEXT NOT NULL,
+                    grupo_key TEXT,
+                    tipo_descarga TEXT NOT NULL DEFAULT 'PDF',
+                    descargado_por TEXT NOT NULL,
+                    descargado_por_rol TEXT,
+                    descargado_at TIMESTAMP NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_folio ON recepcion_descargas(folio, descargado_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_grupo ON recepcion_descargas(grupo_key, descargado_at DESC)",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP",
+                "CREATE INDEX IF NOT EXISTS idx_ordenes_creado_formato_at ON ordenes_servicio (creado_formato_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
             ]:
                 await conn.execute(ddl)
+            try:
+                from pathlib import Path as _Path_bf
+                import sys as _sys_bf
+                _srv_bf = str(_Path_bf(__file__).resolve().parents[1] / "servicios_pesa")
+                if _srv_bf not in _sys_bf.path:
+                    _sys_bf.path.insert(0, _srv_bf)
+                from services.control_recepcion_service import (
+                    SQL_BACKFILL_CREADO_FALLBACK_PG,
+                    SQL_BACKFILL_CREADO_PG,
+                    SQL_BACKFILL_FIRMADO_PG,
+                )
+                try:
+                    await conn.execute(SQL_BACKFILL_CREADO_PG)
+                except Exception:
+                    await conn.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
+                await conn.execute(SQL_BACKFILL_FIRMADO_PG)
+            except Exception as _bf_err:
+                logger.warning("⚠️  Backfill fechas creación/firma en lifespan omitido: %s", _bf_err)
             # v4.2.0: Tablas autónomas de Básculas y Celdas por Cliente
             try:
                 import sys as _sys

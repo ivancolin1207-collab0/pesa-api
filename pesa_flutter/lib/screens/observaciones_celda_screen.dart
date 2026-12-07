@@ -32,6 +32,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../utils/osocc_helper.dart';
 import '../utils/re_validator.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
@@ -1081,6 +1082,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
+      final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final payload = _construirPayload(
         fechaEjecucionHoy: fechaEjecucionHoy,
@@ -1093,6 +1095,8 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       widget.orden['fecha'] = fechaEjecucionHoy;
       widget.orden['fecha_servicio'] = fechaEjecucionHoy;
       widget.orden['fecha_cierre'] = fechaCierreIso;
+      widget.orden['firmado_at'] = firmadoAtIso;
+      payload['firmado_at'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
@@ -1100,6 +1104,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       await LocalDbService.instance.invalidarPdfLocal(folio);
@@ -1144,6 +1149,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       try {
@@ -1204,6 +1210,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
               'fecha': fechaEjecucionHoy,
               'fecha_servicio': fechaEjecucionHoy,
               'fecha_cierre': fechaCierreIso,
+              'firmado_at': firmadoAtIso,
               'correo_cliente': correoCapturado,
               'correo_destino': correoCapturado,
               'sin_correo_cliente': _correoCtrl.sinCorreoCliente,
@@ -1224,6 +1231,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       if (subio && correoCapturado.isNotEmpty) {
@@ -1240,6 +1248,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'cliente': _clienteDestinoCtrl.text.trim(),
             'marca': (payload['marca'] ?? '').toString(),
             'modelo': (payload['modelo'] ?? '').toString(),

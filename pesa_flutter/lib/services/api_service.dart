@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'auth_service.dart';
 import 'local_db_service.dart';
 import 'metrology_helper.dart';
+import '../utils/fechas_trazabilidad.dart';
 
 class ApiService {
   static final ApiService instance = ApiService._();
@@ -666,7 +667,11 @@ class ApiService {
       String firmaCliBase64, {
       String nombreIng = '',
       String puestoIng = '',
+      String? firmadoAt,
   }) async {
+    final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
+        ? firmadoAt.trim()
+        : capturarFirmadoAtIsoLocal();
     final resp = await _postWithRetry(
       Uri.parse('$_baseUrl/api/v1/sync/firmas/$folio'),
       jsonEncode({
@@ -676,6 +681,7 @@ class ApiService {
         'firma_cliente_png': firmaCliBase64,
         'nombre_ing':        nombreIng.trim(),
         'puesto_ing':        puestoIng.trim(),
+        'firmado_at':        firmadoIso,
       }),
       timeout: _syncTimeout,
     );
@@ -853,6 +859,9 @@ class ApiService {
           ...metaLocal,
           if (osLocal['datos_tecnicos_json'] != null && effectiveData['datos_tecnicos_json'] == null)
             'datos_tecnicos_json': osLocal['datos_tecnicos_json'],
+          if ((osLocal['firmado_at'] ?? '').toString().trim().isNotEmpty &&
+              (effectiveData['firmado_at'] ?? '').toString().trim().isEmpty)
+            'firmado_at': osLocal['firmado_at'],
           ...effectiveData,
         };
       } else if (data != null) {
@@ -860,6 +869,11 @@ class ApiService {
           ...extraerMetaCorreoOrden(data),
           ...effectiveData,
         };
+      }
+      if ((effectiveData['firmado_at'] ?? '').toString().trim().isEmpty) {
+        effectiveData['firmado_at'] = (effectiveData['fecha_cierre'] ?? '').toString().trim().isNotEmpty
+            ? effectiveData['fecha_cierre'].toString().trim()
+            : capturarFirmadoAtIsoLocal();
       }
     } catch (e) {
       debugPrint('[API] uploadPdf meta enrich fallback ($folio): $e');
@@ -875,6 +889,9 @@ class ApiService {
       request.fields['folio'] = folio;
       if (osId != null && osId > 0) {
         request.fields['os_id'] = osId.toString();
+      }
+      if ((effectiveData['firmado_at'] ?? '').toString().trim().isNotEmpty) {
+        request.fields['firmado_at'] = effectiveData['firmado_at'].toString().trim();
       }
       if (effectiveData.isNotEmpty) {
         request.fields['data'] = jsonEncode(effectiveData);
@@ -929,7 +946,9 @@ class ApiService {
         if (osId != null && osId > 0) 'os_id': osId,
         'pdf_base64': base64Pdf,
         'estatus': 'Cerrado',
-        if (data != null) 'data': data,
+        if ((effectiveData['firmado_at'] ?? '').toString().trim().isNotEmpty)
+          'firmado_at': effectiveData['firmado_at'],
+        if (effectiveData.isNotEmpty) 'data': effectiveData,
       };
 
       for (final u in [uri, Uri.parse('$_baseUrl/api/v1/os/$folio/upload-pdf')]) {

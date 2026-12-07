@@ -24,9 +24,20 @@ import base64
 import json
 import logging
 import os
+import sys
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+_SERVICIOS_DIR_SYNC = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR_SYNC not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR_SYNC)
+
+from services.control_recepcion_service import (  # noqa: E402
+    now_mexico_naive,
+    parsear_timestamp_mexico_naive,
+)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -187,6 +198,9 @@ class OSCompleta(BaseModel):
     tiene_firma_tecnico:   Optional[bool]  = None
     tiene_firma_cliente:   Optional[bool]  = None
     es_entrenamiento:      Optional[bool]  = False
+    creado_formato_at:     Optional[Union[datetime, str]] = None
+    creado_por:            Optional[str]   = None
+    firmado_at:            Optional[Union[datetime, str]] = None
     pdf_version:           Optional[int]   = 1
     sync_version:          Optional[int]   = 1
     updated_at:            Optional[datetime] = None
@@ -280,6 +294,7 @@ class PushPayload(BaseModel):
     fecha_servicio:           Optional[str] = None
     fecha_cierre:             Optional[str] = None
     fecha_creacion_logistica: Optional[str] = None
+    firmado_at:               Optional[str] = None
 
     # Offline-First v2: PDF + firmas digitales
     pdf_b64:              Optional[str] = None  # PDF completo en Base64
@@ -328,6 +343,7 @@ class FirmasPayload(BaseModel):
     puesto_ing:           Optional[str] = None
     firma_cliente_nombre: Optional[str] = None
     correo_cliente:       Optional[str] = None
+    firmado_at:           Optional[str] = None
 
     @field_validator("firma_tecnico_png", "firma_cliente_png", "firma_tecnico", "firma_cliente", mode="before")
     @classmethod
@@ -684,6 +700,9 @@ async def sync_pull(
             COALESCE(os.asignado_firma_por, '') AS asignado_firma_por,
             os.fecha_asignacion_firma::text AS fecha_asignacion_firma,
             COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
+            COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
+            COALESCE(os.creado_por, '') AS creado_por,
+            os.firmado_at::text AS firmado_at,
             COALESCE(os.pdf_version, 1) AS pdf_version,
             CASE
                 WHEN COALESCE(os.has_pdf, FALSE)
@@ -1616,6 +1635,32 @@ async def sync_push(
             except Exception:
                 pass
 
+        es_firma_o_cierre_sp = (
+            str(nuevo_estado or "").strip().upper() != "PENDIENTE_FIRMA"
+            and (
+                es_cierre_final
+                or bool(payload.pdf_b64)
+                or bool(payload.firma_cliente)
+                or bool(payload.firmado_at)
+            )
+        )
+        if es_firma_o_cierre_sp:
+            _fir_raw_sp = payload.firmado_at or payload.fecha_cierre
+            _fir_dt_sp = parsear_timestamp_mexico_naive(_fir_raw_sp) or now_mexico_naive()
+            try:
+                if _fir_raw_sp:
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
+                        _fir_dt_sp, _fir_dt_sp.date(), os_id,
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET firmado_at = COALESCE(firmado_at, $1), fecha = COALESCE(fecha, $2) WHERE id = $3",
+                        _fir_dt_sp, _fir_dt_sp.date(), os_id,
+                    )
+            except Exception as _exc_fa_sp:
+                logger.debug("[SYNC PUSH] firmado_at omitido para %s: %s", payload.folio_os, _exc_fa_sp)
+
         # Upsert de pruebas metrológicas
         await _upsert_pruebas(db, os_id, payload)
 
@@ -1931,6 +1976,16 @@ async def upload_firmas(
                 puesto_ing,
                 row["id"],
             )
+
+        if f_cli and str(f_cli).strip():
+            _fir_dt_uf = parsear_timestamp_mexico_naive(getattr(payload, "firmado_at", None)) or now_mexico_naive()
+            try:
+                await db.execute(
+                    "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
+                    _fir_dt_uf, _fir_dt_uf.date(), row["id"],
+                )
+            except Exception:
+                pass
 
         logger.info("Firmas subidas para folio=%s por tecnico_id=%s", folio_os, id_tecnico)
         return {

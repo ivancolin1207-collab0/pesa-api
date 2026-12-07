@@ -20,6 +20,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
@@ -544,12 +545,14 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
+      final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final ordenMutable = Map<String, dynamic>.from(widget.orden);
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
       ordenMutable['fecha'] = fechaEjecucionHoy;
       ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
+      ordenMutable['firmado_at'] = firmadoAtIso;
       ordenMutable['firma_cliente_nombre'] = nombreReceptor;
       ordenMutable['puesto_ing'] = _puestoReceptorCtrl.text.trim();
       ordenMutable['observaciones'] = _observacionesCtrl.text.trim();
@@ -567,6 +570,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       widget.orden['fecha'] = fechaEjecucionHoy;
       widget.orden['fecha_servicio'] = fechaEjecucionHoy;
       widget.orden['fecha_cierre'] = fechaCierreIso;
+      widget.orden['firmado_at'] = firmadoAtIso;
 
       // Actualizar fecha real en SQLite antes de generar el PDF
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
@@ -575,6 +579,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       // Invalidar cualquier PDF anterior en caché local antes de emitir el definitivo
@@ -612,6 +617,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       // Subir al servidor si hay conexión
@@ -626,6 +632,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'items': itemsValidos,
             'partidas': itemsValidos,
             'refacciones': itemsValidos,
@@ -655,6 +662,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       if (mounted) {
@@ -663,6 +671,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'pdf_path_local': pdfPath,
             'estado': 'COMPLETADA_DIGITAL',
             'estatus': 'Cerrado',

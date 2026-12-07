@@ -23,6 +23,7 @@ import '../services/sync_service.dart';
 import '../services/tipo_servicio_rules.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/captura_firma_tecnico_dialog.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
@@ -4492,12 +4493,36 @@ class _MobileOsCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                fechaStr,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: c.textSecondary,
-                ),
+              Builder(
+                builder: (_) {
+                  final creRaw = (os['creado_formato_at'] ?? os['fecha'] ?? fechaStr).toString();
+                  final firRaw = (os['firmado_at'] ?? '').toString().trim();
+                  final creCorto = formatearFechaCortaEs(creRaw);
+                  final firCorto = firRaw.isNotEmpty ? formatearFechaHoraCortaEs(firRaw) : '';
+                  return Wrap(
+                    spacing: 6,
+                    runSpacing: 2,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        'Asignado: $creCorto',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      if (firCorto.isNotEmpty)
+                        Text(
+                          '· Firmado: $firCorto',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.dotGreen,
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
               EmailStatusBadge(
                 enviado: estadoCorreoOs(os) == 'enviado',
@@ -6069,7 +6094,16 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                       metaField('Cliente', (os['cliente'] ?? '').toString().trim()),
                       metaField('Sucursal / Planta', (os['sucursal'] ?? os['direccion'] ?? '').toString().trim()),
                       metaField('Técnico', (os['tecnico_nombre'] ?? os['tecnico'] ?? 'Sin asignar').toString().trim()),
-                      metaField('Fecha', fechaStr),
+                      metaField(
+                        'Asignado / Creación',
+                        formatearFechaHoraCortaEs((os['creado_formato_at'] ?? os['fecha'] ?? fechaStr).toString()),
+                      ),
+                      metaField(
+                        'Realizado / Firmado',
+                        (os['firmado_at'] ?? '').toString().trim().isNotEmpty
+                            ? formatearFechaHoraCortaEs(os['firmado_at']?.toString())
+                            : 'Pendiente',
+                      ),
                       metaField('Tipo de servicio', (os['tipo_servicio'] ?? 'Servicio').toString().trim()),
                       metaField('Modalidad', isFisico ? 'Físico' : 'Digital'),
                     ],

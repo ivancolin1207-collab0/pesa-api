@@ -199,11 +199,26 @@ class ScannerService:
                      tipo_archivo, tamano_bytes, tecnico_id),
                 )
 
-                # Actualizar estado de OS a ESCANEADA
-                cur.execute(
-                    "UPDATE ordenes_servicio SET estado = 'ESCANEADA' WHERE id = %s",
-                    (os_id,),
-                )
+                # Actualizar estado de OS a ESCANEADA + firmado_at/fecha sin alterar creado_formato_at
+                from services.control_recepcion_service import now_mexico_naive
+                now_mx = now_mexico_naive()
+                try:
+                    cur.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET estado = 'ESCANEADA',
+                            firmado_at = COALESCE(firmado_at, %s),
+                            fecha = %s,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (now_mx, now_mx.date(), os_id),
+                    )
+                except Exception:
+                    cur.execute(
+                        "UPDATE ordenes_servicio SET estado = 'ESCANEADA' WHERE id = %s",
+                        (os_id,),
+                    )
 
         logger.info(f"OS ID={os_id} marcada como ESCANEADA en BD.")
 

@@ -769,6 +769,174 @@ class SyncCheckDelegate(QStyledItemDelegate):
 
 
 # =============================================================================
+# Helper PG + Delegate de 2 líneas para columna FECHAS (Creación vs Firma)
+# =============================================================================
+def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
+    """Lee creado_formato_at, creado_por y firmado_at para un subconjunto de folios sin alterar filas de 38 cols."""
+    clean = [str(f).strip() for f in (folios or []) if str(f or "").strip()]
+    if not clean or conn is None:
+        return {}
+    from services.control_recepcion_service import calcular_resumen_fechas
+
+    rows_meta: list = []
+    try:
+        with conn.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    SELECT folio_os,
+                           COALESCE(creado_formato_at, created_at, fecha::timestamp)::text AS cre,
+                           COALESCE(creado_por, '') AS cpor,
+                           firmado_at::text AS fir
+                    FROM ordenes_servicio
+                    WHERE folio_os = ANY(%s)
+                    """,
+                    (clean,),
+                )
+                rows_meta = list(cur.fetchall())
+            except Exception:
+                conn.rollback()
+                cur.execute(
+                    """
+                    SELECT folio_os,
+                           fecha::timestamp::text AS cre,
+                           '' AS cpor,
+                           NULL::text AS fir
+                    FROM ordenes_servicio
+                    WHERE folio_os = ANY(%s)
+                    """,
+                    (clean,),
+                )
+                rows_meta = list(cur.fetchall())
+    except Exception:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows_meta:
+        if not row:
+            continue
+        fol_k = str(row[0] or "").strip()
+        if not fol_k:
+            continue
+        res_f = calcular_resumen_fechas(row[1], row[3])
+        item = {
+            "folio_os": fol_k,
+            "creado_formato_at": res_f["creado_at"],
+            "creado_por": str(row[2] or "").strip(),
+            "firmado_at": res_f["firmado_at"],
+            "dias_diferencia": res_f["dias_diferencia"],
+            "etiqueta_delta": res_f["etiqueta_delta"],
+            "chip_corto": res_f["chip_corto"],
+            "nivel_fecha": res_f["nivel"],
+        }
+        out[fol_k] = item
+        out[fol_k.upper()] = item
+    return out
+
+
+class FechasTrazabilidadDelegate(QStyledItemDelegate):
+    """Pinta 2 líneas limpias en FECHAS: Creado vs Realizado/Firmado + píldora delta."""
+
+    ROLE_FECHAS_META = Qt.ItemDataRole.UserRole + 31
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        from PyQt6.QtCore import QRectF as _QRectF
+        from ui.theme import PALETTE as _P
+        from services.control_recepcion_service import formatear_fecha_hora_corta_es
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = option.rect
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(rect, option.palette.highlight())
+        elif option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, QColor(_P["surface_hover"]))
+
+        meta = index.data(self.ROLE_FECHAS_META)
+        disp_fb = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+        if not isinstance(meta, dict):
+            meta = {}
+
+        cre_raw = meta.get("creado_formato_at") or meta.get("creado_at") or disp_fb
+        fir_raw = meta.get("firmado_at") or ""
+        chip_txt = str(meta.get("chip_corto") or "").strip()
+        nivel_f = str(meta.get("nivel_fecha") or "").strip().lower()
+        if not chip_txt:
+            chip_txt = "Pendiente" if not fir_raw else "Mismo día"
+        elif chip_txt.lower() == "sin firmar":
+            chip_txt = "Pendiente"
+
+        cre_c = formatear_fecha_hora_corta_es(cre_raw) if cre_raw else "—"
+        fir_c = formatear_fecha_hora_corta_es(fir_raw) if fir_raw else ""
+
+        pad_x = 8
+        top_r = QRect(rect.left() + pad_x, rect.top() + 7, max(40, rect.width() - pad_x * 2), 18)
+        f1 = QFont(option.font)
+        f1.setPixelSize(10)
+        f1.setWeight(QFont.Weight.Medium)
+        fm1 = QFontMetrics(f1)
+        painter.setFont(f1)
+        painter.setPen(QColor(_P["text_secondary"]))
+        painter.drawText(
+            top_r,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            fm1.elidedText(f"Creado: {cre_c}", Qt.TextElideMode.ElideRight, top_r.width()),
+        )
+
+        # Línea 2: píldora derecha + Firmado/Pendiente izquierda
+        f_chip = QFont(option.font)
+        f_chip.setPixelSize(9)
+        f_chip.setWeight(QFont.Weight.DemiBold)
+        fm_c = QFontMetrics(f_chip)
+        pw = min(68, fm_c.horizontalAdvance(chip_txt) + 12)
+        px = rect.right() - pad_x - pw
+        py = rect.top() + 28
+        pill_r = _QRectF(float(px), float(py), float(pw), 18.0)
+
+        if nivel_f == "mismo_dia":
+            p_bg, p_fg = _P["sem_green_bg"], _P["sem_green_fg"]
+        elif nivel_f in ("diferido", "parcial"):
+            p_bg, p_fg = _P["sem_amber_bg"], _P["sem_amber_fg"]
+        elif nivel_f == "retraso":
+            p_bg, p_fg = _P["sem_red_bg"], _P["sem_red_fg"]
+        else:
+            p_bg, p_fg = _P["surface_muted"], _P["text_secondary"]
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(p_bg))
+        painter.drawRoundedRect(pill_r, 6.0, 6.0)
+        painter.setFont(f_chip)
+        painter.setPen(QColor(p_fg))
+        painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, chip_txt)
+
+        avail_l = max(32, px - (rect.left() + pad_x) - 6)
+        f2 = QFont(option.font)
+        f2.setPixelSize(11)
+        f2.setWeight(QFont.Weight.DemiBold)
+        if fir_c and fir_c != "—":
+            l2_txt = f"Firmado: {fir_c}"
+            l2_col = QColor(_P["sem_green_fg"])
+        else:
+            l2_txt = "• Sin firmar"
+            l2_col = QColor(_P["sem_red_fg"]) if nivel_f == "retraso" else QColor(_P["text_secondary"])
+        painter.setFont(f2)
+        painter.setPen(l2_col)
+        painter.drawText(
+            QRect(rect.left() + pad_x, rect.top() + 27, avail_l, 20),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            QFontMetrics(f2).elidedText(l2_txt, Qt.TextElideMode.ElideRight, avail_l),
+        )
+        painter.restore()
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
+        folio_idx = index.siblingAtColumn(1)
+        dyn_h = folio_idx.data(FolioInstrumentoDelegate.ROLE_ROW_HEIGHT) if folio_idx.isValid() else None
+        base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 54
+        return QSize(182, max(54, base_h))
+
+
+# =============================================================================
 # Helpers de sesion
 # =============================================================================
 def _session_has_role(*roles: str) -> bool:
@@ -785,18 +953,63 @@ def _session_has_role(*roles: str) -> bool:
 # Dialogo de edicion rapida de OS
 # =============================================================================
 class QuickEditOSDialog(QDialog):
-    """Dialogo de edicion rapida de datos de una Orden de Servicio."""
+    """Dialogo de edicion rapida de datos de una Orden de Servicio con timeline de fechas."""
 
     _ESTADOS_VALIDOS = ["PROCESO", "ESCANEADA", "COMPLETADA", "CANCELADA"]
 
     def __init__(self, os_id: int, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle("Editar Orden de Servicio")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(520)
         self.os_id = os_id
 
         can_edit_servicio = _session_has_role("admin", "logistica")
         can_edit_estado   = _session_has_role("admin")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(12)
+
+        # Timeline horizontal compacto: Formato creado ──▶ Realizado y firmado
+        from ui.theme import PALETTE as _P
+        self._timeline_frame = QFrame(self)
+        self._timeline_frame.setObjectName("quick_edit_timeline")
+        self._timeline_frame.setStyleSheet(
+            f"QFrame#quick_edit_timeline {{ background-color: {_P['surface_muted']};"
+            f" border: 1px solid {_P['border']}; border-radius: 9px; }}"
+        )
+        tl_lay = QHBoxLayout(self._timeline_frame)
+        tl_lay.setContentsMargins(12, 10, 12, 10)
+        tl_lay.setSpacing(10)
+
+        self._lbl_timeline_creado = QLabel("Formato creado: —", self._timeline_frame)
+        self._lbl_timeline_creado.setWordWrap(True)
+        self._lbl_timeline_creado.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {_P['text_primary']}; border: none; background: transparent;"
+        )
+        tl_lay.addWidget(self._lbl_timeline_creado, 1)
+
+        lbl_arrow = QLabel("──▶", self._timeline_frame)
+        lbl_arrow.setStyleSheet(
+            f"font-size: 11px; font-weight: 700; color: {_P['text_secondary']}; border: none; background: transparent;"
+        )
+        tl_lay.addWidget(lbl_arrow)
+
+        self._lbl_timeline_firmado = QLabel("Realizado y firmado: Pendiente", self._timeline_frame)
+        self._lbl_timeline_firmado.setWordWrap(True)
+        self._lbl_timeline_firmado.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {_P['text_secondary']}; border: none; background: transparent;"
+        )
+        tl_lay.addWidget(self._lbl_timeline_firmado, 1)
+
+        self._lbl_timeline_delta = QLabel("Sin firmar", self._timeline_frame)
+        self._lbl_timeline_delta.setStyleSheet(
+            f"background-color: {_P['surface']}; color: {_P['text_secondary']};"
+            f" border: 1px solid {_P['border']}; border-radius: 6px;"
+            f" padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+        )
+        tl_lay.addWidget(self._lbl_timeline_delta)
+        outer.addWidget(self._timeline_frame)
 
         self.combo_servicio = QComboBox()
         self.combo_servicio.setEnabled(can_edit_servicio)
@@ -815,24 +1028,104 @@ class QuickEditOSDialog(QDialog):
         self.text_obs = QTextEdit()
         self.text_obs.setMaximumHeight(80)
 
-        lay = QFormLayout(self)
+        lay = QFormLayout()
         lay.setSpacing(10)
         lay.addRow("Tipo de Servicio:", self.combo_servicio)
         lay.addRow("Tecnico Asignado:", self.combo_tecnico)
         lay.addRow("Estado:",           self.combo_estado)
         lay.addRow("Observaciones:",    self.text_obs)
+        outer.addLayout(lay)
 
         self.btn_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         self.btn_box.accepted.connect(self.accept)
         self.btn_box.rejected.connect(self.reject)
-        lay.addWidget(self.btn_box)
+        outer.addWidget(self.btn_box)
 
         self._load_data()
 
+    def set_timeline_data(self, creado_at: Any, creado_por: Any, firmado_at: Any) -> None:
+        from ui.theme import PALETTE as _P
+        from services.control_recepcion_service import calcular_resumen_fechas
+
+        res = calcular_resumen_fechas(creado_at, firmado_at)
+        por_s = str(creado_por or "").strip()
+        cre_s = res["creado_at"] or "—"
+        self._lbl_timeline_creado.setText(
+            f"Formato creado: {cre_s}" + (f"\n({por_s})" if por_s else "")
+        )
+        if res["firmado_at"]:
+            self._lbl_timeline_firmado.setText(f"Realizado y firmado:\n{res['firmado_at']}")
+            self._lbl_timeline_firmado.setStyleSheet(
+                f"font-size: 11px; font-weight: 700; color: {_P['sem_green_fg']}; border: none; background: transparent;"
+            )
+        else:
+            self._lbl_timeline_firmado.setText("Realizado y firmado:\nPendiente")
+            self._lbl_timeline_firmado.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {_P['text_secondary']}; border: none; background: transparent;"
+            )
+
+        nivel = res["nivel"]
+        if nivel == "mismo_dia":
+            bg_d, fg_d = _P["sem_green_bg"], _P["sem_green_fg"]
+        elif nivel == "diferido":
+            bg_d, fg_d = _P["sem_amber_bg"], _P["sem_amber_fg"]
+        elif nivel == "retraso":
+            bg_d, fg_d = _P["sem_red_bg"], _P["sem_red_fg"]
+        else:
+            bg_d, fg_d = _P["surface"], _P["text_secondary"]
+
+        self._lbl_timeline_delta.setText(res["etiqueta_delta"])
+        self._lbl_timeline_delta.setStyleSheet(
+            f"background-color: {bg_d}; color: {fg_d};"
+            f" border: 1px solid {_P['border']}; border-radius: 6px;"
+            f" padding: 3px 9px; font-size: 10.5px; font-weight: 700;"
+        )
+
     def _load_data(self):
         try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                try:
+                    from services.catalog_cache import catalog_cache
+                    for srv in (catalog_cache.get_tipos_servicio() or []):
+                        if isinstance(srv, dict) and srv.get("id") is not None:
+                            self.combo_servicio.addItem(str(srv.get("nombre") or ""), int(srv["id"]))
+                    for tec in (catalog_cache.get_tecnicos() or []):
+                        if isinstance(tec, dict) and tec.get("id") is not None:
+                            self.combo_tecnico.addItem(str(tec.get("nombre_completo") or ""), int(tec["id"]))
+                except Exception:
+                    pass
+
+                resp = api_client.get(f"/api/v1/desktop/orden/{self.os_id}", timeout=(8.0, 25.0))
+                if getattr(resp, "status_code", 0) == 200:
+                    d = resp.json() or {}
+                    sid = d.get("id_tipo_servicio")
+                    tid = d.get("id_tecnico")
+                    estado = d.get("estado")
+                    obs = d.get("observaciones")
+                    if sid is not None and self.combo_servicio.findData(sid) < 0 and d.get("tipo_servicio"):
+                        self.combo_servicio.addItem(str(d["tipo_servicio"]), sid)
+                    if tid is not None and self.combo_tecnico.findData(tid) < 0 and d.get("tecnico"):
+                        self.combo_tecnico.addItem(str(d["tecnico"]), tid)
+                    idx_s = self.combo_servicio.findData(sid)
+                    if idx_s >= 0:
+                        self.combo_servicio.setCurrentIndex(idx_s)
+                    idx_t = self.combo_tecnico.findData(tid)
+                    if idx_t >= 0:
+                        self.combo_tecnico.setCurrentIndex(idx_t)
+                    idx_e = self.combo_estado.findData(estado)
+                    if idx_e >= 0:
+                        self.combo_estado.setCurrentIndex(idx_e)
+                    self.text_obs.setPlainText(str(obs or ""))
+                    self.set_timeline_data(
+                        d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
+                        d.get("creado_por"),
+                        d.get("firmado_at"),
+                    )
+                return
+
             conn = _db_pool.get_connection()
             _asegurar_columnas_correo_bd_sync(conn)
             with conn.cursor() as cur:
@@ -847,14 +1140,27 @@ class QuickEditOSDialog(QDialog):
                 for tid, tname in cur.fetchall():
                     self.combo_tecnico.addItem(tname, tid)
 
-                cur.execute(
-                    "SELECT id_tipo_servicio, id_tecnico, observaciones, estado "
-                    "FROM ordenes_servicio WHERE id=%s",
-                    (self.os_id,)
-                )
-                row = cur.fetchone()
+                try:
+                    cur.execute(
+                        "SELECT id_tipo_servicio, id_tecnico, observaciones, estado, "
+                        "COALESCE(creado_formato_at, created_at, fecha::timestamp)::text, "
+                        "COALESCE(creado_por, ''), firmado_at::text "
+                        "FROM ordenes_servicio WHERE id=%s",
+                        (self.os_id,),
+                    )
+                    row = cur.fetchone()
+                except Exception:
+                    conn.rollback()
+                    cur.execute(
+                        "SELECT id_tipo_servicio, id_tecnico, observaciones, estado, fecha::text "
+                        "FROM ordenes_servicio WHERE id=%s",
+                        (self.os_id,),
+                    )
+                    r_fb = cur.fetchone()
+                    row = (r_fb[0], r_fb[1], r_fb[2], r_fb[3], r_fb[4], "", None) if r_fb else None
+
                 if row:
-                    sid, tid, obs, estado = row
+                    sid, tid, obs, estado, cre_at, cre_por, fir_at = row
                     idx_s = self.combo_servicio.findData(sid)
                     if idx_s >= 0:
                         self.combo_servicio.setCurrentIndex(idx_s)
@@ -865,6 +1171,7 @@ class QuickEditOSDialog(QDialog):
                     if idx_e >= 0:
                         self.combo_estado.setCurrentIndex(idx_e)
                     self.text_obs.setPlainText(obs or "")
+                    self.set_timeline_data(cre_at, cre_por, fir_at)
             _db_pool.release_connection(conn)
         except Exception as e:
             logger.error("Error cargando datos de edicion rapida: %s", e)
@@ -1122,6 +1429,8 @@ class _DashboardLoader(QThread):
     filters_ready = pyqtSignal(list)
     # Resultados de tabla: list de tuplas
     rows_ready   = pyqtSignal(list)
+    # Metadatos de trazabilidad Creación vs Firma por folio
+    fechas_meta_ready = pyqtSignal(dict)
     # Error genérico
     error        = pyqtSignal(str)
 
@@ -1135,6 +1444,7 @@ class _DashboardLoader(QThread):
         combo_estado: str | None,
         load_filters: bool = False,
         modo_entrenamiento: bool = False,
+        criterio_fecha: str = "firmado",
         parent=None,
     ):
         super().__init__(parent if isinstance(parent, QWidget) else None)
@@ -1146,12 +1456,16 @@ class _DashboardLoader(QThread):
         self._estado_filt = combo_estado
         self._load_filters = load_filters
         self._modo_entrenamiento = bool(modo_entrenamiento)
+        self._criterio_fecha = (
+            "creacion" if str(criterio_fecha or "").strip().lower() == "creacion" else "firmado"
+        )
 
     # ------------------------------------------------------------------
     def _run_api(self) -> None:
         from services.api_client import api_client
         params: dict[str, Any] = {
             "modo_entrenamiento": "true" if self._modo_entrenamiento else "false",
+            "criterio_fecha": self._criterio_fecha,
             "limit": 500,
         }
         if self._fd is not None:
@@ -1192,6 +1506,8 @@ class _DashboardLoader(QThread):
             _TECNICOS_CACHE = (_t.monotonic(), tecs)
             self.filters_ready.emit(tecs)
 
+        fechas_meta = dict(data.get("fechas_meta") or {})
+        self.fechas_meta_ready.emit(fechas_meta)
         rows = [tuple(r) for r in (data.get("rows") or [])]
         self.rows_ready.emit(rows)
 
@@ -1216,6 +1532,14 @@ class _DashboardLoader(QThread):
             conn = _db_pool.get_connection()
             try:
                 _asegurar_columnas_correo_bd_sync(conn)
+                try:
+                    with conn.cursor() as _c_traza:
+                        _c_traza.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP")
+                        _c_traza.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT")
+                        _c_traza.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
                 self._run_kpis(conn)
                 if self._load_filters:
                     self._run_filters(conn)
@@ -1289,6 +1613,29 @@ class _DashboardLoader(QThread):
                 )
                 for d in rows_dicts
             ]
+            from services.control_recepcion_service import calcular_resumen_fechas
+            meta_off: dict[str, dict[str, Any]] = {}
+            for d in rows_dicts:
+                fk = str(d.get("folio_os") or "").strip()
+                if not fk:
+                    continue
+                rf = calcular_resumen_fechas(
+                    d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
+                    d.get("firmado_at"),
+                )
+                mi = {
+                    "folio_os": fk,
+                    "creado_formato_at": rf["creado_at"],
+                    "creado_por": str(d.get("creado_por") or "").strip(),
+                    "firmado_at": rf["firmado_at"],
+                    "dias_diferencia": rf["dias_diferencia"],
+                    "etiqueta_delta": rf["etiqueta_delta"],
+                    "chip_corto": rf["chip_corto"],
+                    "nivel_fecha": rf["nivel"],
+                }
+                meta_off[fk] = mi
+                meta_off[fk.upper()] = mi
+            self.fechas_meta_ready.emit(meta_off)
             self.rows_ready.emit(rows)
         except Exception as exc:
             logger.warning("[DashboardLoader] Offline error: %s", exc)
@@ -1308,9 +1655,14 @@ class _DashboardLoader(QThread):
         conds: list = []
         params: list = []
 
-        # Periodo seleccionado — idéntico a _run_table
+        # Periodo seleccionado — idéntico a _run_table (según criterio_fecha)
+        fecha_col_pg = (
+            "COALESCE(os.creado_formato_at::date, os.fecha::date)"
+            if self._criterio_fecha == "creacion"
+            else "COALESCE(os.firmado_at::date, os.fecha::date)"
+        )
         if self._fd and self._fh:
-            conds.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
+            conds.append(f"{fecha_col_pg} >= %s AND {fecha_col_pg} <= %s")
             params.extend([self._fd, self._fh])
 
         # RBAC: técnicos de campo ven sus OS (incluyendo entrenamiento asignado)
@@ -1421,8 +1773,13 @@ class _DashboardLoader(QThread):
                 where_extra.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%')")
             else:
                 where_extra.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'")
+        fecha_col_pg = (
+            "COALESCE(os.creado_formato_at::date, os.fecha::date)"
+            if self._criterio_fecha == "creacion"
+            else "COALESCE(os.firmado_at::date, os.fecha::date)"
+        )
         if self._fd and self._fh and not self._modo_entrenamiento:
-            where_extra.append("os.fecha >= %s AND os.fecha < (%s::date + INTERVAL '1 day')")
+            where_extra.append(f"{fecha_col_pg} >= %s AND {fecha_col_pg} <= %s")
             params.extend([self._fd, self._fh])
         if self._tec_filter:
             where_extra.append("(os.id_tecnico = %s OR os.tecnico_recaba_firma_id = %s)")
@@ -1630,6 +1987,9 @@ class _DashboardLoader(QThread):
             with conn.cursor() as cur:
                 cur.execute(sql_fb, params or None)
                 rows = list(cur.fetchall())
+        self.fechas_meta_ready.emit(
+            _fetch_fechas_meta_pg(conn, [str(r[0]) for r in rows if r and r[0]])
+        )
         self.rows_ready.emit(rows)
 
 
@@ -1851,24 +2211,40 @@ class EditarActividadDialog(QDialog):
 
 class _SearchWorker(QThread):
     rows_ready = pyqtSignal(list)
+    fechas_meta_ready = pyqtSignal(dict)
     error = pyqtSignal(str)
 
-    def __init__(self, search_text: str, tec_id_filter: Optional[int], parent=None):
+    def __init__(
+        self,
+        search_text: str,
+        tec_id_filter: Optional[int],
+        parent=None,
+        *,
+        criterio_fecha: str = "firmado",
+    ):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.search_text = search_text
         self.tec_id_filter = tec_id_filter
+        self.criterio_fecha = (
+            "creacion" if str(criterio_fecha or "").strip().lower() == "creacion" else "firmado"
+        )
 
     def run(self):
         try:
             from services.api_client import api_client
             if api_client.should_use_api():
-                params: dict[str, Any] = {"q": self.search_text, "limit": 100}
+                params: dict[str, Any] = {
+                    "q": self.search_text,
+                    "limit": 100,
+                    "criterio_fecha": self.criterio_fecha,
+                }
                 if self.tec_id_filter is not None:
                     params["tecnico_id"] = int(self.tec_id_filter)
                 resp = api_client.get("/api/v1/desktop/dashboard", params=params, timeout=(10.0, 35.0))
                 if getattr(resp, "status_code", 0) != 200:
                     raise RuntimeError(f"Error buscando en API Render: HTTP {getattr(resp, 'status_code', 0)}")
                 data = resp.json() or {}
+                self.fechas_meta_ready.emit(dict(data.get("fechas_meta") or {}))
                 self.rows_ready.emit([tuple(r) for r in (data.get("rows") or [])])
                 return
 
@@ -1954,8 +2330,10 @@ class _SearchWorker(QThread):
                     params_list,
                 )
                 rows = cur.fetchall()
+            meta_pg = _fetch_fechas_meta_pg(conn, [str(r[0]) for r in rows if r and r[0]])
             conn.commit()
             _db_pool.release_connection(conn)
+            self.fechas_meta_ready.emit(meta_pg)
             self.rows_ready.emit(rows)
         except Exception as exc:
             self.error.emit(str(exc))
@@ -2047,7 +2425,9 @@ class DashboardWidget(QWidget):
         self._search_seq:  int                          = 0
         self._pending_force_reload: bool                = False
         self._all_loaded_rows: list = []
+        self._fechas_meta: dict[str, dict[str, Any]] = {}
         self._date_preset  = "mes"
+        self._criterio_fecha: str = "firmado"
         self._active_kpi_filter: str = "all"
         self._modo_entrenamiento: bool = False
         self._ent_count: int = 0
@@ -2064,7 +2444,11 @@ class DashboardWidget(QWidget):
 
         self._build_ui()
         # Primera carga: incluir filtros (load_filters=True)
-        QTimer.singleShot(50, lambda: self._async_refresh(load_filters=True))
+        self._init_load_timer = QTimer(self)
+        self._init_load_timer.setSingleShot(True)
+        self._init_load_timer.setInterval(50)
+        self._init_load_timer.timeout.connect(lambda: self._async_refresh(load_filters=True))
+        self._init_load_timer.start()
 
         # Auto-sync silencioso en background
         self._auto_sync_timer = QTimer(self)
@@ -2591,6 +2975,18 @@ class DashboardWidget(QWidget):
 
         row1.addWidget(seg)
 
+        self._combo_criterio_fecha = QComboBox()
+        self._combo_criterio_fecha.setObjectName("cmb_criterio_fecha_dash")
+        self._combo_criterio_fecha.setFixedHeight(34)
+        self._combo_criterio_fecha.setMinimumWidth(196)
+        self._combo_criterio_fecha.addItem("Filtrar por: Realizado/Firma", "firmado")
+        self._combo_criterio_fecha.addItem("Filtrar por: Creación", "creacion")
+        self._combo_criterio_fecha.setToolTip(
+            "Define si el periodo y orden usan la fecha de realización/firma o la fecha de creación del formato"
+        )
+        self._combo_criterio_fecha.currentIndexChanged.connect(lambda _: self._on_criterio_fecha_changed())
+        row1.addWidget(self._combo_criterio_fecha)
+
         # -- Fechas personalizadas (ocultas por defecto) ----------------------
         self._widget_custom_dates = QWidget()
         self._widget_custom_dates.setObjectName("dash_custom_dates")
@@ -2739,7 +3135,11 @@ class DashboardWidget(QWidget):
         self._lbl_pending_count = QLabel()
         self._lbl_pending_count.setProperty("role", "warningText")
         lay.addWidget(self._lbl_pending_count)
-        QTimer.singleShot(150, self._refresh_pending_count)
+        self._pending_count_timer = QTimer(self)
+        self._pending_count_timer.setSingleShot(True)
+        self._pending_count_timer.setInterval(150)
+        self._pending_count_timer.timeout.connect(self._refresh_pending_count)
+        self._pending_count_timer.start()
 
         # ── Indicador de carga asíncrona ────────────────────────────────────
         self._lbl_loading = QLabel("Actualizando datos…")
@@ -2872,7 +3272,7 @@ class DashboardWidget(QWidget):
         cols = [
             "",                  # 0  - checkbox de selección
             "FOLIO OS",          # 1  - etiqueta dinámica compuesta + CCA/DVE
-            "FECHA",             # 2  - 100px fijo
+            "FECHAS",            # 2  - Creado vs Realizado/Firmado (2 líneas)
             "CLIENTE",           # 3  - Stretch (espacio central)
             "SUCURSAL / PLANTA", # 4  - Stretch secundario
             "TÉCNICO",           # 5  - 150px fijo
@@ -2922,10 +3322,10 @@ class DashboardWidget(QWidget):
         header.setStretchLastSection(False)
 
         table.setColumnWidth(self._COL_CHK, 32)
-        table.setColumnWidth(self._COL_FOLIO, 355)
-        table.setColumnWidth(self._COL_FECHA, 86)
-        table.setColumnWidth(self._COL_CLIENTE, 175)
-        table.setColumnWidth(self._COL_SUCURSAL, 260)
+        table.setColumnWidth(self._COL_FOLIO, 310)
+        table.setColumnWidth(self._COL_FECHA, 182)
+        table.setColumnWidth(self._COL_CLIENTE, 162)
+        table.setColumnWidth(self._COL_SUCURSAL, 240)
         table.setColumnWidth(self._COL_TECNICO, 132)
         table.setColumnWidth(self._COL_SERVICIO, 176)
         table.setColumnWidth(self._COL_MODAL, 98)
@@ -2933,9 +3333,12 @@ class DashboardWidget(QWidget):
         table.setColumnWidth(self._COL_SYNC, self._W_SYNC)
         table.setColumnWidth(self._COL_ACCIONES, self._W_ACCIONES)
 
-        # Delegates para columnas de folio compuesto, texto word-wrap, estado, modalidad, servicio y sync
+        # Delegates para columnas de folio compuesto, fechas 2 líneas, word-wrap, estado, modalidad, servicio y sync
         self._folio_delegate = FolioInstrumentoDelegate(table)
         table.setItemDelegateForColumn(self._COL_FOLIO,    self._folio_delegate)
+
+        self._fechas_delegate = FechasTrazabilidadDelegate(table)
+        table.setItemDelegateForColumn(self._COL_FECHA,    self._fechas_delegate)
 
         self._wrap_delegate = WordWrapTextDelegate(table)
         table.setItemDelegateForColumn(self._COL_CLIENTE,  self._wrap_delegate)
@@ -3014,6 +3417,21 @@ class DashboardWidget(QWidget):
         self._widget_custom_dates.setVisible(key == "custom")
         self._on_filter_changed()
 
+    def _get_criterio_fecha(self) -> str:
+        if hasattr(self, "_combo_criterio_fecha") and self._combo_criterio_fecha is not None:
+            val = str(self._combo_criterio_fecha.currentData() or "firmado").strip().lower()
+            self._criterio_fecha = "creacion" if val == "creacion" else "firmado"
+        return getattr(self, "_criterio_fecha", "firmado")
+
+    def _on_criterio_fecha_changed(self) -> None:
+        self._get_criterio_fecha()
+        self._on_filter_changed()
+
+    @pyqtSlot(dict)
+    def _on_fechas_meta_ready(self, meta: dict) -> None:
+        if isinstance(meta, dict):
+            self._fechas_meta.update(meta)
+
     def _on_filter_changed(self) -> None:
         # Invalidar caché: el usuario cambió filtros, necesita datos frescos
         self._cache_valid = False
@@ -3072,9 +3490,17 @@ class DashboardWidget(QWidget):
         if hasattr(self, "_combo_tec_bar"):
             tec_id_filter = self._combo_tec_bar.currentData()
 
-        worker = _SearchWorker(search_text, tec_id_filter, self)
+        worker = _SearchWorker(
+            search_text,
+            tec_id_filter,
+            self,
+            criterio_fecha=self._get_criterio_fecha(),
+        )
         worker._search_req_seq = req_seq
         self._search_worker = worker
+        worker.fechas_meta_ready.connect(
+            lambda meta, s=req_seq: self._on_fechas_meta_ready(meta) if s == self._search_seq else None
+        )
         worker.rows_ready.connect(lambda rows, s=req_seq: self._on_search_worker_done(rows, s))
         worker.error.connect(lambda e: logger.error(f"Search error: {e}"))
         worker.start()
@@ -3448,10 +3874,14 @@ class DashboardWidget(QWidget):
             combo_estado=combo_est,
             load_filters=load_filters and not self._filters_loaded,
             modo_entrenamiento=self._modo_entrenamiento,
+            criterio_fecha=self._get_criterio_fecha(),
             parent=self,
         )
         loader._req_seq = req_seq
         self._loader = loader
+        loader.fechas_meta_ready.connect(
+            lambda meta, s=req_seq: self._on_fechas_meta_ready(meta) if s == self._load_seq else None
+        )
         loader.kpis_ready.connect(
             lambda t, p, ter, f, s=req_seq: self._on_kpis_ready(t, p, ter, f) if s == self._load_seq else None
         )
@@ -4084,7 +4514,7 @@ class DashboardWidget(QWidget):
         elif specs or cca or dve:
             min_base = 64
         else:
-            min_base = 50
+            min_base = 54
         altura_final = max(min_base, h_folio, h_suc, h_cli, h_tec)
 
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_ROW_HEIGHT, altura_final)
@@ -4144,6 +4574,58 @@ class DashboardWidget(QWidget):
         if hasattr(self, "_resize_debounce_timer") and self._resize_debounce_timer is not None:
             self._resize_debounce_timer.start()
 
+    def _resolver_fechas_meta(self, folio: str, fallback_fecha: str = "") -> dict[str, Any]:
+        fol_k = str(folio or "").strip()
+        meta = self._fechas_meta.get(fol_k) or self._fechas_meta.get(fol_k.upper())
+        if isinstance(meta, dict):
+            return dict(meta)
+        from services.control_recepcion_service import calcular_resumen_fechas
+        res = calcular_resumen_fechas(fallback_fecha or None, None)
+        return {
+            "folio_os": fol_k,
+            "creado_formato_at": res["creado_at"],
+            "creado_por": "",
+            "firmado_at": res["firmado_at"],
+            "dias_diferencia": res["dias_diferencia"],
+            "etiqueta_delta": res["etiqueta_delta"],
+            "chip_corto": res["chip_corto"],
+            "nivel_fecha": res["nivel"],
+        }
+
+    def _resolver_fechas_meta_lote(self, grupo_ord: list, fallback_fecha: str = "") -> dict[str, Any]:
+        from services.control_recepcion_service import (
+            calcular_resumen_fechas,
+            parsear_timestamp_mexico_naive,
+        )
+        cre_list = []
+        fir_list = []
+        por_list = []
+        for r in (grupo_ord or []):
+            fol_r = str(r[0] or "").strip()
+            m_r = self._fechas_meta.get(fol_r) or self._fechas_meta.get(fol_r.upper())
+            if isinstance(m_r, dict):
+                dt_c = parsear_timestamp_mexico_naive(m_r.get("creado_formato_at"))
+                if dt_c is not None:
+                    cre_list.append(dt_c)
+                dt_f = parsear_timestamp_mexico_naive(m_r.get("firmado_at"))
+                if dt_f is not None:
+                    fir_list.append(dt_f)
+                if m_r.get("creado_por"):
+                    por_list.append(str(m_r["creado_por"]))
+        cre_eff = min(cre_list) if cre_list else (fallback_fecha or None)
+        fir_eff = max(fir_list) if fir_list else None
+        res = calcular_resumen_fechas(cre_eff, fir_eff)
+        return {
+            "folio_os": "",
+            "creado_formato_at": res["creado_at"],
+            "creado_por": por_list[0] if por_list else "",
+            "firmado_at": res["firmado_at"],
+            "dias_diferencia": res["dias_diferencia"],
+            "etiqueta_delta": res["etiqueta_delta"],
+            "chip_corto": res["chip_corto"],
+            "nivel_fecha": res["nivel"],
+        }
+
     def _populate_tree_item(
         self,
         item: QTreeWidgetItem,
@@ -4171,6 +4653,7 @@ class DashboardWidget(QWidget):
         cancel_tooltip: str = "",
         recaba_firma_nombre: str = "",
         firma_recabada_por: str = "",
+        fechas_meta: Optional[dict] = None,
     ) -> None:
         """Rellena un QTreeWidgetItem pintado 100% con QStyledItemDelegate (cero QWidgets en FOLIO OS)."""
         folio_base = (raw_folio or folio_text.split(" - ")[0]).strip()
@@ -4199,6 +4682,16 @@ class DashboardWidget(QWidget):
         from ui.theme import PALETTE as _P
         item.setText(self._COL_FECHA,    fecha_str)
         item.setForeground(self._COL_FECHA, QBrush(QColor(_P["text_secondary"])))
+        meta_f = dict(fechas_meta) if isinstance(fechas_meta, dict) else self._resolver_fechas_meta(folio_base, fecha_str)
+        item.setData(self._COL_FECHA, FechasTrazabilidadDelegate.ROLE_FECHAS_META, meta_f)
+        cre_tt = str(meta_f.get("creado_formato_at") or fecha_str or "—")
+        por_tt = str(meta_f.get("creado_por") or "").strip()
+        fir_tt = str(meta_f.get("firmado_at") or "Sin firmar")
+        del_tt = str(meta_f.get("etiqueta_delta") or "").strip()
+        tt_f = f"Creación formato: {cre_tt}" + (f" (por {por_tt})" if por_tt else "") + f"\nRealizado / Firmado: {fir_tt}"
+        if del_tt:
+            tt_f += f"\nTiempo: {del_tt}"
+        item.setToolTip(self._COL_FECHA, tt_f)
         item.setText(self._COL_CLIENTE,  cliente)
         item.setToolTip(self._COL_CLIENTE, cliente)
         item.setText(self._COL_SUCURSAL, suc_clean)
@@ -4327,7 +4820,7 @@ class DashboardWidget(QWidget):
         try:
             self._table.clear()
             self._table.setHeaderLabels([
-                "", "FOLIO OS", "FECHA", "CLIENTE", "SUCURSAL / PLANTA",
+                "", "FOLIO OS", "FECHAS", "CLIENTE", "SUCURSAL / PLANTA",
                 "TÉCNICO", "TIPO SERVICIO", "MODALIDAD", "ESTATUS", "SYNC", "ACCIONES"
             ])
 
@@ -4494,6 +4987,7 @@ class DashboardWidget(QWidget):
                             badge_lote_custom=badge_lote_str,
                             is_cancelled=(len(activas_grupo) == 0),
                             recaba_firma_nombre=recaba_lote,
+                            fechas_meta=self._resolver_fechas_meta_lote(grupo_ord, str(rep[1] or "")),
                         )
                         self._calcular_y_aplicar_altura_item(parent_item, is_child=False)
 
@@ -4614,6 +5108,7 @@ class DashboardWidget(QWidget):
             cancel_tooltip=canc_tt,
             recaba_firma_nombre=recaba_nom,
             firma_recabada_por=recabada_por,
+            fechas_meta=self._resolver_fechas_meta(folio, str(row[1] or "")),
         )
         self._calcular_y_aplicar_altura_item(item, is_child=is_child)
 

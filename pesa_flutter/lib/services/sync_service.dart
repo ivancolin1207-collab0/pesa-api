@@ -17,6 +17,7 @@ import 'local_db_service.dart';
 import 'firma_tecnico_service.dart';
 import 'metrology_helper.dart';
 export 'metrology_helper.dart' show formatearLineaCorreoOrden, extraerMetaCorreoOrden;
+import '../utils/fechas_trazabilidad.dart';
 import 'package:intl/intl.dart';
 
 
@@ -975,6 +976,12 @@ class SyncService extends ChangeNotifier {
         if (fechaStr != null && fechaStr.isNotEmpty) 'fecha': fechaStr,
         if (fechaStr != null && fechaStr.isNotEmpty) 'fecha_servicio': fechaStr,
         if ((os['fecha_cierre'] as String?)?.isNotEmpty == true) 'fecha_cierre': os['fecha_cierre'],
+        if ((os['firmado_at'] as String?)?.isNotEmpty == true)
+          'firmado_at': os['firmado_at']
+        else if (cerradaLocal)
+          'firmado_at': (os['fecha_cierre'] as String?)?.isNotEmpty == true
+              ? os['fecha_cierre']
+              : capturarFirmadoAtIsoLocal(),
         if ((os['fecha_creacion_logistica'] as String?)?.isNotEmpty == true)
           'fecha_creacion_logistica': os['fecha_creacion_logistica'],
         'observaciones':     os['observaciones'],
@@ -1302,6 +1309,7 @@ class SyncService extends ChangeNotifier {
         'correo_enviado': 0,
         'email_enviado': 0,
         'fecha_cierre': null,
+        'firmado_at': null,
         'sync_check_status': 'BORRADOR_LOCAL',
         'sync_status': 'PENDIENTE_REHACER',
         'is_dirty': 1,
@@ -1690,6 +1698,11 @@ class SyncService extends ChangeNotifier {
             'fecha': os['fecha'],
             'fecha_servicio': os['fecha_servicio'] ?? os['fecha'],
             'fecha_cierre': os['fecha_cierre'],
+            'firmado_at': (os['firmado_at'] as String?)?.isNotEmpty == true
+                ? os['firmado_at']
+                : ((os['fecha_cierre'] as String?)?.isNotEmpty == true
+                    ? os['fecha_cierre']
+                    : capturarFirmadoAtIsoLocal()),
             'fecha_creacion_logistica': os['fecha_creacion_logistica'],
             'observaciones': os['observaciones'],
             'rep_rows': _decodeJson(os['rep_json']),

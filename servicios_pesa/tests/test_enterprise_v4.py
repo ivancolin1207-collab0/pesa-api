@@ -10564,5 +10564,595 @@ class TestV456ControlRecepcionSemaforoVisualYResponsive(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV457RecepcionDescargasYFechasTrazabilidad(unittest.TestCase):
+    """
+    Regresión v4.5.7:
+    Goal A — Descarga directa con trazabilidad de fecha/hora (PDF individual, Lote .zip y 1 en 1) + RBAC 200/403.
+    Goal B — Separación estricta creado_formato_at vs. firmado_at (inmutabilidad, criterio_fecha, Excel 18 cols, UI Light/Dark).
+    """
+
+    def test_01_backend_recepcion_descargas_pdf_zip_y_rbac(self) -> None:
+        import asyncio
+        import io
+        import sys
+        import zipfile
+        from unittest import mock
+
+        sample_pdf = b"%PDF-1.4\n%PESA-TEST\n1 0 obj << /Type /Catalog >> endobj\n%%EOF"
+        descargas_log: list[dict] = []
+
+        class _DB:
+            async def execute(self, sql, *args):
+                low = sql.lower()
+                if "insert into recepcion_descargas" in low:
+                    descargas_log.append({
+                        "folio": args[0],
+                        "grupo_key": args[1],
+                        "tipo_descarga": "ZIP" if "'zip'" in low else "PDF",
+                        "descargado_por": args[2],
+                        "descargado_por_rol": args[3],
+                        "descargado_at": "2026-12-07 14:25",
+                    })
+                return "OK"
+
+            async def fetch(self, sql, *args):
+                low = sql.lower()
+                if "from control_recepcion" in low:
+                    return []
+                if "from recepcion_descargas" in low and "group by upper(trim(folio))" in low:
+                    out = {}
+                    for d in descargas_log:
+                        fk = str(d.get("folio") or "").strip().upper()
+                        if not fk:
+                            continue
+                        cur = out.get(fk, {"k": fk, "ultimo_descargado_at": d["descargado_at"], "ultimo_descargado_por": d["descargado_por"], "total_descargas": 0})
+                        cur["ultimo_descargado_at"] = d["descargado_at"]
+                        cur["ultimo_descargado_por"] = d["descargado_por"]
+                        cur["total_descargas"] += 1
+                        out[fk] = cur
+                    return list(out.values())
+                if "from recepcion_descargas" in low and "group by upper(trim(grupo_key))" in low:
+                    out_g = {}
+                    for d in descargas_log:
+                        gk = str(d.get("grupo_key") or "").strip().upper()
+                        if not gk:
+                            continue
+                        cur = out_g.get(gk, {"k": gk, "ultimo_descargado_at": d["descargado_at"], "ultimo_descargado_por": d["descargado_por"], "total_descargas": 0})
+                        cur["ultimo_descargado_at"] = d["descargado_at"]
+                        cur["ultimo_descargado_por"] = d["descargado_por"]
+                        cur["total_descargas"] += 1
+                        out_g[gk] = cur
+                    return list(out_g.values())
+                if "upper(trim(folio_os)) = upper(trim($1))" in low or "from ordenes_servicio" in low:
+                    rows_all = [
+                        {
+                            "id": 960,
+                            "folio_os": "OS-26-960",
+                            "fecha": "2026-12-07",
+                            "creado_formato_at": "2026-12-06 18:15",
+                            "creado_por": "Alejandra Recepción",
+                            "firmado_at": "2026-12-07 11:05",
+                            "id_lote": "LOTE-960",
+                            "modalidad": "DIGITAL",
+                            "estado": "COMPLETADA_DIGITAL",
+                            "estatus": "Cerrado",
+                            "pendiente_firma": False,
+                            "es_entrenamiento": False,
+                            "id_tecnico": 7,
+                            "responsable": "Alan Terrazas",
+                            "empresa": "Thor Químicos",
+                            "tipo_servicio": "Ajuste y CCA",
+                            "numero_cca": "CCA-960",
+                            "numero_dve": "",
+                            "tiene_pdf": True,
+                            "tiene_adjunto": False,
+                            "pdf_b64": __import__("base64").b64encode(sample_pdf).decode("ascii"),
+                            "pdf_base64": None,
+                            "pdf_path": None,
+                            "pdf_url": None,
+                        },
+                        {
+                            "id": 961,
+                            "folio_os": "OS-26-961",
+                            "fecha": "2026-12-07",
+                            "creado_formato_at": "2026-12-06 18:15",
+                            "creado_por": "Alejandra Recepción",
+                            "firmado_at": "2026-12-07 11:10",
+                            "id_lote": "LOTE-960",
+                            "modalidad": "DIGITAL",
+                            "estado": "COMPLETADA_DIGITAL",
+                            "estatus": "Cerrado",
+                            "pendiente_firma": False,
+                            "es_entrenamiento": False,
+                            "id_tecnico": 7,
+                            "responsable": "Alan Terrazas",
+                            "empresa": "Thor Químicos",
+                            "tipo_servicio": "Ajuste y CCA",
+                            "numero_cca": "CCA-961",
+                            "numero_dve": "",
+                            "tiene_pdf": True,
+                            "tiene_adjunto": False,
+                            "pdf_b64": __import__("base64").b64encode(sample_pdf).decode("ascii"),
+                            "pdf_base64": None,
+                            "pdf_path": None,
+                            "pdf_url": None,
+                        },
+                    ]
+                    if "upper(trim(folio_os)) = upper(trim($1))" in low and args:
+                        tgt = str(args[0]).strip().upper()
+                        return [r for r in rows_all if r["folio_os"].upper() == tgt]
+                    return rows_all
+                return []
+
+            async def fetchrow(self, sql, *args):
+                rows = await self.fetch(sql, *args)
+                return rows[0] if rows else None
+
+        stubs = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import control_recepcion as cr_router
+
+            app = FastAPI()
+            app.include_router(cr_router.router, prefix="/api/recepcion")
+            db_inst = _DB()
+            app.dependency_overrides[get_db] = lambda: db_inst
+            user_holder = {"user": {"id": 9, "username": "tec1", "nombre_completo": "Técnico", "role": "TECNICO"}}
+            app.dependency_overrides[get_current_user] = lambda: user_holder["user"]
+
+            client = TestClient(app)
+
+            # 1) TECNICO -> 403 en PDF y ZIP
+            self.assertEqual(client.get("/api/recepcion/descargar/pdf/OS-26-960").status_code, 403)
+            self.assertEqual(
+                client.post("/api/recepcion/descargar/lote-zip", json={"folios": ["OS-26-960", "OS-26-961"]}).status_code,
+                403,
+            )
+
+            # 2) ADMIN, RECEPCION, LOGISTICA -> 200 y bitácora registrada
+            for role, uname in (("RECEPCION", "alejandra"), ("LOGISTICA", "log1"), ("ADMIN", "ivancolin1207")):
+                user_holder["user"] = {"id": 2, "username": uname, "nombre_completo": uname, "role": role}
+                r_pdf = client.get("/api/recepcion/descargar/pdf/OS-26-960?grupo_key=LOTE-960")
+                self.assertEqual(r_pdf.status_code, 200, f"Rol {role} debería poder descargar PDF")
+                self.assertTrue(r_pdf.content.startswith(b"%PDF-"))
+                self.assertIn("X-Descargado-At", r_pdf.headers)
+
+            # 3) Lote .zip devuelve archivo ZIP válido con ambos PDFs + traza ZIP
+            r_zip = client.post(
+                "/api/recepcion/descargar/lote-zip",
+                json={"folios": ["OS-26-960", "OS-26-961"], "grupo_key": "LOTE-960", "empresa": "Thor Químicos"},
+            )
+            self.assertEqual(r_zip.status_code, 200)
+            self.assertTrue(r_zip.content.startswith(b"PK\x03\x04"))
+            zf = zipfile.ZipFile(io.BytesIO(r_zip.content))
+            names = set(zf.namelist())
+            self.assertIn("OS-26-960.pdf", names)
+            self.assertIn("OS-26-961.pdf", names)
+            self.assertTrue(any(d["tipo_descarga"] == "ZIP" for d in descargas_log))
+
+            # 4) GET /api/recepcion/control devuelve folios_detalle y trazabilidad de descarga
+            r_ctrl = client.get("/api/recepcion/control?desde=2026-12-01&hasta=2026-12-07")
+            self.assertEqual(r_ctrl.status_code, 200)
+            payload_ctrl = r_ctrl.json()
+            self.assertEqual(len(payload_ctrl["filas"]), 1)
+            row0 = payload_ctrl["filas"][0]
+            self.assertEqual(row0["pdfs_disponibles"], 2)
+            self.assertEqual(row0["ultimo_descargado_at"], "2026-12-07 14:25")
+            self.assertGreaterEqual(row0["total_descargas"], 4)
+            self.assertEqual(len(row0["folios_detalle"]), 2)
+
+    def test_02_backend_fechas_creacion_vs_firmado_e_inmutabilidad(self) -> None:
+        import openpyxl
+        import sys
+        import tempfile
+        from unittest import mock
+        from services.control_recepcion_service import (
+            EXCEL_COLUMN_HEADERS,
+            agrupar_ordenes_control_recepcion,
+            calcular_resumen_fechas,
+            exportar_control_recepcion_xlsx,
+        )
+
+        # Ciclo real: creación 06-dic 18:15 sin firma -> firma 07-dic 11:05 (+1 día, creado_formato_at inmutable)
+        raw_pend = {
+            "id": 970,
+            "folio_os": "OS-26-970",
+            "fecha": "2026-12-06",
+            "creado_formato_at": "2026-12-06 18:15",
+            "creado_por": "Alejandra Recepción",
+            "firmado_at": None,
+            "id_lote": None,
+            "modalidad": "DIGITAL",
+            "estado": "PROCESO",
+            "estatus": "Asignada",
+            "es_entrenamiento": False,
+            "responsable": "Alan Terrazas",
+            "empresa": "Molinera de México",
+            "tipo_servicio": "Ajuste y CCA",
+            "tiene_pdf": False,
+        }
+        grp_pend = agrupar_ordenes_control_recepcion([raw_pend], {}, criterio_fecha="creacion")
+        self.assertEqual(len(grp_pend), 1)
+        self.assertEqual(grp_pend[0]["creado_at"], "2026-12-06 18:15")
+        self.assertIsNone(grp_pend[0]["firmado_at"])
+        self.assertEqual(grp_pend[0]["chip_corto"], "Sin firmar")
+
+        raw_same = {
+            "id": 971,
+            "folio_os": "OS-26-971",
+            "fecha": "2026-12-07",
+            "creado_formato_at": "2026-12-07 09:00",
+            "creado_por": "Iván Colín",
+            "firmado_at": "2026-12-07T11:05:00-06:00",
+            "id_lote": None,
+            "modalidad": "DIGITAL",
+            "estado": "COMPLETADA_DIGITAL",
+            "estatus": "Cerrado",
+            "es_entrenamiento": False,
+            "responsable": "Néstor Arias",
+            "empresa": "Thor Químicos",
+            "tipo_servicio": "Ajuste",
+            "tiene_pdf": True,
+        }
+        res_same = calcular_resumen_fechas(raw_same["creado_formato_at"], raw_same["firmado_at"])
+        self.assertEqual(res_same["dias_diferencia"], 0)
+        self.assertEqual(res_same["etiqueta_delta"], "Mismo día")
+
+        raw_signed_next = {
+            **raw_pend,
+            "fecha": "2026-12-07",
+            "firmado_at": "2026-12-07T11:05:00-06:00",
+            "estado": "COMPLETADA_DIGITAL",
+            "estatus": "Cerrado",
+            "tiene_pdf": True,
+        }
+        grp_signed = agrupar_ordenes_control_recepcion([raw_signed_next, raw_same], {}, criterio_fecha="firmado")
+        m_970 = next(x for x in grp_signed if x["grupo_key"] == "OS-26-970")
+        self.assertEqual(m_970["creado_at"], "2026-12-06 18:15")  # inmutable
+        self.assertEqual(m_970["firmado_at"], "2026-12-07 11:05")
+        self.assertEqual(m_970["dias_diferencia"], 1)
+        self.assertEqual(m_970["chip_corto"], "+1d")
+
+        # Excel export debe contener las 18 columnas exactas (incluyendo las 6 de trazabilidad)
+        self.assertEqual(len(EXCEL_COLUMN_HEADERS), 18)
+        for req_h in (
+            "Fecha Creación", "Hora Creación", "Creado Por",
+            "Fecha Realizado / Firmado", "Hora Realizado / Firmado", "Diferencia (días)",
+        ):
+            self.assertIn(req_h, EXCEL_COLUMN_HEADERS)
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_p = f"{td}/traza_v457.xlsx"
+            exportar_control_recepcion_xlsx(grp_signed, xlsx_p)
+            wb = openpyxl.load_workbook(xlsx_p)
+            ws = wb.active
+            sheet_txt = "\n".join(str(v) for row in ws.iter_rows(values_only=True) for v in row if v is not None)
+            self.assertIn("2026-12-06", sheet_txt)
+            self.assertIn("18:15", sheet_txt)
+            self.assertIn("2026-12-07", sheet_txt)
+            self.assertIn("11:05", sheet_txt)
+            self.assertIn("Alejandra Recepción", sheet_txt)
+            wb.close()
+
+        # Verificar backend sync_push + desktop_router (/dashboard conserva 38 cols + fechas_meta y criterio_fecha)
+        stubs = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import desktop_router
+
+            captured_sql: list[str] = []
+
+            class _DashDB:
+                async def execute(self, sql, *args):
+                    return "OK"
+
+                async def fetchval(self, sql, *args):
+                    return 0
+
+                async def fetchrow(self, sql, *args):
+                    low = sql.lower()
+                    if "from ordenes_servicio os" in low and "where" in low and not "count(*)" in low:
+                        return {
+                            "id": 970,
+                            "folio_os": "OS-26-970",
+                            "fecha": "2026-12-07",
+                            "creado_formato_at": "2026-12-06 18:15",
+                            "creado_por": "Alejandra Recepción",
+                            "firmado_at": "2026-12-07 11:05",
+                            "id_tipo_servicio": 1,
+                            "id_tecnico": 7,
+                            "observaciones": "Prueba",
+                            "estado": "COMPLETADA_DIGITAL",
+                            "cliente": "Molinera de México",
+                            "tecnico": "Alan Terrazas",
+                            "tipo_servicio": "Ajuste y CCA",
+                            "sucursal_nombre": "Planta Sur",
+                        }
+                    return {"total_periodo": 1, "en_proceso": 0, "cerrados": 1, "formatos_fisicos": 0}
+
+                async def fetch(self, sql, *args):
+                    captured_sql.append(sql)
+                    if "from cat_tecnicos" in sql.lower():
+                        return [{"id": 7, "nombre_completo": "Alan Terrazas"}]
+                    return [{
+                        "folio_os": "OS-26-970", "fecha_str": "2026-12-07", "razon_social": "Molinera de México",
+                        "ubicacion_final": "Planta Sur", "nombre_completo": "Alan Terrazas",
+                        "tipo_servicio_final": "Ajuste y CCA", "modalidad": "Digital", "estado_final": "COMPLETADA_DIGITAL",
+                        "id": 970, "id_lote": None, "tiene_adjunto": False, "sync_status": "SYNCED",
+                        "rango_lote": None, "sync_check_status": "SUBIDA_SERVIDOR", "db_has_pdf": True,
+                        "pdf_path": "", "pdf_url": "", "datos_tecnicos_json": None, "estatus_real": "Cerrado",
+                        "tipo_instrumento": "Plataforma", "marca": "Rice Lake", "modelo": "920i",
+                        "email_enviado": False, "correo_cliente": "", "fecha_envio_email": None,
+                        "ns": "SN-970", "id_equipo": "B-1", "ubicacion_equipo": "Planta Sur",
+                        "numero_cca": "CCA-970", "numero_dve": "", "correo_cc": "recepcion@basculaspesa.com.mx",
+                        "motivo_cancelacion": "", "cancelada_por": "", "fecha_cancelacion": None,
+                        "pendiente_firma": False, "tecnico_recaba_firma_id": None,
+                        "tecnico_recaba_firma_nombre": "", "firma_recabada_por": "",
+                        "creado_formato_at": "2026-12-06 18:15", "creado_por": "Alejandra Recepción",
+                        "firmado_at": "2026-12-07 11:05",
+                    }]
+
+            app = FastAPI()
+            app.include_router(desktop_router.router, prefix="/api/v1/desktop")
+            app.dependency_overrides[get_db] = lambda: _DashDB()
+            app.dependency_overrides[get_current_user] = lambda: {"id": 2, "username": "adm", "role": "ADMIN"}
+            cli = TestClient(app)
+
+            r_d = cli.get("/api/v1/desktop/dashboard?fecha_desde=2026-12-01&fecha_hasta=2026-12-07&criterio_fecha=firmado")
+            self.assertEqual(r_d.status_code, 200)
+            body_d = r_d.json()
+            self.assertEqual(body_d["criterio_fecha"], "firmado")
+            self.assertEqual(len(body_d["rows"][0]), 38)  # paridad TestV448
+            self.assertIn("OS-26-970", body_d["fechas_meta"])
+            self.assertEqual(body_d["fechas_meta"]["OS-26-970"]["creado_formato_at"], "2026-12-06 18:15")
+            self.assertEqual(body_d["fechas_meta"]["OS-26-970"]["firmado_at"], "2026-12-07 11:05")
+            self.assertEqual(body_d["fechas_meta"]["OS-26-970"]["dias_diferencia"], 1)
+
+            r_dc = cli.get("/api/v1/desktop/dashboard?fecha_desde=2026-12-06&fecha_hasta=2026-12-06&criterio_fecha=creacion")
+            self.assertEqual(r_dc.status_code, 200)
+            self.assertEqual(r_dc.json()["criterio_fecha"], "creacion")
+            self.assertTrue(any("creado_formato_at" in s.lower() for s in captured_sql))
+
+            r_ord = cli.get("/api/v1/desktop/orden/970")
+            self.assertEqual(r_ord.status_code, 200)
+            ord_j = r_ord.json()
+            self.assertEqual(ord_j["creado_formato_at"], "2026-12-06 18:15")
+            self.assertEqual(ord_j["firmado_at"], "2026-12-07 11:05")
+            self.assertEqual(ord_j["creado_por"], "Alejandra Recepción")
+
+    def test_03_ui_offscreen_recepcion_descargas_fechas_y_dashboard_light_dark(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication, QFileDialog
+        from services.control_recepcion_service import ControlRecepcionDesktopRepo
+        from ui.theme import theme_manager
+        from ui.widgets.control_recepcion_tab import (
+            ControlRecepcionTab,
+            DescargarLoteDialog,
+            _COL_DESCARGA,
+            _COL_FECHAS,
+            _ROLE_ROW_KIND,
+        )
+        from ui.widgets.dashboard_widget import DashboardWidget, QuickEditOSDialog
+
+        app = QApplication.instance() or QApplication([])
+        prev = getattr(theme_manager, "_preference", "light")
+
+        filas_ui = [
+            {
+                "grupo_key": "OS-26-980",
+                "es_lote": False,
+                "fecha": "2026-12-07",
+                "fecha_corta": "07-dic",
+                "creado_at": "2026-12-06 18:15",
+                "creado_por": "Alejandra",
+                "firmado_at": "2026-12-07 11:05",
+                "dias_diferencia": 1,
+                "etiqueta_delta": "+1 día",
+                "chip_corto": "+1d",
+                "nivel_fecha": "diferido",
+                "empresa": "Molinera de México",
+                "tipo_servicio": "Ajuste",
+                "cantidad_asignadas": 1,
+                "folios_asignados": "OS-26-980 Digital",
+                "folios_lista": ["OS-26-980"],
+                "folios_detalle": [{"folio": "OS-26-980", "tiene_pdf": True, "creado_at": "2026-12-06 18:15", "firmado_at": "2026-12-07 11:05", "ultimo_descargado_at": "2026-12-07 12:30"}],
+                "pdfs_disponibles": 1,
+                "ultimo_descargado_at": "2026-12-07 12:30",
+                "ultimo_descargado_por": "Alejandra",
+                "total_descargas": 2,
+                "responsable": "Alan Terrazas",
+                "factura": "PENDIENTE",
+                "certificado_bs": "N/A",
+                "confirmacion_os": False,
+                "check_os_escaneada": True,
+                "escaneadas_count": 1,
+                "activas_count": 1,
+                "check_os_escaneada_label": "1/1",
+                "no_os_realizadas": 1,
+                "no_os_en_blanco": 0,
+            },
+            {
+                "grupo_key": "LOTE-981",
+                "es_lote": True,
+                "fecha": "2026-12-07",
+                "fecha_corta": "07-dic",
+                "creado_at": "2026-12-07 09:00",
+                "creado_por": "Iván",
+                "firmado_at": "2026-12-07 10:15",
+                "dias_diferencia": 0,
+                "etiqueta_delta": "Mismo día",
+                "chip_corto": "Mismo día",
+                "nivel_fecha": "mismo_dia",
+                "empresa": "Thor Químicos",
+                "tipo_servicio": "Ajuste y CCA",
+                "cantidad_asignadas": 2,
+                "folios_asignados": "OS-26-981 a OS-26-982 Digital",
+                "folios_lista": ["OS-26-981", "OS-26-982"],
+                "folios_detalle": [
+                    {"folio": "OS-26-981", "tiene_pdf": True, "creado_at": "2026-12-07 09:00", "firmado_at": "2026-12-07 10:15", "ultimo_descargado_at": None},
+                    {"folio": "OS-26-982", "tiene_pdf": False, "creado_at": "2026-12-07 09:00", "firmado_at": None, "ultimo_descargado_at": None},
+                ],
+                "pdfs_disponibles": 1,
+                "ultimo_descargado_at": None,
+                "responsable": "Néstor Arias",
+                "factura": "F-777",
+                "certificado_bs": "PENDIENTE",
+                "confirmacion_os": True,
+                "check_os_escaneada": False,
+                "escaneadas_count": 1,
+                "activas_count": 2,
+                "check_os_escaneada_label": "1/2",
+                "no_os_realizadas": 1,
+                "no_os_en_blanco": 1,
+            },
+            {
+                "grupo_key": "OS-26-983",
+                "es_lote": False,
+                "fecha": "",
+                "fecha_corta": "Pendientes de realización / firma",
+                "es_pendiente_firma_grupo": True,
+                "creado_at": "2026-12-06 17:00",
+                "firmado_at": None,
+                "chip_corto": "Sin firmar",
+                "nivel_fecha": "pendiente",
+                "empresa": "Plastics Tech",
+                "tipo_servicio": "Revisión",
+                "cantidad_asignadas": 1,
+                "folios_asignados": "OS-26-983 Digital",
+                "folios_lista": ["OS-26-983"],
+                "folios_detalle": [{"folio": "OS-26-983", "tiene_pdf": False, "creado_at": "2026-12-06 17:00", "firmado_at": None}],
+                "pdfs_disponibles": 0,
+                "ultimo_descargado_at": None,
+                "responsable": "Alessandro",
+                "factura": "PENDIENTE",
+                "certificado_bs": "N/A",
+                "confirmacion_os": False,
+                "check_os_escaneada": False,
+                "escaneadas_count": 0,
+                "activas_count": 1,
+                "check_os_escaneada_label": "0/1",
+                "no_os_realizadas": 0,
+                "no_os_en_blanco": 1,
+            },
+        ]
+
+        with mock.patch.object(DashboardWidget, "_async_refresh", lambda *a, **k: None), \
+             mock.patch.object(DashboardWidget, "_auto_sync", lambda *a, **k: None), \
+             mock.patch.object(DashboardWidget, "_refresh_pending_count", lambda *a, **k: None), \
+             mock.patch.object(QuickEditOSDialog, "_load_data", lambda *a, **k: None):
+            try:
+                for tema in ("light", "dark"):
+                    theme_manager.apply(tema, persist=False)
+                    tab = ControlRecepcionTab(auto_load=False)
+                    self.assertEqual(tab._combo_criterio_fecha.itemData(0), "creacion")
+                    self.assertEqual(tab._combo_criterio_fecha.itemData(1), "firmado")
+                    self.assertEqual(tab._table.columnCount(), 13)
+                    self.assertEqual(tab._table.horizontalHeaderItem(_COL_FECHAS).text(), "Creado / Firmado")
+                    self.assertEqual(tab._table.horizontalHeaderItem(_COL_DESCARGA).text(), "Descarga")
+
+                    tab.set_filas_for_test(filas_ui)
+                    for w_px, h_px in ((1366, 768), (2560, 1080)):
+                        tab.resize(w_px, h_px)
+                        tab.show()
+                        app.processEvents()
+                        for ci in range(tab._table.columnCount()):
+                            self.assertGreaterEqual(tab._table.columnWidth(ci), 54)
+                        self.assertFalse(tab.grab().isNull())
+
+                    # Verificar textos en tabla (Descargar otra vez, Descargar, Sin PDF y banda pendiente)
+                    self.assertIn("Descargar otra vez", tab._table.item(1, _COL_DESCARGA).text())
+                    self.assertIn("Descargar", tab._table.item(2, _COL_DESCARGA).text())
+                    self.assertEqual(tab._table.item(3, 0).data(_ROLE_ROW_KIND), "date_header")
+                    self.assertEqual(tab._table.item(4, _COL_DESCARGA).text(), "Sin PDF")
+
+                    # Probar DescargarLoteDialog (.zip y 1 en 1) en Claro & Oscuro
+                    with tempfile.TemporaryDirectory() as td:
+                        pdf_dest = os.path.join(td, "OS-26-981.pdf")
+                        dlg_lote = DescargarLoteDialog(filas_ui[1], parent=tab)
+                        self.assertGreaterEqual(dlg_lote.width(), 560)
+                        self.assertGreaterEqual(dlg_lote.height(), 420)
+                        self.assertTrue(dlg_lote._btn_zip.isEnabled())
+                        dlg_lote.show()
+                        app.processEvents()
+                        self.assertFalse(dlg_lote.grab().isNull())
+                        with mock.patch.object(QFileDialog, "getSaveFileName", return_value=(pdf_dest, "PDF")), \
+                             mock.patch.object(ControlRecepcionDesktopRepo, "descargar_pdf_folio", return_value=(b"%PDF-1.4\n%%EOF", {"descargado_at": "2026-12-07 15:01"})):
+                            dlg_lote._on_download_one("OS-26-981")
+                            QThreadPool.globalInstance().waitForDone(3000)
+                            app.processEvents()
+                        self.assertTrue(os.path.exists(pdf_dest))
+                        self.assertIn("Descargar otra vez", dlg_lote._folio_widgets["OS-26-981"]["btn"].text())
+                        dlg_lote.close()
+                        dlg_lote.deleteLater()
+                        app.processEvents()
+
+                    tab.close()
+                    tab.deleteLater()
+                    app.processEvents()
+
+                    # Dashboard + Buscar/Historial + QuickEditOSDialog timeline
+                    dash = DashboardWidget()
+                    dash._init_load_timer.stop()
+                    dash._pending_count_timer.stop()
+                    dash._auto_sync_timer.stop()
+                    self.assertEqual(dash._combo_criterio_fecha.itemData(0), "firmado")
+                    self.assertEqual(dash._combo_criterio_fecha.itemData(1), "creacion")
+                    dash._fechas_meta = {
+                        "OS-26-980": {
+                            "folio_os": "OS-26-980",
+                            "creado_formato_at": "2026-12-06 18:15",
+                            "creado_por": "Alejandra",
+                            "firmado_at": "2026-12-07 11:05",
+                            "dias_diferencia": 1,
+                            "etiqueta_delta": "+1 día",
+                            "chip_corto": "+1d",
+                            "nivel_fecha": "diferido",
+                        }
+                    }
+                    dash._on_rows_ready([(
+                        "OS-26-980", "2026-12-07", "Molinera de México", "Planta Sur",
+                        "Alan Terrazas", "Ajuste", "Digital", "CERRADO", 980, None,
+                        False, "SYNCED", None, "SUBIDA_SERVIDOR", True, "", "", None,
+                        "Cerrado", "Plataforma", "Rice Lake", "920i", False, "", None,
+                        "SN-1", "B-1", "Planta", "CCA-980", "", "", "", "", "",
+                        False, None, "", "",
+                    )])
+                    for w_px, h_px in ((1366, 768), (2560, 1080)):
+                        dash.resize(w_px, h_px)
+                        dash.show()
+                        app.processEvents()
+                        self.assertEqual(dash._table.headerItem().text(2), "FECHAS")
+                        self.assertGreaterEqual(dash._table.columnWidth(2), 160)
+                        self.assertFalse(dash.grab().isNull())
+                    dash.close()
+                    dash.deleteLater()
+                    app.processEvents()
+
+                    qe = QuickEditOSDialog(980)
+                    qe.set_timeline_data("2026-12-06 18:15", "Alejandra", "2026-12-07 11:05")
+                    qe.show()
+                    app.processEvents()
+                    self.assertIn("2026-12-06 18:15", qe._lbl_timeline_creado.text())
+                    self.assertIn("2026-12-07 11:05", qe._lbl_timeline_firmado.text())
+                    self.assertEqual(qe._lbl_timeline_delta.text(), "+1 día")
+                    self.assertFalse(qe.grab().isNull())
+                    qe.close()
+                    qe.deleteLater()
+                    app.processEvents()
+            finally:
+                QThreadPool.globalInstance().waitForDone(3000)
+                theme_manager.apply(prev, persist=False)
+                app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

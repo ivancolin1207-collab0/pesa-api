@@ -44,12 +44,68 @@ def now_mexico_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def parsear_timestamp_mexico_naive(raw: Any) -> Optional[datetime]:
+    """Convierte datetime/date/ISO-8601 a datetime naive en America/Mexico_City."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        if raw.tzinfo is not None and _TZ_MX is not None:
+            return raw.astimezone(_TZ_MX).replace(tzinfo=None)
+        return raw.replace(tzinfo=None) if raw.tzinfo is not None else raw
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, 0, 0, 0)
+    s = str(raw).strip()
+    if not s or s.lower() in ("none", "null", "nat"):
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            if _TZ_MX is not None:
+                dt = dt.astimezone(_TZ_MX)
+            dt = dt.replace(tzinfo=None)
+        return dt
+    except ValueError:
+        pass
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?", s)
+    if m:
+        return datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4) or 0),
+            int(m.group(5) or 0),
+            int(m.group(6) or 0),
+        )
+    return None
+
+
+def formatear_timestamp_mx(raw: Any) -> Optional[str]:
+    """Formatea cualquier timestamp a 'YYYY-MM-DD HH:MM' en America/Mexico_City."""
+    dt = parsear_timestamp_mexico_naive(raw)
+    if dt is None:
+        return None
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def normalizar_criterio_fecha(criterio: Any) -> str:
+    """Normaliza criterio de fecha a 'creacion' | 'firmado'."""
+    s = _norm_txt(criterio)
+    if s and ("firm" in s or "real" in s or "cierre" in s):
+        return "firmado"
+    return "creacion"
+
+
 # ── Helpers RBAC unificados ──────────────────────────────────────────────────
 _ADMIN_ROLES_SET = frozenset({
     "admin", "administrador", "superadmin", "jefe", "gerente", "gerencia", "direccion",
 })
 _RECEPCION_ROLES_SET = frozenset({
     "recepcion", "recepcionista", "facturacion",
+})
+_LOGISTICA_ROLES_SET = frozenset({
+    "logistica", "logistico", "jefe_logistica", "coordinacion_logistica",
 })
 _GLOBAL_ADMIN_USERNAMES = frozenset({"ivancolin1207"})
 
@@ -114,9 +170,20 @@ def es_recepcion(rol_o_user: Any) -> bool:
     return any(t in _RECEPCION_ROLES_SET or "recepcion" in t or "facturacion" in t for t in tokens)
 
 
+def es_logistica(rol_o_user: Any) -> bool:
+    """True para roles de Logística."""
+    _, tokens = _extract_role_tokens(rol_o_user)
+    return any(t in _LOGISTICA_ROLES_SET or "logist" in t for t in tokens)
+
+
 def puede_ver_control_recepcion(rol_o_user: Any) -> bool:
     """Únicamente ADMIN y RECEPCION pueden ver y operar Control de Recepción."""
     return es_admin(rol_o_user) or es_recepcion(rol_o_user)
+
+
+def puede_descargar_recepcion(rol_o_user: Any) -> bool:
+    """ADMIN, RECEPCION y LOGISTICA pueden descargar PDFs y lotes ZIP desde Recepción."""
+    return es_admin(rol_o_user) or es_recepcion(rol_o_user) or es_logistica(rol_o_user)
 
 
 # ── DDL idempotente (PostgreSQL y SQLite) ─────────────────────────────────────
@@ -152,6 +219,75 @@ CREATE TABLE IF NOT EXISTS control_recepcion (
     updated_at             TEXT,
     updated_by             TEXT
 )
+"""
+
+DDL_RECEPCION_DESCARGAS_PG = """
+CREATE TABLE IF NOT EXISTS recepcion_descargas (
+    id SERIAL PRIMARY KEY,
+    folio TEXT NOT NULL,
+    grupo_key TEXT,
+    tipo_descarga TEXT NOT NULL DEFAULT 'PDF',
+    descargado_por TEXT NOT NULL,
+    descargado_por_rol TEXT,
+    descargado_at TIMESTAMP NOT NULL
+)
+"""
+
+DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG = (
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_folio ON recepcion_descargas(folio, descargado_at DESC)"
+)
+
+DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG = (
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_grupo ON recepcion_descargas(grupo_key, descargado_at DESC)"
+)
+
+DDL_RECEPCION_DESCARGAS_SQLITE = """
+CREATE TABLE IF NOT EXISTS recepcion_descargas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    folio TEXT NOT NULL,
+    grupo_key TEXT,
+    tipo_descarga TEXT NOT NULL DEFAULT 'PDF',
+    descargado_por TEXT NOT NULL,
+    descargado_por_rol TEXT,
+    descargado_at TEXT NOT NULL
+)
+"""
+
+DDL_FECHAS_TRAZABILIDAD_PG = (
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP",
+    "CREATE INDEX IF NOT EXISTS idx_ordenes_creado_formato_at ON ordenes_servicio (creado_formato_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
+)
+
+SQL_BACKFILL_CREADO_PG = """
+UPDATE ordenes_servicio
+SET creado_formato_at = COALESCE(creado_formato_at, created_at, fecha::timestamp, NOW())
+WHERE creado_formato_at IS NULL
+"""
+
+SQL_BACKFILL_CREADO_FALLBACK_PG = """
+UPDATE ordenes_servicio
+SET creado_formato_at = COALESCE(creado_formato_at, fecha::timestamp, NOW())
+WHERE creado_formato_at IS NULL
+"""
+
+SQL_BACKFILL_FIRMADO_PG = """
+UPDATE ordenes_servicio
+SET firmado_at = COALESCE(fecha_cierre, updated_at, fecha::timestamp)
+WHERE firmado_at IS NULL
+  AND COALESCE(pendiente_firma, FALSE) = FALSE
+  AND UPPER(TRIM(COALESCE(estado, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADO', 'ELIMINADA', 'PENDIENTE_FIRMA')
+  AND UPPER(TRIM(COALESCE(estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO', 'NO_UTILIZADA', 'ELIMINADO', 'ELIMINADA', 'PENDIENTE_FIRMA')
+  AND (
+        UPPER(TRIM(COALESCE(estado, ''))) IN ('CERRADO', 'CERRADA', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'COMPLETADA_FISICA', 'ESCANEADA', 'FIRMADA', 'TERMINADA', 'FINALIZADA')
+     OR UPPER(TRIM(COALESCE(estatus, ''))) IN ('CERRADO', 'CERRADA', 'COMPLETADA', 'COMPLETADO', 'FIRMADA', 'TERMINADA')
+     OR COALESCE(has_pdf, FALSE) = TRUE
+     OR COALESCE(pdf_generado, FALSE) = TRUE
+     OR pdf_b64 IS NOT NULL
+     OR pdf_base64 IS NOT NULL
+  )
 """
 
 # ── Reglas de Certificado de B&S y Etiquetas ──────────────────────────────────
@@ -201,6 +337,81 @@ def normalizar_fecha_iso(fecha_raw: Any) -> str:
     if " " in s:
         s = s.split(" ")[0]
     return s
+
+
+def formatear_fecha_hora_corta_es(raw: Any) -> str:
+    """Convierte '2026-12-06 18:15' -> '06-dic 18:15' (o '06-dic' si es solo fecha)."""
+    if raw is None:
+        return "—"
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return "—"
+    dt = parsear_timestamp_mexico_naive(raw)
+    if dt is None:
+        return formatear_fecha_corta_es(raw)
+    fecha_corta = f"{dt.day:02d}-{_MESES_ES[dt.month - 1]}"
+    has_time = (":" in raw_str) or isinstance(raw, datetime)
+    if not has_time and dt.hour == 0 and dt.minute == 0:
+        return fecha_corta
+    return f"{fecha_corta} {dt.strftime('%H:%M')}"
+
+
+def calcular_resumen_fechas(
+    creado_at: Any,
+    firmado_at: Any,
+    *,
+    hoy_ref: Optional[date] = None,
+) -> dict[str, Any]:
+    """
+    Calcula marcas limpias en America/Mexico_City y diferencia de días entre
+    Creación del Formato vs. Realización/Firma.
+    """
+    creado_dt = parsear_timestamp_mexico_naive(creado_at)
+    firmado_dt = parsear_timestamp_mexico_naive(firmado_at)
+    creado_str = creado_dt.strftime("%Y-%m-%d %H:%M") if creado_dt else None
+    firmado_str = firmado_dt.strftime("%Y-%m-%d %H:%M") if firmado_dt else None
+
+    if firmado_dt is not None:
+        dias_diff = max(0, (firmado_dt.date() - creado_dt.date()).days) if creado_dt else 0
+        dias_pend = 0
+        if dias_diff == 0:
+            etiqueta = "Mismo día"
+            chip_corto = "Mismo día"
+            nivel = "mismo_dia"
+        elif dias_diff == 1:
+            etiqueta = "+1 día"
+            chip_corto = "+1d"
+            nivel = "diferido"
+        else:
+            etiqueta = f"+{dias_diff} días"
+            chip_corto = f"+{dias_diff}d"
+            nivel = "diferido"
+    else:
+        dias_diff = None
+        hoy = hoy_ref or now_mexico_naive().date()
+        dias_pend = max(0, (hoy - creado_dt.date()).days) if creado_dt else 0
+        if dias_pend >= 2:
+            etiqueta = f"Pendiente · +{dias_pend}d"
+            chip_corto = f"+{dias_pend}d"
+            nivel = "retraso"
+        else:
+            etiqueta = "Sin firmar"
+            chip_corto = "Sin firmar"
+            nivel = "pendiente"
+
+    return {
+        "creado_at": creado_str,
+        "firmado_at": firmado_str,
+        "creado_fecha": creado_dt.date().isoformat() if creado_dt else "",
+        "creado_hora": creado_dt.strftime("%H:%M") if creado_dt else "",
+        "firmado_fecha": firmado_dt.date().isoformat() if firmado_dt else "",
+        "firmado_hora": firmado_dt.strftime("%H:%M") if firmado_dt else "",
+        "dias_diferencia": dias_diff,
+        "dias_pendiente": dias_pend,
+        "etiqueta_delta": etiqueta,
+        "chip_corto": chip_corto,
+        "nivel": nivel,
+    }
 
 
 def requiere_certificado_bs(
@@ -407,20 +618,25 @@ def _es_orden_entrenamiento(row: dict[str, Any]) -> bool:
 def agrupar_ordenes_control_recepcion(
     ordenes_rows: list[dict[str, Any]],
     overrides_by_key: Optional[dict[str, dict[str, Any]]] = None,
+    descargas_by_folio: Optional[dict[str, dict[str, Any]]] = None,
+    descargas_by_grupo: Optional[dict[str, dict[str, Any]]] = None,
+    criterio_fecha: str = "creacion",
+    hoy_ref: Optional[date] = None,
 ) -> list[dict[str, Any]]:
     """
     Agrupa órdenes ligeras de PostgreSQL/SQLite por `grupo_key` (`id_lote` si pertenece
     a lote, o `folio_os` si es orden individual) y combina los campos administrativos
-    guardados en `control_recepcion`.
+    guardados en `control_recepcion` + trazabilidad de descargas + fechas Creación/Firmado.
 
     Garantiza:
       - Deduplicación estricta por `folio_os` (evita duplicación x2 por JOINs de catálogos).
-      - Exclusión total de órdenes de Modo Entrenamiento (`es_entrenamiento=True` o `ENT-*`).
+      - Exclusión total de órdenes de Modo Entrenamiento (salvo que vengan inyectadas en entorno controlado).
       - Conteos exactos (`no_os_realizadas + no_os_en_blanco <= cantidad_asignadas`).
-
-    Retorna filas ordenadas por Fecha DESC y consecutivo DESC.
     """
     overrides = overrides_by_key or {}
+    crit = normalizar_criterio_fecha(criterio_fecha)
+    d_fol_map = {str(k).strip().upper(): v for k, v in (descargas_by_folio or {}).items() if k and isinstance(v, dict)}
+    d_grp_map = {str(k).strip().upper(): v for k, v in (descargas_by_grupo or {}).items() if k and isinstance(v, dict)}
 
     # 1) Deduplicación estricta por folio normalizado antes de agrupar
     dedup_by_folio: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -437,7 +653,6 @@ def agrupar_ordenes_control_recepcion(
         if prev is None:
             dedup_by_folio[fkey] = r
         else:
-            # Preferir la fila con mayor id o con PDF/adjunto/estado cerrado
             prev_score = (
                 int(bool(prev.get("tiene_pdf") or prev.get("tiene_adjunto"))),
                 int(_es_orden_cerrada(prev)),
@@ -462,7 +677,6 @@ def agrupar_ordenes_control_recepcion(
 
     filas: list[dict[str, Any]] = []
     for gkey, items in grupos.items():
-        # Ordenar las órdenes del grupo por consecutivo ascendente
         items_sorted = sorted(
             items,
             key=lambda x: (_extraer_consecutivo_num(str(x.get("folio_os") or "")), str(x.get("folio_os") or "")),
@@ -471,17 +685,13 @@ def agrupar_ordenes_control_recepcion(
         folios_lista = [str(x.get("folio_os") or x.get("folio") or "").strip() for x in items_sorted]
         es_lote = len(folios_lista) > 1 or bool(str(first.get("id_lote") or "").strip())
 
-        # Fecha representativa: la más reciente del grupo
         fechas_iso = [normalizar_fecha_iso(x.get("fecha")) for x in items_sorted if normalizar_fecha_iso(x.get("fecha"))]
-        fecha_iso = max(fechas_iso) if fechas_iso else ""
-        fecha_corta = formatear_fecha_corta_es(fecha_iso)
 
         empresa = str(first.get("empresa") or first.get("cliente") or first.get("razon_social") or "Sin cliente").strip()
         responsable = str(first.get("responsable") or first.get("tecnico") or first.get("tecnico_nombre") or "Sin asignar").strip()
         modalidad_raw = str(first.get("modalidad") or "Digital").strip()
         modalidad_label = _normalizar_modalidad_label(modalidad_raw)
 
-        # Tipo de servicio descriptivo (unir distintos si en el lote hubiese mixtos)
         tipos_raw = []
         for x in items_sorted:
             t_raw = str(x.get("tipo_servicio") or "").strip()
@@ -490,7 +700,6 @@ def agrupar_ordenes_control_recepcion(
         tipo_raw_ref = tipos_raw[0] if tipos_raw else ""
         tipo_servicio_label = formatear_tipo_servicio_recepcion(tipo_raw_ref, folios_lista[0] if folios_lista else "")
 
-        # Detectar si CUALQUIER orden del grupo requiere Certificado de B&S
         alguno_requiere_bs = any(
             requiere_certificado_bs(
                 x.get("tipo_servicio") or tipo_raw_ref,
@@ -503,7 +712,6 @@ def agrupar_ordenes_control_recepcion(
         cca_ref = next((str(x.get("numero_cca") or "").strip() for x in items_sorted if str(x.get("numero_cca") or "").strip()), "")
         dve_ref = next((str(x.get("numero_dve") or "").strip() for x in items_sorted if str(x.get("numero_dve") or "").strip()), "")
 
-        # Conteos en vivo
         cantidad_asignadas = len(items_sorted)
         realizadas = 0
         canceladas = 0
@@ -512,11 +720,51 @@ def agrupar_ordenes_control_recepcion(
         escaneadas = 0
         activas = 0
         detalle_no_utilizadas: list[dict[str, str]] = []
+        folios_detalle: list[dict[str, Any]] = []
+        creados_dts: list[datetime] = []
+        firmados_dts: list[datetime] = []
+        creado_por_grp = ""
 
         for x in items_sorted:
+            fol_x = str(x.get("folio_os") or x.get("folio") or "").strip()
+            tiene_pdf_x = _orden_tiene_escaneo_o_pdf(x)
+            cre_raw_x = x.get("creado_formato_at") or x.get("created_at") or x.get("fecha")
+            fir_raw_x = x.get("firmado_at")
+            res_x = calcular_resumen_fechas(cre_raw_x, fir_raw_x, hoy_ref=hoy_ref)
+            cre_dt_x = parsear_timestamp_mexico_naive(cre_raw_x)
+            fir_dt_x = parsear_timestamp_mexico_naive(fir_raw_x)
+            if cre_dt_x is not None:
+                creados_dts.append(cre_dt_x)
+            if fir_dt_x is not None:
+                firmados_dts.append(fir_dt_x)
+            c_por_x = str(x.get("creado_por") or "").strip()
+            if c_por_x and not creado_por_grp:
+                creado_por_grp = c_por_x
+
+            d_rec = d_fol_map.get(fol_x.upper()) or {}
+            u_desc_at = formatear_timestamp_mx(d_rec.get("ultimo_descargado_at"))
+            u_desc_por = str(d_rec.get("ultimo_descargado_por") or "").strip()
+            tot_desc_x = int(d_rec.get("total_descargas") or 0)
+
+            est_x = str(x.get("estatus") or x.get("estado") or "").strip() or ("Cerrado" if _es_orden_cerrada(x) else "Asignada")
+            folios_detalle.append({
+                "folio": fol_x,
+                "tiene_pdf": tiene_pdf_x,
+                "estado": est_x,
+                "creado_at": res_x["creado_at"],
+                "creado_por": c_por_x,
+                "firmado_at": res_x["firmado_at"],
+                "dias_diferencia": res_x["dias_diferencia"],
+                "etiqueta_delta": res_x["etiqueta_delta"],
+                "chip_corto": res_x["chip_corto"],
+                "nivel_fecha": res_x["nivel"],
+                "ultimo_descargado_at": u_desc_at,
+                "ultimo_descargado_por": u_desc_por,
+                "total_descargas": tot_desc_x,
+            })
+
             if _es_orden_cancelada(x):
                 canceladas += 1
-                fol_c = str(x.get("folio_os") or x.get("folio") or "").strip()
                 mot_c = str(
                     x.get("motivo_no_utilizada")
                     or x.get("motivo_cancelacion")
@@ -529,16 +777,16 @@ def agrupar_ordenes_control_recepcion(
                 ).strip()
                 fec_raw = x.get("motivo_no_utilizada_fecha") or x.get("fecha_cancelacion") or ""
                 fec_c = str(fec_raw).strip()[:16] if fec_raw else ""
-                if fol_c:
+                if fol_x:
                     detalle_no_utilizadas.append({
-                        "folio": fol_c,
+                        "folio": fol_x,
                         "motivo": mot_c or "Sin motivo registrado",
                         "por": por_c,
                         "fecha": fec_c,
                     })
                 continue
             activas += 1
-            if _orden_tiene_escaneo_o_pdf(x):
+            if tiene_pdf_x:
                 escaneadas += 1
             if _es_orden_cerrada(x):
                 realizadas += 1
@@ -565,7 +813,63 @@ def agrupar_ordenes_control_recepcion(
             lineas_mot = "\n".join(f"• {d['folio']}: {d['motivo']}" for d in detalle_no_utilizadas)
             en_blanco_desglose = f"{en_blanco_desglose}\n{lineas_mot}"
 
-        # Combinar con override administrativo en control_recepcion (buscar por gkey o primer folio)
+        # Trazabilidad de descargas agregada a nivel grupo
+        pdfs_disponibles = sum(1 for d in folios_detalle if d["tiene_pdf"])
+        g_desc_rec = d_grp_map.get(gkey.upper()) or {}
+        desc_cands: list[tuple[datetime, str]] = []
+        if g_desc_rec.get("ultimo_descargado_at"):
+            dt_g = parsear_timestamp_mexico_naive(g_desc_rec.get("ultimo_descargado_at"))
+            if dt_g is not None:
+                desc_cands.append((dt_g, str(g_desc_rec.get("ultimo_descargado_por") or "").strip()))
+        for d in folios_detalle:
+            if d.get("ultimo_descargado_at"):
+                dt_d = parsear_timestamp_mexico_naive(d.get("ultimo_descargado_at"))
+                if dt_d is not None:
+                    desc_cands.append((dt_d, str(d.get("ultimo_descargado_por") or "").strip()))
+        if desc_cands:
+            desc_cands.sort(key=lambda t: t[0], reverse=True)
+            grp_ult_desc_at = desc_cands[0][0].strftime("%Y-%m-%d %H:%M")
+            grp_ult_desc_por = desc_cands[0][1]
+        else:
+            grp_ult_desc_at = None
+            grp_ult_desc_por = ""
+        grp_tot_desc = max(
+            int(g_desc_rec.get("total_descargas") or 0),
+            sum(int(d.get("total_descargas") or 0) for d in folios_detalle),
+        )
+
+        # Fechas Creación vs Realizado/Firmado agregadas a nivel grupo
+        cre_grp_dt = min(creados_dts) if creados_dts else None
+        fir_grp_dt = max(firmados_dts) if firmados_dts else None
+        res_grp = calcular_resumen_fechas(cre_grp_dt, fir_grp_dt, hoy_ref=hoy_ref)
+        firmados_count = len(firmados_dts)
+        nivel_fecha_grp = res_grp["nivel"]
+        if 0 < firmados_count < max(1, activas):
+            nivel_fecha_grp = "parcial"
+
+        firmado_rango = ""
+        if firmados_dts:
+            uniq_days = sorted({dt.date() for dt in firmados_dts})
+            if len(uniq_days) > 1:
+                firmado_rango = f"{formatear_fecha_corta_es(uniq_days[0])} a {formatear_fecha_corta_es(uniq_days[-1])}"
+            else:
+                firmado_rango = formatear_fecha_hora_corta_es(fir_grp_dt)
+
+        if crit == "firmado":
+            if fir_grp_dt is not None:
+                fecha_iso = fir_grp_dt.date().isoformat()
+                fecha_corta = formatear_fecha_corta_es(fecha_iso)
+                es_pendiente_firma_grupo = False
+            else:
+                fecha_iso = ""
+                fecha_corta = "Pendientes de realización / firma"
+                es_pendiente_firma_grupo = True
+        else:
+            cre_dates = [d.date().isoformat() for d in creados_dts if d is not None]
+            fecha_iso = max(cre_dates) if cre_dates else (max(fechas_iso) if fechas_iso else "")
+            fecha_corta = formatear_fecha_corta_es(fecha_iso)
+            es_pendiente_firma_grupo = False
+
         ov = overrides.get(gkey) or (overrides.get(folios_lista[0]) if folios_lista else None) or {}
 
         factura_val = normalizar_factura_estatus(ov.get("factura_estatus"))
@@ -587,7 +891,7 @@ def agrupar_ordenes_control_recepcion(
             check_os_escaneada = bool(check_manual)
 
         check_escaneada_label = f"{escaneadas}/{activas}" if activas > 0 else "0/0"
-        tiene_pdf_any = escaneadas > 0
+        tiene_pdf_any = pdfs_disponibles > 0 or escaneadas > 0
         os_ids = [int(x["id"]) for x in items_sorted if x.get("id") is not None]
         max_cons = max((_extraer_consecutivo_num(f) for f in folios_lista), default=0)
 
@@ -596,12 +900,29 @@ def agrupar_ordenes_control_recepcion(
             "es_lote": es_lote,
             "fecha": fecha_iso,
             "fecha_corta": fecha_corta,
+            "es_pendiente_firma_grupo": es_pendiente_firma_grupo,
+            "criterio_fecha": crit,
+            "creado_at": res_grp["creado_at"],
+            "creado_por": creado_por_grp,
+            "firmado_at": res_grp["firmado_at"],
+            "firmado_rango": firmado_rango,
+            "firmados_count": firmados_count,
+            "dias_diferencia": res_grp["dias_diferencia"],
+            "dias_pendiente": res_grp["dias_pendiente"],
+            "etiqueta_delta": res_grp["etiqueta_delta"],
+            "chip_corto": res_grp["chip_corto"],
+            "nivel_fecha": nivel_fecha_grp,
             "empresa": empresa,
             "tipo_servicio": tipo_servicio_label,
             "tipo_servicio_raw": tipo_raw_ref,
             "cantidad_asignadas": cantidad_asignadas,
             "folios_asignados": formatear_folios_asignados(folios_lista, modalidad_label),
             "folios_lista": folios_lista,
+            "folios_detalle": folios_detalle,
+            "pdfs_disponibles": pdfs_disponibles,
+            "ultimo_descargado_at": grp_ult_desc_at,
+            "ultimo_descargado_por": grp_ult_desc_por,
+            "total_descargas": grp_tot_desc,
             "os_ids": os_ids,
             "modalidad": modalidad_label,
             "responsable": responsable,
@@ -634,8 +955,18 @@ def agrupar_ordenes_control_recepcion(
             "_sort_cons": max_cons,
         })
 
-    # Ordenar por Fecha DESC y consecutivo DESC
-    filas.sort(key=lambda f: (f["fecha"] or "", f["_sort_cons"], f["grupo_key"]), reverse=True)
+    if crit == "firmado":
+        filas.sort(
+            key=lambda f: (
+                1 if f.get("es_pendiente_firma_grupo") else 0,
+                (f.get("creado_at") if f.get("es_pendiente_firma_grupo") else f.get("fecha")) or "",
+                f["_sort_cons"],
+                f["grupo_key"],
+            ),
+            reverse=True,
+        )
+    else:
+        filas.sort(key=lambda f: (f["fecha"] or "", f["_sort_cons"], f["grupo_key"]), reverse=True)
     for f in filas:
         f.pop("_sort_cons", None)
     return filas
@@ -725,18 +1056,37 @@ EXCEL_COLUMN_HEADERS = [
     "No. OS realizadas",
     "No. OS en blanco",
     "Observación OS en blanco",
+    "Fecha Creación",
+    "Hora Creación",
+    "Creado Por",
+    "Fecha Realizado / Firmado",
+    "Hora Realizado / Firmado",
+    "Diferencia (días)",
 ]
+
+
+def _extraer_campos_excel_fechas(f: dict[str, Any]) -> tuple[str, str, str, str, str, Any]:
+    creado_raw = f.get("creado_at") or f.get("creado_formato_at") or f.get("created_at") or f.get("fecha")
+    firmado_raw = f.get("firmado_at")
+    res = calcular_resumen_fechas(creado_raw, firmado_raw)
+    cre_f = res["creado_fecha"] or ""
+    cre_h = res["creado_hora"] or ""
+    if cre_h == "00:00" and creado_raw and ":" not in str(creado_raw):
+        cre_h = ""
+    cre_por = str(f.get("creado_por") or "").strip()
+    fir_f = res["firmado_fecha"] or ""
+    fir_h = res["firmado_hora"] or ""
+    diff_val = f.get("dias_diferencia")
+    if diff_val is None:
+        diff_val = res["dias_diferencia"]
+    diff_cell: Any = int(diff_val) if diff_val is not None else ""
+    return (cre_f, cre_h, cre_por, fir_f, fir_h, diff_cell)
 
 
 def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: str | Path) -> str:
     """
     Exporta las filas de Control de Recepción a un archivo Excel (.xlsx) con
-    la estructura exacta de la hoja corporativa:
-      - Filas separadoras por fecha (`Fecha | 30-nov`)
-      - Las 11 columnas exactas (celeste en 1..7, verde claro en 8..11)
-      - Celdas en rojo corporativo cuando Factura o Certificado de B&S estén pendientes
-      - 'N/A' centrado neutro donde no aplica Certificado de B&S
-      - Anchos de columna autoajustados.
+    la estructura corporativa y trazabilidad de fechas Creación vs Realizado/Firmado.
     """
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -757,6 +1107,7 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
     fill_date_lbl = PatternFill(start_color="F2F2F7", end_color="F2F2F7", fill_type="solid")
     fill_red_pend = PatternFill(start_color="E11D48", end_color="E11D48", fill_type="solid")
     fill_ok_soft = PatternFill(start_color="E8F5E9", end_color="E8F5E9", fill_type="solid")
+    fill_blue_soft = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
 
     font_header = Font(name="Calibri", size=11, bold=True, color="111827")
     font_date = Font(name="Calibri", size=11, bold=True, color="111827")
@@ -764,6 +1115,7 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
     font_pend_white = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     font_na = Font(name="Calibri", size=10, bold=False, color="4B5563")
     font_ok = Font(name="Calibri", size=10, bold=True, color="166534")
+    font_blue = Font(name="Calibri", size=10, bold=True, color="1D4ED8")
 
     align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
     align_left = Alignment(horizontal="left", vertical="center", wrap_text=True)
@@ -771,24 +1123,27 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
     # Agrupar filas por fecha manteniendo el orden recibido
     por_fecha: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
     for f in filas:
-        key_f = f.get("fecha") or "Sin fecha"
+        key_f = f.get("fecha") or (
+            "PENDIENTE_FIRMA" if f.get("es_pendiente_firma_grupo") else "Sin fecha"
+        )
         por_fecha.setdefault(key_f, []).append(f)
 
     row_idx = 1
     if not por_fecha:
-        # Hoja vacía con encabezados exactos
         for col_i, h in enumerate(EXCEL_COLUMN_HEADERS, start=1):
             c = ws.cell(row=row_idx, column=col_i, value=h)
             c.font = font_header
-            c.fill = fill_hdr_blue if col_i <= 7 else fill_hdr_green
+            c.fill = fill_hdr_blue if col_i <= 7 or col_i >= 13 else fill_hdr_green
             c.alignment = align_center
             c.border = border_header
         ws.row_dimensions[row_idx].height = 24
     else:
         for fecha_iso, grupo_filas in por_fecha.items():
-            fecha_corta = grupo_filas[0].get("fecha_corta") or formatear_fecha_corta_es(fecha_iso)
+            if fecha_iso == "PENDIENTE_FIRMA":
+                fecha_corta = "Pendientes de firma"
+            else:
+                fecha_corta = grupo_filas[0].get("fecha_corta") or formatear_fecha_corta_es(fecha_iso)
 
-            # Bloque de encabezado de fecha: Col 1 = "Fecha", Col 2 = "30-nov"
             c_lbl = ws.cell(row=row_idx, column=1, value="Fecha")
             c_val = ws.cell(row=row_idx, column=2, value=fecha_corta)
             c_lbl.font = font_date
@@ -802,17 +1157,15 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
             ws.row_dimensions[row_idx].height = 21
             row_idx += 1
 
-            # Fila de encabezados de las 11 columnas exactas
             for col_i, h in enumerate(EXCEL_COLUMN_HEADERS, start=1):
                 c = ws.cell(row=row_idx, column=col_i, value=h)
                 c.font = font_header
-                c.fill = fill_hdr_blue if col_i <= 7 else fill_hdr_green
+                c.fill = fill_hdr_blue if col_i <= 7 or col_i >= 13 else fill_hdr_green
                 c.alignment = align_center
                 c.border = border_header
             ws.row_dimensions[row_idx].height = 26
             row_idx += 1
 
-            # Filas de datos del día
             for f in grupo_filas:
                 factura_raw = str(f.get("factura") or "PENDIENTE").strip()
                 factura_pend = factura_raw.upper() == "PENDIENTE"
@@ -831,6 +1184,8 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                         if isinstance(d, dict) and d.get("folio")
                     )
 
+                cre_f, cre_h, cre_por, fir_f, fir_h, diff_cell = _extraer_campos_excel_fechas(f)
+
                 vals = [
                     str(f.get("empresa") or ""),
                     str(f.get("tipo_servicio") or ""),
@@ -844,14 +1199,20 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                     int(f.get("no_os_realizadas") or 0),
                     int(f.get("no_os_en_blanco") or 0),
                     obs_blanco,
+                    cre_f,
+                    cre_h,
+                    cre_por,
+                    fir_f,
+                    fir_h,
+                    diff_cell,
                 ]
                 for col_i, val in enumerate(vals, start=1):
                     cell = ws.cell(row=row_idx, column=col_i, value=val)
                     cell.border = border_cell
                     cell.font = font_data
-                    cell.alignment = align_left if col_i in (1, 2, 4, 12) else align_center
+                    cell.alignment = align_left if col_i in (1, 2, 4, 12, 15) else align_center
 
-                    if col_i == 6:  # Factura
+                    if col_i == 6:
                         if factura_pend:
                             cell.fill = fill_red_pend
                             cell.font = font_pend_white
@@ -860,7 +1221,7 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                         else:
                             cell.fill = fill_ok_soft
                             cell.font = font_ok
-                    elif col_i == 7:  # Certificado de B&S
+                    elif col_i == 7:
                         if cert_pend:
                             cell.fill = fill_red_pend
                             cell.font = font_pend_white
@@ -875,16 +1236,21 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
                     elif col_i == 9 and esc_ok:
                         cell.fill = fill_ok_soft
                         cell.font = font_ok
+                    elif col_i == 18 and isinstance(diff_cell, int):
+                        if diff_cell == 0:
+                            cell.fill = fill_ok_soft
+                            cell.font = font_ok
+                        elif diff_cell >= 1:
+                            cell.fill = fill_blue_soft
+                            cell.font = font_blue
 
                 ws.row_dimensions[row_idx].height = 24
                 row_idx += 1
 
-            # Fila en blanco separadora entre días
             row_idx += 1
 
-    # Autoajustar anchos de columna con límites ergonómicos
-    min_widths = [24, 20, 14, 28, 18, 16, 18, 16, 18, 14, 14, 28]
-    max_widths = [42, 28, 22, 38, 26, 24, 24, 20, 22, 18, 18, 52]
+    min_widths = [24, 20, 14, 28, 18, 16, 18, 16, 18, 14, 14, 28, 15, 13, 20, 22, 20, 16]
+    max_widths = [42, 28, 22, 38, 26, 24, 24, 20, 22, 18, 18, 52, 18, 16, 28, 26, 24, 20]
     for col_i in range(1, len(EXCEL_COLUMN_HEADERS) + 1):
         col_letter = get_column_letter(col_i)
         best = min_widths[col_i - 1]
@@ -910,11 +1276,14 @@ def exportar_control_recepcion_xlsx_bytes(filas: list[dict[str, Any]]) -> bytes:
         return tmp_xlsx.read_bytes()
 
 
-# ── Repositorio síncrono PostgreSQL (para Windows PyQt6 en QThreadPool) ──────
+# ── Repositorio síncrono PostgreSQL / API (Windows PyQt6 en QThreadPool) ─────
 _SQL_ORDENES_CONTROL_PG = """
 SELECT sub.id,
        sub.folio_os,
        sub.fecha,
+       sub.creado_formato_at,
+       sub.creado_por,
+       sub.firmado_at,
        sub.id_lote,
        sub.modalidad,
        sub.estado,
@@ -939,6 +1308,9 @@ FROM (
         os.id,
         os.folio_os,
         os.fecha,
+        COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
+        COALESCE(os.creado_por, '') AS creado_por,
+        os.firmado_at::text AS firmado_at,
         os.id_lote,
         os.modalidad,
         os.estado,
@@ -976,25 +1348,45 @@ LIMIT %s
 
 
 class ControlRecepcionDesktopRepo:
-    """Acceso ligero y thread-safe a PostgreSQL para la pestaña Control de Recepción en Windows."""
+    """Acceso ligero y thread-safe a API Render / PostgreSQL para Control de Recepción en Windows."""
 
     _ddl_done: bool = False
+    _backfill_done: bool = False
 
     @classmethod
     def asegurar_tabla(cls, conn) -> None:
-        if cls._ddl_done:
+        if cls._ddl_done and cls._backfill_done:
             return
         with conn.cursor() as cur:
-            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
-            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
-            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
-            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
-            cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
-            cur.execute(DDL_CONTROL_RECEPCION_PG)
-            cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)
+            if not cls._ddl_done:
+                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
+                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
+                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
+                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
+                cur.execute(DDL_CONTROL_RECEPCION_PG)
+                cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)
+                cur.execute(DDL_RECEPCION_DESCARGAS_PG)
+                cur.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
+                cur.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
+                for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
+                    cur.execute(ddl_f)
+                cls._ddl_done = True
+            if not cls._backfill_done:
+                try:
+                    cur.execute("SAVEPOINT sp_backfill_creado")
+                    cur.execute(SQL_BACKFILL_CREADO_PG)
+                    cur.execute("RELEASE SAVEPOINT sp_backfill_creado")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_creado")
+                    cur.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
+                try:
+                    cur.execute(SQL_BACKFILL_FIRMADO_PG)
+                except Exception as exc_bf:
+                    logger.debug("Backfill firmado_at omitido en desktop: %s", exc_bf)
+                cls._backfill_done = True
         conn.commit()
-        cls._ddl_done = True
 
     @classmethod
     def fetch_control(
@@ -1009,7 +1401,9 @@ class ControlRecepcionDesktopRepo:
         periodo: Optional[str] = None,
         page: Optional[int] = None,
         page_size: int = 35,
+        criterio_fecha: str = "creacion",
     ) -> dict[str, Any]:
+        crit = normalizar_criterio_fecha(criterio_fecha)
         from services.api_client import api_client
         if api_client.should_use_api():
             params: dict[str, Any] = {
@@ -1018,6 +1412,7 @@ class ControlRecepcionDesktopRepo:
                 "tecnico": tecnico or "",
                 "kpi_filter": kpi_filter or "",
                 "limit": int(limit),
+                "criterio_fecha": crit,
             }
             if periodo:
                 params["periodo"] = str(periodo).strip().lower()
@@ -1052,6 +1447,7 @@ class ControlRecepcionDesktopRepo:
             payload.setdefault("items", filas_res)
             payload.setdefault("tecnicos", tec_res)
             payload.setdefault("responsables", tec_res)
+            payload.setdefault("criterio_fecha", crit)
             return payload
 
         from database.connection import db_pool
@@ -1061,12 +1457,25 @@ class ControlRecepcionDesktopRepo:
             cls.asegurar_tabla(conn)
             where_parts: list[str] = []
             params: list[Any] = []
-            if desde:
-                where_parts.append("os.fecha::date >= %s::date")
-                params.append(str(desde)[:10])
-            if hasta:
-                where_parts.append("os.fecha::date <= %s::date")
-                params.append(str(hasta)[:10])
+            if crit == "firmado":
+                if desde and hasta:
+                    where_parts.append(
+                        "(os.firmado_at IS NULL OR (os.firmado_at::date >= %s::date AND os.firmado_at::date <= %s::date))"
+                    )
+                    params.extend([str(desde)[:10], str(hasta)[:10]])
+                elif desde:
+                    where_parts.append("(os.firmado_at IS NULL OR os.firmado_at::date >= %s::date)")
+                    params.append(str(desde)[:10])
+                elif hasta:
+                    where_parts.append("(os.firmado_at IS NULL OR os.firmado_at::date <= %s::date)")
+                    params.append(str(hasta)[:10])
+            else:
+                if desde:
+                    where_parts.append("COALESCE(os.creado_formato_at::date, os.fecha::date) >= %s::date")
+                    params.append(str(desde)[:10])
+                if hasta:
+                    where_parts.append("COALESCE(os.creado_formato_at::date, os.fecha::date) <= %s::date")
+                    params.append(str(hasta)[:10])
             extra_where = ("AND " + " AND ".join(where_parts)) if where_parts else ""
             params.append(int(limit))
 
@@ -1090,7 +1499,53 @@ class ControlRecepcionDesktopRepo:
                     if r and r[0]
                 }
 
-            all_filas = agrupar_ordenes_control_recepcion(ordenes_rows, overrides)
+                descargas_by_folio: dict[str, dict[str, Any]] = {}
+                descargas_by_grupo: dict[str, dict[str, Any]] = {}
+                try:
+                    cur.execute(
+                        """
+                        SELECT UPPER(TRIM(folio)) AS k,
+                               MAX(descargado_at)::text AS ultimo_descargado_at,
+                               (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                               COUNT(*)::int AS total_descargas
+                        FROM recepcion_descargas
+                        WHERE COALESCE(TRIM(folio), '') <> ''
+                        GROUP BY UPPER(TRIM(folio))
+                        """
+                    )
+                    for r in cur.fetchall():
+                        descargas_by_folio[str(r[0])] = {
+                            "ultimo_descargado_at": r[1],
+                            "ultimo_descargado_por": r[2] or "",
+                            "total_descargas": int(r[3] or 0),
+                        }
+                    cur.execute(
+                        """
+                        SELECT UPPER(TRIM(grupo_key)) AS k,
+                               MAX(descargado_at)::text AS ultimo_descargado_at,
+                               (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                               COUNT(*)::int AS total_descargas
+                        FROM recepcion_descargas
+                        WHERE COALESCE(TRIM(grupo_key), '') <> ''
+                        GROUP BY UPPER(TRIM(grupo_key))
+                        """
+                    )
+                    for r in cur.fetchall():
+                        descargas_by_grupo[str(r[0])] = {
+                            "ultimo_descargado_at": r[1],
+                            "ultimo_descargado_por": r[2] or "",
+                            "total_descargas": int(r[3] or 0),
+                        }
+                except Exception as exc_d:
+                    logger.debug("Consulta recepcion_descargas omitida: %s", exc_d)
+
+            all_filas = agrupar_ordenes_control_recepcion(
+                ordenes_rows,
+                overrides,
+                descargas_by_folio=descargas_by_folio,
+                descargas_by_grupo=descargas_by_grupo,
+                criterio_fecha=crit,
+            )
             kpis = calcular_kpis_control_recepcion(all_filas)
             tecnicos_unicos = sorted({f["responsable"] for f in all_filas if f.get("responsable")})
             filas_filtradas = filtrar_filas_control_recepcion(
@@ -1112,6 +1567,7 @@ class ControlRecepcionDesktopRepo:
                 filas_out = filas_filtradas
             return {
                 "ok": True,
+                "criterio_fecha": crit,
                 "total": total_f,
                 "total_sin_filtro": len(all_filas),
                 "page": p_cur,
@@ -1122,6 +1578,205 @@ class ControlRecepcionDesktopRepo:
                 "responsables": tecnicos_unicos,
                 "filas": filas_out,
                 "items": filas_out,
+            }
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def descargar_pdf_folio(
+        cls,
+        folio: str,
+        grupo_key: Optional[str] = None,
+        updated_by: str = "",
+        user_role: str = "",
+    ) -> tuple[bytes, dict[str, str]]:
+        fol = str(folio or "").strip()
+        if not fol:
+            raise ValueError("folio vacío")
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            from urllib.parse import quote
+            params = {"grupo_key": grupo_key} if grupo_key else None
+            resp = api_client.get(
+                f"/api/recepcion/descargar/pdf/{quote(fol, safe='')}",
+                params=params,
+                timeout=(10.0, 60.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Sin permiso para descargar'}")
+                raise RuntimeError(f"HTTP {code}: {detail or f'No se pudo descargar PDF de {fol}'}")
+            raw = bytes(getattr(resp, "content", b"") or b"")
+            if not raw:
+                raise RuntimeError(f"PDF vacío recibido para {fol}")
+            hdrs = getattr(resp, "headers", {}) or {}
+            meta = {
+                "descargado_at": str(hdrs.get("X-Descargado-At") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")),
+                "descargado_por": str(hdrs.get("X-Descargado-Por") or updated_by or "Recepción"),
+            }
+            return raw, meta
+
+        import base64
+        from database.connection import db_pool
+
+        conn = db_pool.get_connection()
+        try:
+            cls.asegurar_tabla(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, folio_os, pdf_b64, pdf_base64, pdf_path
+                    FROM ordenes_servicio
+                    WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM(%s))
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (fol,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise RuntimeError(f"Orden '{fol}' no encontrada")
+                actual_fol = str(row[1] or fol).strip()
+                raw_bytes: Optional[bytes] = None
+                for b64_cand in (row[2], row[3]):
+                    if b64_cand:
+                        try:
+                            raw_bytes = base64.b64decode(str(b64_cand).strip())
+                            if raw_bytes:
+                                break
+                        except Exception:
+                            raw_bytes = None
+                if not raw_bytes and row[4] and Path(str(row[4])).is_file():
+                    raw_bytes = Path(str(row[4])).read_bytes()
+                if not raw_bytes:
+                    raise RuntimeError(f"PDF no disponible para '{actual_fol}'")
+                now_mx = now_mexico_naive()
+                por_nom = str(updated_by or "Recepción").strip() or "Recepción"
+                cur.execute(
+                    """
+                    INSERT INTO recepcion_descargas (
+                        folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
+                    ) VALUES (%s, %s, 'PDF', %s, %s, %s)
+                    """,
+                    (actual_fol, grupo_key or actual_fol, por_nom, user_role or None, now_mx),
+                )
+            conn.commit()
+            return raw_bytes, {
+                "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
+                "descargado_por": por_nom,
+            }
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def descargar_lote_zip(
+        cls,
+        folios: list[str],
+        grupo_key: Optional[str] = None,
+        empresa: str = "",
+        updated_by: str = "",
+        user_role: str = "",
+    ) -> tuple[bytes, dict[str, Any]]:
+        clean_folios = [str(f or "").strip() for f in (folios or []) if str(f or "").strip()]
+        if not clean_folios:
+            raise ValueError("Lista de folios vacía")
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.post(
+                "/api/recepcion/descargar/lote-zip",
+                json_body={
+                    "folios": clean_folios,
+                    "grupo_key": grupo_key,
+                    "empresa": empresa,
+                },
+                timeout=(10.0, 90.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Sin permiso para descargar lote'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error generando .zip del lote'}")
+            raw = bytes(getattr(resp, "content", b"") or b"")
+            hdrs = getattr(resp, "headers", {}) or {}
+            inc_raw = str(hdrs.get("X-Folios-Incluidos") or "")
+            incluidos = [x.strip() for x in inc_raw.split(",") if x.strip()] or clean_folios
+            meta = {
+                "descargado_at": str(hdrs.get("X-Descargado-At") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")),
+                "descargado_por": str(hdrs.get("X-Descargado-Por") or updated_by or "Recepción"),
+                "folios_incluidos": incluidos,
+            }
+            return raw, meta
+
+        import base64
+        import io
+        import zipfile
+        from database.connection import db_pool
+
+        conn = db_pool.get_connection()
+        try:
+            cls.asegurar_tabla(conn)
+            buf = io.BytesIO()
+            incluidos: list[str] = []
+            now_mx = now_mexico_naive()
+            por_nom = str(updated_by or "Recepción").strip() or "Recepción"
+            with conn.cursor() as cur:
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for fol in clean_folios:
+                        cur.execute(
+                            """
+                            SELECT folio_os, pdf_b64, pdf_base64, pdf_path
+                            FROM ordenes_servicio
+                            WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM(%s))
+                            ORDER BY id DESC LIMIT 1
+                            """,
+                            (fol,),
+                        )
+                        row = cur.fetchone()
+                        if not row:
+                            continue
+                        actual_fol = str(row[0] or fol).strip()
+                        raw_bytes: Optional[bytes] = None
+                        for b64_cand in (row[1], row[2]):
+                            if b64_cand:
+                                try:
+                                    raw_bytes = base64.b64decode(str(b64_cand).strip())
+                                    if raw_bytes:
+                                        break
+                                except Exception:
+                                    raw_bytes = None
+                        if not raw_bytes and row[3] and Path(str(row[3])).is_file():
+                            raw_bytes = Path(str(row[3])).read_bytes()
+                        if raw_bytes:
+                            zf.writestr(f"{actual_fol}.pdf", raw_bytes)
+                            incluidos.append(actual_fol)
+                if not incluidos:
+                    raise RuntimeError("Ninguno de los folios del lote tiene PDF disponible.")
+                for fol_ok in incluidos:
+                    cur.execute(
+                        """
+                        INSERT INTO recepcion_descargas (
+                            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
+                        ) VALUES (%s, %s, 'ZIP', %s, %s, %s)
+                        """,
+                        (fol_ok, grupo_key or clean_folios[0], por_nom, user_role or None, now_mx),
+                    )
+            conn.commit()
+            return buf.getvalue(), {
+                "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
+                "descargado_por": por_nom,
+                "folios_incluidos": incluidos,
             }
         finally:
             db_pool.release_connection(conn)

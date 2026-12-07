@@ -8,9 +8,13 @@ Autorización estricta:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import logging
 import math
+import os
 import sys
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -21,8 +25,10 @@ from pydantic import BaseModel
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
     get_current_user,
+    puede_descargar_recepcion,
     puede_ver_control_recepcion,
     require_control_recepcion,
+    require_descarga_recepcion,
 )
 
 # Asegurar importación headless del motor compartido en ./servicios_pesa/services
@@ -33,10 +39,18 @@ if _SERVICIOS_DIR not in sys.path:
 from services.control_recepcion_service import (  # noqa: E402
     DDL_CONTROL_RECEPCION_IDX_PG,
     DDL_CONTROL_RECEPCION_PG,
+    DDL_FECHAS_TRAZABILIDAD_PG,
+    DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG,
+    DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG,
+    DDL_RECEPCION_DESCARGAS_PG,
+    SQL_BACKFILL_CREADO_FALLBACK_PG,
+    SQL_BACKFILL_CREADO_PG,
+    SQL_BACKFILL_FIRMADO_PG,
     agrupar_ordenes_control_recepcion,
     calcular_kpis_control_recepcion,
     exportar_control_recepcion_xlsx_bytes,
     filtrar_filas_control_recepcion,
+    normalizar_criterio_fecha,
     normalizar_factura_estatus,
     now_mexico_naive,
 )
@@ -53,7 +67,17 @@ class ControlRecepcionPatchBody(BaseModel):
     notas_recepcion: Optional[str] = None
 
 
+class DescargarLoteZipBody(BaseModel):
+    folios: list[str]
+    grupo_key: Optional[str] = None
+    empresa: Optional[str] = None
+
+
+_FECHAS_BACKFILL_EJECUTADO = False
+
+
 async def _asegurar_tabla_control_recepcion(db) -> None:
+    global _FECHAS_BACKFILL_EJECUTADO
     try:
         await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
         await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
@@ -63,6 +87,21 @@ async def _asegurar_tabla_control_recepcion(db) -> None:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
         await db.execute(DDL_CONTROL_RECEPCION_PG)
         await db.execute(DDL_CONTROL_RECEPCION_IDX_PG)
+        await db.execute(DDL_RECEPCION_DESCARGAS_PG)
+        await db.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
+        await db.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
+        for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
+            await db.execute(ddl_f)
+        if not _FECHAS_BACKFILL_EJECUTADO:
+            _FECHAS_BACKFILL_EJECUTADO = True
+            try:
+                await db.execute(SQL_BACKFILL_CREADO_PG)
+            except Exception:
+                await db.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
+            try:
+                await db.execute(SQL_BACKFILL_FIRMADO_PG)
+            except Exception as exc_bf:
+                logger.debug("Backfill firmado_at omitido: %s", exc_bf)
     except Exception as exc:
         logger.debug("DDL control_recepcion omitido/ya existe: %s", exc)
 
@@ -116,6 +155,7 @@ async def ejecutar_get_control_recepcion(
     periodo: Optional[str] = None,
     page: Optional[int] = None,
     page_size: int = 35,
+    criterio_fecha: str = "creacion",
 ) -> dict[str, Any]:
     if not puede_ver_control_recepcion(current_user):
         raise HTTPException(
@@ -123,6 +163,7 @@ async def ejecutar_get_control_recepcion(
             detail="Acceso denegado: Control de Recepción es exclusivo para Administrador y Recepción.",
         )
 
+    crit = normalizar_criterio_fecha(criterio_fecha)
     await _asegurar_tabla_control_recepcion(db)
 
     desde_dt = _parse_iso_date_param(desde, "desde")
@@ -138,24 +179,52 @@ async def ejecutar_get_control_recepcion(
     ]
     params: list[Any] = []
     idx = 1
-    if desde_dt is not None:
-        where_parts.append(f"os.fecha::date >= ${idx}")
-        params.append(desde_dt)
-        idx += 1
-    if hasta_dt is not None:
-        where_parts.append(f"os.fecha::date <= ${idx}")
-        params.append(hasta_dt)
-        idx += 1
+    if crit == "firmado":
+        if desde_dt is not None and hasta_dt is not None:
+            where_parts.append(
+                f"(os.firmado_at IS NULL OR (os.firmado_at::date >= ${idx} AND os.firmado_at::date <= ${idx + 1}))"
+            )
+            params.extend([desde_dt, hasta_dt])
+            idx += 2
+        elif desde_dt is not None:
+            where_parts.append(f"(os.firmado_at IS NULL OR os.firmado_at::date >= ${idx})")
+            params.append(desde_dt)
+            idx += 1
+        elif hasta_dt is not None:
+            where_parts.append(f"(os.firmado_at IS NULL OR os.firmado_at::date <= ${idx})")
+            params.append(hasta_dt)
+            idx += 1
+    else:
+        if desde_dt is not None:
+            where_parts.append(
+                f"((os.creado_formato_at IS NOT NULL AND os.creado_formato_at::date >= ${idx}) "
+                f"OR (os.creado_formato_at IS NULL AND os.fecha::date >= ${idx}))"
+            )
+            params.append(desde_dt)
+            idx += 1
+        if hasta_dt is not None:
+            where_parts.append(
+                f"((os.creado_formato_at IS NOT NULL AND os.creado_formato_at::date <= ${idx}) "
+                f"OR (os.creado_formato_at IS NULL AND os.fecha::date <= ${idx}))"
+            )
+            params.append(hasta_dt)
+            idx += 1
     where_sql = "WHERE " + " AND ".join(where_parts)
     params.append(max(1, min(int(limit), 3000)))
 
-    # Deduplicación estricta: cat_clientes tiene IDs repetidos en BD, por lo que
-    # cada catálogo se reduce con DISTINCT ON (id) y la consulta externa garantiza
-    # DISTINCT ON (os.folio_os) para que ningún folio se cuente dos veces.
-    sql = f"""
+    def _build_main_sql(include_created_at: bool = True) -> str:
+        creado_expr = (
+            "COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text"
+            if include_created_at
+            else "COALESCE(os.creado_formato_at, os.fecha::timestamp)::text"
+        )
+        return f"""
         SELECT sub.id,
                sub.folio_os,
                sub.fecha,
+               sub.creado_formato_at,
+               sub.creado_por,
+               sub.firmado_at,
                sub.id_lote,
                sub.modalidad,
                sub.estado,
@@ -181,6 +250,9 @@ async def ejecutar_get_control_recepcion(
                 os.folio_os,
                 os.fecha AS _fecha_sort,
                 os.fecha::text AS fecha,
+                {creado_expr} AS creado_formato_at,
+                COALESCE(os.creado_por, '') AS creado_por,
+                os.firmado_at::text AS firmado_at,
                 os.id_lote,
                 os.modalidad,
                 os.estado,
@@ -215,9 +287,7 @@ async def ejecutar_get_control_recepcion(
         ) sub
         ORDER BY sub._fecha_sort DESC NULLS LAST, sub.id DESC
         LIMIT ${idx}
-    """
-    rows_raw = await db.fetch(sql, *params)
-    ordenes_rows = [dict(r) for r in rows_raw]
+        """
 
     ov_raw = await db.fetch(
         """
@@ -230,7 +300,65 @@ async def ejecutar_get_control_recepcion(
     )
     overrides = {str(r["grupo_key"]): dict(r) for r in ov_raw if r and r.get("grupo_key")}
 
-    all_filas = agrupar_ordenes_control_recepcion(ordenes_rows, overrides)
+    descargas_by_folio: dict[str, dict[str, Any]] = {}
+    descargas_by_grupo: dict[str, dict[str, Any]] = {}
+    try:
+        df_raw = await db.fetch(
+            """
+            SELECT UPPER(TRIM(folio)) AS k,
+                   MAX(descargado_at)::text AS ultimo_descargado_at,
+                   (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                   COUNT(*)::int AS total_descargas
+            FROM recepcion_descargas
+            WHERE COALESCE(TRIM(folio), '') <> ''
+            GROUP BY UPPER(TRIM(folio))
+            """
+        )
+        for r in df_raw or []:
+            rd = dict(r)
+            if "k" not in rd:
+                continue
+            descargas_by_folio[str(rd["k"])] = {
+                "ultimo_descargado_at": rd.get("ultimo_descargado_at"),
+                "ultimo_descargado_por": rd.get("ultimo_descargado_por") or "",
+                "total_descargas": int(rd.get("total_descargas") or 0),
+            }
+        dg_raw = await db.fetch(
+            """
+            SELECT UPPER(TRIM(grupo_key)) AS k,
+                   MAX(descargado_at)::text AS ultimo_descargado_at,
+                   (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                   COUNT(*)::int AS total_descargas
+            FROM recepcion_descargas
+            WHERE COALESCE(TRIM(grupo_key), '') <> ''
+            GROUP BY UPPER(TRIM(grupo_key))
+            """
+        )
+        for r in dg_raw or []:
+            rd = dict(r)
+            if "k" not in rd:
+                continue
+            descargas_by_grupo[str(rd["k"])] = {
+                "ultimo_descargado_at": rd.get("ultimo_descargado_at"),
+                "ultimo_descargado_por": rd.get("ultimo_descargado_por") or "",
+                "total_descargas": int(rd.get("total_descargas") or 0),
+            }
+    except Exception as exc_d:
+        logger.debug("Consulta recepcion_descargas omitida: %s", exc_d)
+
+    try:
+        rows_raw = await db.fetch(_build_main_sql(True), *params)
+    except Exception:
+        rows_raw = await db.fetch(_build_main_sql(False), *params)
+    ordenes_rows = [dict(r) for r in rows_raw]
+
+    all_filas = agrupar_ordenes_control_recepcion(
+        ordenes_rows,
+        overrides,
+        descargas_by_folio=descargas_by_folio,
+        descargas_by_grupo=descargas_by_grupo,
+        criterio_fecha=crit,
+    )
     kpis = calcular_kpis_control_recepcion(all_filas)
     tecnicos_unicos = sorted({f["responsable"] for f in all_filas if f.get("responsable")})
     filas_filtradas = filtrar_filas_control_recepcion(
@@ -252,6 +380,7 @@ async def ejecutar_get_control_recepcion(
         filas_out = filas_filtradas
     return {
         "ok": True,
+        "criterio_fecha": crit,
         "total": total_f,
         "total_sin_filtro": len(all_filas),
         "page": p_cur,
@@ -374,11 +503,241 @@ async def ejecutar_patch_control_recepcion(
     }
 
 
+def _imagen_a_pdf_bytes(img_bytes: bytes) -> Optional[bytes]:
+    """Convierte imagen JPEG/PNG a una página PDF en memoria cuando el escaneo adjunto no es PDF."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="PDF")
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+async def _resolver_pdf_bytes_folio(db, folio: str) -> tuple[Optional[str], Optional[bytes]]:
+    """Resuelve los bytes del PDF oficial vigente para un folio (OS, OSOCC, RE, RMA, OSOB o escaneo)."""
+    clean_folio = str(folio or "").strip()
+    if not clean_folio:
+        return None, None
+    row = await db.fetchrow(
+        """
+        SELECT id, folio_os, estado, estatus, pdf_b64, pdf_base64, pdf_path, pdf_url
+        FROM ordenes_servicio
+        WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1)) OR id::text = $1
+        ORDER BY id DESC LIMIT 1
+        """,
+        clean_folio,
+    )
+    if row is None:
+        return None, None
+    r = dict(row)
+    actual_folio = str(r.get("folio_os") or clean_folio).strip()
+    est_up = f"{r.get('estado') or ''} {r.get('estatus') or ''}".upper()
+    if "CANCEL" in est_up or "NO_UTILIZADA" in est_up or "ELIMINAD" in est_up:
+        return actual_folio, None
+
+    for b64_key in ("pdf_b64", "pdf_base64"):
+        raw_b64 = r.get(b64_key)
+        if raw_b64:
+            try:
+                decoded = base64.b64decode(str(raw_b64).strip())
+                if decoded:
+                    return actual_folio, decoded
+            except Exception:
+                pass
+
+    upload_dir = Path(os.environ.get("UPLOAD_DIR", "uploads"))
+    cands: list[Path] = []
+    if r.get("pdf_path"):
+        cands.append(Path(str(r["pdf_path"])))
+    pdf_url = str(r.get("pdf_url") or "").strip()
+    if pdf_url.startswith("/uploads/"):
+        cands.append(upload_dir / Path(pdf_url).name)
+    cands.append(upload_dir / f"{actual_folio}.pdf")
+
+    for p_cand in cands:
+        try:
+            if p_cand.is_file():
+                data_b = p_cand.read_bytes()
+                if data_b[:4] == b"%PDF":
+                    return actual_folio, data_b
+                if p_cand.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
+                    conv = _imagen_a_pdf_bytes(data_b)
+                    if conv:
+                        return actual_folio, conv
+        except Exception:
+            pass
+
+    if r.get("id") is not None:
+        try:
+            adj = await db.fetchrow(
+                """
+                SELECT ruta_completa, nombre_archivo
+                FROM adjuntos_os
+                WHERE id_os = $1
+                ORDER BY fecha_adjunto DESC NULLS LAST
+                LIMIT 1
+                """,
+                r["id"],
+            )
+            if adj:
+                ad = dict(adj)
+                for p_str in (ad.get("ruta_completa"), str(upload_dir / str(ad.get("nombre_archivo") or ""))):
+                    if not p_str:
+                        continue
+                    ap = Path(str(p_str))
+                    if ap.is_file():
+                        data_a = ap.read_bytes()
+                        if data_a[:4] == b"%PDF":
+                            return actual_folio, data_a
+                        if ap.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
+                            conv = _imagen_a_pdf_bytes(data_a)
+                            if conv:
+                                return actual_folio, conv
+        except Exception:
+            pass
+
+    return actual_folio, None
+
+
+async def ejecutar_descargar_pdf_recepcion(
+    folio: str,
+    db,
+    current_user: dict,
+    grupo_key: Optional[str] = None,
+) -> Response:
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Recepción o Logística pueden descargar documentos.",
+        )
+
+    await _asegurar_tabla_control_recepcion(db)
+    actual_folio, pdf_bytes = await _resolver_pdf_bytes_folio(db, folio)
+    if actual_folio is None:
+        raise HTTPException(status_code=404, detail=f"Orden '{folio}' no encontrada.")
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=404,
+            detail=f"PDF de '{actual_folio}' aún no disponible.",
+        )
+
+    now_mx = now_mexico_naive()
+    por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Recepción"
+    ).strip()
+    por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
+    gkey_eff = str(grupo_key or "").strip() or actual_folio
+
+    await db.execute(
+        """
+        INSERT INTO recepcion_descargas (
+            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
+        ) VALUES ($1, $2, 'PDF', $3, $4, $5)
+        """,
+        actual_folio,
+        gkey_eff,
+        por_nom,
+        por_rol,
+        now_mx,
+    )
+    ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{actual_folio}.pdf"',
+            "Cache-Control": "no-store",
+            "X-Descargado-At": ts_str,
+            "X-Descargado-Por": por_nom,
+        },
+    )
+
+
+async def ejecutar_descargar_lote_zip_recepcion(
+    body: DescargarLoteZipBody,
+    db,
+    current_user: dict,
+) -> Response:
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Recepción o Logística pueden descargar lotes ZIP.",
+        )
+
+    clean_folios = [str(f or "").strip() for f in (body.folios or []) if str(f or "").strip()]
+    if not clean_folios:
+        raise HTTPException(status_code=400, detail="Debes indicar al menos un folio para comprimir.")
+
+    await _asegurar_tabla_control_recepcion(db)
+
+    buf = io.BytesIO()
+    incluidos: list[str] = []
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fol in clean_folios:
+            actual_folio, pdf_bytes = await _resolver_pdf_bytes_folio(db, fol)
+            if actual_folio and pdf_bytes:
+                zf.writestr(f"{actual_folio}.pdf", pdf_bytes)
+                incluidos.append(actual_folio)
+
+    if not incluidos:
+        raise HTTPException(
+            status_code=400,
+            detail="Ninguno de los folios seleccionados tiene un PDF disponible para descargar.",
+        )
+
+    now_mx = now_mexico_naive()
+    por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Recepción"
+    ).strip()
+    por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
+    gkey_eff = str(body.grupo_key or "").strip() or incluidos[0]
+
+    for fol_ok in incluidos:
+        await db.execute(
+            """
+            INSERT INTO recepcion_descargas (
+                folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
+            ) VALUES ($1, $2, 'ZIP', $3, $4, $5)
+            """,
+            fol_ok,
+            gkey_eff,
+            por_nom,
+            por_rol,
+            now_mx,
+        )
+
+    ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
+    folio_ini = incluidos[0]
+    folio_fin = incluidos[-1]
+    zip_name = f"Lote_{folio_ini}_{folio_fin}.zip" if folio_ini != folio_fin else f"Lote_{folio_ini}.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{zip_name}"',
+            "Cache-Control": "no-store",
+            "X-Folios-Incluidos": ",".join(incluidos),
+            "X-Descargado-At": ts_str,
+            "X-Descargado-Por": por_nom,
+        },
+    )
+
+
 @router.get("/control", summary="Listado operativo agrupado de Control de Recepción (ADMIN / RECEPCION)")
 async def get_control_recepcion(
     desde: Optional[str] = Query(default=None, description="Fecha inicial YYYY-MM-DD"),
     hasta: Optional[str] = Query(default=None, description="Fecha final YYYY-MM-DD"),
     periodo: Optional[str] = Query(default=None, description="hoy | semana | mes | todo"),
+    criterio_fecha: str = Query(default="creacion", description="creacion | firmado"),
     q: str = Query(default="", description="Búsqueda por empresa, folio, servicio o responsable"),
     solo_pendientes: bool = Query(default=False, description="Mostrar solo filas con algún pendiente"),
     tecnico: str = Query(default="", description="Filtrar por nombre de responsable"),
@@ -402,6 +761,7 @@ async def get_control_recepcion(
         periodo=periodo,
         page=page,
         page_size=page_size,
+        criterio_fecha=criterio_fecha,
     )
 
 
@@ -411,6 +771,7 @@ async def ejecutar_export_control_recepcion_excel(
     desde: Optional[str] = None,
     hasta: Optional[str] = None,
     periodo: Optional[str] = None,
+    criterio_fecha: str = "creacion",
     q: str = "",
     solo_pendientes: bool = False,
     tecnico: str = "",
@@ -429,6 +790,7 @@ async def ejecutar_export_control_recepcion_excel(
         limit=limit,
         periodo=periodo,
         page=None,
+        criterio_fecha=criterio_fecha,
     )
     return await asyncio.to_thread(exportar_control_recepcion_xlsx_bytes, data.get("filas") or [])
 
@@ -438,6 +800,7 @@ async def export_control_recepcion_excel(
     desde: Optional[str] = Query(default=None, description="Fecha inicial YYYY-MM-DD"),
     hasta: Optional[str] = Query(default=None, description="Fecha final YYYY-MM-DD"),
     periodo: Optional[str] = Query(default=None, description="hoy | semana | mes | todo"),
+    criterio_fecha: str = Query(default="creacion", description="creacion | firmado"),
     q: str = Query(default=""),
     solo_pendientes: bool = Query(default=False),
     tecnico: str = Query(default=""),
@@ -452,6 +815,7 @@ async def export_control_recepcion_excel(
         desde=desde,
         hasta=hasta,
         periodo=periodo,
+        criterio_fecha=criterio_fecha,
         q=q,
         solo_pendientes=solo_pendientes,
         tecnico=tecnico,
@@ -466,6 +830,40 @@ async def export_control_recepcion_excel(
             "Content-Disposition": f'attachment; filename="{fname}"',
             "Cache-Control": "no-store",
         },
+    )
+
+
+@router.get(
+    "/descargar/pdf/{folio}",
+    summary="Descargar PDF oficial con registro de trazabilidad (ADMIN / RECEPCION / LOGISTICA)",
+)
+async def descargar_pdf_recepcion(
+    folio: str,
+    grupo_key: Optional[str] = Query(default=None, description="Identificador de lote o grupo opcional"),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_descargar_pdf_recepcion(
+        folio=folio,
+        db=db,
+        current_user=current_user,
+        grupo_key=grupo_key,
+    )
+
+
+@router.post(
+    "/descargar/lote-zip",
+    summary="Descargar lote de PDFs comprimido en .zip con trazabilidad (ADMIN / RECEPCION / LOGISTICA)",
+)
+async def descargar_lote_zip_recepcion(
+    body: DescargarLoteZipBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_descargar_lote_zip_recepcion(
+        body=body,
+        db=db,
+        current_user=current_user,
     )
 
 

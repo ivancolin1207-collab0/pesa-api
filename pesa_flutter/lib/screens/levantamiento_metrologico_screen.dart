@@ -21,6 +21,7 @@ import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
@@ -281,16 +282,19 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
+      final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final ordenMutable = Map<String, dynamic>.from(widget.orden);
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
       ordenMutable['fecha'] = fechaEjecucionHoy;
       ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
+      ordenMutable['firmado_at'] = firmadoAtIso;
 
       widget.orden['fecha'] = fechaEjecucionHoy;
       widget.orden['fecha_servicio'] = fechaEjecucionHoy;
       widget.orden['fecha_cierre'] = fechaCierreIso;
+      widget.orden['firmado_at'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
@@ -298,6 +302,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       final username = (widget.orden['tecnico_username'] ?? widget.orden['tecnico'] ?? '').toString();
@@ -348,6 +353,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       bool subio = false;
@@ -361,6 +367,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'observaciones': _observacionesCtrl.text,
             'nombre_ing': nombre,
             'firma_cliente_nombre': nombre,
@@ -380,6 +387,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       if (mounted) {
@@ -388,6 +396,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'pdf_path_local': pdfPath,
             'estado': 'COMPLETADA_DIGITAL',
             'estatus': 'Cerrado',

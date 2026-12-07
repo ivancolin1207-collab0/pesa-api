@@ -21,11 +21,26 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import sys
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
+
+_SERVICIOS_DIR_DESK = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR_DESK not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR_DESK)
+
+from services.control_recepcion_service import (  # noqa: E402
+    DDL_FECHAS_TRAZABILIDAD_PG,
+    SQL_BACKFILL_CREADO_FALLBACK_PG,
+    SQL_BACKFILL_CREADO_PG,
+    SQL_BACKFILL_FIRMADO_PG,
+    calcular_resumen_fechas,
+    normalizar_criterio_fecha,
+)
 
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
@@ -60,6 +75,29 @@ def _es_acceso_global_dash(user: dict) -> bool:
     return bool(es_admin(user) or es_logistica(user) or es_recepcion(user))
 
 
+_FECHAS_COLS_DESKTOP_ENSURED = False
+
+
+async def _ensure_fechas_cols_desktop(db) -> None:
+    global _FECHAS_COLS_DESKTOP_ENSURED
+    if _FECHAS_COLS_DESKTOP_ENSURED:
+        return
+    try:
+        for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
+            await db.execute(ddl_f)
+        try:
+            await db.execute(SQL_BACKFILL_CREADO_PG)
+        except Exception:
+            await db.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
+        try:
+            await db.execute(SQL_BACKFILL_FIRMADO_PG)
+        except Exception:
+            pass
+    except Exception as exc_d:
+        logger.debug("DDL fechas desktop omitido: %s", exc_d)
+    _FECHAS_COLS_DESKTOP_ENSURED = True
+
+
 # ---------------------------------------------------------------------------
 # 1. Dashboard unificado (KPIs + Técnicos filtro + Entrenamiento + 38 cols)
 # ---------------------------------------------------------------------------
@@ -71,10 +109,13 @@ async def get_desktop_dashboard(
     estado: Optional[str] = Query(None),
     q: str = Query(""),
     modo_entrenamiento: bool = Query(False),
+    criterio_fecha: str = Query("firmado", description="firmado | creacion"),
     limit: int = Query(500, ge=1, le=1000),
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
+    await _ensure_fechas_cols_desktop(db)
+    crit = normalizar_criterio_fecha(criterio_fecha)
     es_global = _es_acceso_global_dash(current_user)
     mi_tec_id = id_tecnico_de(current_user) or current_user.get("id")
 
@@ -91,13 +132,19 @@ async def get_desktop_dashboard(
         except ValueError:
             raise HTTPException(status_code=400, detail="fecha_hasta inválida (YYYY-MM-DD).")
 
+    fecha_expr = (
+        "COALESCE(os.creado_formato_at::date, os.fecha::date)"
+        if crit == "creacion"
+        else "COALESCE(os.firmado_at::date, os.fecha::date)"
+    )
+
     # --- A) KPIs del periodo (mismo universo que tabla) ---
     kpi_conds: list[str] = []
     kpi_params: list[Any] = []
     p_idx = 1
 
     if fd_obj and fh_obj and not modo_entrenamiento:
-        kpi_conds.append(f"os.fecha >= ${p_idx} AND os.fecha < (${p_idx + 1}::date + INTERVAL '1 day')")
+        kpi_conds.append(f"{fecha_expr} >= ${p_idx} AND {fecha_expr} <= ${p_idx + 1}")
         kpi_params.extend([fd_obj, fh_obj])
         p_idx += 2
 
@@ -199,7 +246,7 @@ async def get_desktop_dashboard(
             tbl_conds.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'")
 
     if fd_obj and fh_obj and not modo_entrenamiento:
-        tbl_conds.append(f"os.fecha >= ${t_idx} AND os.fecha < (${t_idx + 1}::date + INTERVAL '1 day')")
+        tbl_conds.append(f"{fecha_expr} >= ${t_idx} AND {fecha_expr} <= ${t_idx + 1}")
         tbl_params.extend([fd_obj, fh_obj])
         t_idx += 2
 
@@ -245,7 +292,7 @@ async def get_desktop_dashboard(
             ns, id_equipo, ubicacion_equipo, numero_cca, numero_dve,
             correo_cc, motivo_cancelacion, cancelada_por, fecha_cancelacion,
             pendiente_firma, tecnico_recaba_firma_id, tecnico_recaba_firma_nombre,
-            firma_recabada_por
+            firma_recabada_por, creado_formato_at, creado_por, firmado_at
         FROM (
             SELECT DISTINCT ON (COALESCE(os.id::text, 'F:' || os.folio_os))
                 os.folio_os,
@@ -312,7 +359,12 @@ async def get_desktop_dashboard(
                 os.tecnico_recaba_firma_id AS tecnico_recaba_firma_id,
                 COALESCE(os.tecnico_recaba_firma_nombre, '') AS tecnico_recaba_firma_nombre,
                 COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
-                os.fecha
+                COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
+                COALESCE(os.creado_por, '') AS creado_por,
+                os.firmado_at::text AS firmado_at,
+                os.fecha,
+                os.creado_formato_at AS _cre_sort,
+                os.firmado_at AS _fir_sort
             FROM ordenes_servicio os
             LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
             LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
@@ -325,7 +377,7 @@ async def get_desktop_dashboard(
             WHERE 1=1 {where_sql}
         ) sub
         ORDER BY
-            sub.fecha DESC NULLS LAST,
+            {"COALESCE(sub._cre_sort, sub.fecha::timestamp)" if crit == "creacion" else "COALESCE(sub._fir_sort, sub.fecha::timestamp)"} DESC NULLS LAST,
             sub.id DESC,
             CASE WHEN sub.folio_os ~ '-[0-9]+$'
                  THEN CAST(REGEXP_REPLACE(sub.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
@@ -347,12 +399,37 @@ async def get_desktop_dashboard(
         "firma_recabada_por",
     )
     rows_out = [[_json_scalar(r[c]) for c in col_order] for r in rows_rec]
+    fechas_meta: dict[str, dict[str, Any]] = {}
+    registros: list[dict[str, Any]] = []
+    for r in rows_rec:
+        rd = dict(r)
+        fol_k = str(rd.get("folio_os") or "").strip()
+        cre_eff = rd.get("creado_formato_at") or rd.get("fecha_str")
+        fir_eff = rd.get("firmado_at")
+        res_f = calcular_resumen_fechas(cre_eff, fir_eff)
+        meta_item = {
+            "folio_os": fol_k,
+            "creado_formato_at": res_f["creado_at"],
+            "creado_por": str(rd.get("creado_por") or "").strip(),
+            "firmado_at": res_f["firmado_at"],
+            "dias_diferencia": res_f["dias_diferencia"],
+            "etiqueta_delta": res_f["etiqueta_delta"],
+            "chip_corto": res_f["chip_corto"],
+            "nivel_fecha": res_f["nivel"],
+        }
+        if fol_k:
+            fechas_meta[fol_k] = meta_item
+            fechas_meta[fol_k.upper()] = meta_item
+        registros.append(meta_item)
 
     return {
+        "criterio_fecha": crit,
         "kpis": kpis,
         "ent_count": ent_count,
         "tecnicos": tecnicos,
         "rows": rows_out,
+        "fechas_meta": fechas_meta,
+        "registros": registros,
     }
 
 
@@ -393,6 +470,17 @@ async def get_desktop_orden(
     d = _row_to_dict(row)
     for big in ("pdf_base64", "pdf_b64"):
         d.pop(big, None)
+    res_f = calcular_resumen_fechas(
+        d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
+        d.get("firmado_at"),
+    )
+    d["creado_formato_at"] = res_f["creado_at"]
+    d["creado_por"] = str(d.get("creado_por") or "").strip()
+    d["firmado_at"] = res_f["firmado_at"]
+    d["dias_diferencia"] = res_f["dias_diferencia"]
+    d["etiqueta_delta"] = res_f["etiqueta_delta"]
+    d["chip_corto"] = res_f["chip_corto"]
+    d["nivel_fecha"] = res_f["nivel"]
     return d
 
 

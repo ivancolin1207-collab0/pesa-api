@@ -31,6 +31,7 @@ import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
@@ -808,6 +809,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       // Fecha real de ejecución y cierre
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
+      final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final payload = _construirPayloadRevision(
         fechaEjecucionHoy: fechaEjecucionHoy,
@@ -819,6 +821,8 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       widget.orden['fecha'] = fechaEjecucionHoy;
       widget.orden['fecha_servicio'] = fechaEjecucionHoy;
       widget.orden['fecha_cierre'] = fechaCierreIso;
+      widget.orden['firmado_at'] = firmadoAtIso;
+      payload['firmado_at'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
@@ -826,6 +830,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       final funcMap = <String, bool>{};
@@ -882,6 +887,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       try {
@@ -929,6 +935,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'datos_tecnicos_json': datosJsonStr,
           },
         );
@@ -944,6 +951,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       if (mounted) {
@@ -952,6 +960,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
             'fecha': fechaEjecucionHoy,
             'fecha_servicio': fechaEjecucionHoy,
             'fecha_cierre': fechaCierreIso,
+            'firmado_at': firmadoAtIso,
             'marca': _marcaIndCtrl.text.trim(),
             'modelo': _modeloIndCtrl.text.trim(),
             'ns': _serieIndCtrl.text.trim(),

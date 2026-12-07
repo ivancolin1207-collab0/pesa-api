@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import json
 import base64
 import logging
@@ -17,6 +18,15 @@ import functools
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+_SERVICIOS_DIR_OS = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR_OS not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR_OS)
+
+from services.control_recepcion_service import (  # noqa: E402
+    now_mexico_naive,
+    parsear_timestamp_mexico_naive,
+)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, File, Form, UploadFile, Request, status
 from fastapi.responses import FileResponse, Response
@@ -529,6 +539,7 @@ async def upload_pdf_tablet_os(
     content_type = request.headers.get("content-type", "").lower()
 
     correo_cliente: Optional[str] = None
+    firmado_at_top: Optional[str] = None
     if "application/json" in content_type:
         try:
             body = await request.json()
@@ -536,6 +547,7 @@ async def upload_pdf_tablet_os(
             raise HTTPException(status_code=400, detail="JSON mal formado")
         folio_val = body.get("folio") or body.get("folio_os")
         correo_cliente = body.get("correo_cliente") or body.get("email_cliente") or body.get("correo")
+        firmado_at_top = body.get("firmado_at") or body.get("fecha_cierre")
         b64_str = body.get("pdf_base64") or body.get("pdf_b64") or body.get("file_base64")
         if b64_str:
             try:
@@ -547,6 +559,8 @@ async def upload_pdf_tablet_os(
             data = json.dumps(data_val)
             if not correo_cliente:
                 correo_cliente = data_val.get("correo_cliente") or data_val.get("email_cliente") or data_val.get("correo")
+            if not firmado_at_top:
+                firmado_at_top = data_val.get("firmado_at") or data_val.get("fecha_cierre")
         elif isinstance(data_val, str):
             data = data_val
     else:
@@ -556,17 +570,20 @@ async def upload_pdf_tablet_os(
             content = await target_file.read()
         folio_val = form.get("folio") or form.get("folio_os")
         correo_cliente = form.get("correo_cliente") or form.get("email_cliente") or form.get("correo")
+        firmado_at_top = form.get("firmado_at") or form.get("fecha_cierre")
         data_val = form.get("data")
         if isinstance(data_val, str):
             data = data_val
-            if not correo_cliente:
-                try:
-                    import json as _j
-                    dj = _j.loads(data_val)
-                    if isinstance(dj, dict):
+            try:
+                import json as _j
+                dj = _j.loads(data_val)
+                if isinstance(dj, dict):
+                    if not correo_cliente:
                         correo_cliente = dj.get("correo_cliente") or dj.get("email_cliente") or dj.get("correo")
-                except Exception:
-                    pass
+                    if not firmado_at_top:
+                        firmado_at_top = dj.get("firmado_at") or dj.get("fecha_cierre")
+            except Exception:
+                pass
 
     if not content:
         raise HTTPException(status_code=400, detail="No se proporcionó ningún archivo o base64 de PDF")
@@ -701,6 +718,21 @@ async def upload_pdf_tablet_os(
             status_code=409,
             detail=f"OS '{actual_folio}' no se pudo actualizar en el servidor (id={actual_id})",
         )
+
+    firmado_dt_os = parsear_timestamp_mexico_naive(firmado_at_top) or now_mexico_naive()
+    try:
+        if firmado_at_top:
+            await db.execute(
+                "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
+                firmado_dt_os, firmado_dt_os.date(), actual_id,
+            )
+        else:
+            await db.execute(
+                "UPDATE ordenes_servicio SET firmado_at = COALESCE(firmado_at, $1), fecha = $2 WHERE id = $3",
+                firmado_dt_os, firmado_dt_os.date(), actual_id,
+            )
+    except Exception as exc_fa_os:
+        logger.debug("[UPLOAD-PDF OS] Actualización firmado_at omitida: %s", exc_fa_os)
 
     if data:
         # Modalidad homologada enviada por la tablet (p. ej. escaneos 'FISICO').
@@ -1058,6 +1090,28 @@ async def sync_data_os(
             await sincronizar_equipo_por_folio_async(db, actual_folio)
         except Exception:
             pass
+
+    es_cierre_firma_sd = (not es_pend_firma_sd) and (
+        str(estado_final).strip().upper() in ("COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "FIRMADA", "ESCANEADA", "TERMINADA")
+        or bool(payload.get("firma_cliente"))
+        or bool(payload.get("firmado_at"))
+    )
+    if es_cierre_firma_sd:
+        firmado_raw_sd = payload.get("firmado_at") or payload.get("fecha_cierre")
+        firmado_dt_sd = parsear_timestamp_mexico_naive(firmado_raw_sd) or now_mexico_naive()
+        try:
+            if firmado_raw_sd:
+                await db.execute(
+                    "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
+                    firmado_dt_sd, firmado_dt_sd.date(), actual_id,
+                )
+            else:
+                await db.execute(
+                    "UPDATE ordenes_servicio SET firmado_at = COALESCE(firmado_at, $1), fecha = $2 WHERE id = $3",
+                    firmado_dt_sd, firmado_dt_sd.date(), actual_id,
+                )
+        except Exception as exc_sd_fa:
+            logger.debug("[SYNC DATA] firmado_at omitido: %s", exc_sd_fa)
 
     fecha_raw_sd = str(payload.get("fecha") or payload.get("fecha_servicio") or "").strip()
     if fecha_raw_sd:

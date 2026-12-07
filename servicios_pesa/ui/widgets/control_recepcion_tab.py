@@ -22,6 +22,7 @@ from PyQt6.QtCore import (
     QObject,
     QRectF,
     QRunnable,
+    QSettings,
     QSize,
     Qt,
     QThreadPool,
@@ -59,11 +60,13 @@ from services.control_recepcion_service import (
     exportar_control_recepcion_xlsx,
     filtrar_filas_control_recepcion,
     formatear_fecha_corta_es,
+    formatear_fecha_hora_corta_es,
+    now_mexico_naive,
 )
 
 logger = logging.getLogger(__name__)
 
-# ── Columnas exactas solicitadas (11 columnas) ────────────────────────────────
+# ── Columnas de Control de Recepción (0..10 originales + 11..12 trazabilidad) ─
 _COL_EMPRESA = 0
 _COL_SERVICIO = 1
 _COL_CANT = 2
@@ -75,6 +78,8 @@ _COL_CONF_OS = 7
 _COL_ESCANEADA = 8
 _COL_REALIZADAS = 9
 _COL_EN_BLANCO = 10
+_COL_FECHAS = 11
+_COL_DESCARGA = 12
 
 _HEADERS = [
     "Empresa",
@@ -88,21 +93,32 @@ _HEADERS = [
     "Escaneo",
     "Hechas",
     "En blanco",
+    "Creado / Firmado",
+    "Descarga",
 ]
 
 _STRETCH_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
 
 _FIXED_COL_WIDTHS: dict[int, int] = {
     _COL_CANT: 56,
-    _COL_FACTURA: 120,
-    _COL_CERT_BS: 114,
-    _COL_CONF_OS: 98,
-    _COL_ESCANEADA: 90,
-    _COL_REALIZADAS: 72,
-    _COL_EN_BLANCO: 88,
+    _COL_FACTURA: 114,
+    _COL_CERT_BS: 108,
+    _COL_CONF_OS: 90,
+    _COL_ESCANEADA: 86,
+    _COL_REALIZADAS: 68,
+    _COL_EN_BLANCO: 80,
+    _COL_FECHAS: 188,
+    _COL_DESCARGA: 158,
 }
 
-_LEFT_ALIGN_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
+_MIN_STRETCH_WIDTHS: dict[int, int] = {
+    _COL_EMPRESA: 165,
+    _COL_SERVICIO: 120,
+    _COL_FOLIOS: 165,
+    _COL_RESP: 120,
+}
+
+_LEFT_ALIGN_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP, _COL_FECHAS})
 
 _ROLE_ROW_KIND = Qt.ItemDataRole.UserRole + 1     # "date_header" | "data"
 _ROLE_ROW_DATA = Qt.ItemDataRole.UserRole + 2     # dict fila completa / resumen fecha
@@ -164,6 +180,57 @@ def _make_export_icon(color_hex: str) -> QIcon:
     return QIcon(pm)
 
 
+def _get_last_download_dir() -> Path:
+    try:
+        settings = QSettings("BasculasPESA", "ServiciosPESA")
+        saved = str(settings.value("recepcion/last_download_dir", "") or "").strip()
+        if saved:
+            p = Path(saved)
+            if p.is_dir():
+                return p
+    except Exception:
+        pass
+    dl = Path.home() / "Downloads"
+    return dl if dl.is_dir() else (Path.home() / "Desktop")
+
+
+def _set_last_download_dir(file_path: str) -> None:
+    try:
+        parent = str(Path(file_path).resolve().parent)
+        QSettings("BasculasPESA", "ServiciosPESA").setValue("recepcion/last_download_dir", parent)
+    except Exception:
+        pass
+
+
+def _normalize_folios_detalle(fila: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """Normaliza folios_detalle y retorna (detalle, pdfs_disponibles)."""
+    raw_det = fila.get("folios_detalle")
+    if isinstance(raw_det, list) and raw_det:
+        out = [dict(d) for d in raw_det if isinstance(d, dict) and d.get("folio")]
+        disp = fila.get("pdfs_disponibles")
+        if disp is None:
+            disp = sum(1 for d in out if d.get("tiene_pdf"))
+        return out, int(disp or 0)
+
+    folios_lista = [str(x).strip() for x in (fila.get("folios_lista") or []) if str(x).strip()]
+    esc_cnt = int(fila.get("escaneadas_count") or 0)
+    if not esc_cnt and bool(fila.get("check_os_escaneada")):
+        esc_cnt = len(folios_lista) or 1
+    out_fb: list[dict[str, Any]] = []
+    for idx, fl in enumerate(folios_lista):
+        out_fb.append({
+            "folio": fl,
+            "tiene_pdf": idx < esc_cnt,
+            "creado_at": fila.get("creado_at"),
+            "firmado_at": fila.get("firmado_at"),
+            "ultimo_descargado_at": fila.get("ultimo_descargado_at"),
+            "ultimo_descargado_por": fila.get("ultimo_descargado_por"),
+            "total_descargas": int(fila.get("total_descargas") or 0),
+        })
+    disp_fb = int(fila.get("pdfs_disponibles")) if fila.get("pdfs_disponibles") is not None else sum(1 for d in out_fb if d["tiene_pdf"])
+    return out_fb, max(0, disp_fb)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Workers QThreadPool (cero bloqueo del hilo UI)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -179,6 +246,7 @@ class _FetchControlTask(QRunnable):
         hasta: Optional[str],
         limit: int = 1500,
         periodo: Optional[str] = None,
+        criterio_fecha: str = "creacion",
     ):
         super().__init__()
         self.signals = _WorkerSignals()
@@ -186,6 +254,7 @@ class _FetchControlTask(QRunnable):
         self._hasta = hasta
         self._limit = limit
         self._periodo = periodo
+        self._criterio_fecha = criterio_fecha
 
     def run(self) -> None:
         try:
@@ -194,6 +263,7 @@ class _FetchControlTask(QRunnable):
                 hasta=self._hasta,
                 limit=self._limit,
                 periodo=self._periodo,
+                criterio_fecha=self._criterio_fecha,
             )
             try:
                 self.signals.finished.emit(data)
@@ -201,6 +271,73 @@ class _FetchControlTask(QRunnable):
                 pass
         except Exception as exc:
             logger.exception("Error cargando Control de Recepción")
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _DownloadPdfTask(QRunnable):
+    def __init__(self, folio: str, grupo_key: Optional[str], updated_by: str, user_role: str):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._folio = folio
+        self._grupo_key = grupo_key
+        self._updated_by = updated_by
+        self._user_role = user_role
+
+    def run(self) -> None:
+        try:
+            pdf_bytes, meta = ControlRecepcionDesktopRepo.descargar_pdf_folio(
+                self._folio,
+                grupo_key=self._grupo_key,
+                updated_by=self._updated_by,
+                user_role=self._user_role,
+            )
+            try:
+                self.signals.finished.emit({"bytes": pdf_bytes, "meta": meta, "folio": self._folio})
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error descargando PDF (%s)", self._folio)
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _DownloadZipTask(QRunnable):
+    def __init__(
+        self,
+        folios: list[str],
+        grupo_key: Optional[str],
+        empresa: str,
+        updated_by: str,
+        user_role: str,
+    ):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._folios = list(folios or [])
+        self._grupo_key = grupo_key
+        self._empresa = empresa
+        self._updated_by = updated_by
+        self._user_role = user_role
+
+    def run(self) -> None:
+        try:
+            zip_bytes, meta = ControlRecepcionDesktopRepo.descargar_lote_zip(
+                self._folios,
+                grupo_key=self._grupo_key,
+                empresa=self._empresa,
+                updated_by=self._updated_by,
+                user_role=self._user_role,
+            )
+            try:
+                self.signals.finished.emit({"bytes": zip_bytes, "meta": meta})
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error descargando ZIP lote (%s)", self._grupo_key)
             try:
                 self.signals.error.emit(str(exc))
             except RuntimeError:
@@ -361,7 +498,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             left_x = rect.left() + 14.0
             max_left = max(80.0, bx - left_x - 12.0)
             if fecha_corta:
-                bold_txt = f"{fecha_corta} · {fecha_iso}" if fecha_iso else fecha_corta
+                bold_txt = f"{fecha_corta} · {fecha_iso}" if (fecha_iso and fecha_corta != fecha_iso) else fecha_corta
                 f_bold = QFont(option.font)
                 f_bold.setPixelSize(12)
                 f_bold.setWeight(QFont.Weight.Bold)
@@ -645,6 +782,148 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
+        # ── Columna Creado / Firmado (11): 2 líneas nítidas + píldora delta ───
+        if col == _COL_FECHAS:
+            fila_d = index.data(_ROLE_ROW_DATA)
+            if not isinstance(fila_d, dict):
+                fila_d = {}
+            creado_raw = fila_d.get("creado_at") or fila_d.get("fecha") or ""
+            creado_c = formatear_fecha_hora_corta_es(creado_raw)
+            firmado_raw = fila_d.get("firmado_at") or ""
+            firmado_rango = str(fila_d.get("firmado_rango") or "").strip()
+            chip_corto = str(fila_d.get("chip_corto") or "").strip()
+            nivel_f = str(fila_d.get("nivel_fecha") or "").strip().lower()
+            firmados_cnt = int(fila_d.get("firmados_count") or 0)
+            activas_cnt = int(fila_d.get("activas_count") or fila_d.get("cantidad_asignadas") or 0)
+
+            pad_x = 10.0
+            top_r = QRectF(rect.left() + pad_x, rect.top() + 7.0, max(30.0, rect.width() - pad_x * 2), 18.0)
+            f1 = QFont(option.font)
+            f1.setPixelSize(10)
+            f1.setWeight(QFont.Weight.Medium)
+            fm1 = QFontMetrics(f1)
+            el_c = fm1.elidedText(f"Creado: {creado_c}", Qt.TextElideMode.ElideRight, int(top_r.width()))
+            painter.setFont(f1)
+            painter.setPen(txt_secondary)
+            painter.drawText(top_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, el_c)
+
+            # Línea 2: firmado o sin firmar + chip a la derecha
+            bot_y = rect.top() + 28.0
+            bot_h = 20.0
+            pill_w = 0.0
+            if not chip_corto:
+                chip_corto = "Sin firmar" if not firmado_raw and not firmado_rango else "Mismo día"
+            f_chip = QFont(option.font)
+            f_chip.setPixelSize(9)
+            f_chip.setWeight(QFont.Weight.DemiBold)
+            fm_c = QFontMetrics(f_chip)
+            pill_w = min(72.0, fm_c.horizontalAdvance(chip_corto) + 12.0)
+            pill_x = rect.right() - pad_x - pill_w
+            pill_r = QRectF(pill_x, bot_y + 1.0, pill_w, 18.0)
+
+            if nivel_f == "mismo_dia":
+                p_bg, p_fg = _P["sem_green_bg"], _P["sem_green_fg"]
+            elif nivel_f in ("diferido", "parcial"):
+                p_bg, p_fg = _P["sem_amber_bg"], _P["sem_amber_fg"]
+            elif nivel_f == "retraso":
+                p_bg, p_fg = _P["sem_red_bg"], _P["sem_red_fg"]
+            else:
+                p_bg, p_fg = _P["surface_muted"], _P["text_secondary"]
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(p_bg))
+            painter.drawRoundedRect(pill_r, 6.0, 6.0)
+            painter.setFont(f_chip)
+            painter.setPen(QColor(p_fg))
+            painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, fm_c.elidedText(chip_corto, Qt.TextElideMode.ElideRight, int(pill_w - 6)))
+
+            avail_l = max(32.0, pill_x - (rect.left() + pad_x) - 6.0)
+            f2 = QFont(option.font)
+            f2.setPixelSize(11)
+            f2.setWeight(QFont.Weight.DemiBold)
+            if firmado_raw or firmado_rango:
+                f_disp = formatear_fecha_hora_corta_es(firmado_raw) if firmado_raw else firmado_rango
+                if nivel_f == "parcial" and activas_cnt > 1:
+                    txt_l2 = f"✓ {firmados_cnt}/{activas_cnt} · {f_disp}"
+                    fg_l2 = QColor(_P["sem_amber_fg"])
+                else:
+                    txt_l2 = f"✓ {f_disp}"
+                    fg_l2 = QColor(_P["sem_green_fg"])
+            else:
+                txt_l2 = "• Sin firmar"
+                fg_l2 = QColor(_P["sem_red_fg"]) if nivel_f == "retraso" else txt_secondary
+
+            painter.setFont(f2)
+            painter.setPen(fg_l2)
+            el_l2 = QFontMetrics(f2).elidedText(txt_l2, Qt.TextElideMode.ElideRight, int(avail_l))
+            painter.drawText(
+                QRectF(rect.left() + pad_x, bot_y, avail_l, bot_h),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                el_l2,
+            )
+            painter.restore()
+            return
+
+        # ── Columna Descarga (12): Sin PDF / Descargar / Descargar otra vez ───
+        if col == _COL_DESCARGA:
+            fila_d = index.data(_ROLE_ROW_DATA)
+            if not isinstance(fila_d, dict):
+                fila_d = {}
+            folios_det, pdfs_disp = _normalize_folios_detalle(fila_d)
+            tot_fol = len(folios_det) or len(fila_d.get("folios_lista") or [])
+            ult_at = str(fila_d.get("ultimo_descargado_at") or "").strip()
+
+            if pdfs_disp <= 0:
+                font = QFont(option.font)
+                font.setPixelSize(11)
+                font.setWeight(QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(QColor(_P["sem_neutral_fg"]))
+                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, "Sin PDF")
+            elif not ult_at:
+                lbl_btn = f"Descargar ({pdfs_disp})" if tot_fol > 1 else "Descargar"
+                f_btn = QFont(option.font)
+                f_btn.setPixelSize(11)
+                f_btn.setWeight(QFont.Weight.DemiBold)
+                bw = min(max(92.0, rect.width() - 18.0), 132.0)
+                bh = 28.0
+                b_rect = QRectF(rect.center().x() - bw / 2.0, rect.center().y() - bh / 2.0, bw, bh)
+                bg_b = _P["surface_hover"] if is_sel_hover else _P["surface_muted"]
+                painter.setBrush(QColor(bg_b))
+                painter.setPen(QPen(QColor(_P["border_strong"]), 1.0))
+                painter.drawRoundedRect(b_rect, 7.0, 7.0)
+                painter.setFont(f_btn)
+                painter.setPen(txt_primary)
+                painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, lbl_btn)
+            else:
+                f_btn = QFont(option.font)
+                f_btn.setPixelSize(10)
+                f_btn.setWeight(QFont.Weight.DemiBold)
+                bw = min(max(118.0, rect.width() - 12.0), 144.0)
+                bh = 24.0
+                bx = rect.center().x() - bw / 2.0
+                by = rect.top() + 7.0
+                b_rect = QRectF(bx, by, bw, bh)
+                painter.setBrush(QColor(_P["sem_green_btn_bg"]))
+                painter.setPen(QPen(QColor(_P["sem_green_btn_border"]), 1.0))
+                painter.drawRoundedRect(b_rect, 6.5, 6.5)
+                painter.setFont(f_btn)
+                painter.setPen(QColor(_P["sem_green_fg"]))
+                lbl_again = "↻ Descargar otra vez"
+                el_ag = QFontMetrics(f_btn).elidedText(lbl_again, Qt.TextElideMode.ElideRight, int(bw - 10))
+                painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, el_ag)
+
+                f_ts = QFont(option.font)
+                f_ts.setPixelSize(10)
+                f_ts.setWeight(QFont.Weight.Normal)
+                painter.setFont(f_ts)
+                painter.setPen(txt_secondary)
+                ts_rect = QRectF(rect.left() + 4.0, rect.top() + 34.0, rect.width() - 8.0, 16.0)
+                painter.drawText(ts_rect, Qt.AlignmentFlag.AlignCenter, ult_at[:16])
+
+            painter.restore()
+            return
+
         # ── Celdas de texto / Cant. ────────────────────────────────────────────
         font = QFont(option.font)
         if col == _COL_CANT:
@@ -677,7 +956,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
         if index.data(_ROLE_ROW_KIND) == "date_header":
             return QSize(120, 36)
-        return QSize(120, 46)
+        return QSize(120, 56)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -991,6 +1270,319 @@ class _KpiFilterCard(QFrame):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Diálogo Apple/Linear de descarga para lotes (> 1 folio): .zip o 1 en 1
+# ══════════════════════════════════════════════════════════════════════════════
+class DescargarLoteDialog(QDialog):
+    """Modal para descargar un lote en .zip o folio por folio con trazabilidad."""
+
+    def __init__(
+        self,
+        fila: dict[str, Any],
+        *,
+        pool: Optional[QThreadPool] = None,
+        updated_by: str = "",
+        user_role: str = "",
+        on_trace_updated=None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._fila = fila
+        self._pool = pool or QThreadPool.globalInstance()
+        self._updated_by = updated_by
+        self._user_role = user_role
+        self._on_trace_updated = on_trace_updated
+        self._folio_widgets: dict[str, dict[str, Any]] = {}
+        self._folios_det, self._pdfs_disp = _normalize_folios_detalle(fila)
+
+        empresa = str(fila.get("empresa") or "Lote").strip()
+        self.setWindowTitle(f"Descargar Lote — {empresa}")
+        self.setMinimumSize(580, 440)
+        self.resize(660, 490)
+        self.setModal(True)
+        self._build()
+
+    def _build(self) -> None:
+        from ui.theme import PALETTE as _P
+
+        empresa = str(self._fila.get("empresa") or "Cliente").strip()
+        folios_lbl = str(self._fila.get("folios_asignados") or self._fila.get("grupo_key") or "")
+        total_f = len(self._folios_det)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        lbl_title = QLabel(f"Descargar Lote — {empresa}", self)
+        lbl_title.setProperty("role", "sectionTitle")
+        lbl_title.setWordWrap(True)
+        root.addWidget(lbl_title)
+
+        self._lbl_summary = QLabel(
+            f"{folios_lbl}  ·  {self._pdfs_disp} de {total_f} PDF(s) listos para descargar",
+            self,
+        )
+        self._lbl_summary.setProperty("role", "muted")
+        self._lbl_summary.setWordWrap(True)
+        root.addWidget(self._lbl_summary)
+
+        # Opción 1: Descargar lote comprimido (.zip)
+        zip_card = QFrame(self)
+        zip_card.setStyleSheet(
+            f"QFrame {{ background-color: {_P['surface_muted']}; border: 1px solid {_P['border']}; border-radius: 10px; }}"
+        )
+        zc_lay = QHBoxLayout(zip_card)
+        zc_lay.setContentsMargins(14, 12, 14, 12)
+        zc_lay.setSpacing(12)
+
+        zc_info = QVBoxLayout()
+        zc_info.setSpacing(2)
+        lbl_o1 = QLabel("Opción 1 · Lote completo comprimido (.zip)", zip_card)
+        lbl_o1.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {_P['text_primary']}; border: none; background: transparent;")
+        zc_info.addWidget(lbl_o1)
+        lbl_o1_sub = QLabel(
+            "Incluye todos los PDFs disponibles de este lote en un solo archivo y registra la descarga.",
+            zip_card,
+        )
+        lbl_o1_sub.setWordWrap(True)
+        lbl_o1_sub.setStyleSheet(f"font-size: 11.5px; color: {_P['text_secondary']}; border: none; background: transparent;")
+        zc_info.addWidget(lbl_o1_sub)
+        zc_lay.addLayout(zc_info, 1)
+
+        self._btn_zip = QPushButton("Descargar Comprimido (.zip)", zip_card)
+        self._btn_zip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zip.setFixedHeight(36)
+        self._btn_zip.setEnabled(self._pdfs_disp > 0)
+        self._btn_zip.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['brand']}; color: #FFFFFF; border: none;"
+            f" border-radius: 8px; font-size: 12px; font-weight: 700; padding: 0 16px; }}"
+            f"QPushButton:hover {{ background-color: {_P['brand_hover']}; }}"
+            f"QPushButton:disabled {{ background-color: {_P['border']}; color: {_P['text_tertiary']}; }}"
+        )
+        self._btn_zip.clicked.connect(self._on_download_zip)
+        zc_lay.addWidget(self._btn_zip)
+        root.addWidget(zip_card)
+
+        lbl_o2 = QLabel("Opción 2 · O descargar de 1 en 1", self)
+        lbl_o2.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {_P['text_primary']};")
+        root.addWidget(lbl_o2)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        cont = QWidget()
+        c_lay = QVBoxLayout(cont)
+        c_lay.setContentsMargins(2, 2, 4, 2)
+        c_lay.setSpacing(8)
+
+        for item in self._folios_det:
+            fol = str(item.get("folio") or "").strip()
+            tiene_pdf = bool(item.get("tiene_pdf"))
+            creado_c = formatear_fecha_hora_corta_es(item.get("creado_at")) if item.get("creado_at") else "—"
+            firmado_c = formatear_fecha_hora_corta_es(item.get("firmado_at")) if item.get("firmado_at") else "Sin firmar"
+            ult_at = str(item.get("ultimo_descargado_at") or "").strip()
+
+            row_card = QFrame(cont)
+            row_card.setStyleSheet(
+                f"QFrame {{ background-color: {_P['surface']}; border: 1px solid {_P['border']}; border-radius: 9px; }}"
+            )
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(12, 10, 12, 10)
+            rl.setSpacing(10)
+
+            left_col = QVBoxLayout()
+            left_col.setSpacing(3)
+            top_l = QHBoxLayout()
+            top_l.setSpacing(8)
+            lbl_f = QLabel(fol, row_card)
+            lbl_f.setStyleSheet(f"font-size: 12.5px; font-weight: 700; color: {_P['text_primary']}; border: none; background: transparent;")
+            top_l.addWidget(lbl_f)
+
+            lbl_pdf_badge = QLabel("✓ PDF listo" if tiene_pdf else "Sin PDF", row_card)
+            b_bg = _P["sem_green_bg"] if tiene_pdf else _P["surface_muted"]
+            b_fg = _P["sem_green_fg"] if tiene_pdf else _P["sem_neutral_fg"]
+            lbl_pdf_badge.setStyleSheet(
+                f"background-color: {b_bg}; color: {b_fg}; border: none; border-radius: 5px;"
+                f" padding: 2px 7px; font-size: 10.5px; font-weight: 600;"
+            )
+            top_l.addWidget(lbl_pdf_badge)
+            top_l.addStretch()
+            left_col.addLayout(top_l)
+
+            lbl_fechas = QLabel(f"Creado: {creado_c}  ·  Firmado: {firmado_c}", row_card)
+            lbl_fechas.setStyleSheet(f"font-size: 11px; color: {_P['text_secondary']}; border: none; background: transparent;")
+            left_col.addWidget(lbl_fechas)
+
+            lbl_dl = QLabel(
+                f"Última descarga: {ult_at[:16]}" if ult_at else "Sin descargas previas",
+                row_card,
+            )
+            lbl_dl.setStyleSheet(f"font-size: 10.5px; color: {_P['text_secondary']}; border: none; background: transparent;")
+            left_col.addWidget(lbl_dl)
+            rl.addLayout(left_col, 1)
+
+            btn_fol = QPushButton("Sin PDF" if not tiene_pdf else ("↻ Descargar otra vez" if ult_at else "Descargar"), row_card)
+            btn_fol.setEnabled(tiene_pdf)
+            btn_fol.setFixedHeight(32)
+            btn_fol.setMinimumWidth(142)
+            btn_fol.setCursor(Qt.CursorShape.PointingHandCursor if tiene_pdf else Qt.CursorShape.ArrowCursor)
+            self._style_folio_btn(btn_fol, downloaded=bool(ult_at), enabled=tiene_pdf)
+            btn_fol.clicked.connect(lambda _=False, f_name=fol: self._on_download_one(f_name))
+            rl.addWidget(btn_fol)
+
+            self._folio_widgets[fol] = {"item": item, "btn": btn_fol, "lbl_dl": lbl_dl}
+            c_lay.addWidget(row_card)
+
+        c_lay.addStretch()
+        scroll.setWidget(cont)
+        root.addWidget(scroll, 1)
+
+        bottom = QHBoxLayout()
+        self._lbl_status_dlg = QLabel("", self)
+        self._lbl_status_dlg.setProperty("role", "muted")
+        bottom.addWidget(self._lbl_status_dlg, 1)
+
+        btn_close = QPushButton("Cerrar", self)
+        btn_close.setProperty("variant", "secondary")
+        btn_close.setFixedHeight(34)
+        btn_close.clicked.connect(self.accept)
+        bottom.addWidget(btn_close)
+        root.addLayout(bottom)
+
+    @staticmethod
+    def _style_folio_btn(btn: QPushButton, *, downloaded: bool, enabled: bool) -> None:
+        from ui.theme import PALETTE as _P
+
+        if not enabled:
+            btn.setText("Sin PDF")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['sem_neutral_fg']};"
+                f" border: 1px solid {_P['border']}; border-radius: 7px; font-size: 11px; padding: 0 10px; }}"
+            )
+        elif downloaded:
+            btn.setText("↻ Descargar otra vez")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {_P['sem_green_btn_bg']}; color: {_P['sem_green_fg']};"
+                f" border: 1px solid {_P['sem_green_btn_border']}; border-radius: 7px;"
+                f" font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+            )
+        else:
+            btn.setText("Descargar")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']};"
+                f" border: 1px solid {_P['border_strong']}; border-radius: 7px;"
+                f" font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+                f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+            )
+
+    def _on_download_zip(self) -> None:
+        folios_ok = [str(d["folio"]) for d in self._folios_det if d.get("tiene_pdf")]
+        if not folios_ok:
+            return
+        emp_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(self._fila.get("empresa") or "Lote")).strip("_")[:32] or "Lote"
+        gkey_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(self._fila.get("grupo_key") or "LOTE")).strip("_")
+        default_path = str(_get_last_download_dir() / f"{emp_slug}_{gkey_slug}.zip")
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Guardar lote comprimido (.zip)",
+            default_path,
+            "Archivo ZIP (*.zip)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".zip"):
+            dest_path += ".zip"
+        _set_last_download_dir(dest_path)
+
+        self._btn_zip.setEnabled(False)
+        self._lbl_status_dlg.setText("Generando archivo ZIP...")
+        task = _DownloadZipTask(
+            folios_ok,
+            grupo_key=str(self._fila.get("grupo_key") or "").strip() or None,
+            empresa=str(self._fila.get("empresa") or "").strip(),
+            updated_by=self._updated_by,
+            user_role=self._user_role,
+        )
+        task.signals.finished.connect(lambda res, p=dest_path, fls=folios_ok: self._on_zip_ok(res, p, fls))
+        task.signals.error.connect(self._on_dlg_err)
+        self._pool.start(task)
+
+    def _on_zip_ok(self, res: dict[str, Any], dest_path: str, folios_ok: list[str]) -> None:
+        self._btn_zip.setEnabled(self._pdfs_disp > 0)
+        raw = bytes(res.get("bytes") or b"")
+        Path(dest_path).write_bytes(raw)
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        ts_now = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        incluidos = [str(x) for x in (meta.get("folios_incluidos") or folios_ok)]
+        for fl in incluidos:
+            w = self._folio_widgets.get(fl)
+            if w:
+                w["item"]["ultimo_descargado_at"] = ts_now
+                w["item"]["ultimo_descargado_por"] = self._updated_by
+                w["item"]["total_descargas"] = int(w["item"].get("total_descargas") or 0) + 1
+                w["lbl_dl"].setText(f"Última descarga: {ts_now}")
+                self._style_folio_btn(w["btn"], downloaded=True, enabled=True)
+        self._lbl_status_dlg.setText(f"ZIP guardado ({len(incluidos)} PDF(s)) · {ts_now}")
+        if callable(self._on_trace_updated):
+            self._on_trace_updated(self._fila, ts_now, None)
+
+    def _on_download_one(self, folio: str) -> None:
+        default_path = str(_get_last_download_dir() / f"{folio}.pdf")
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Guardar PDF — {folio}",
+            default_path,
+            "Documento PDF (*.pdf)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".pdf"):
+            dest_path += ".pdf"
+        _set_last_download_dir(dest_path)
+
+        w = self._folio_widgets.get(folio)
+        if w:
+            w["btn"].setEnabled(False)
+        self._lbl_status_dlg.setText(f"Descargando {folio}...")
+        task = _DownloadPdfTask(
+            folio,
+            grupo_key=str(self._fila.get("grupo_key") or "").strip() or None,
+            updated_by=self._updated_by,
+            user_role=self._user_role,
+        )
+        task.signals.finished.connect(lambda res, p=dest_path, f=folio: self._on_one_ok(res, p, f))
+        task.signals.error.connect(lambda err, f=folio: self._on_one_err(err, f))
+        self._pool.start(task)
+
+    def _on_one_ok(self, res: dict[str, Any], dest_path: str, folio: str) -> None:
+        raw = bytes(res.get("bytes") or b"")
+        Path(dest_path).write_bytes(raw)
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        ts_now = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        w = self._folio_widgets.get(folio)
+        if w:
+            w["item"]["ultimo_descargado_at"] = ts_now
+            w["item"]["ultimo_descargado_por"] = self._updated_by
+            w["item"]["total_descargas"] = int(w["item"].get("total_descargas") or 0) + 1
+            w["lbl_dl"].setText(f"Última descarga: {ts_now}")
+            w["btn"].setEnabled(True)
+            self._style_folio_btn(w["btn"], downloaded=True, enabled=True)
+        self._lbl_status_dlg.setText(f"PDF {folio} guardado · {ts_now}")
+        if callable(self._on_trace_updated):
+            self._on_trace_updated(self._fila, ts_now, folio)
+
+    def _on_one_err(self, err: str, folio: str) -> None:
+        w = self._folio_widgets.get(folio)
+        if w:
+            w["btn"].setEnabled(True)
+        self._on_dlg_err(err)
+
+    def _on_dlg_err(self, err: str) -> None:
+        self._btn_zip.setEnabled(self._pdfs_disp > 0)
+        self._lbl_status_dlg.setText("Error descargando")
+        QMessageBox.warning(self, "Error de descarga", f"No se pudo completar la descarga:\n{err}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # ControlRecepcionTab — Pestaña Principal
 # ══════════════════════════════════════════════════════════════════════════════
 class ControlRecepcionTab(QWidget):
@@ -1009,13 +1601,14 @@ class ControlRecepcionTab(QWidget):
         self._all_filas: list[dict[str, Any]] = []
         self._filtered_filas: list[dict[str, Any]] = []
         self._preset_fecha: str = "mes"  # hoy | semana | mes | todo
+        self._criterio_fecha: str = "creacion"  # creacion | firmado
         self._active_kpi: str = ""       # "" | factura | cert_bs | confirmacion | escaneo
         self._current_page: int = 1
         self._total_pages: int = 1
         self._loading: bool = False
         self._fetch_seq: int = 0
-        self._swr_cache: dict[tuple[str, Optional[str], Optional[str]], dict[str, Any]] = {}
-        self._last_cache_key: Optional[tuple[str, Optional[str], Optional[str]]] = None
+        self._swr_cache: dict[tuple[str, Optional[str], Optional[str], str], dict[str, Any]] = {}
+        self._last_cache_key: Optional[tuple[str, Optional[str], Optional[str], str]] = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -1112,6 +1705,18 @@ class ControlRecepcionTab(QWidget):
             b.clicked.connect(lambda _=False, k=key: self._on_preset_clicked(k))
             self._preset_btns[key] = b
             fb.addWidget(b)
+
+        self._combo_criterio_fecha = QComboBox()
+        self._combo_criterio_fecha.setObjectName("cmb_criterio_fecha_recep")
+        self._combo_criterio_fecha.setFixedHeight(32)
+        self._combo_criterio_fecha.setMinimumWidth(168)
+        self._combo_criterio_fecha.addItem("Fecha: Creación", "creacion")
+        self._combo_criterio_fecha.addItem("Fecha: Realizado/Firma", "firmado")
+        self._combo_criterio_fecha.setToolTip(
+            "Define si el filtro de período y la agrupación usan la fecha de creación del formato o la fecha de realización/firma"
+        )
+        self._combo_criterio_fecha.currentIndexChanged.connect(self._on_criterio_fecha_changed)
+        fb.addWidget(self._combo_criterio_fecha)
 
         self._chk_solo_pend = QCheckBox("Solo pendientes")
         self._chk_solo_pend.stateChanged.connect(lambda _: self._apply_local_filters())
@@ -1270,14 +1875,23 @@ class ControlRecepcionTab(QWidget):
         self._distribute_column_widths()
 
     def _distribute_column_widths(self) -> None:
-        """Mantiene columnas Fixed con anchos cómodos sin recorte; Stretch llena el 100% del viewport."""
+        """Respeta anchos mínimos en laptops 1366×768 (scroll horizontal) y usa Stretch en 2560×1080."""
         if not hasattr(self, "_table"):
             return
         hdr = self._table.horizontalHeader()
+        vp_w = self._table.viewport().width() if self._table.viewport() else self.width()
+        total_min_need = sum(_FIXED_COL_WIDTHS.values()) + sum(_MIN_STRETCH_WIDTHS.values())
+        use_stretch = vp_w >= total_min_need
+
         for col_i in range(len(_HEADERS)):
             if col_i in _STRETCH_COLS:
-                if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Stretch:
-                    hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+                if use_stretch:
+                    if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Stretch:
+                        hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+                else:
+                    if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Interactive:
+                        hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
+                    self._table.setColumnWidth(col_i, _MIN_STRETCH_WIDTHS[col_i])
             else:
                 if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Fixed:
                     hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
@@ -1420,9 +2034,14 @@ class ControlRecepcionTab(QWidget):
         self._current_page = 1
         self._apply_local_filters()
 
+    def _on_criterio_fecha_changed(self) -> None:
+        self._criterio_fecha = str(self._combo_criterio_fecha.currentData() or "creacion")
+        self._current_page = 1
+        self.refresh()
+
     def refresh(self) -> None:
         desde, hasta = self._get_date_range()
-        cache_key = (self._preset_fecha, desde, hasta)
+        cache_key = (self._preset_fecha, desde, hasta, self._criterio_fecha)
         self._last_cache_key = cache_key
         self._fetch_seq += 1
         seq = self._fetch_seq
@@ -1438,7 +2057,12 @@ class ControlRecepcionTab(QWidget):
             self._lbl_status.setText("Cargando...")
             self._lbl_status.setToolTip("")
 
-        task = _FetchControlTask(desde=desde, hasta=hasta, periodo=self._preset_fecha)
+        task = _FetchControlTask(
+            desde=desde,
+            hasta=hasta,
+            periodo=self._preset_fecha,
+            criterio_fecha=self._criterio_fecha,
+        )
         task.signals.finished.connect(
             lambda data, s=seq, ck=cache_key: self._on_fetch_ok(data, seq=s, cache_key=ck)
         )
@@ -1478,7 +2102,7 @@ class ControlRecepcionTab(QWidget):
         data: dict[str, Any],
         *,
         seq: Optional[int] = None,
-        cache_key: Optional[tuple[str, Optional[str], Optional[str]]] = None,
+        cache_key: Optional[tuple[str, Optional[str], Optional[str], str]] = None,
     ) -> None:
         if seq is not None and seq != self._fetch_seq:
             return
@@ -1550,7 +2174,12 @@ class ControlRecepcionTab(QWidget):
 
         por_fecha: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         for f in page_slice:
-            por_fecha.setdefault(f.get("fecha") or "Sin fecha", []).append(f)
+            grp_f = (
+                "PENDIENTE_FIRMA"
+                if (bool(f.get("es_pendiente_firma_grupo")) or not str(f.get("fecha") or "").strip())
+                else str(f.get("fecha"))
+            )
+            por_fecha.setdefault(grp_f, []).append(f)
 
         total_visual_rows = sum(1 + len(g) for g in por_fecha.values())
 
@@ -1562,16 +2191,27 @@ class ControlRecepcionTab(QWidget):
 
             r_idx = 0
             for fecha_iso, grupo in por_fecha.items():
-                fecha_corta = grupo[0].get("fecha_corta") or formatear_fecha_corta_es(fecha_iso)
+                is_pend_hdr = (fecha_iso == "PENDIENTE_FIRMA")
+                fecha_corta = (
+                    "Pendientes de realización / firma"
+                    if is_pend_hdr
+                    else (grupo[0].get("fecha_corta") or formatear_fecha_corta_es(fecha_iso))
+                )
+                fecha_disp = "" if is_pend_hdr else fecha_iso
                 os_dia = sum(int(x.get("cantidad_asignadas") or 0) for x in grupo)
                 realizadas_dia = sum(int(x.get("no_os_realizadas") or 0) for x in grupo)
-                hdr_txt = f"{fecha_corta} · {fecha_iso}   —   {len(grupo)} registro(s) · {realizadas_dia} / {os_dia} OS realizadas"
+                hdr_txt = (
+                    f"{fecha_corta}   —   {len(grupo)} registro(s) · {realizadas_dia} / {os_dia} OS realizadas"
+                    if is_pend_hdr
+                    else f"{fecha_corta} · {fecha_iso}   —   {len(grupo)} registro(s) · {realizadas_dia} / {os_dia} OS realizadas"
+                )
 
                 hdr_item = QTableWidgetItem(hdr_txt)
                 hdr_item.setData(_ROLE_ROW_KIND, "date_header")
                 hdr_item.setData(_ROLE_ROW_DATA, {
                     "fecha_corta": fecha_corta,
-                    "fecha_iso": fecha_iso,
+                    "fecha_iso": fecha_disp,
+                    "es_pendiente_firma": is_pend_hdr,
                     "grupos": len(grupo),
                     "asignadas": os_dia,
                     "realizadas": realizadas_dia,
@@ -1643,6 +2283,13 @@ class ControlRecepcionTab(QWidget):
 
         row_state = calcular_estado_semaforo_fila(f)
 
+        folios_det, pdfs_disp = _normalize_folios_detalle(f)
+        creado_lbl = str(f.get("creado_at") or f.get("fecha") or "").strip()
+        firmado_lbl = str(f.get("firmado_at") or f.get("firmado_rango") or "Sin firmar").strip()
+        ult_desc_lbl = str(f.get("ultimo_descargado_at") or "").strip()
+        fechas_disp = f"{creado_lbl} | {firmado_lbl}"
+        desc_disp = "Sin PDF" if pdfs_disp <= 0 else (f"Descargar otra vez {ult_desc_lbl}" if ult_desc_lbl else "Descargar")
+
         cells = [
             (_COL_EMPRESA, str(f.get("empresa") or ""), ""),
             (_COL_SERVICIO, str(f.get("tipo_servicio") or ""), ""),
@@ -1655,6 +2302,8 @@ class ControlRecepcionTab(QWidget):
             (_COL_ESCANEADA, esc_disp, esc_kind),
             (_COL_REALIZADAS, str(hechas_n), hechas_kind),
             (_COL_EN_BLANCO, str(int(f.get("no_os_en_blanco") or 0)), ""),
+            (_COL_FECHAS, fechas_disp, str(f.get("nivel_fecha") or "")),
+            (_COL_DESCARGA, desc_disp, "ok" if ult_desc_lbl else ("pendiente" if pdfs_disp > 0 else "na")),
         ]
 
         for col_i, txt, st_kind in cells:
@@ -1694,9 +2343,30 @@ class ControlRecepcionTab(QWidget):
                 it.setToolTip(tt_bl)
             elif col_i == _COL_FOLIOS:
                 it.setToolTip(", ".join(f.get("folios_lista") or []))
+            elif col_i == _COL_FECHAS:
+                c_por = str(f.get("creado_por") or "").strip()
+                delta_l = str(f.get("etiqueta_delta") or "").strip()
+                tt_lines = [f"Creación formato: {creado_lbl or '—'}" + (f" (por {c_por})" if c_por else "")]
+                tt_lines.append(f"Realizado / Firmado: {firmado_lbl}")
+                if delta_l:
+                    tt_lines.append(f"Tiempo: {delta_l}")
+                it.setToolTip("\n".join(tt_lines))
+            elif col_i == _COL_DESCARGA:
+                if pdfs_disp <= 0:
+                    it.setToolTip("Aún no hay PDF disponible para este folio/lote")
+                elif ult_desc_lbl:
+                    u_por = str(f.get("ultimo_descargado_por") or "").strip() or "Usuario"
+                    tot_d = int(f.get("total_descargas") or 1)
+                    it.setToolTip(
+                        f"Última descarga: {ult_desc_lbl} por {u_por}\n"
+                        f"Total de descargas registradas: {tot_d}\n"
+                        "Clic para descargar otra vez"
+                    )
+                else:
+                    it.setToolTip(f"{pdfs_disp}/{len(folios_det) or 1} PDF(s) listo(s) · Clic para descargar")
             self._table.setItem(r_idx, col_i, it)
 
-        self._table.setRowHeight(r_idx, 46)
+        self._table.setRowHeight(r_idx, 56)
 
     # ── Edición en línea (Factura, Certificado B&S, Confirmación, Escaneo) ────
     def _current_user_name(self) -> str:
@@ -1707,6 +2377,15 @@ class ControlRecepcionTab(QWidget):
         except Exception:
             pass
         return "Recepción"
+
+    def _current_user_role(self) -> str:
+        try:
+            from auth.session_context import session
+            if session and session.is_authenticated:
+                return str(getattr(session, "role", "") or getattr(session, "rol", "") or "RECEPCION").upper()
+        except Exception:
+            pass
+        return "RECEPCION"
 
     def _on_cell_clicked(self, row: int, col: int) -> None:
         item = self._table.item(row, col)
@@ -1789,6 +2468,96 @@ class ControlRecepcionTab(QWidget):
         elif col == _COL_EN_BLANCO:
             if int(fila.get("no_os_en_blanco") or 0) > 0:
                 _DetalleEnBlancoDialog(fila, parent=self).exec()
+
+        elif col == _COL_DESCARGA:
+            self._on_download_cell_clicked(fila)
+
+    def _on_download_cell_clicked(self, fila: dict[str, Any]) -> None:
+        folios_det, pdfs_disp = _normalize_folios_detalle(fila)
+        if pdfs_disp <= 0:
+            return
+        if len(folios_det) > 1 or bool(fila.get("es_lote")):
+            dlg = DescargarLoteDialog(
+                fila,
+                pool=self._pool,
+                updated_by=self._current_user_name(),
+                user_role=self._current_user_role(),
+                on_trace_updated=self._on_descarga_trace_updated,
+                parent=self,
+            )
+            dlg.exec()
+            return
+
+        folio_unico = (
+            str(folios_det[0].get("folio") or "")
+            if folios_det
+            else str((fila.get("folios_lista") or [fila.get("grupo_key") or ""])[0])
+        ).strip()
+        if not folio_unico:
+            return
+        self._descargar_folio_individual(fila, folio_unico)
+
+    def _descargar_folio_individual(self, fila: dict[str, Any], folio: str) -> None:
+        default_path = str(_get_last_download_dir() / f"{folio}.pdf")
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Guardar PDF — {folio}",
+            default_path,
+            "Documento PDF (*.pdf)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".pdf"):
+            dest_path += ".pdf"
+        _set_last_download_dir(dest_path)
+
+        self._lbl_status.setText(f"Descargando PDF ({folio})...")
+        task = _DownloadPdfTask(
+            folio,
+            grupo_key=str(fila.get("grupo_key") or "").strip() or None,
+            updated_by=self._current_user_name(),
+            user_role=self._current_user_role(),
+        )
+        task.signals.finished.connect(
+            lambda res, f_row=fila, p=dest_path, fl=folio: self._on_single_pdf_ok(f_row, res, p, fl)
+        )
+        task.signals.error.connect(self._on_download_err)
+        self._pool.start(task)
+
+    def _on_single_pdf_ok(self, fila: dict[str, Any], res: dict[str, Any], dest_path: str, folio: str) -> None:
+        raw = bytes(res.get("bytes") or b"")
+        Path(dest_path).write_bytes(raw)
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        ts_now = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        self._on_descarga_trace_updated(fila, ts_now, folio)
+        self._lbl_status.setText(f"PDF guardado: {Path(dest_path).name}")
+
+    def _on_download_err(self, err: str) -> None:
+        raw_err = str(err or "Error desconocido").strip()
+        self._lbl_status.setText("Error al descargar PDF")
+        self._lbl_status.setToolTip(raw_err)
+        QMessageBox.warning(self, "Error de descarga", f"No se pudo descargar el documento:\n{raw_err}")
+
+    def _on_descarga_trace_updated(
+        self,
+        fila: dict[str, Any],
+        ts_now: str,
+        folio_single: Optional[str],
+    ) -> None:
+        usr = self._current_user_name()
+        fila["ultimo_descargado_at"] = ts_now
+        fila["ultimo_descargado_por"] = usr
+        fila["total_descargas"] = int(fila.get("total_descargas") or 0) + 1
+        if folio_single and isinstance(fila.get("folios_detalle"), list):
+            for det in fila["folios_detalle"]:
+                if isinstance(det, dict) and str(det.get("folio") or "").strip().upper() == folio_single.strip().upper():
+                    det["ultimo_descargado_at"] = ts_now
+                    det["ultimo_descargado_por"] = usr
+                    det["total_descargas"] = int(det.get("total_descargas") or 0) + 1
+        if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
+            self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
+            self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
+        self._render_current_page()
 
     def _apply_optimistic_and_save(self, fila: dict[str, Any], updates: dict[str, Any]) -> None:
         gkey = str(fila.get("grupo_key") or "").strip()

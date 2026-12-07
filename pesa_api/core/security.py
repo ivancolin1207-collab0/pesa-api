@@ -286,6 +286,11 @@ def puede_ver_control_recepcion(rol_o_user: Any) -> bool:
     return es_admin(rol_o_user) or es_recepcion(rol_o_user)
 
 
+def puede_descargar_recepcion(rol_o_user: Any) -> bool:
+    """ADMIN, RECEPCION y LOGISTICA pueden descargar PDFs y lotes ZIP desde Recepción."""
+    return es_admin(rol_o_user) or es_recepcion(rol_o_user) or es_logistica(rol_o_user)
+
+
 def puede_revisar_informe(rol_o_user: Any) -> bool:
     """Únicamente ADMIN, LOGISTICA y RECEPCION pueden revisar y firmar Informes de Ajuste."""
     return es_admin(rol_o_user) or es_logistica(rol_o_user) or es_recepcion(rol_o_user)
@@ -322,6 +327,16 @@ async def require_control_recepcion(current_user: dict = Depends(get_current_use
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Acceso denegado: Control de Recepción es exclusivo para Administrador y Recepción.",
+        )
+    return current_user
+
+
+async def require_descarga_recepcion(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite ADMIN, RECEPCION y LOGISTICA descargar PDFs/ZIP en Recepción."""
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Administrador, Recepción o Logística pueden descargar documentos.",
         )
     return current_user
 

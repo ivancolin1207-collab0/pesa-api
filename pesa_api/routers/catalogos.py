@@ -14,11 +14,22 @@ from __future__ import annotations
 import asyncio
 import os
 import json
+import sys
 import uuid
 import base64
 import logging
 from datetime import date
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+_SERVICIOS_DIR_CAT = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR_CAT not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR_CAT)
+
+from services.control_recepcion_service import (  # noqa: E402
+    now_mexico_naive,
+    parsear_timestamp_mexico_naive,
+)
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, Request, status
 from pydantic import BaseModel, ConfigDict
@@ -1598,6 +1609,13 @@ async def crear_orden(
     equipos_in = body.equipos if (isinstance(body.equipos, list) and len(body.equipos) > 0) else None
 
     ordenes_creadas = []
+    creado_now = now_mexico_naive()
+    creado_por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or ""
+    ).strip()
     for idx, folio in enumerate(folios_creados):
         consec_num = siguiente + idx
         if equipos_in is not None:
@@ -1901,6 +1919,22 @@ async def crear_orden(
             except Exception:
                 pass
 
+        try:
+            await db.execute(
+                """
+                UPDATE ordenes_servicio
+                SET creado_formato_at = COALESCE(creado_formato_at, $1),
+                    creado_por        = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
+                    firmado_at        = NULL
+                WHERE folio_os = $3
+                """,
+                creado_now,
+                creado_por_nom or None,
+                folio,
+            )
+        except Exception:
+            pass
+
         if pref == "OSOCC":
             try:
                 await db.execute(
@@ -1975,6 +2009,9 @@ async def crear_orden(
             "num_enlaces": f_cant_enl,
             "id_lote": id_lote_val,
             "rango_lote": rango_lote_val,
+            "creado_formato_at": creado_now.strftime("%Y-%m-%d %H:%M"),
+            "creado_por": creado_por_nom,
+            "firmado_at": None,
             "correo_destino": correo_in or "",
             "correo_cliente": correo_in or "",
             "es_entrenamiento": es_entrenamiento_val,
@@ -2484,6 +2521,7 @@ async def adjuntar_escaneo(
     modalidad_n = _normalizar_modalidad(modalidad) or "FISICO"
     estatus_n  = (estatus or "").strip() or "Cerrado"
     estado_n   = "Cerrado" if es_pdf else "ESCANEADA"
+    firmado_now = now_mexico_naive()
 
     await db.execute(
         """
@@ -2504,6 +2542,20 @@ async def adjuntar_escaneo(
         pdf_b64,
         actual_id,
     )
+    try:
+        await db.execute(
+            """
+            UPDATE ordenes_servicio
+            SET firmado_at = COALESCE(firmado_at, $1),
+                fecha      = $2
+            WHERE id = $3
+            """,
+            firmado_now,
+            firmado_now.date(),
+            actual_id,
+        )
+    except Exception:
+        pass
 
     return {
         "folio_os":  folio,
@@ -2575,6 +2627,7 @@ async def upload_pdf_tablet(
     content_type = request.headers.get("content-type", "").lower()
 
     correo_cliente: Optional[str] = None
+    firmado_at_top: Optional[str] = None
     if "application/json" in content_type:
         try:
             body = await request.json()
@@ -2582,6 +2635,7 @@ async def upload_pdf_tablet(
             raise HTTPException(status_code=400, detail="JSON mal formado")
         folio_os = body.get("folio") or body.get("folio_os")
         correo_cliente = body.get("correo_cliente") or body.get("email_cliente") or body.get("correo")
+        firmado_at_top = body.get("firmado_at") or body.get("fecha_cierre")
         if body.get("os_id"):
             try:
                 os_id = int(body["os_id"])
@@ -2598,6 +2652,8 @@ async def upload_pdf_tablet(
             data = json.dumps(data_val)
             if not correo_cliente:
                 correo_cliente = data_val.get("correo_cliente") or data_val.get("email_cliente") or data_val.get("correo")
+            if not firmado_at_top:
+                firmado_at_top = data_val.get("firmado_at") or data_val.get("fecha_cierre")
         elif isinstance(data_val, str):
             data = data_val
     else:
@@ -2607,6 +2663,7 @@ async def upload_pdf_tablet(
             content = await target_file.read()
         folio_os = form.get("folio_os") or form.get("folio")
         correo_cliente = form.get("correo_cliente") or form.get("email_cliente") or form.get("correo")
+        firmado_at_top = form.get("firmado_at") or form.get("fecha_cierre")
         if form.get("os_id"):
             try:
                 os_id = int(form.get("os_id"))
@@ -2615,13 +2672,15 @@ async def upload_pdf_tablet(
         data_val = form.get("data")
         if isinstance(data_val, str):
             data = data_val
-            if not correo_cliente:
-                try:
-                    dj = json.loads(data_val)
-                    if isinstance(dj, dict):
+            try:
+                dj = json.loads(data_val)
+                if isinstance(dj, dict):
+                    if not correo_cliente:
                         correo_cliente = dj.get("correo_cliente") or dj.get("email_cliente") or dj.get("correo")
-                except Exception:
-                    pass
+                    if not firmado_at_top:
+                        firmado_at_top = dj.get("firmado_at") or dj.get("fecha_cierre")
+            except Exception:
+                pass
 
     if not content:
         raise HTTPException(status_code=400, detail="No se proporcionó ningún archivo o base64 de PDF")
@@ -2741,6 +2800,21 @@ async def upload_pdf_tablet(
             status_code=409,
             detail=f"OS '{actual_folio}' no se pudo actualizar en el servidor (id={actual_id})",
         )
+
+    firmado_dt_up = parsear_timestamp_mexico_naive(firmado_at_top) or now_mexico_naive()
+    try:
+        if firmado_at_top:
+            await db.execute(
+                "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
+                firmado_dt_up, firmado_dt_up.date(), actual_id,
+            )
+        else:
+            await db.execute(
+                "UPDATE ordenes_servicio SET firmado_at = COALESCE(firmado_at, $1), fecha = $2 WHERE id = $3",
+                firmado_dt_up, firmado_dt_up.date(), actual_id,
+            )
+    except Exception as exc_fa:
+        logger.debug("[UPLOAD-PDF] Actualización firmado_at omitida: %s", exc_fa)
 
     if data:
         # Modalidad homologada enviada por la tablet (p. ej. escaneos 'FISICO').

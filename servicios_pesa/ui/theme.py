@@ -80,9 +80,11 @@ LIGHT_PALETTE: dict[str, str] = {
     "sem_chip_digital_fg": "#475569",  # Texto chip Digital
     "sem_chip_fisico_bg":  "#FEF7E6",  # Chip folio Físico
     "sem_chip_fisico_fg":  "#A16207",  # Texto chip Físico
-    "date_sep_bg":         "#F1F5F9",  # Separador de fecha tabla
-    "date_sep_border":     "#E2E8F0",  # Borde separador de fecha
-    "checkbox_border":     "#94A3B8",  # Borde visible checkbox en reposo
+    "date_sep_bg":          "#F1F5F9",  # Separador de fecha tabla
+    "date_sep_border":      "#E2E8F0",  # Borde separador de fecha
+    "checkbox_border":      "#94A3B8",  # Borde visible checkbox en reposo
+    "sem_green_btn_border": "#86EFAC",  # Borde botón Descargar otra vez
+    "sem_green_btn_bg":     "#F0FDF4",  # Fondo botón Descargar otra vez
 }
 
 DARK_PALETTE: dict[str, str] = {
@@ -125,9 +127,11 @@ DARK_PALETTE: dict[str, str] = {
     "sem_chip_digital_fg": "#CBD5E1",  # Texto chip Digital oscuro
     "sem_chip_fisico_bg":  "#332914",  # Chip folio Físico oscuro
     "sem_chip_fisico_fg":  "#FCD34D",  # Texto chip Físico oscuro
-    "date_sep_bg":         "#1F242D",  # Separador de fecha tabla oscuro
-    "date_sep_border":     "#2D333F",  # Borde separador de fecha oscuro
-    "checkbox_border":     "#64748B",  # Borde visible checkbox en reposo
+    "date_sep_bg":          "#1F242D",  # Separador de fecha tabla oscuro
+    "date_sep_border":      "#2D333F",  # Borde separador de fecha oscuro
+    "checkbox_border":      "#64748B",  # Borde visible checkbox en reposo
+    "sem_green_btn_border": "#22C55E",  # Borde botón Descargar otra vez oscuro
+    "sem_green_btn_bg":     "#14291E",  # Fondo botón Descargar otra vez oscuro
 }
 
 # Diccionario mutable en vivo — leído por StatusBadge, delegates y vistas

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
+import '../utils/fechas_trazabilidad.dart';
 import 'metrology_helper.dart';
 
 class LocalDbService {
@@ -136,6 +137,9 @@ class LocalDbService {
       fecha_servicio         TEXT,
       fecha_cierre           TEXT,
       fecha_creacion_logistica TEXT,
+      creado_formato_at      TEXT,
+      creado_por             TEXT,
+      firmado_at             TEXT,
       motivo_cancelacion     TEXT,
       cancelada_por          TEXT,
       fecha_cancelacion      TEXT,
@@ -269,7 +273,7 @@ class LocalDbService {
     final dbPath = p.join(await getDatabasesPath(), 'pesa_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 10,   // v10: corrección crítica SQL INSTR y sanitización de tipos SQLite
+      version: 11,   // v11: trazabilidad independiente creado_formato_at / creado_por / firmado_at
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -294,6 +298,7 @@ class LocalDbService {
                 fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
                 fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
                 fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
+                firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
                 estatus = COALESCE(NEW.estatus, ordenes_servicio.estatus),
                 estado = CASE 
                   WHEN NEW.estatus IN ('Cerrado', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'COMPLETADA_DIGITAL'
@@ -366,7 +371,7 @@ class LocalDbService {
         await db.insert('meta', {'key': 'device_id', 'value': devId});
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        // v10: DROP+CREATE garantiza esquema 100% limpio desde cualquier versión anterior
+        // v10: DROP+CREATE garantiza esquema 100% limpio desde versiones < 10
         if (oldVersion < 10) {
           await db.execute('DROP TABLE IF EXISTS ordenes_servicio');
           await db.execute(_createTableOrdenesSql);
@@ -376,6 +381,18 @@ class LocalDbService {
               conflictAlgorithm: ConflictAlgorithm.replace);
           } catch (_) {}
           return;
+        }
+        // v11: Migración no destructiva de columnas independientes de fechas
+        if (oldVersion < 11) {
+          for (final ddl in <String>[
+            'ALTER TABLE ordenes_servicio ADD COLUMN creado_formato_at TEXT',
+            'ALTER TABLE ordenes_servicio ADD COLUMN creado_por TEXT',
+            'ALTER TABLE ordenes_servicio ADD COLUMN firmado_at TEXT',
+          ]) {
+            try {
+              await db.execute(ddl);
+            } catch (_) {}
+          }
         }
       },
       onOpen: (db) async {
@@ -471,6 +488,9 @@ class LocalDbService {
             'fecha_servicio': 'TEXT',
             'fecha_cierre': 'TEXT',
             'fecha_creacion_logistica': 'TEXT',
+            'creado_formato_at': 'TEXT',
+            'creado_por': 'TEXT',
+            'firmado_at': 'TEXT',
             'motivo_cancelacion': 'TEXT',
             'cancelada_por': 'TEXT',
             'fecha_cancelacion': 'TEXT',
@@ -515,6 +535,7 @@ class LocalDbService {
                   fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
                   fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
                   fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
+                  firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
                   estatus = COALESCE(NEW.estatus, ordenes_servicio.estatus),
                   estado = CASE 
                     WHEN NEW.estatus IN ('Cerrado', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'COMPLETADA_DIGITAL'
@@ -1772,6 +1793,12 @@ class LocalDbService {
               folio.toUpperCase().startsWith('ENT-'))
           ? 1
           : 0,
+      if ((data['creado_formato_at'] ?? '').toString().trim().isNotEmpty)
+        'creado_formato_at': data['creado_formato_at'].toString().trim(),
+      if ((data['creado_por'] ?? '').toString().trim().isNotEmpty)
+        'creado_por': data['creado_por'].toString().trim(),
+      if ((data['firmado_at'] ?? '').toString().trim().isNotEmpty)
+        'firmado_at': data['firmado_at'].toString().trim(),
     };
 
     try {
@@ -1862,6 +1889,9 @@ class LocalDbService {
             if (ex['fecha_servicio'] != null && ex['fecha_servicio'].toString().trim().isNotEmpty) 'fecha_servicio': ex['fecha_servicio'],
             if (ex['fecha_cierre'] != null && ex['fecha_cierre'].toString().trim().isNotEmpty) 'fecha_cierre': ex['fecha_cierre'],
             if (ex['fecha_creacion_logistica'] != null && ex['fecha_creacion_logistica'].toString().trim().isNotEmpty) 'fecha_creacion_logistica': ex['fecha_creacion_logistica'],
+            if (ex['creado_formato_at'] != null && ex['creado_formato_at'].toString().trim().isNotEmpty) 'creado_formato_at': ex['creado_formato_at'],
+            if (ex['creado_por'] != null && ex['creado_por'].toString().trim().isNotEmpty) 'creado_por': ex['creado_por'],
+            if (ex['firmado_at'] != null && ex['firmado_at'].toString().trim().isNotEmpty) 'firmado_at': ex['firmado_at'],
             'estado': (ex['estado'] != null && ex['estado'].toString().isNotEmpty && ex['estado'] != 'PROCESO')
                 ? ex['estado']
                 : 'COMPLETADA_DIGITAL',
@@ -1956,6 +1986,15 @@ class LocalDbService {
         if (ex['nombre_ing'] != null) row['nombre_ing'] = ex['nombre_ing'];
         if (ex['puesto_ing'] != null) row['puesto_ing'] = ex['puesto_ing'];
         if (ex['dictamen'] != null) row['dictamen'] = ex['dictamen'];
+        if (ex['creado_formato_at'] != null && ex['creado_formato_at'].toString().trim().isNotEmpty) {
+          row['creado_formato_at'] = ex['creado_formato_at'];
+        }
+        if (ex['creado_por'] != null && ex['creado_por'].toString().trim().isNotEmpty) {
+          row['creado_por'] = ex['creado_por'];
+        }
+        if (ex['firmado_at'] != null && ex['firmado_at'].toString().trim().isNotEmpty) {
+          row['firmado_at'] = ex['firmado_at'];
+        }
 
         // Si existen datos de instrumento guardados parcialmente pendientes de envío, preservarlos
         try {
@@ -2782,11 +2821,15 @@ class LocalDbService {
     int? localId,
     String? fechaCierre,
     String? fechaCreacionLogistica,
+    String? firmadoAt,
   }) async {
     final folioKey = folio.trim();
     if (folioKey.isEmpty && (localId == null || localId <= 0)) return;
     final db = await _ensureInit();
     final nowIso = fechaCierre ?? DateTime.now().toIso8601String();
+    final firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
+        ? firmadoAt.trim()
+        : capturarFirmadoAtIsoLocal();
 
     try {
       final info = await db.rawQuery('PRAGMA table_info(ordenes_servicio)');
@@ -2796,6 +2839,7 @@ class LocalDbService {
         'fecha': fechaEjecucionHoy,
         'fecha_servicio': fechaEjecucionHoy,
         'fecha_cierre': nowIso,
+        'firmado_at': firmadoIso,
         if (fechaCreacionLogistica != null && fechaCreacionLogistica.trim().isNotEmpty)
           'fecha_creacion_logistica': fechaCreacionLogistica.trim(),
         'is_dirty': 1,
@@ -2844,6 +2888,7 @@ class LocalDbService {
     String? fechaEjecucion,
     String? fechaCierre,
     String? fechaCreacionLogistica,
+    String? firmadoAt,
   }) async {
     final db = await _ensureInit();
     final folioKey = (folio ?? '').trim();
@@ -2856,6 +2901,9 @@ class LocalDbService {
     final String hoy = (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty)
         ? fechaEjecucion.trim()
         : DateTime.now().toIso8601String().split('T').first;
+    final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
+        ? firmadoAt.trim()
+        : capturarFirmadoAtIsoLocal();
 
     final updateData = <String, dynamic>{
       'pdf_path_local': path,
@@ -2864,6 +2912,7 @@ class LocalDbService {
       'fecha': hoy,
       'fecha_servicio': hoy,
       'fecha_cierre': fechaCierre ?? DateTime.now().toIso8601String(),
+      'firmado_at': firmadoIso,
       if (fechaCreacionLogistica != null && fechaCreacionLogistica.trim().isNotEmpty)
         'fecha_creacion_logistica': fechaCreacionLogistica.trim(),
       'estado': 'COMPLETADA_DIGITAL',
@@ -3260,6 +3309,7 @@ class LocalDbService {
     String? fechaEjecucion,
     String? fechaCierre,
     String? fechaCreacionLogistica,
+    String? firmadoAt,
   }) async {
     final db = await _ensureInit();
     final whereClause = (localId > 0) ? 'local_id = ?' : 'folio_os = ?';
@@ -3267,6 +3317,9 @@ class LocalDbService {
     final String hoy = (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty)
         ? fechaEjecucion.trim()
         : DateTime.now().toIso8601String().split('T').first;
+    final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
+        ? firmadoAt.trim()
+        : capturarFirmadoAtIsoLocal();
     final Map<String, dynamic> upd = {
       'firma_tecnico': firmaTecBase64,
       'firma_cliente': firmaCliBase64,
@@ -3284,6 +3337,9 @@ class LocalDbService {
       if (existingCols.contains('fecha_servicio')) upd['fecha_servicio'] = hoy;
       if (existingCols.contains('fecha_cierre')) {
         upd['fecha_cierre'] = fechaCierre ?? DateTime.now().toIso8601String();
+      }
+      if (existingCols.contains('firmado_at')) {
+        upd['firmado_at'] = firmadoIso;
       }
       if (fechaCreacionLogistica != null &&
           fechaCreacionLogistica.trim().isNotEmpty &&
@@ -3764,16 +3820,21 @@ class LocalDbService {
     String folio, {
     required String pdfPath,
     String estado = 'Cerrado',
+    String? firmadoAt,
   }) async {
     final db = await _ensureInit();
     final f = folio.trim();
     if (f.isEmpty) return;
+    final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
+        ? firmadoAt.trim()
+        : capturarFirmadoAtIsoLocal();
     final data = <String, dynamic>{
       'estado': estado.toUpperCase(),
       'estatus': 'Cerrado',
       'modalidad': 'FISICO',
       'pdf_path_local': pdfPath,
       'pdf_subido': 1,
+      'firmado_at': firmadoIso,
       'sync_status': 'SINCRONIZADO',
       'updated_at': DateTime.now().toUtc().toIso8601String(),
     };

@@ -23,6 +23,7 @@ import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/pesa_components.dart';
 import '../widgets/signature_shield.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 
 class FirmaScreen extends StatefulWidget {
@@ -1031,6 +1032,7 @@ class _FirmaScreenState extends State<FirmaScreen>
       // 2.1 Actualizar fecha real de ejecución al finalizar servicio (OS)
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
+      final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final osData = (widget.osId > 0 ? await LocalDbService.instance.getOs(widget.osId) : null)
           ?? (folio.isNotEmpty ? await LocalDbService.instance.getOsByFolio(folio) : null)
@@ -1065,6 +1067,7 @@ class _FirmaScreenState extends State<FirmaScreen>
       ordenMutable['fecha'] = fechaEjecucionHoy;
       ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
+      ordenMutable['firmado_at'] = firmadoAtIso;
       if (excRows.isNotEmpty) {
         for (final er in excRows) {
           final cVal = double.tryParse('${er['carga'] ?? er['carga_kg'] ?? ''}'.replaceAll(',', '.').trim());
@@ -1084,6 +1087,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         localId: widget.osId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       // 3. Guardar ambas firmas + nombre/puesto del ingeniero + correo_cliente + fecha de ejecución
@@ -1098,6 +1102,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre:    fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt:      firmadoAtIso,
       );
 
       // 4. Generar PDF con ambas firmas, nombre del responsable y fecha real de ejecución
@@ -1160,6 +1165,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         fechaEjecucion: fechaEjecucionHoy,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+        firmadoAt: firmadoAtIso,
       );
 
       // 5.1 Eliminar el borrador local correspondiente al completar la orden
@@ -1184,6 +1190,7 @@ class _FirmaScreenState extends State<FirmaScreen>
           'fecha': fechaEjecucionHoy,
           'fecha_servicio': fechaEjecucionHoy,
           'fecha_cierre': fechaCierreIso,
+          'firmado_at': firmadoAtIso,
           'pdf_path_local': pdfPath,
           'estado': 'COMPLETADA_DIGITAL',
           'estatus': 'Cerrado',
@@ -1204,6 +1211,7 @@ class _FirmaScreenState extends State<FirmaScreen>
           'fecha': fechaEjecucionHoy,
           'fecha_servicio': fechaEjecucionHoy,
           'fecha_cierre': fechaCierreIso,
+          'firmado_at': firmadoAtIso,
           'rep_rows': repRows,
           'exc_rows': excRows,
           'exac_rows': exacRows,
@@ -1233,6 +1241,7 @@ class _FirmaScreenState extends State<FirmaScreen>
                 fechaEjecucion: fechaEjecucionHoy,
                 fechaCierre: fechaCierreIso,
                 fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
+                firmadoAt: firmadoAtIso,
               );
               await LocalDbService.instance.updateOsSyncCheckStatus(
                 folio,
@@ -1257,6 +1266,7 @@ class _FirmaScreenState extends State<FirmaScreen>
                   'fecha': fechaEjecucionHoy,
                   'fecha_servicio': fechaEjecucionHoy,
                   'fecha_cierre': fechaCierreIso,
+                  'firmado_at': firmadoAtIso,
                   'pdf_path_local': pdfPath,
                   'estado': 'COMPLETADA_DIGITAL',
                   'estatus': 'Cerrado',

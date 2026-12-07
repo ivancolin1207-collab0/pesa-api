@@ -3355,6 +3355,27 @@ class BatchGeneratorWidget(QWidget):
         anio = QDate.currentDate().year()
         anio2 = str(anio)[2:]
 
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                resp = api_client.get(
+                    "/api/v1/folios/siguiente",
+                    params={
+                        "tipo": tipo_clean,
+                        "anio": anio,
+                        "entrenamiento": "true" if es_ent else "false",
+                    },
+                    timeout=(8.0, 20.0),
+                )
+                if getattr(resp, "status_code", 0) == 200:
+                    data_f = resp.json() if hasattr(resp, "json") else {}
+                    if isinstance(data_f, dict):
+                        fol_api = str(data_f.get("folio_inicial") or data_f.get("folio") or "").strip()
+                        if fol_api:
+                            return fol_api
+        except Exception as exc_api_f:
+            logger.warning("API /folios/siguiente fallback local: %s", exc_api_f)
+
         if es_ent:
             max_ent = 0
             try:
@@ -4703,22 +4724,110 @@ class BatchGeneratorWidget(QWidget):
 
         return datos_formato
 
+    def _collect_equipos_for_reserve(self, datos: dict) -> list[dict]:
+        """Extrae la lista de instrumentos desde la UI o el dict de entrada."""
+        equipos: list[dict] = []
+        if hasattr(self, "obtener_datos_instrumentos"):
+            try:
+                equipos = self.obtener_datos_instrumentos() or []
+            except Exception:
+                equipos = []
+        elif hasattr(self, "_equipo_cards") and self._equipo_cards:
+            try:
+                equipos = [card.get_data() for card in self._equipo_cards]
+            except Exception:
+                equipos = []
+        if not equipos and "equipos" in datos and datos.get("equipos"):
+            equipos = datos.get("equipos") or []
+        return equipos
+
     def _reservar_folios(self, datos: dict, estado: str = "PROCESO") -> list[str]:
         """
-        Reserva folios consecutivos y crea los registros en BD.
+        Reserva folios consecutivos y crea los registros en BD (o vía API Render).
 
-        Usa la función PostgreSQL generate_folio() para garantizar atomicidad
-        y consecutividad incluso con múltiples usuarios simultáneos.
-        El consecutivo (entero) se persiste junto al texto completo del folio.
-
-        Estado para modal digital: 'ASIGNADA' (válido en chk_os_estado).
-        En modo demo retorna folios ficticios para previsualización.
+        Usa la función PostgreSQL generate_folio() o POST /api/v1/ordenes para garantizar
+        atomicidad y persistencia de `creado_formato_at`, `creado_por` y `firmado_at = NULL`.
         """
         tipo   = datos["tipo_doc"] or "OS"  # nunca enviar '' a chk_tipo_documento
         anio   = datos["fecha"].year
         cant   = datos["cantidad"]
         anio2  = str(anio)[2:]   # "26" para 2026
         folios: list[str] = []
+
+        # Normalizar estado: 'PENDIENTE_DIGITAL' no existe en chk_os_estado;
+        # el estado correcto para folios asignados a tablet es 'ASIGNADA'.
+        if estado == "PENDIENTE_DIGITAL":
+            estado = "ASIGNADA"
+
+        es_ent_res = bool(datos.get("es_entrenamiento")) or str(datos.get("folio_base") or "").strip().upper().startswith("ENT-")
+        _equipos_pre = self._collect_equipos_for_reserve(datos)
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            fecha_val = datos["fecha"].isoformat() if hasattr(datos["fecha"], "isoformat") else str(datos["fecha"])
+            folio_b = str(datos.get("folio_base") or "").strip() or None
+            correo_pre = str(datos.get("correo_destino") or datos.get("correo_cliente") or "").strip() or None
+            payload_api: dict = {
+                "tipo": "Lote" if cant > 1 else "Individual",
+                "modalidad": datos.get("modalidad", "FISICO"),
+                "tipo_documento": tipo,
+                "folio_inicial": folio_b,
+                "folio_base": folio_b,
+                "id_cliente": datos.get("id_cliente"),
+                "sucursal_id": datos.get("sucursal_id"),
+                "id_tecnico": datos.get("id_tecnico"),
+                "id_tipo_servicio": datos.get("id_tipo_servicio"),
+                "id_tipo_instrumento": datos.get("id_tipo_instrumento"),
+                "tipo_instrumento": datos.get("tipo_instrumento"),
+                "fecha": fecha_val,
+                "observaciones": datos.get("observaciones_tecnico") or datos.get("observaciones"),
+                "cantidad": int(cant),
+                "correo_destino": correo_pre,
+                "correo_cliente": correo_pre,
+                "entrenamiento": bool(es_ent_res),
+                "es_entrenamiento": bool(es_ent_res),
+                "equipos": copy.deepcopy(_equipos_pre) if _equipos_pre else None,
+            }
+            if str(tipo).upper() == "OSOCC":
+                for _ok in (
+                    "cantidad_celdas",
+                    "celdas",
+                    "celda_marca",
+                    "celda_modelo",
+                    "celda_capacidad",
+                    "celda_unidad_capacidad",
+                    "destino_celda",
+                    "cliente_destino",
+                ):
+                    if _ok in datos:
+                        payload_api[_ok] = datos.get(_ok)
+            resp = api_client.post("/api/v1/ordenes", json_body=payload_api, timeout=(10.0, 45.0))
+            if getattr(resp, "status_code", 0) not in (200, 201):
+                raise RuntimeError(
+                    f"Error API Render creando orden (HTTP {getattr(resp, 'status_code', '?')}): "
+                    f"{str(getattr(resp, 'text', ''))[:240]}"
+                )
+            body = resp.json() if hasattr(resp, "json") else {}
+            self.id_lote_actual = body.get("id_lote")
+            folios = [
+                str(f)
+                for f in (
+                    body.get("folios")
+                    or [
+                        o.get("folio_os")
+                        for o in (body.get("ordenes") or [])
+                        if isinstance(o, dict) and o.get("folio_os")
+                    ]
+                )
+                if f
+            ]
+            if not es_ent_res and folios:
+                try:
+                    from services.catalog_cache import catalog_cache
+                    catalog_cache.invalidate_equipos(datos.get("id_cliente"), datos.get("sucursal_id"))
+                except Exception:
+                    pass
+            return folios
 
         if not (_HAS_DB and _db_pool):
             # Modo demo: folios ficticios sin tocar la BD
@@ -4727,13 +4836,7 @@ class BatchGeneratorWidget(QWidget):
                 folios.append(f"{tipo}-{anio2}-{base + i:04d}  [DEMO]")
             return folios
 
-        # Normalizar estado: 'PENDIENTE_DIGITAL' no existe en chk_os_estado;
-        # el estado correcto para folios asignados a tablet es 'ASIGNADA'.
-        if estado == "PENDIENTE_DIGITAL":
-            estado = "ASIGNADA"
-
         import uuid
-        es_ent_res = bool(datos.get("es_entrenamiento")) or str(datos.get("folio_base") or "").strip().upper().startswith("ENT-")
         if cant > 1:
             pref_lote = "ENT-LOTE-" if es_ent_res else "LOTE-"
             id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:8].upper()}"
@@ -4747,6 +4850,12 @@ class BatchGeneratorWidget(QWidget):
             conn = _db_pool.get_connection()
             try:
                 with conn.cursor() as cur:
+                    try:
+                        cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP")
+                        cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT")
+                        cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP")
+                    except Exception:
+                        pass
                     # Verificar tipo de columna id_lote en ordenes_servicio (VARCHAR vs UUID)
                     _id_lote_db = id_lote
                     if id_lote is not None:
@@ -4803,21 +4912,7 @@ class BatchGeneratorWidget(QWidget):
                         logger.info("[RESERVAR] rango_lote=%r  id_lote=%s", _rango_lote, id_lote)
 
                     # ── Extraer lista de paneles de instrumentos (_equipos) antes del bucle ──
-                    _equipos = []
-                    if hasattr(self, 'obtener_datos_instrumentos'):
-                        try:
-                            _equipos = self.obtener_datos_instrumentos() or []
-                        except Exception:
-                            _equipos = []
-                    elif hasattr(self, '_equipo_cards') and self._equipo_cards:
-                        try:
-                            _equipos = [card.get_data() for card in self._equipo_cards]
-                        except Exception:
-                            _equipos = []
-                    if not _equipos and 'equipos' in datos and datos.get('equipos'):
-                        _equipos = datos.get('equipos') or []
-                    if not _equipos:
-                        _equipos = [datos]
+                    _equipos = list(_equipos_pre) or [datos]
 
                     for idx in range(cant):
                         i = idx
@@ -5091,6 +5186,29 @@ class BatchGeneratorWidget(QWidget):
                                     datos.get("sync_status", "PENDIENTE"),
                                 ),
                             )
+                            try:
+                                from services.control_recepcion_service import now_mexico_naive
+                                _creado_now = now_mexico_naive()
+                                _creado_usr = "Sistema"
+                                if _HAS_SESSION and session is not None:
+                                    _creado_usr = str(
+                                        getattr(session, "full_name", "")
+                                        or getattr(session, "nombre", "")
+                                        or getattr(session, "username", "")
+                                        or "Sistema"
+                                    ).strip() or "Sistema"
+                                cur.execute(
+                                    """
+                                    UPDATE ordenes_servicio
+                                    SET creado_formato_at = COALESCE(creado_formato_at, %s),
+                                        creado_por = COALESCE(NULLIF(TRIM(creado_por), ''), %s),
+                                        firmado_at = NULL
+                                    WHERE folio_os = %s
+                                    """,
+                                    (_creado_now, _creado_usr, folio),
+                                )
+                            except Exception as _exc_traza:
+                                logger.debug("[RESERVAR] Trazabilidad fechas omitida: %s", _exc_traza)
                         # Se agrega siempre para que el PDF se genere correctamente
                         folios.append(folio)
 
