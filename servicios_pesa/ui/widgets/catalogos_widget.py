@@ -157,6 +157,15 @@ class _TecnicoEditDialog(QDialog):
         )
         form.addRow("Usuario (login) *:", self._inp_usuario)
 
+        # ──────────────── Puesto para firma (PDF) ────────────────────────────────────────────────────────
+        self._inp_puesto_firma = QLineEdit()
+        self._inp_puesto_firma.setObjectName("inp_puesto_firma")
+        self._inp_puesto_firma.setPlaceholderText("Ej. Jefe de Servicio, Director General, Técnico de Servicio")
+        self._inp_puesto_firma.setFixedHeight(36)
+        if self._data.get("puesto_firma"):
+            self._inp_puesto_firma.setText(str(self._data["puesto_firma"]))
+        form.addRow("Puesto para firma:", self._inp_puesto_firma)
+
         # ──────────────── Perfiles / Roles (multi-selección) ────────────────────────────────────
         roles_group = QGroupBox("Perfiles / Roles")
         roles_group.setStyleSheet(
@@ -296,6 +305,7 @@ class _TecnicoEditDialog(QDialog):
         return {
             "nombre_completo": self._inp_nombre.text().strip() or None,
             "usuario":         self._inp_usuario.text().strip() or None,
+            "puesto_firma":    self._inp_puesto_firma.text().strip() or None,
             "rol":             primary_rol,                          # backward compat
             "roles":           _json.dumps(selected_roles),          # nueva columna JSON
             "roles_list":      selected_roles,                       # para la UI
@@ -1733,7 +1743,7 @@ class TecnicosTab(_CatalogTab):
     """Tab con columna Rol (badge coloreado) y diálogo dedicado con contraseña."""
 
     TITLE   = "Técnicos"
-    COLUMNS = ["ID", "Nombre Completo", "Rol", "Usuario", "Teléfono", "Email"]
+    COLUMNS = ["ID", "Nombre Completo", "Puesto para firma", "Rol", "Usuario", "Teléfono", "Email"]
 
     def _get_row_values(self, r: dict) -> list:
         import json as _json
@@ -1770,6 +1780,7 @@ class TecnicosTab(_CatalogTab):
         return [
             r.get("id"),
             r.get("nombre_completo"),
+            r.get("puesto_firma") or "",
             roles_str,
             r.get("usuario"),
             r.get("telefono"),
@@ -1791,7 +1802,7 @@ class TecnicosTab(_CatalogTab):
                     if col_idx == 0:
                         item.setData(Qt.ItemDataRole.UserRole, row_data.get("id"))
                         item.setForeground(QColor(_P["text_secondary"]))
-                    elif col_idx == 2:   # columna Rol — badge
+                    elif col_idx == 3:   # columna Rol — badge
                         rol_str = str(val) if val else "Técnico"
                         primer_rol = rol_str.split(",")[0].strip() if rol_str else "Técnico"
                         is_admin_role = primer_rol.lower().startswith("admin")

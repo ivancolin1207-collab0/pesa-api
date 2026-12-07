@@ -511,6 +511,7 @@ async def get_catalogos_resumen_desktop(
                COALESCE(usuario, '') AS usuario,
                COALESCE(rol, 'Técnico') AS rol,
                to_jsonb(cat_tecnicos)->>'roles' AS roles,
+               COALESCE(to_jsonb(cat_tecnicos)->>'puesto_firma', '') AS puesto_firma,
                COALESCE(telefono, '') AS telefono,
                COALESCE(email, '') AS email,
                COALESCE(activo, TRUE) AS activo
@@ -629,6 +630,7 @@ class TecnicoUpsertBody(BaseModel):
     usuario: str
     rol: str = "Técnico"
     roles: Optional[str] = None
+    puesto_firma: Optional[str] = None
     password: Optional[str] = None
     telefono: Optional[str] = None
     email: Optional[str] = None
@@ -648,26 +650,31 @@ async def post_tecnico_desktop(
     usr = str(body.usuario or "").strip()
     if not nom or not usr:
         raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    puesto_f = (body.puesto_firma or "").strip() or None
+    try:
+        await db.execute("ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT")
+    except Exception:
+        pass
     pwd_hash = _hash_sha256(body.password) if body.password else None
     try:
         next_id = int(await db.fetchval("SELECT COALESCE(MAX(id), 0) + 1 FROM cat_tecnicos") or 1)
         if pwd_hash:
             row = await db.fetchrow(
                 """
-                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, password_hash, telefono, email, activo)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
-                RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, puesto_firma, password_hash, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
+                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
                 """,
-                next_id, nom, usr, body.rol or "Técnico", body.roles, pwd_hash, body.telefono, body.email,
+                next_id, nom, usr, body.rol or "Técnico", body.roles, puesto_f, pwd_hash, body.telefono, body.email,
             )
         else:
             row = await db.fetchrow(
                 """
-                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, telefono, email, activo)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
-                RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, puesto_firma, telefono, email, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
                 """,
-                next_id, nom, usr, body.rol or "Técnico", body.roles, body.telefono, body.email,
+                next_id, nom, usr, body.rol or "Técnico", body.roles, puesto_f, body.telefono, body.email,
             )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"No se pudo crear usuario: {exc}")
@@ -691,29 +698,34 @@ async def put_tecnico_desktop(
     usr = str(body.usuario or "").strip()
     if not nom or not usr:
         raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    puesto_f = (body.puesto_firma or "").strip() or None
+    try:
+        await db.execute("ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT")
+    except Exception:
+        pass
     if body.password:
         row = await db.fetchrow(
             """
             UPDATE cat_tecnicos
             SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
-                password_hash = $5, telefono = $6, email = $7
-            WHERE id = $8
-            RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                puesto_firma = $5, password_hash = $6, telefono = $7, email = $8
+            WHERE id = $9
+            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
             """,
             nom, usr, body.rol or "Técnico", body.roles,
-            _hash_sha256(body.password), body.telefono, body.email, int(tid),
+            puesto_f, _hash_sha256(body.password), body.telefono, body.email, int(tid),
         )
     else:
         row = await db.fetchrow(
             """
             UPDATE cat_tecnicos
             SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
-                telefono = $5, email = $6
-            WHERE id = $7
-            RETURNING id, nombre_completo, usuario, rol, telefono, email, activo
+                puesto_firma = $5, telefono = $6, email = $7
+            WHERE id = $8
+            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
             """,
             nom, usr, body.rol or "Técnico", body.roles,
-            body.telefono, body.email, int(tid),
+            puesto_f, body.telefono, body.email, int(tid),
         )
     if not row:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")

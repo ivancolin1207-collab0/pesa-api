@@ -3453,7 +3453,9 @@ class TestV433DashboardPerfInformesPreviewYFlujo(unittest.TestCase):
                 for p in PdfReader(io.BytesIO(generar_pdf_informe_ajuste(en_rev))).pages
             )
             self.assertIn("PENDIENTE DE APROBACIÓN", txt_rev)
-            self.assertEqual(txt_rev.count("Pendiente de firma"), 1)
+            self.assertEqual(txt_rev.count("Pendiente de aprobación"), 1)
+            self.assertNotIn("Elaboró -", txt_rev)
+            self.assertNotIn("Revisó y Autorizó", txt_rev)
 
             # Técnico recibe HTTP 403 al intentar aprobar o devolver
             with self.assertRaises(HTTPException) as ctx403_a:
@@ -3718,8 +3720,11 @@ class TestV434InformePdfHoja1YHoja2Completa(unittest.TestCase):
         self.assertIn("0 a 50 kg", txt_p1)
         self.assertIn("50.1 a 200 kg", txt_p1)
         self.assertIn("200.1 a 400 kg", txt_p1)
-        self.assertEqual(txt_p1.count("Pendiente de firma"), 1)
-        self.assertIn("Control de Calidad - Pesaje Sistemas y Automatización", txt_p1)
+        self.assertEqual(txt_p1.count("Pendiente de aprobación"), 1)
+        self.assertNotIn("Pendiente de firma", txt_p1)
+        self.assertNotIn("Elaboró -", txt_p1)
+        self.assertNotIn("Revisó y Autorizó", txt_p1)
+        self.assertNotIn("Control de Calidad - Pesaje Sistemas y Automatización", txt_p1)
 
         # Hoja 2 completa: Repetibilidad + No Aplica Tolva + Linealidad + Referencia Normativa
         self.assertIn("REPETIBILIDAD", txt_p2.upper())
@@ -8240,8 +8245,8 @@ class TestV449FlujoFirmasWindowsTablet(unittest.TestCase):
         try:
             self.assertGreaterEqual(len(doc), 1)
             p1_text = doc[0].get_text("text")
-            self.assertIn("Iván Colín", p1_text)
-            self.assertIn("Revisó y Autorizó - Director de Operaciones", p1_text)
+            self.assertIn("Iván Colín - Director de Operaciones", " ".join(p1_text.split()))
+            self.assertNotIn("Revisó y Autorizó", p1_text)
             self.assertGreater(len(doc[0].get_images(full=True)), 0)
         finally:
             doc.close()
@@ -9811,6 +9816,305 @@ class TestV453LotesMasterDetailResponsiveYBotones(unittest.TestCase):
                     tab_ro.close()
         finally:
             TestV451InformesPreviewFirmasYEnvioCorreoAdmin._restore_session_state(snap_sess)
+            theme_manager.apply(prev_theme, persist=False)
+
+
+class TestV454FirmasNombrePuestoYResolucionCargo(unittest.TestCase):
+    """Regresión v4.5.4: pie de firmas limpio `Nombre - Puesto`, resolución de puesto real y UI."""
+
+    @staticmethod
+    def _png_firma_valida(color_hex: str = "#111111", offset: int = 0) -> str:
+        from PyQt6.QtCore import QByteArray, QBuffer, QIODevice
+        from PyQt6.QtGui import QImage, QPainter, QPen, QColor
+        import base64 as _b64
+
+        img = QImage(280, 90, QImage.Format.Format_ARGB32)
+        img.fill(QColor(255, 255, 255, 255))
+        p = QPainter(img)
+        p.setPen(QPen(QColor(color_hex), 3))
+        p.drawLine(25 + offset, 65, 95 + offset, 25)
+        p.drawLine(95 + offset, 25, 165, 70 - offset)
+        p.drawLine(165, 70 - offset, 240, 20 + offset)
+        p.end()
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        return _b64.b64encode(bytes(ba)).decode("ascii")
+
+    @staticmethod
+    def _base_datos_informe(sig_b64: str, *, sig_rev_b64: str = "", estado: str = "APROBADO") -> dict:
+        datos = {
+            "numero_informe": "P2965" if estado == "APROBADO" else None,
+            "folio_os": "OS-26-895",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Parque Industrial Querétaro",
+            "fecha_servicio": "2026-12-07",
+            "fecha_emision": "2026-12-07",
+            "marca": "Rice Lake",
+            "modelo": "920i-4A",
+            "numero_serie": "2006500030",
+            "id_instrumento": "BP-01",
+            "ubicacion": "Nave 1",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 2500.0,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "patrones_utilizados": [
+                {
+                    "numero_certificado": "PESA-CERT-01",
+                    "identificador": "JGO-M1-01",
+                    "descripcion": "Juego de pesas M1 500 kg",
+                    "piezas": "20",
+                    "clase_exactitud": "M1",
+                    "material": "Hierro fundido",
+                }
+            ],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 250.0, "indicacion_inicial": 250.5, "indicacion_final": 250.0},
+                {"punto": 2, "carga_conocida": 1000.0, "indicacion_inicial": 1001.0, "indicacion_final": 1000.0},
+            ],
+            "observaciones": "Ajuste y verificación conforme a NOM-010-SCFI-1994.",
+            "dictamen": "CONFORME",
+            "tecnico_nombre": "Alan Terrazas",
+            "tecnico_puesto": "Técnico de Servicio",
+            "firma_tecnico_b64": sig_b64,
+            "estado": estado,
+        }
+        if estado == "APROBADO":
+            datos.update({
+                "reviso_nombre": "Alan Guevara",
+                "reviso_puesto": "Jefe de Servicio",
+                "reviso_firma_b64": sig_rev_b64 or sig_b64,
+                "reviso_fecha": "2026-12-07T15:00:00",
+            })
+        return datos
+
+    def test_pdf_aprobado_firmas_limpias_2_paginas_pymupdf(self) -> None:
+        import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+
+        sig_tec = self._png_firma_valida("#111111", offset=0)
+        sig_rev = self._png_firma_valida("#1E293B", offset=8)
+        pdf_bytes = generar_pdf_informe_ajuste(
+            self._base_datos_informe(sig_tec, sig_rev_b64=sig_rev, estado="APROBADO")
+        )
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            self.assertEqual(len(doc), 2)
+            p1_raw = doc[0].get_text("text")
+            p1_norm = " ".join(p1_raw.split())
+            self.assertIn("5. FIRMAS DE RESPONSABILIDAD", p1_norm)
+            self.assertIn("Alan Terrazas - Técnico de Servicio", p1_norm)
+            self.assertIn("Alan Guevara - Jefe de Servicio", p1_norm)
+            self.assertNotIn("Elaboró -", p1_norm)
+            self.assertNotIn("Revisó y Autorizó", p1_norm)
+
+            sec5_start = p1_norm.index("5. FIRMAS DE RESPONSABILIDAD")
+            footer_marker = "Pesaje Sistemas y Automatización - Servicio Técnico"
+            sec5_end = p1_norm.index(footer_marker, sec5_start)
+            sec5_slice = p1_norm[sec5_start:sec5_end]
+            self.assertNotIn("| 07/12/2026", sec5_slice)
+            self.assertNotIn("Pesaje Sistemas y Automatización", sec5_slice)
+            # Ambas firmas embebidas + logo en hoja 1
+            self.assertGreaterEqual(len(doc[0].get_images(full=True)), 3)
+        finally:
+            doc.close()
+
+    def test_pdf_borrador_y_revision_pendiente_aprobacion(self) -> None:
+        import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+
+        sig_b64 = self._png_firma_valida()
+        for st in ("BORRADOR", "PENDIENTE_REVISION"):
+            pdf_bytes = generar_pdf_informe_ajuste(self._base_datos_informe(sig_b64, estado=st))
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                self.assertEqual(len(doc), 2)
+                p1_norm = " ".join(doc[0].get_text("text").split())
+                self.assertIn("Alan Terrazas - Técnico de Servicio", p1_norm)
+                self.assertIn("Pendiente de aprobación", p1_norm)
+                self.assertNotIn("Pendiente de firma", p1_norm)
+                self.assertNotIn("Elaboró -", p1_norm)
+                self.assertNotIn("Revisó y Autorizó", p1_norm)
+                self.assertNotIn("Control de Calidad", p1_norm)
+            finally:
+                doc.close()
+
+    def test_prioridad_resolucion_puesto_firmante_async(self) -> None:
+        import asyncio
+        from services.informe_ajuste_service import resolver_puesto_firmante_async
+
+        class _MockDB:
+            def __init__(self, puesto_firma: str, kpi_rows: list):
+                self.puesto_firma = puesto_firma
+                self.kpi_rows = kpi_rows
+
+            async def fetchrow(self, sql, *args):
+                if "from cat_tecnicos" in sql.lower():
+                    return {
+                        "id": args[0] if args and isinstance(args[0], int) else 8,
+                        "nombre_completo": "Alan Guevara",
+                        "puesto_firma": self.puesto_firma,
+                    }
+                return None
+
+            async def fetch(self, sql, *args):
+                if "from kpi_global_personal" in sql.lower():
+                    return list(self.kpi_rows)
+                return []
+
+        kpi_rows = [
+            {"usuario_id": None, "nombre_completo": "Alan Alexis Guevara Villanueva", "puesto": "Jefe de servicio"},
+            {"usuario_id": 1, "nombre_completo": "Iván Colín", "puesto": "Director General"},
+        ]
+
+        async def _run():
+            # 1) puesto_firma explícito no genérico gana sobre KPI Global
+            p1 = await resolver_puesto_firmante_async(
+                _MockDB("Gerente Técnico", kpi_rows),
+                usuario_id=8,
+                nombre="Alan Guevara",
+                puesto_guardado="Administrador",
+                es_revisor=True,
+            )
+            self.assertEqual(p1, "Gerente Técnico")
+
+            # 2) puesto_firma genérico ("Administrador") o vacío cae a kpi_global_personal (matching tokens)
+            p2 = await resolver_puesto_firmante_async(
+                _MockDB("Administrador", kpi_rows),
+                usuario_id=8,
+                nombre="Alan Guevara",
+                puesto_guardado="Control de Calidad",
+                es_revisor=True,
+            )
+            self.assertEqual(p2, "Jefe de Servicio")
+
+            # 3) Sin puesto_firma ni KPI Global cae a fallbacks operativos
+            p3_rev = await resolver_puesto_firmante_async(
+                _MockDB("", []),
+                usuario_id=99,
+                nombre="Otro Revisor",
+                puesto_guardado="Administrador",
+                es_revisor=True,
+            )
+            p3_tec = await resolver_puesto_firmante_async(
+                _MockDB("", []),
+                usuario_id=77,
+                nombre="Alan Terrazas",
+                puesto_guardado="",
+                es_revisor=False,
+            )
+            self.assertEqual(p3_rev, "Jefe de Servicio")
+            self.assertEqual(p3_tec, "Técnico de Servicio")
+
+        asyncio.run(_run())
+
+    def test_put_mi_firma_solo_puesto_sin_firma(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(
+            sys.modules,
+            TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules(),
+        ):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import informes_ajuste_router
+
+            sig_prev = self._png_firma_valida()
+            state = {
+                "id": 8,
+                "nombre_completo": "Alan Guevara",
+                "rol": "ADMIN",
+                "puesto_firma": "Administrador",
+                "firma_base64": sig_prev,
+                "firma_actualizada_at": "2026-12-07T14:00:00",
+                "firma_solicitada_tablet": False,
+                "firma_solicitada_at": None,
+            }
+
+            class _DB:
+                async def execute(self, sql, *args):
+                    return "OK"
+
+                async def fetch(self, sql, *args):
+                    return []
+
+                async def fetchrow(self, sql, *args):
+                    sl = sql.lower()
+                    if "update cat_tecnicos" in sl and "set puesto_firma = $1" in sl:
+                        state["puesto_firma"] = args[0] or ""
+                        return {
+                            "id": state["id"],
+                            "nombre_completo": state["nombre_completo"],
+                            "rol": state["rol"],
+                            "puesto_firma": state["puesto_firma"],
+                            "firma_actualizada_at": state["firma_actualizada_at"],
+                            "fb64": state["firma_base64"],
+                            "firma_solicitada_tablet": False,
+                            "firma_solicitada_at": None,
+                            0: state["id"],
+                            1: state["nombre_completo"],
+                            2: state["rol"],
+                            3: state["puesto_firma"],
+                            4: state["firma_actualizada_at"],
+                        }
+                    return None
+
+            app = FastAPI()
+            app.include_router(informes_ajuste_router.router, prefix="/api")
+            app.dependency_overrides[get_db] = lambda: _DB()
+            app.dependency_overrides[get_current_user] = lambda: {"id": 8, "username": "alan.g", "rol": "ADMIN"}
+
+            with mock.patch.object(informes_ajuste_router, "asegurar_tablas_informes_async", new=mock.AsyncMock()):
+                client = TestClient(app)
+                r = client.put("/api/usuarios/mi-firma", json={"puesto_firma": "Jefe de Servicio"})
+                self.assertEqual(r.status_code, 200)
+                data = r.json()
+                self.assertEqual(data.get("puesto_firma"), "Jefe de Servicio")
+                self.assertTrue(data.get("tiene_firma"))
+                self.assertEqual(data.get("firma_base64"), sig_prev)
+
+    def test_ui_offscreen_puesto_firma_mi_firma_y_catalogos(self) -> None:
+        from unittest import mock
+        from PyQt6.QtWidgets import QApplication, QLineEdit, QPushButton
+        from ui.tabs.mi_firma_tab import MiFirmaTab
+        from ui.widgets.catalogos_widget import _TecnicoEditDialog
+        from ui.theme import theme_manager
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        try:
+            for tema in ("light", "dark"):
+                theme_manager.apply(tema, persist=False)
+                fw = MiFirmaTab()
+                with mock.patch.object(fw, "_load_signature", lambda: None):
+                    inp = fw.findChild(QLineEdit, "inp_puesto_firma")
+                    self.assertIsNotNone(inp)
+                    fw._on_firma_meta_loaded({"puesto_firma": "Jefe de Servicio", "firma_solicitada_tablet": False})
+                    app.processEvents()
+                    self.assertEqual(inp.text(), "Jefe de Servicio")
+                    inp.setText("Director General")
+                    fw.close()
+
+                dlg = _TecnicoEditDialog(
+                    data={
+                        "id": 8,
+                        "nombre_completo": "Alan Guevara",
+                        "usuario": "Daikki19",
+                        "rol": "Administrador",
+                        "puesto_firma": "Jefe de Servicio",
+                    },
+                    is_new=False,
+                )
+                self.assertEqual(dlg._inp_puesto_firma.text(), "Jefe de Servicio")
+                dlg._inp_puesto_firma.setText("Jefe de Servicio Metrología")
+                self.assertEqual(dlg.get_data().get("puesto_firma"), "Jefe de Servicio Metrología")
+                dlg.close()
+        finally:
             theme_manager.apply(prev_theme, persist=False)
 
 

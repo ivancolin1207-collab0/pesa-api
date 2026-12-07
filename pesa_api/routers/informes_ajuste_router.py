@@ -43,6 +43,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     _hidrata_row_informe,
     _json_dumps_safe,
     _json_loads_safe,
+    _match_kpi_puesto_en_filas,
     _recalcular_y_normalizar_payload,
     _to_float_opt,
     actualizar_consecutivo_config_async,
@@ -54,6 +55,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     construir_cuerpo_correo_multi_informes_html,
     construir_destinatarios_con_cc_recepcion,
     enviar_correo_multi_informes_smtp_sync,
+    es_puesto_generico_firma,
     filtrar_y_unificar_bandeja,
     normalizar_estado_informe,
     obtener_consecutivo_config_async,
@@ -62,6 +64,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     preparar_adjuntos_multi_informes,
     registrar_lote_envio_async,
     reservar_consecutivo_informe_async,
+    resolver_puesto_firmante_async,
     sanear_firma_png_b64,
     validar_patrones_para_estado,
 )
@@ -189,7 +192,7 @@ async def get_mi_firma_perfil(
         row = await db.fetchrow(
             """
             SELECT id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Usuario'),
-                   COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                   COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
                    COALESCE(NULLIF(TRIM(firma_base64), ''), '') AS fb64,
                    COALESCE(NULLIF(TRIM(firma_digital), ''), '') AS fdig,
                    firma_actualizada_at, COALESCE(firma_recabada_por, ''),
@@ -204,7 +207,7 @@ async def get_mi_firma_perfil(
         row = await db.fetchrow(
             """
             SELECT id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Usuario'),
-                   COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                   COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
                    COALESCE(NULLIF(TRIM(firma_base64), ''), '') AS fb64,
                    COALESCE(NULLIF(TRIM(firma_digital), ''), '') AS fdig,
                    firma_actualizada_at, COALESCE(firma_recabada_por, ''),
@@ -228,6 +231,25 @@ async def get_mi_firma_perfil(
         except Exception:
             pass
 
+    puesto_raw = str(row[4] or "").strip()
+    puesto_resuelto = ""
+    if puesto_raw and not es_puesto_generico_firma(puesto_raw):
+        puesto_resuelto = puesto_raw
+    else:
+        try:
+            k_rows = await db.fetch(
+                "SELECT usuario_id, COALESCE(nombre_completo, '') AS nombre_completo, "
+                "COALESCE(NULLIF(TRIM(puesto), ''), '') AS puesto "
+                "FROM kpi_global_personal WHERE COALESCE(activo, TRUE) = TRUE"
+            )
+            kpi_p = _match_kpi_puesto_en_filas(k_rows, row["id"], row["nombre_completo"])
+            if kpi_p and not es_puesto_generico_firma(kpi_p):
+                puesto_resuelto = kpi_p
+            elif not es_puesto_generico_firma(puesto_raw):
+                puesto_resuelto = puesto_raw
+        except Exception:
+            puesto_resuelto = "" if es_puesto_generico_firma(puesto_raw) else puesto_raw
+
     upd = row["firma_actualizada_at"]
     sol_at = row["firma_solicitada_at"]
     return {
@@ -238,7 +260,7 @@ async def get_mi_firma_perfil(
         "nombre_completo": row["nombre_completo"],
         "usuario": row[2],
         "rol": row[3],
-        "puesto_firma": row[4],
+        "puesto_firma": puesto_resuelto,
         "tiene_firma": bool(firma_b64.strip()),
         "firma_base64": firma_b64,
         "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
@@ -248,7 +270,7 @@ async def get_mi_firma_perfil(
     }
 
 
-@router.put("/usuarios/mi-firma", summary="Actualizar firma del usuario autenticado")
+@router.put("/usuarios/mi-firma", summary="Actualizar firma y/o puesto de firma del usuario autenticado")
 @router.post("/usuarios/mi-firma", include_in_schema=False)
 async def put_mi_firma_perfil(
     body: MiFirmaBody,
@@ -257,13 +279,57 @@ async def put_mi_firma_perfil(
 ):
     await asegurar_tablas_informes_async(db)
     raw_b64 = body.firma_base64 or body.firma_digital
+    uid = int(current_user.get("id") or current_user.get("id_tecnico") or 0)
+    puesto_clean = (body.puesto_firma or "").strip() or None
+
+    if not str(raw_b64 or "").strip():
+        if body.puesto_firma is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Debes enviar una firma o un puesto para firma.",
+            )
+        row = await db.fetchrow(
+            """
+            UPDATE cat_tecnicos
+            SET puesto_firma = $1
+            WHERE id = $2
+            RETURNING id, nombre_completo, COALESCE(rol, ''),
+                      COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
+                      firma_actualizada_at,
+                      COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') AS fb64,
+                      COALESCE(firma_solicitada_tablet, FALSE) AS firma_solicitada_tablet,
+                      firma_solicitada_at
+            """,
+            puesto_clean,
+            uid,
+        )
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado.")
+        row_d = dict(row) if not isinstance(row, (list, tuple)) else {}
+        upd = row["firma_actualizada_at"] if row_d else row[4]
+        sol_at = row_d.get("firma_solicitada_at") if row_d else (row[7] if len(row) > 7 else None)
+        fb64_cur = str((row_d.get("fb64") if row_d else (row[5] if len(row) > 5 else "")) or "").strip()
+        sol_tab = bool(row_d.get("firma_solicitada_tablet") if row_d else (row[6] if len(row) > 6 else False))
+        return {
+            "ok": True,
+            "usuario_id": row["id"] if row_d else row[0],
+            "id": row["id"] if row_d else row[0],
+            "nombre": row["nombre_completo"] if row_d else row[1],
+            "nombre_completo": row["nombre_completo"] if row_d else row[1],
+            "rol": row[2],
+            "puesto_firma": row[3],
+            "tiene_firma": bool(fb64_cur),
+            "firma_base64": fb64_cur,
+            "firma_actualizada_at": upd.isoformat() if hasattr(upd, "isoformat") else upd,
+            "firma_solicitada_tablet": sol_tab,
+            "firma_solicitada_at": sol_at.isoformat() if hasattr(sol_at, "isoformat") else sol_at,
+        }
+
     try:
         firma_b64 = sanear_firma_png_b64(raw_b64)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    uid = int(current_user.get("id") or current_user.get("id_tecnico") or 0)
-    puesto_clean = (body.puesto_firma or "").strip() or None
     row = await db.fetchrow(
         """
         UPDATE cat_tecnicos
@@ -276,7 +342,7 @@ async def put_mi_firma_perfil(
             firma_solicitada_at = NULL
         WHERE id = $4
         RETURNING id, nombre_completo, COALESCE(rol, ''),
-                  COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                  COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
                   firma_actualizada_at
         """,
         firma_b64,
@@ -696,6 +762,13 @@ async def precargar_desde_os(
             pass
     borrador["firma_tecnico_b64"] = ft
     borrador["firma_tecnico_base64"] = ft
+    borrador["tecnico_puesto"] = await resolver_puesto_firmante_async(
+        db,
+        usuario_id=borrador.get("tecnico_id"),
+        nombre=borrador.get("tecnico_nombre") or "",
+        puesto_guardado=borrador.get("tecnico_puesto") or "",
+        es_revisor=False,
+    )
     borrador["correo_cliente_sugerido"] = str(
         os_row.get("correo_cliente_sugerido") or borrador.get("correo_destino") or ""
     ).strip()
@@ -1033,6 +1106,22 @@ async def _fetch_informe_full(db, informe_id: int) -> dict:
     out["reviso_firma_b64"] = fr
     out["firma_revisor_base64"] = fr
 
+    out["tecnico_puesto"] = await resolver_puesto_firmante_async(
+        db,
+        usuario_id=out.get("tecnico_id"),
+        nombre=out.get("tecnico_nombre") or "",
+        puesto_guardado=out.get("tecnico_puesto") or "",
+        es_revisor=False,
+    )
+    if normalizar_estado_informe(out.get("estado")) == ESTADO_APROBADO or str(out.get("reviso_nombre") or "").strip():
+        out["reviso_puesto"] = await resolver_puesto_firmante_async(
+            db,
+            usuario_id=out.get("reviso_usuario_id"),
+            nombre=out.get("reviso_nombre") or "",
+            puesto_guardado=out.get("reviso_puesto") or "",
+            es_revisor=True,
+        )
+
     if not str(out.get("correo_cliente_sugerido") or "").strip():
         try:
             r_mail = await db.fetchrow(
@@ -1363,7 +1452,7 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
     u_row = await db.fetchrow(
         """
         SELECT id, nombre_completo, COALESCE(rol, 'Usuario') AS rol,
-               COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, 'Control de Calidad')) AS puesto,
+               COALESCE(NULLIF(TRIM(puesto_firma), ''), '') AS puesto,
                COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '') AS firma_b64
         FROM cat_tecnicos
         WHERE id = $1
@@ -1385,6 +1474,15 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
     except Exception:
         pass
 
+    puesto_raw = str((dict(u_row).get("puesto") if not isinstance(u_row, (list, tuple)) else u_row[3]) or "").strip()
+    reviso_puesto_real = await resolver_puesto_firmante_async(
+        db,
+        usuario_id=u_row["id"],
+        nombre=u_row["nombre_completo"],
+        puesto_guardado=puesto_raw,
+        es_revisor=True,
+    )
+
     async with _tx_async(db):
         inf = await _fetch_informe_full(db, informe_id)
         try:
@@ -1400,7 +1498,7 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
         inf["folio_bloqueado"] = True
         inf["reviso_usuario_id"] = u_row["id"]
         inf["reviso_nombre"] = u_row["nombre_completo"]
-        inf["reviso_puesto"] = u_row["puesto"]
+        inf["reviso_puesto"] = reviso_puesto_real
         inf["reviso_firma_b64"] = firma_revisor_saneada
         inf["reviso_fecha"] = now_dt.isoformat()
         inf["nota_correccion"] = ""
@@ -1419,7 +1517,7 @@ async def ejecutar_revisar_y_firmar_informe(informe_id: int, db, current_user: d
                 updated_at = NOW()
             WHERE id = $8
             """,
-            u_row["id"], u_row["nombre_completo"], u_row["puesto"],
+            u_row["id"], u_row["nombre_completo"], reviso_puesto_real,
             firma_revisor_saneada, now_dt, ESTADO_APROBADO, pdf_b64, int(informe_id), num,
         )
     out = await _fetch_informe_full(db, informe_id)

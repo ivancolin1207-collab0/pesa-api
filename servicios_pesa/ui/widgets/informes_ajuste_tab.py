@@ -3705,6 +3705,7 @@ class InformesAjusteTab(QWidget):
                 "enviado_a_correo",
                 "enviado_por",
                 "updated_at",
+                "tecnico_puesto",
                 "reviso_nombre",
                 "reviso_puesto",
                 "reviso_fecha",

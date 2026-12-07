@@ -407,6 +407,7 @@ class TecnicoRepository(BaseRepository):
                 "usuario": data.get("usuario") or "",
                 "rol": data.get("rol") or "Técnico",
                 "roles": data.get("roles"),
+                "puesto_firma": data.get("puesto_firma"),
                 "password": data.get("password") or None,
                 "telefono": data.get("telefono"),
                 "email": data.get("email"),
@@ -419,6 +420,7 @@ class TecnicoRepository(BaseRepository):
             "usuario":         data.get("usuario") or "",
             "rol":             data.get("rol") or "Técnico",
             "roles":           roles_json,
+            "puesto_firma":    data.get("puesto_firma"),
             "telefono":        data.get("telefono"),
             "email":           data.get("email"),
         }
@@ -427,8 +429,8 @@ class TecnicoRepository(BaseRepository):
         if pwd:
             params["password_hash"] = _hash_password(pwd)
             query_with_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, password_hash, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(password_hash)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, password_hash, telefono, email)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(password_hash)s, %(telefono)s, %(email)s)
                 RETURNING *
             """
             query_without_roles = """
@@ -438,8 +440,8 @@ class TecnicoRepository(BaseRepository):
             """
         else:
             query_with_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, telefono, email)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(telefono)s, %(email)s)
                 RETURNING *
             """
             query_without_roles = """
@@ -448,12 +450,13 @@ class TecnicoRepository(BaseRepository):
                 RETURNING *
             """
 
-        # Intentar con columna 'roles'; si no existe, fallback sin ella
+        # Intentar con columna 'roles'/'puesto_firma'; si no existe, fallback sin ella
         try:
             row = self._write(query_with_roles, params, returning=True)
         except Exception as e:
-            if "roles" in str(e).lower() or "no existe la columna" in str(e).lower():
-                logger.warning("Columna 'roles' no disponible, usando fallback: %s", e)
+            el = str(e).lower()
+            if "roles" in el or "puesto_firma" in el or "no existe la columna" in el:
+                logger.warning("Columna 'roles'/'puesto_firma' no disponible, usando fallback: %s", e)
                 row = self._write(query_without_roles, params, returning=True)
             else:
                 raise
@@ -463,7 +466,7 @@ class TecnicoRepository(BaseRepository):
     def update(self, record_id: int, data: dict) -> dict:
         """
         Actualiza un técnico en la base de datos (cat_tecnicos).
-        Incluye la columna 'roles' (JSON) si existe; fallback si no.
+        Incluye 'roles' (JSON) y 'puesto_firma' si existen; fallback si no.
         Si data contiene 'password' (no vacío), incluye password_hash en la actualización.
         """
         if _use_api():
@@ -472,6 +475,7 @@ class TecnicoRepository(BaseRepository):
                 "usuario": data.get("usuario") or "",
                 "rol": data.get("rol") or "Técnico",
                 "roles": data.get("roles"),
+                "puesto_firma": data.get("puesto_firma"),
                 "password": data.get("password") or None,
                 "telefono": data.get("telefono"),
                 "email": data.get("email"),
@@ -485,6 +489,7 @@ class TecnicoRepository(BaseRepository):
             "usuario":         data.get("usuario") or "",
             "rol":             data.get("rol") or "Técnico",
             "roles":           roles_json,
+            "puesto_firma":    data.get("puesto_firma"),
             "telefono":        data.get("telefono"),
             "email":           data.get("email"),
         }
@@ -498,6 +503,7 @@ class TecnicoRepository(BaseRepository):
                     usuario         = %(usuario)s,
                     rol             = %(rol)s,
                     roles           = %(roles)s,
+                    puesto_firma    = %(puesto_firma)s,
                     password_hash   = %(password_hash)s,
                     telefono        = %(telefono)s,
                     email           = %(email)s
@@ -522,6 +528,7 @@ class TecnicoRepository(BaseRepository):
                     usuario         = %(usuario)s,
                     rol             = %(rol)s,
                     roles           = %(roles)s,
+                    puesto_firma    = %(puesto_firma)s,
                     telefono        = %(telefono)s,
                     email           = %(email)s
                 WHERE id = %(id)s
@@ -541,8 +548,9 @@ class TecnicoRepository(BaseRepository):
         try:
             row = self._write(query_with_roles, params, returning=True)
         except Exception as e:
-            if "roles" in str(e).lower() or "no existe la columna" in str(e).lower():
-                logger.warning("Columna 'roles' no disponible, usando fallback: %s", e)
+            el = str(e).lower()
+            if "roles" in el or "puesto_firma" in el or "no existe la columna" in el:
+                logger.warning("Columna 'roles'/'puesto_firma' no disponible, usando fallback: %s", e)
                 row = self._write(query_without_roles, params, returning=True)
             else:
                 raise

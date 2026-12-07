@@ -23,6 +23,7 @@ import smtplib
 import sqlite3
 import ssl
 import threading
+import unicodedata
 import zipfile
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -103,6 +104,264 @@ def ahora_mexico_naive() -> datetime:
 
 class SinFirmaRevisorError(ValueError):
     """Error explícito cuando el revisor (Admin/Logística/Recepción) aún no tiene firma."""
+
+
+_PUESTOS_GENERICOS_FIRMA = frozenset({
+    "",
+    "administrador",
+    "admin",
+    "superadmin",
+    "usuario",
+    "control de calidad",
+    "recepcion",
+    "logistica",
+    "tecnico",
+    "servicio",
+    "revisor",
+})
+
+
+def _norm_txt_sin_acentos(val: Optional[str]) -> str:
+    txt = unicodedata.normalize("NFD", str(val or "").strip())
+    ascii_txt = "".join(ch for ch in txt if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", ascii_txt).strip().lower()
+
+
+def es_puesto_generico_firma(val: Optional[str]) -> bool:
+    return _norm_txt_sin_acentos(val) in _PUESTOS_GENERICOS_FIRMA
+
+
+def _embellecer_puesto_kpi(val: Optional[str]) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    norm = _norm_txt_sin_acentos(s)
+    if norm == "jefe de servicio":
+        return "Jefe de Servicio"
+    if norm == "tecnico de servicio":
+        return "Técnico de Servicio"
+    return s
+
+
+def _match_kpi_puesto_en_filas(
+    rows: Any,
+    usuario_id: Optional[int],
+    nombre: Optional[str],
+) -> str:
+    if not rows:
+        return ""
+    uid_int: Optional[int] = None
+    try:
+        if usuario_id is not None and int(usuario_id) > 0:
+            uid_int = int(usuario_id)
+    except Exception:
+        uid_int = None
+
+    items = []
+    for r in rows:
+        try:
+            d = dict(r)
+        except Exception:
+            d = {
+                "usuario_id": r[0] if len(r) > 0 else None,
+                "nombre_completo": r[1] if len(r) > 1 else "",
+                "puesto": r[2] if len(r) > 2 else "",
+            }
+        items.append(d)
+
+    if uid_int is not None:
+        for d in items:
+            try:
+                if d.get("usuario_id") is not None and int(d["usuario_id"]) == uid_int:
+                    p = str(d.get("puesto") or "").strip()
+                    if p:
+                        return p
+            except Exception:
+                pass
+
+    nom_norm = _norm_txt_sin_acentos(nombre)
+    if not nom_norm:
+        return ""
+
+    for d in items:
+        if _norm_txt_sin_acentos(d.get("nombre_completo")) == nom_norm:
+            p = str(d.get("puesto") or "").strip()
+            if p:
+                return p
+
+    toks_q = {t for t in nom_norm.split() if len(t) >= 2}
+    if len(toks_q) >= 2:
+        for d in items:
+            toks_r = {t for t in _norm_txt_sin_acentos(d.get("nombre_completo")).split() if len(t) >= 2}
+            if toks_r and (toks_q <= toks_r or toks_r <= toks_q):
+                p = str(d.get("puesto") or "").strip()
+                if p:
+                    return p
+    return ""
+
+
+def seleccionar_puesto_firmante(
+    *,
+    puesto_firma: Optional[str],
+    kpi_puesto: Optional[str],
+    puesto_guardado: Optional[str] = None,
+    es_revisor: bool = False,
+) -> str:
+    """Prioridad: puesto_firma no genérico -> kpi_global_personal.puesto -> puesto_guardado no genérico -> fallback."""
+    pf = str(puesto_firma or "").strip()
+    if pf and not es_puesto_generico_firma(pf):
+        return _embellecer_puesto_kpi(pf)
+
+    kp = str(kpi_puesto or "").strip()
+    if kp and not es_puesto_generico_firma(kp):
+        return _embellecer_puesto_kpi(kp)
+
+    pg = str(puesto_guardado or "").strip()
+    if pg and not es_puesto_generico_firma(pg):
+        return _embellecer_puesto_kpi(pg)
+
+    return "Jefe de Servicio" if es_revisor else "Técnico de Servicio"
+
+
+async def resolver_puesto_firmante_async(
+    db: Any,
+    *,
+    usuario_id: Optional[int] = None,
+    nombre: Optional[str] = None,
+    puesto_guardado: Optional[str] = None,
+    es_revisor: bool = False,
+) -> str:
+    puesto_firma = ""
+    uid_lookup = usuario_id
+    nom_clean = str(nombre or "").strip()
+
+    try:
+        row_t = None
+        if uid_lookup is not None and int(uid_lookup) > 0:
+            row_t = await db.fetchrow(
+                "SELECT id, COALESCE(nombre_completo, '') AS nombre_completo, "
+                "COALESCE(NULLIF(TRIM(puesto_firma), ''), '') AS puesto_firma "
+                "FROM cat_tecnicos WHERE id = $1 LIMIT 1",
+                int(uid_lookup),
+            )
+        if not row_t and nom_clean:
+            row_t = await db.fetchrow(
+                "SELECT id, COALESCE(nombre_completo, '') AS nombre_completo, "
+                "COALESCE(NULLIF(TRIM(puesto_firma), ''), '') AS puesto_firma "
+                "FROM cat_tecnicos WHERE LOWER(TRIM(nombre_completo)) = LOWER(TRIM($1)) LIMIT 1",
+                nom_clean,
+            )
+        if row_t:
+            row_d = dict(row_t)
+            if not uid_lookup and row_d.get("id"):
+                uid_lookup = int(row_d["id"])
+            if not nom_clean and row_d.get("nombre_completo"):
+                nom_clean = str(row_d["nombre_completo"]).strip()
+            puesto_firma = str(row_d.get("puesto_firma") or "").strip()
+    except Exception:
+        puesto_firma = ""
+
+    if puesto_firma and not es_puesto_generico_firma(puesto_firma):
+        return seleccionar_puesto_firmante(
+            puesto_firma=puesto_firma,
+            kpi_puesto="",
+            puesto_guardado=puesto_guardado,
+            es_revisor=es_revisor,
+        )
+
+    kpi_puesto = ""
+    try:
+        k_rows = await db.fetch(
+            "SELECT usuario_id, COALESCE(nombre_completo, '') AS nombre_completo, "
+            "COALESCE(NULLIF(TRIM(puesto), ''), '') AS puesto "
+            "FROM kpi_global_personal WHERE COALESCE(activo, TRUE) = TRUE"
+        )
+        kpi_puesto = _match_kpi_puesto_en_filas(k_rows, uid_lookup, nom_clean)
+    except Exception:
+        kpi_puesto = ""
+
+    return seleccionar_puesto_firmante(
+        puesto_firma=puesto_firma,
+        kpi_puesto=kpi_puesto,
+        puesto_guardado=puesto_guardado,
+        es_revisor=es_revisor,
+    )
+
+
+def resolver_puesto_firmante_sync(
+    conn: Any,
+    *,
+    usuario_id: Optional[int] = None,
+    nombre: Optional[str] = None,
+    puesto_guardado: Optional[str] = None,
+    es_revisor: bool = False,
+) -> str:
+    puesto_firma = ""
+    uid_lookup = usuario_id
+    nom_clean = str(nombre or "").strip()
+
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                row_t = None
+                if uid_lookup is not None and int(uid_lookup) > 0:
+                    cur.execute(
+                        "SELECT id, COALESCE(nombre_completo, ''), COALESCE(NULLIF(TRIM(puesto_firma), ''), '') "
+                        "FROM cat_tecnicos WHERE id = %s LIMIT 1",
+                        (int(uid_lookup),),
+                    )
+                    row_t = cur.fetchone()
+                if not row_t and nom_clean:
+                    cur.execute(
+                        "SELECT id, COALESCE(nombre_completo, ''), COALESCE(NULLIF(TRIM(puesto_firma), ''), '') "
+                        "FROM cat_tecnicos WHERE LOWER(TRIM(nombre_completo)) = LOWER(TRIM(%s)) LIMIT 1",
+                        (nom_clean,),
+                    )
+                    row_t = cur.fetchone()
+                if row_t:
+                    if not uid_lookup and row_t[0]:
+                        uid_lookup = int(row_t[0])
+                    if not nom_clean and row_t[1]:
+                        nom_clean = str(row_t[1]).strip()
+                    puesto_firma = str(row_t[2] or "").strip()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            puesto_firma = ""
+
+    if puesto_firma and not es_puesto_generico_firma(puesto_firma):
+        return seleccionar_puesto_firmante(
+            puesto_firma=puesto_firma,
+            kpi_puesto="",
+            puesto_guardado=puesto_guardado,
+            es_revisor=es_revisor,
+        )
+
+    kpi_puesto = ""
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT usuario_id, COALESCE(nombre_completo, ''), COALESCE(NULLIF(TRIM(puesto), ''), '') "
+                    "FROM kpi_global_personal WHERE COALESCE(activo, TRUE) = TRUE"
+                )
+                k_rows = cur.fetchall() or []
+            kpi_puesto = _match_kpi_puesto_en_filas(k_rows, uid_lookup, nom_clean)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            kpi_puesto = ""
+
+    return seleccionar_puesto_firmante(
+        puesto_firma=puesto_firma,
+        kpi_puesto=kpi_puesto,
+        puesto_guardado=puesto_guardado,
+        es_revisor=es_revisor,
+    )
 
     error_code = "SIN_FIRMA_REVISOR"
 
@@ -757,6 +1016,7 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS nota_correccion TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS folio_bloqueado BOOLEAN DEFAULT FALSE;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS tecnico_puesto TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_correo_at TIMESTAMP;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_a_correo TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_por TEXT;",
@@ -3969,7 +4229,23 @@ class InformeAjusteDesktopRepo:
                 if not row:
                     return None
                 cols = [d[0] for d in cur.description]
-                return _hidrata_row_informe(dict(zip(cols, row)))
+                out = _hidrata_row_informe(dict(zip(cols, row)))
+                out["tecnico_puesto"] = resolver_puesto_firmante_sync(
+                    conn,
+                    usuario_id=out.get("tecnico_id"),
+                    nombre=out.get("tecnico_nombre") or "",
+                    puesto_guardado=out.get("tecnico_puesto") or "",
+                    es_revisor=False,
+                )
+                if normalizar_estado_informe(out.get("estado")) == ESTADO_APROBADO or str(out.get("reviso_nombre") or "").strip():
+                    out["reviso_puesto"] = resolver_puesto_firmante_sync(
+                        conn,
+                        usuario_id=out.get("reviso_usuario_id"),
+                        nombre=out.get("reviso_nombre") or "",
+                        puesto_guardado=out.get("reviso_puesto") or "",
+                        es_revisor=True,
+                    )
+                return out
         finally:
             self._put_pg_conn(conn)
 
@@ -4342,7 +4618,7 @@ class InformeAjusteDesktopRepo:
                 cur.execute(
                     """
                     SELECT id, nombre_completo, COALESCE(rol, 'Usuario'),
-                           COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, 'Control de Calidad')),
+                           COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
                            COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), '')
                     FROM cat_tecnicos
                     WHERE id = %s
@@ -4366,6 +4642,14 @@ class InformeAjusteDesktopRepo:
                     raise ValueError("Informe no encontrado.")
                 validar_patrones_para_estado(inf, ESTADO_APROBADO)
 
+                reviso_puesto_real = resolver_puesto_firmante_sync(
+                    conn,
+                    usuario_id=u[0],
+                    nombre=u[1],
+                    puesto_guardado=u[3],
+                    es_revisor=True,
+                )
+
                 es_ent = bool(inf.get("es_entrenamiento")) or str(inf.get("folio_os") or "").upper().startswith("ENT-")
                 num = str(inf.get("numero_informe") or "").strip() or None
                 if not num:
@@ -4375,7 +4659,7 @@ class InformeAjusteDesktopRepo:
                 inf["folio_bloqueado"] = True
                 inf["reviso_usuario_id"] = u[0]
                 inf["reviso_nombre"] = u[1]
-                inf["reviso_puesto"] = u[3]
+                inf["reviso_puesto"] = reviso_puesto_real
                 inf["reviso_firma_b64"] = firma_b64
                 inf["reviso_fecha"] = now_dt.isoformat()
                 inf["nota_correccion"] = ""
@@ -4392,10 +4676,10 @@ class InformeAjusteDesktopRepo:
                         nota_correccion = '', pdf_base64 = %s, updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                     """,
-                    (u[0], u[1], u[3], firma_b64, now_dt, ESTADO_APROBADO, num, pdf_b64, int(informe_id)),
+                    (u[0], u[1], reviso_puesto_real, firma_b64, now_dt, ESTADO_APROBADO, num, pdf_b64, int(informe_id)),
                 )
-                conn.commit()
-                return self.obtener_informe(informe_id) or inf
+            conn.commit()
+            return self.obtener_informe(informe_id) or inf
         except Exception:
             try:
                 conn.rollback()
@@ -4771,7 +5055,7 @@ class InformeAjusteDesktopRepo:
                 cur.execute(
                     """
                     SELECT id, nombre_completo, COALESCE(usuario, ''), COALESCE(rol, 'Usuario'),
-                           COALESCE(NULLIF(TRIM(puesto_firma), ''), COALESCE(rol, '')),
+                           COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
                            COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), ''),
                            firma_actualizada_at, COALESCE(firma_recabada_por, ''),
                            COALESCE(firma_solicitada_tablet, FALSE), firma_solicitada_at
@@ -4784,6 +5068,20 @@ class InformeAjusteDesktopRepo:
                 if not r:
                     raise ValueError("Usuario no encontrado.")
                 b64 = str(r[5] or "").strip()
+                puesto_raw = str(r[4] or "").strip()
+                puesto_res = ""
+                if puesto_raw and not es_puesto_generico_firma(puesto_raw):
+                    puesto_res = puesto_raw
+                else:
+                    try:
+                        cur.execute(
+                            "SELECT usuario_id, COALESCE(nombre_completo, ''), COALESCE(NULLIF(TRIM(puesto), ''), '') "
+                            "FROM kpi_global_personal WHERE COALESCE(activo, TRUE) = TRUE"
+                        )
+                        kpi_p = _match_kpi_puesto_en_filas(cur.fetchall() or [], r[0], r[1])
+                        puesto_res = _embellecer_puesto_kpi(kpi_p) if not es_puesto_generico_firma(kpi_p) else puesto_raw
+                    except Exception:
+                        puesto_res = puesto_raw
                 return {
                     "ok": True,
                     "usuario_id": r[0],
@@ -4792,13 +5090,64 @@ class InformeAjusteDesktopRepo:
                     "nombre_completo": r[1],
                     "usuario": r[2],
                     "rol": r[3],
-                    "puesto_firma": r[4],
+                    "puesto_firma": puesto_res,
                     "tiene_firma": bool(b64),
                     "firma_base64": b64,
                     "firma_actualizada_at": r[6].isoformat() if hasattr(r[6], "isoformat") else r[6],
                     "firma_recabada_por": r[7],
                     "firma_solicitada_tablet": bool(r[8]),
                     "firma_solicitada_at": r[9].isoformat() if hasattr(r[9], "isoformat") else r[9],
+                }
+        finally:
+            self._put_pg_conn(conn)
+
+    def guardar_puesto_firma(self, puesto_firma: str, uid: Optional[int] = None) -> Dict[str, Any]:
+        puesto_clean = str(puesto_firma or "").strip()
+        if not puesto_clean:
+            raise ValueError("Ingresa un puesto para firma válido (ej. Jefe de Servicio, Director General).")
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.put(
+                "/api/usuarios/mi-firma",
+                json_body={"puesto_firma": puesto_clean},
+                timeout=(10.0, 25.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error actualizando puesto de firma en Render")
+            return resp.json() or {}
+        conn = self._get_pg_conn()
+        if conn is None:
+            raise RuntimeError("Sin conexión a PostgreSQL.")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE cat_tecnicos
+                    SET puesto_firma = %s
+                    WHERE id = %s
+                    RETURNING id, nombre_completo, COALESCE(rol, 'Usuario'),
+                              COALESCE(NULLIF(TRIM(puesto_firma), ''), ''),
+                              COALESCE(NULLIF(TRIM(firma_base64), ''), NULLIF(TRIM(firma_digital), ''), ''),
+                              firma_actualizada_at
+                    """,
+                    (puesto_clean, int(uid or 0)),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                if not r:
+                    raise ValueError("Usuario no encontrado.")
+                b64 = str(r[4] or "").strip()
+                return {
+                    "ok": True,
+                    "usuario_id": r[0],
+                    "id": r[0],
+                    "nombre": r[1],
+                    "nombre_completo": r[1],
+                    "rol": r[2],
+                    "puesto_firma": r[3],
+                    "tiene_firma": bool(b64),
+                    "firma_base64": b64,
+                    "firma_actualizada_at": r[5].isoformat() if hasattr(r[5], "isoformat") else r[5],
                 }
         finally:
             self._put_pg_conn(conn)

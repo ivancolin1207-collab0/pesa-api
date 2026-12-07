@@ -1040,11 +1040,55 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     col_gap = 16 * mm
     col_w = (usable_w - col_gap) / 2.0
     line_len = min(65 * mm, col_w - 10 * mm)
-    sub_drop = s_drop_mm * mm
-    min_line_y = 18.0 * mm + sub_drop
+    min_line_y = 24.5 * mm
     eff_sig_gap = max(8.5 * mm, min(s_gap_mm * mm, sig_bar_bottom - min_line_y))
     line_y = sig_bar_bottom - eff_sig_gap
     sig_img_h = min(s_img_mm * mm, max(6.5 * mm, eff_sig_gap - 2.2 * mm))
+
+    def _draw_centered_sig_caption(
+        cx: float,
+        top_y: float,
+        max_w: float,
+        nombre: str,
+        puesto: str,
+        *,
+        pending_text: Optional[str] = None,
+    ) -> None:
+        if pending_text:
+            st = ParagraphStyle(
+                name="_sig_pending_cap",
+                fontName="Helvetica-Oblique",
+                fontSize=8.0,
+                leading=9.8,
+                textColor=TEXT_MUTED,
+                alignment=TA_CENTER,
+            )
+            par = Paragraph(_xml_escape(pending_text), st)
+        else:
+            markup = f"<b>{_xml_escape(nombre)}</b> - {_xml_escape(puesto)}"
+            st = ParagraphStyle(
+                name="_sig_cap_80",
+                fontName="Helvetica",
+                fontSize=8.0,
+                leading=9.8,
+                textColor=TEXT_DARK,
+                alignment=TA_CENTER,
+            )
+            par = Paragraph(markup, st)
+            _, ph_test = par.wrapOn(c, max_w, 18 * mm)
+            if ph_test > 12.0 * mm:
+                st = ParagraphStyle(
+                    name="_sig_cap_72",
+                    fontName="Helvetica",
+                    fontSize=7.2,
+                    leading=8.6,
+                    textColor=TEXT_DARK,
+                    alignment=TA_CENTER,
+                )
+                par = Paragraph(markup, st)
+        _, ph = par.wrapOn(c, max_w, 18 * mm)
+        draw_y = max(16.0 * mm, top_y - ph)
+        par.drawOn(c, cx - max_w / 2.0, draw_y)
 
     # Columna izquierda: Técnico
     left_cx = margin + col_w / 2.0
@@ -1066,14 +1110,14 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.setStrokeColor(TEXT_DARK)
     c.setLineWidth(0.7)
     c.line(left_cx - line_len / 2.0, line_y, left_cx + line_len / 2.0, line_y)
-    c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 8.4)
-    c.drawCentredString(left_cx, line_y - 3.8 * mm, _clean_pdf_txt(datos.get("tecnico_nombre") or "Técnico Responsable"))
-    c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica", 7.0)
-    c.drawCentredString(left_cx, line_y - sub_drop, "Elaboró - Técnico de Servicio")
+    tec_nom = _clean_pdf_txt(datos.get("tecnico_nombre") or "Técnico Responsable")
+    tec_puesto = _clean_pdf_txt(
+        datos.get("tecnico_puesto") or datos.get("puesto_tecnico") or "Técnico de Servicio",
+        "Técnico de Servicio",
+    )
+    _draw_centered_sig_caption(left_cx, line_y - 1.6 * mm, col_w - 2.0 * mm, tec_nom, tec_puesto)
 
-    # Columna derecha: Revisó y Autorizó
+    # Columna derecha: Revisor / Autorizador
     right_cx = margin + col_w + col_gap + col_w / 2.0
     firma_rev_raw = datos.get("reviso_firma_b64") or datos.get("firma_revisor_base64") or ""
     rev_img = _decode_b64_image(firma_rev_raw) if esta_aprobado else None
@@ -1090,29 +1134,23 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             )
         except Exception:
             pass
-    elif not esta_aprobado:
-        c.setFillColor(TEXT_LIGHT_HINT)
-        c.setFont("Helvetica-Oblique", 8.0)
-        c.drawCentredString(right_cx, line_y + max(3.5 * mm, sig_img_h * 0.4), "Pendiente de firma")
 
     c.setStrokeColor(TEXT_DARK)
     c.setLineWidth(0.7)
     c.line(right_cx - line_len / 2.0, line_y, right_cx + line_len / 2.0, line_y)
-    c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 8.4)
-    rev_nom = _clean_pdf_txt(datos.get("reviso_nombre") or "Control de Calidad") if esta_aprobado else "Revisó y Autorizó"
-    c.drawCentredString(right_cx, line_y - 3.8 * mm, rev_nom)
-    c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica", 6.6)
     if esta_aprobado:
-        puesto_txt = _clean_pdf_txt(datos.get("reviso_puesto") or "Control de Calidad")
-        rev_fecha = _fmt_fecha(datos.get("reviso_fecha")) if datos.get("reviso_fecha") else ""
-        sub_rev = f"Revisó y Autorizó - {puesto_txt} - Pesaje Sistemas y Automatización"
-        if rev_fecha:
-            sub_rev = f"{sub_rev} | {rev_fecha}"
+        rev_nom = _clean_pdf_txt(datos.get("reviso_nombre") or "Jefe de Servicio")
+        rev_puesto = _clean_pdf_txt(datos.get("reviso_puesto") or "Jefe de Servicio", "Jefe de Servicio")
+        _draw_centered_sig_caption(right_cx, line_y - 1.6 * mm, col_w - 2.0 * mm, rev_nom, rev_puesto)
     else:
-        sub_rev = "Control de Calidad - Pesaje Sistemas y Automatización"
-    c.drawCentredString(right_cx, line_y - sub_drop, sub_rev)
+        _draw_centered_sig_caption(
+            right_cx,
+            line_y - 1.6 * mm,
+            col_w - 2.0 * mm,
+            "",
+            "",
+            pending_text="Pendiente de aprobación",
+        )
 
     if es_ent:
         _draw_training_watermark(c, w, h)

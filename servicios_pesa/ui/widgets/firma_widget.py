@@ -20,7 +20,7 @@ from PyQt6.QtCore import Qt, QPointF, QRectF, QThread, QRunnable, QThreadPool, Q
 from PyQt6.QtGui import QPainter, QPen, QColor, QImage, QPixmap, QPainterPath
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFrame, QMessageBox, QSizePolicy, QDialog,
+    QFrame, QMessageBox, QSizePolicy, QDialog, QLineEdit,
 )
 
 from auth.session_context import session as _session
@@ -90,10 +90,11 @@ class _SaveFirmaWorker(QThread):
     saved_ok = pyqtSignal(str, int)
     failed = pyqtSignal(str)
 
-    def __init__(self, uid: int, b64_png: str, parent=None):
+    def __init__(self, uid: int, b64_png: str, puesto_firma: Optional[str] = None, parent=None):
         super().__init__(parent)
         self._uid = uid
         self._b64 = b64_png
+        self._puesto = (puesto_firma or "").strip() or None
 
     def run(self) -> None:
         closed_orders: list[tuple] = []
@@ -103,9 +104,12 @@ class _SaveFirmaWorker(QThread):
 
             b64_clean = sanear_firma_png_b64(self._b64)
             if api_client.should_use_api():
+                body = {"firma_base64": b64_clean}
+                if self._puesto is not None:
+                    body["puesto_firma"] = self._puesto
                 resp = api_client.put(
                     "/api/usuarios/mi-firma",
-                    json_body={"firma_base64": b64_clean},
+                    json_body=body,
                     timeout=(10.0, 30.0),
                 )
                 if getattr(resp, "status_code", 0) != 200:
@@ -125,13 +129,14 @@ class _SaveFirmaWorker(QThread):
                         UPDATE cat_tecnicos
                         SET firma_digital = %s,
                             firma_base64 = %s,
+                            puesto_firma = COALESCE(%s, puesto_firma),
                             firma_actualizada_at = CURRENT_TIMESTAMP,
                             firma_solicitada_tablet = FALSE,
                             firma_solicitada_at = NULL
                         WHERE id = %s
                         RETURNING id
                         """,
-                        (b64_clean, b64_clean, self._uid),
+                        (b64_clean, b64_clean, self._puesto, self._uid),
                     )
                     upd_tec = cur.fetchone()
                     if not upd_tec:
@@ -646,6 +651,29 @@ class FirmaWidget(QWidget):
         self._tablet_banner.hide()
         card_lay.addWidget(self._tablet_banner)
 
+        # Campo editable de puesto/cargo que aparece debajo de la firma en los PDF
+        puesto_row = QHBoxLayout()
+        puesto_row.setSpacing(10)
+        lbl_puesto = QLabel("Puesto para firma")
+        lbl_puesto.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        self._inp_puesto_firma = QLineEdit()
+        self._inp_puesto_firma.setObjectName("inp_puesto_firma")
+        self._inp_puesto_firma.setFixedHeight(36)
+        self._inp_puesto_firma.setPlaceholderText("Ej. Jefe de Servicio, Director General, Técnico de Servicio")
+        self._btn_guardar_puesto = QPushButton("Guardar Puesto")
+        self._btn_guardar_puesto.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_guardar_puesto.setFixedHeight(36)
+        self._btn_guardar_puesto.clicked.connect(self._on_guardar_puesto_clicked)
+        puesto_row.addWidget(lbl_puesto)
+        puesto_row.addWidget(self._inp_puesto_firma, 1)
+        puesto_row.addWidget(self._btn_guardar_puesto)
+        card_lay.addLayout(puesto_row)
+
+        lbl_puesto_hint = QLabel("Se muestra debajo de tu firma en los Informes de Ajuste PDF (Nombre - Puesto).")
+        lbl_puesto_hint.setProperty("role", "muted")
+        lbl_puesto_hint.setStyleSheet("font-size: 11.5px; color: #6E6E73; background: transparent;")
+        card_lay.addWidget(lbl_puesto_hint)
+
         self._img_preview = QLabel("Sin firma registrada")
         self._img_preview.setObjectName("pesa_signature_preview")
         self._img_preview.setProperty("pesa_force_light", True)
@@ -815,6 +843,9 @@ class FirmaWidget(QWidget):
     def _on_firma_meta_loaded(self, meta: dict) -> None:
         self._current_meta = dict(meta or {})
         self._update_meta_label(self._current_meta)
+        puesto_srv = str(self._current_meta.get("puesto_firma") or "").strip()
+        if hasattr(self, "_inp_puesto_firma") and not self._inp_puesto_firma.hasFocus():
+            self._inp_puesto_firma.setText(puesto_srv)
         solicitada = bool(self._current_meta.get("firma_solicitada_tablet"))
         self._tablet_requested = solicitada
         if solicitada:
@@ -1036,6 +1067,36 @@ class FirmaWidget(QWidget):
     def _on_signature_changed(self):
         self._btn_guardar.setEnabled(not self._canvas.is_empty())
 
+    def _on_guardar_puesto_clicked(self) -> None:
+        uid = self._current_uid()
+        if not uid:
+            QMessageBox.warning(self, "Error", "No se identificó el ID de usuario en sesión.")
+            return
+        puesto = self._inp_puesto_firma.text().strip()
+        if not puesto:
+            QMessageBox.warning(self, "Validación", "Ingresa tu puesto o cargo para la firma en PDF (ej. Jefe de Servicio).")
+            self._inp_puesto_firma.setFocus()
+            return
+        self._btn_guardar_puesto.setEnabled(False)
+        self._btn_guardar_puesto.setText("Guardando...")
+
+        def _call():
+            from services.informe_ajuste_service import InformeAjusteDesktopRepo
+            return InformeAjusteDesktopRepo().guardar_puesto_firma(puesto, uid=int(uid))
+
+        def _done(res, err):
+            self._btn_guardar_puesto.setEnabled(True)
+            self._btn_guardar_puesto.setText("Guardar Puesto")
+            if err:
+                QMessageBox.critical(self, "Puesto para firma", f"No se pudo guardar el puesto:\n{err}")
+                return
+            if isinstance(res, dict):
+                self._current_meta.update(res)
+                self._update_meta_label(self._current_meta)
+            self._notify_saved(f"Puesto para firma actualizado: {puesto}")
+
+        self._run_async(_call, _done)
+
     def _on_guardar_clicked(self):
         uid = self._current_uid()
         if not uid:
@@ -1052,7 +1113,8 @@ class FirmaWidget(QWidget):
         self._btn_limpiar.setEnabled(False)
         self._btn_cancelar.setEnabled(False)
 
-        self._save_worker = _SaveFirmaWorker(int(uid), b64, self)
+        puesto_txt = self._inp_puesto_firma.text().strip() if hasattr(self, "_inp_puesto_firma") else ""
+        self._save_worker = _SaveFirmaWorker(int(uid), b64, puesto_firma=puesto_txt or None, parent=self)
         self._save_worker.saved_ok.connect(self._on_save_worker_ok)
         self._save_worker.failed.connect(self._on_save_worker_err)
         self._save_worker.start()
