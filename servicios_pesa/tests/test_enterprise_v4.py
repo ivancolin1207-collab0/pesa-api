@@ -10118,5 +10118,296 @@ class TestV454FirmasNombrePuestoYResolucionCargo(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV455ControlRecepcionApiRenderYFechas(unittest.TestCase):
+    """Regresión v4.5.5: Control de Recepción fecha datetime.date asyncpg, periodo, Excel API, SWR y banner error."""
+
+    def test_01_backend_control_recepcion_date_binding_periodo_y_paginacion(self) -> None:
+        import asyncio
+        from datetime import date
+        from unittest import mock
+
+        with mock.patch.dict(
+            sys.modules,
+            TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules(),
+        ):
+            from pesa_api.routers.control_recepcion import ejecutar_get_control_recepcion
+
+            captured_calls = []
+            sample_ordenes = []
+            for idx in range(1, 41):
+                sample_ordenes.append({
+                    "id": idx,
+                    "folio_os": f"OS-26-{900 + idx}",
+                    "fecha": "2026-12-05",
+                    "id_lote": None,
+                    "modalidad": "Digital",
+                    "estado": "CERRADO" if idx % 2 == 0 else "PROCESO",
+                    "estatus": "Cerrado" if idx % 2 == 0 else "Asignada",
+                    "pendiente_firma": False,
+                    "es_entrenamiento": False,
+                    "id_tecnico": 7,
+                    "responsable": "Alan Terrazas" if idx % 2 == 0 else "Néstor Arias",
+                    "empresa": f"Cliente {idx}",
+                    "tipo_servicio": "Ajuste y CCA" if idx % 3 == 0 else "Ajuste",
+                    "numero_cca": "",
+                    "numero_dve": "",
+                    "tiene_pdf": (idx % 2 == 0),
+                    "tiene_adjunto": False,
+                    "pdf_path": None,
+                    "pdf_url": None,
+                })
+            sample_ordenes.append({
+                "id": 999,
+                "folio_os": "ENT-OS-26-001",
+                "fecha": "2026-12-05",
+                "id_lote": None,
+                "modalidad": "Digital",
+                "estado": "CERRADO",
+                "estatus": "Cerrado",
+                "pendiente_firma": False,
+                "es_entrenamiento": True,
+                "id_tecnico": 7,
+                "responsable": "Entrenamiento",
+                "empresa": "Demo ENT",
+                "tipo_servicio": "Ajuste",
+                "numero_cca": "",
+                "numero_dve": "",
+                "tiene_pdf": True,
+                "tiene_adjunto": False,
+            })
+
+            class _DB:
+                async def execute(self, sql, *args):
+                    return "OK"
+
+                async def fetch(self, sql, *args):
+                    captured_calls.append((sql, args))
+                    if "from control_recepcion" in sql.lower():
+                        return []
+                    return list(sample_ordenes)
+
+            u_adm = {"id": 2, "username": "ivancolin1207", "role": "ADMIN"}
+
+            async def _run():
+                # 1) Rango explícito 'Este Mes' pasa datetime.date reales a asyncpg (jamás str)
+                captured_calls.clear()
+                res_mes = await ejecutar_get_control_recepcion(
+                    _DB(),
+                    u_adm,
+                    desde="2026-12-01",
+                    hasta="2026-12-07",
+                    page=1,
+                    page_size=35,
+                )
+                os_sql, os_args = next(c for c in captured_calls if "from ordenes_servicio" in c[0].lower())
+                self.assertGreaterEqual(len(os_args), 3)
+                self.assertIsInstance(os_args[0], date)
+                self.assertIsInstance(os_args[1], date)
+                self.assertEqual(os_args[0], date(2026, 12, 1))
+                self.assertEqual(os_args[1], date(2026, 12, 7))
+                self.assertIn("os.fecha::date >= $1", os_sql)
+                self.assertIn("os.fecha::date <= $2", os_sql)
+                self.assertNotIn("$1::date", os_sql)
+                self.assertNotIn("$2::date", os_sql)
+
+                self.assertEqual(res_mes["total"], 40)
+                self.assertEqual(res_mes["page"], 1)
+                self.assertEqual(res_mes["page_size"], 35)
+                self.assertEqual(res_mes["total_pages"], 2)
+                self.assertEqual(len(res_mes["items"]), 35)
+                self.assertEqual(len(res_mes["filas"]), 35)
+                self.assertFalse(any(str(x.get("grupo_key", "")).startswith("ENT-") for x in res_mes["items"]))
+                self.assertIn("Alan Terrazas", res_mes["responsables"])
+                k = res_mes["kpis"]
+                for req_k in ("pendientes_factura", "cert_bs_pendientes", "certificados_bs_pendientes", "sin_confirmar_os", "faltan_escaneo"):
+                    self.assertIn(req_k, k)
+
+                # 2) periodo='mes' sin desde/hasta resuelve rango date automáticamente
+                captured_calls.clear()
+                res_p = await ejecutar_get_control_recepcion(_DB(), u_adm, periodo="mes")
+                _, os_args_p = next(c for c in captured_calls if "from ordenes_servicio" in c[0].lower())
+                self.assertIsInstance(os_args_p[0], date)
+                self.assertIsInstance(os_args_p[1], date)
+                self.assertEqual(len(res_p["items"]), 40)
+
+                # 3) periodo='todo' devuelve todos sin parámetros de fecha
+                captured_calls.clear()
+                res_todo = await ejecutar_get_control_recepcion(_DB(), u_adm, periodo="todo")
+                _, os_args_t = next(c for c in captured_calls if "from ordenes_servicio" in c[0].lower())
+                self.assertEqual(len(os_args_t), 1)  # solo limit
+                self.assertEqual(res_todo["total"], 40)
+
+            asyncio.run(_run())
+
+    def test_02_backend_exportar_excel_endpoint_y_rbac_403(self) -> None:
+        from unittest import mock
+        import io
+        import openpyxl
+
+        with mock.patch.dict(
+            sys.modules,
+            TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules(),
+        ):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import control_recepcion as cr_router
+
+            class _DB:
+                async def execute(self, sql, *args):
+                    return "OK"
+
+                async def fetch(self, sql, *args):
+                    if "from control_recepcion" in sql.lower():
+                        return []
+                    return [{
+                        "id": 10, "folio_os": "OS-26-905", "fecha": "2026-12-07",
+                        "id_lote": None, "modalidad": "Digital", "estado": "CERRADO",
+                        "estatus": "Cerrado", "pendiente_firma": False, "es_entrenamiento": False,
+                        "id_tecnico": 7, "responsable": "Alan Terrazas", "empresa": "Thor Químicos",
+                        "tipo_servicio": "Ajuste y CCA", "numero_cca": "CCA-1", "numero_dve": "",
+                        "tiene_pdf": True, "tiene_adjunto": False,
+                    }]
+
+            app = FastAPI()
+            app.include_router(cr_router.router, prefix="/api/recepcion")
+            app.dependency_overrides[get_db] = lambda: _DB()
+
+            current_holder = {"user": {"id": 9, "username": "tec", "role": "TECNICO"}}
+            app.dependency_overrides[get_current_user] = lambda: current_holder["user"]
+
+            client = TestClient(app)
+            # Técnico bloqueado 403 en /control y /control/excel
+            r_tec = client.get("/api/recepcion/control/excel?desde=2026-12-01&hasta=2026-12-07")
+            self.assertEqual(r_tec.status_code, 403)
+
+            # ADMIN recibe .xlsx válido con fecha string válida y 1 registro
+            current_holder["user"] = {"id": 2, "username": "ivancolin1207", "role": "ADMIN"}
+            r_adm = client.get("/api/recepcion/control/excel?desde=2026-12-01&hasta=2026-12-07")
+            self.assertEqual(r_adm.status_code, 200)
+            self.assertTrue(r_adm.content.startswith(b"PK\x03\x04"))
+            wb = openpyxl.load_workbook(io.BytesIO(r_adm.content))
+            self.assertIn("Thor Químicos", "\n".join(str(c) for row in wb.active.iter_rows(values_only=True) for c in row if c))
+            wb.close()
+
+    def test_03_ui_offscreen_swr_error_banner_y_excel_light_dark(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication
+        import openpyxl
+        from services.api_client import api_client
+        from services.control_recepcion_service import exportar_control_recepcion_xlsx
+        from ui.theme import theme_manager
+        from ui.widgets.control_recepcion_tab import ControlRecepcionTab
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+
+        class _FakeResp:
+            def __init__(self, code, data=None, text=""):
+                self.status_code = code
+                self._data = data
+                self.text = text or (str(data) if data else "")
+
+            def json(self):
+                if self._data is None:
+                    raise ValueError("no json")
+                return self._data
+
+        sample_fila = {
+            "grupo_key": "OS-26-905",
+            "es_lote": False,
+            "fecha": "2026-12-07",
+            "fecha_corta": "07-dic",
+            "empresa": "Thor Químicos",
+            "tipo_servicio": "Ajuste y CCA",
+            "cantidad_asignadas": 1,
+            "folios_asignados": "OS-26-905 Digital",
+            "folios_lista": ["OS-26-905"],
+            "responsable": "Alan Terrazas",
+            "factura": "PENDIENTE",
+            "factura_pendiente": True,
+            "certificado_bs": "PENDIENTE",
+            "certificado_bs_pendiente": True,
+            "certificado_bs_aplica": True,
+            "confirmacion_os": False,
+            "check_os_escaneada": False,
+            "check_os_escaneada_label": "0/1",
+            "no_os_realizadas": 0,
+            "no_os_en_blanco": 1,
+            "en_blanco_desglose": "1 asignada/sin captura",
+        }
+        state = {"fail": True}
+
+        def _fake_request(method, path, *, params=None, json_body=None, **kwargs):
+            if "/api/recepcion/control" in path:
+                if state["fail"]:
+                    return _FakeResp(500, {"detail": "Error simulado PostgreSQL"})
+                return _FakeResp(200, {
+                    "ok": True,
+                    "total": 1,
+                    "total_sin_filtro": 1,
+                    "kpis": {
+                        "total_grupos": 1,
+                        "pendientes_factura": 1,
+                        "cert_bs_pendientes": 1,
+                        "certificados_bs_pendientes": 1,
+                        "sin_confirmar_os": 1,
+                        "faltan_escaneo": 1,
+                    },
+                    "tecnicos": ["Alan Terrazas"],
+                    "responsables": ["Alan Terrazas"],
+                    "filas": [dict(sample_fila)],
+                    "items": [dict(sample_fila)],
+                })
+            return _FakeResp(404, {"detail": "not found"})
+
+        try:
+            with mock.patch.dict(os.environ, {"PESA_FORCE_API_MODE": "1"}, clear=False):
+                with mock.patch.object(api_client, "request", side_effect=_fake_request):
+                    for tema in ("light", "dark"):
+                        theme_manager.apply(tema, persist=False)
+                        state["fail"] = True
+                        tab = ControlRecepcionTab(auto_load=False)
+                        self.assertEqual(tab.PAGE_SIZE, 35)
+                        self.assertEqual(tab._search_timer.interval(), 300)
+                        tab.resize(1280, 720)
+                        tab.show()
+                        tab.refresh()
+                        QThreadPool.globalInstance().waitForDone(3000)
+                        app.processEvents()
+
+                        self.assertIn("HTTP 500", tab._lbl_status.text())
+                        self.assertIn("HTTP 500", tab._lbl_status.toolTip())
+                        self.assertFalse(tab._error_banner.isHidden())
+                        self.assertFalse(tab._btn_retry.isHidden())
+
+                        # Reintento exitoso -> oculta banner, puebla tabla + KPIs y caché SWR
+                        state["fail"] = False
+                        tab.refresh()
+                        QThreadPool.globalInstance().waitForDone(3000)
+                        app.processEvents()
+
+                        self.assertTrue(tab._error_banner.isHidden())
+                        self.assertEqual(tab._kpi_cards["factura"]._lbl_val.text(), "1")
+                        self.assertEqual(tab._kpi_cards["cert_bs"]._lbl_val.text(), "1")
+                        self.assertEqual(len(tab._all_filas), 1)
+                        self.assertGreater(tab._table.rowCount(), 0)
+
+                        # Exportar a .xlsx desde las filas cargadas en memoria
+                        with tempfile.TemporaryDirectory() as td:
+                            xlsx_out = os.path.join(td, "recepcion_test.xlsx")
+                            exportar_control_recepcion_xlsx(tab._filtered_filas, xlsx_out)
+                            self.assertTrue(os.path.exists(xlsx_out))
+                            wb = openpyxl.load_workbook(xlsx_out)
+                            wb.close()
+                        tab.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

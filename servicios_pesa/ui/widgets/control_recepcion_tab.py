@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections import OrderedDict
 from datetime import date, timedelta
 from pathlib import Path
@@ -142,12 +143,14 @@ class _FetchControlTask(QRunnable):
         desde: Optional[str],
         hasta: Optional[str],
         limit: int = 1500,
+        periodo: Optional[str] = None,
     ):
         super().__init__()
         self.signals = _WorkerSignals()
         self._desde = desde
         self._hasta = hasta
         self._limit = limit
+        self._periodo = periodo
 
     def run(self) -> None:
         try:
@@ -155,6 +158,7 @@ class _FetchControlTask(QRunnable):
                 desde=self._desde,
                 hasta=self._hasta,
                 limit=self._limit,
+                periodo=self._periodo,
             )
             try:
                 self.signals.finished.emit(data)
@@ -693,7 +697,7 @@ class ControlRecepcionTab(QWidget):
 
     goto_escaneos = pyqtSignal(str)
 
-    PAGE_SIZE = 50
+    PAGE_SIZE = 35
 
     def __init__(self, parent: Optional[QWidget] = None, auto_load: bool = True):
         super().__init__(parent)
@@ -708,10 +712,13 @@ class ControlRecepcionTab(QWidget):
         self._current_page: int = 1
         self._total_pages: int = 1
         self._loading: bool = False
+        self._fetch_seq: int = 0
+        self._swr_cache: dict[tuple[str, Optional[str], Optional[str]], dict[str, Any]] = {}
+        self._last_cache_key: Optional[tuple[str, Optional[str], Optional[str]]] = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(250)
+        self._search_timer.setInterval(300)
         self._search_timer.timeout.connect(self._apply_local_filters)
 
         self._build_ui()
@@ -824,6 +831,32 @@ class ControlRecepcionTab(QWidget):
         fb.addWidget(self._inp_search, 1)
 
         root.addWidget(self._filter_bar)
+
+        # ── 3b. Banner no bloqueante de diagnóstico de error + Reintentar ──────
+        self._error_banner = QFrame()
+        self._error_banner.setObjectName("control_rec_error_banner")
+        eb_lay = QHBoxLayout(self._error_banner)
+        eb_lay.setContentsMargins(12, 8, 12, 8)
+        eb_lay.setSpacing(10)
+
+        self._error_dot = QFrame(self._error_banner)
+        self._error_dot.setFixedSize(6, 6)
+        eb_lay.addWidget(self._error_dot)
+
+        self._lbl_error_msg = QLabel("")
+        self._lbl_error_msg.setWordWrap(True)
+        self._lbl_error_msg.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        eb_lay.addWidget(self._lbl_error_msg, 1)
+
+        self._btn_retry = QPushButton("Reintentar")
+        self._btn_retry.setProperty("variant", "secondary")
+        self._btn_retry.setFixedHeight(30)
+        self._btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_retry.clicked.connect(self.refresh)
+        eb_lay.addWidget(self._btn_retry)
+
+        self._error_banner.hide()
+        root.addWidget(self._error_banner)
 
         # ── 4. Tabla operativa agrupada por Fecha ─────────────────────────────
         self._table_frame = QFrame()
@@ -943,6 +976,20 @@ class ControlRecepcionTab(QWidget):
             f" border-radius: 10px;"
             f"}}"
         )
+        if hasattr(self, "_error_banner"):
+            self._error_banner.setStyleSheet(
+                f"QFrame#control_rec_error_banner {{"
+                f" background-color: {_P['surface_muted']};"
+                f" border: 1px solid {_P['brand_accent']};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+            self._error_dot.setStyleSheet(
+                f"background-color: {_P['brand_accent']}; border-radius: 3px; border: none;"
+            )
+            self._lbl_error_msg.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {_P['text_primary']}; background: transparent; border: none;"
+            )
         self._btn_export.setIcon(_make_export_icon(_P["text_primary"]))
         self._btn_export.setStyleSheet(
             f"QPushButton#btn_export_excel_sec {{"
@@ -1014,29 +1061,49 @@ class ControlRecepcionTab(QWidget):
         self._apply_local_filters()
 
     def refresh(self) -> None:
-        if self._loading:
-            return
+        desde, hasta = self._get_date_range()
+        cache_key = (self._preset_fecha, desde, hasta)
+        self._last_cache_key = cache_key
+        self._fetch_seq += 1
+        seq = self._fetch_seq
         self._loading = True
         self._btn_refresh.setEnabled(False)
-        self._lbl_status.setText("Cargando...")
-        desde, hasta = self._get_date_range()
-        task = _FetchControlTask(desde=desde, hasta=hasta)
-        task.signals.finished.connect(self._on_fetch_ok)
-        task.signals.error.connect(self._on_fetch_err)
+        if hasattr(self, "_btn_retry"):
+            self._btn_retry.setEnabled(False)
+
+        cached = self._swr_cache.get(cache_key)
+        if isinstance(cached, dict):
+            self._apply_payload(cached, status_prefix="Actualizando en segundo plano")
+        else:
+            self._lbl_status.setText("Cargando...")
+            self._lbl_status.setToolTip("")
+
+        task = _FetchControlTask(desde=desde, hasta=hasta, periodo=self._preset_fecha)
+        task.signals.finished.connect(
+            lambda data, s=seq, ck=cache_key: self._on_fetch_ok(data, seq=s, cache_key=ck)
+        )
+        task.signals.error.connect(
+            lambda err, s=seq: self._on_fetch_err(err, seq=s)
+        )
         self._pool.start(task)
 
-    def _on_fetch_ok(self, data: dict[str, Any]) -> None:
-        self._loading = False
-        self._btn_refresh.setEnabled(True)
-        self._all_filas = list(data.get("filas") or [])
-        self._lbl_status.setText(f"{len(self._all_filas)} grupos cargados")
+    def _apply_payload(self, data: dict[str, Any], *, status_prefix: Optional[str] = None) -> None:
+        self._all_filas = list(data.get("filas") or data.get("items") or [])
+        if status_prefix:
+            self._lbl_status.setText(f"{len(self._all_filas)} grupos · {status_prefix}...")
+        else:
+            self._lbl_status.setText(f"{len(self._all_filas)} grupos cargados")
+        self._lbl_status.setToolTip("")
+        if hasattr(self, "_error_banner"):
+            self._error_banner.hide()
+            self._error_banner.setToolTip("")
 
         # Actualizar combo de responsables preservando selección
         cur_tec = self._combo_tecnico.currentData() or ""
         self._combo_tecnico.blockSignals(True)
         self._combo_tecnico.clear()
         self._combo_tecnico.addItem("Todos los responsables", "")
-        for t in data.get("tecnicos") or []:
+        for t in (data.get("tecnicos") or data.get("responsables") or []):
             self._combo_tecnico.addItem(str(t), str(t))
         idx = self._combo_tecnico.findData(cur_tec)
         self._combo_tecnico.setCurrentIndex(idx if idx >= 0 else 0)
@@ -1046,15 +1113,49 @@ class ControlRecepcionTab(QWidget):
         self._current_page = 1
         self._apply_local_filters()
 
-    def _on_fetch_err(self, err: str) -> None:
+    def _on_fetch_ok(
+        self,
+        data: dict[str, Any],
+        *,
+        seq: Optional[int] = None,
+        cache_key: Optional[tuple[str, Optional[str], Optional[str]]] = None,
+    ) -> None:
+        if seq is not None and seq != self._fetch_seq:
+            return
         self._loading = False
         self._btn_refresh.setEnabled(True)
-        self._lbl_status.setText("Error al cargar")
-        logger.error("ControlRecepcionTab fetch error: %s", err)
+        if hasattr(self, "_btn_retry"):
+            self._btn_retry.setEnabled(True)
+        payload = dict(data or {})
+        ck = cache_key or self._last_cache_key
+        if ck is not None:
+            self._swr_cache[ck] = payload
+        self._apply_payload(payload)
+
+    def _on_fetch_err(self, err: str, *, seq: Optional[int] = None) -> None:
+        if seq is not None and seq != self._fetch_seq:
+            return
+        self._loading = False
+        self._btn_refresh.setEnabled(True)
+        if hasattr(self, "_btn_retry"):
+            self._btn_retry.setEnabled(True)
+        raw_err = str(err or "Error desconocido").strip()
+        m_http = re.search(r"HTTP\s+(\d{3})", raw_err, flags=re.IGNORECASE)
+        resumen_motivo = f"HTTP {m_http.group(1)}" if m_http else raw_err.splitlines()[0][:68]
+        short_lbl = f"Error al cargar ({resumen_motivo} — clic en Actualizar)"
+        self._lbl_status.setText(short_lbl)
+        self._lbl_status.setToolTip(raw_err)
+        if hasattr(self, "_error_banner"):
+            self._lbl_error_msg.setText(f"No se pudo cargar Control de Recepción ({raw_err[:180]})")
+            self._error_banner.setToolTip(raw_err)
+            self._error_banner.show()
+        logger.error("ControlRecepcionTab fetch error: %s", raw_err)
 
     def _update_kpis(self, kpis: dict[str, int]) -> None:
         self._kpi_cards["factura"].set_value(kpis.get("pendientes_factura", 0))
-        self._kpi_cards["cert_bs"].set_value(kpis.get("certificados_bs_pendientes", 0))
+        self._kpi_cards["cert_bs"].set_value(
+            kpis.get("certificados_bs_pendientes", kpis.get("cert_bs_pendientes", 0))
+        )
         self._kpi_cards["confirmacion"].set_value(kpis.get("sin_confirmar_os", 0))
         self._kpi_cards["escaneo"].set_value(kpis.get("faltan_escaneo", 0))
 
@@ -1320,7 +1421,12 @@ class ControlRecepcionTab(QWidget):
         if "notas_recepcion" in updates:
             fila["notas_recepcion"] = str(updates["notas_recepcion"] or "")
 
-        self._update_kpis(calcular_kpis_control_recepcion(self._all_filas))
+        kpis_act = calcular_kpis_control_recepcion(self._all_filas)
+        if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
+            self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
+            self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
+            self._swr_cache[self._last_cache_key]["kpis"] = dict(kpis_act)
+        self._update_kpis(kpis_act)
         self._render_current_page()
         self._lbl_status.setText(f"Guardando {gkey}...")
 
@@ -1330,8 +1436,13 @@ class ControlRecepcionTab(QWidget):
         self._pool.start(task)
 
     def _on_patch_err(self, err: str) -> None:
-        self._lbl_status.setText("Error al guardar")
-        QMessageBox.warning(self, "Error de guardado", f"No se pudo guardar el cambio en BD:\n{err}")
+        raw_err = str(err or "Error desconocido").strip()
+        m_http = re.search(r"HTTP\s+(\d{3})", raw_err, flags=re.IGNORECASE)
+        resumen = f"HTTP {m_http.group(1)}" if m_http else raw_err.splitlines()[0][:60]
+        self._lbl_status.setText(f"Error al guardar ({resumen})")
+        self._lbl_status.setToolTip(raw_err)
+        logger.error("ControlRecepcionTab patch error: %s", raw_err)
+        QMessageBox.warning(self, "Error de guardado", f"No se pudo guardar el cambio en el servidor:\n{raw_err}")
 
     # ── Paginación ────────────────────────────────────────────────────────────
     def _on_prev_page(self) -> None:

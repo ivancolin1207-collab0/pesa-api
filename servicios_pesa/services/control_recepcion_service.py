@@ -660,6 +660,7 @@ def calcular_kpis_control_recepcion(filas: list[dict[str, Any]]) -> dict[str, in
         "total_grupos": len(filas),
         "pendientes_factura": pend_factura,
         "certificados_bs_pendientes": pend_cert_bs,
+        "cert_bs_pendientes": pend_cert_bs,
         "sin_confirmar_os": sin_confirmar,
         "faltan_escaneo": faltan_escaneo,
     }
@@ -899,6 +900,16 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
     return str(out)
 
 
+def exportar_control_recepcion_xlsx_bytes(filas: list[dict[str, Any]]) -> bytes:
+    """Genera el libro .xlsx en memoria (mediante archivo temporal aislado) para descarga vía API."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_xlsx = Path(tmpdir) / "control_recepcion.xlsx"
+        exportar_control_recepcion_xlsx(filas, tmp_xlsx)
+        return tmp_xlsx.read_bytes()
+
+
 # ── Repositorio síncrono PostgreSQL (para Windows PyQt6 en QThreadPool) ──────
 _SQL_ORDENES_CONTROL_PG = """
 SELECT sub.id,
@@ -995,6 +1006,9 @@ class ControlRecepcionDesktopRepo:
         tecnico: str = "",
         kpi_filter: str = "",
         limit: int = 1200,
+        periodo: Optional[str] = None,
+        page: Optional[int] = None,
+        page_size: int = 35,
     ) -> dict[str, Any]:
         from services.api_client import api_client
         if api_client.should_use_api():
@@ -1005,21 +1019,40 @@ class ControlRecepcionDesktopRepo:
                 "kpi_filter": kpi_filter or "",
                 "limit": int(limit),
             }
+            if periodo:
+                params["periodo"] = str(periodo).strip().lower()
             if desde:
                 params["desde"] = str(desde)[:10]
             if hasta:
                 params["hasta"] = str(hasta)[:10]
+            if page is not None:
+                params["page"] = int(page)
+                params["page_size"] = int(page_size)
             resp = api_client.get("/api/recepcion/control", params=params, timeout=(10.0, 35.0))
-            if getattr(resp, "status_code", 0) != 200:
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
                 detail = ""
                 try:
                     detail = str((resp.json() or {}).get("detail") or "")
                 except Exception:
-                    detail = str(getattr(resp, "text", "") or "")[:200]
-                if getattr(resp, "status_code", 0) == 403:
-                    raise PermissionError(detail or "Acceso denegado.")
-                raise RuntimeError(detail or f"Error Control Recepción (HTTP {getattr(resp, 'status_code', 0)})")
-            return resp.json() or {}
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                logger.error(
+                    "Error Control de Recepción API GET /api/recepcion/control params=%s HTTP %s: %s",
+                    params,
+                    code,
+                    detail or str(getattr(resp, "text", "") or "")[:300],
+                )
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error al cargar Control de Recepción'}")
+            payload = resp.json() or {}
+            filas_res = list(payload.get("filas") or payload.get("items") or [])
+            tec_res = list(payload.get("tecnicos") or payload.get("responsables") or [])
+            payload.setdefault("filas", filas_res)
+            payload.setdefault("items", filas_res)
+            payload.setdefault("tecnicos", tec_res)
+            payload.setdefault("responsables", tec_res)
+            return payload
 
         from database.connection import db_pool
 
@@ -1029,11 +1062,11 @@ class ControlRecepcionDesktopRepo:
             where_parts: list[str] = []
             params: list[Any] = []
             if desde:
-                where_parts.append("os.fecha >= %s")
-                params.append(desde)
+                where_parts.append("os.fecha::date >= %s::date")
+                params.append(str(desde)[:10])
             if hasta:
-                where_parts.append("os.fecha <= %s")
-                params.append(hasta)
+                where_parts.append("os.fecha::date <= %s::date")
+                params.append(str(hasta)[:10])
             extra_where = ("AND " + " AND ".join(where_parts)) if where_parts else ""
             params.append(int(limit))
 
@@ -1067,13 +1100,28 @@ class ControlRecepcionDesktopRepo:
                 tecnico=tecnico,
                 kpi_filter=kpi_filter,
             )
+            p_size = max(1, int(page_size or 35))
+            total_f = len(filas_filtradas)
+            total_pages = max(1, (total_f + p_size - 1) // p_size)
+            if page is not None:
+                p_cur = max(1, min(int(page), total_pages))
+                start = (p_cur - 1) * p_size
+                filas_out = filas_filtradas[start:start + p_size]
+            else:
+                p_cur = 1
+                filas_out = filas_filtradas
             return {
                 "ok": True,
-                "total": len(filas_filtradas),
+                "total": total_f,
                 "total_sin_filtro": len(all_filas),
+                "page": p_cur,
+                "page_size": p_size,
+                "total_pages": total_pages,
                 "kpis": kpis,
                 "tecnicos": tecnicos_unicos,
-                "filas": filas_filtradas,
+                "responsables": tecnicos_unicos,
+                "filas": filas_out,
+                "items": filas_out,
             }
         finally:
             db_pool.release_connection(conn)
@@ -1092,20 +1140,28 @@ class ControlRecepcionDesktopRepo:
         from services.api_client import api_client
         if api_client.should_use_api():
             from urllib.parse import quote
+            path = f"/api/recepcion/control/{quote(gkey, safe='')}"
             resp = api_client.patch(
-                f"/api/recepcion/control/{quote(gkey, safe='')}",
+                path,
                 json_body=dict(updates or {}),
                 timeout=(10.0, 30.0),
             )
-            if getattr(resp, "status_code", 0) != 200:
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
                 detail = ""
                 try:
                     detail = str((resp.json() or {}).get("detail") or "")
                 except Exception:
-                    detail = str(getattr(resp, "text", "") or "")[:200]
-                if getattr(resp, "status_code", 0) == 403:
-                    raise PermissionError(detail or "Acceso denegado.")
-                raise RuntimeError(detail or f"Error actualizando grupo (HTTP {getattr(resp, 'status_code', 0)})")
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                logger.error(
+                    "Error Control de Recepción API PATCH %s HTTP %s: %s",
+                    path,
+                    code,
+                    detail or str(getattr(resp, "text", "") or "")[:300],
+                )
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error actualizando grupo'}")
             return resp.json() or {}
 
         from database.connection import db_pool

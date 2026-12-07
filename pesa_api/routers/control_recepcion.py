@@ -7,12 +7,15 @@ Autorización estricta:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import sys
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
 from pesa_api.core.database import get_db
@@ -32,6 +35,7 @@ from services.control_recepcion_service import (  # noqa: E402
     DDL_CONTROL_RECEPCION_PG,
     agrupar_ordenes_control_recepcion,
     calcular_kpis_control_recepcion,
+    exportar_control_recepcion_xlsx_bytes,
     filtrar_filas_control_recepcion,
     normalizar_factura_estatus,
     now_mexico_naive,
@@ -63,6 +67,42 @@ async def _asegurar_tabla_control_recepcion(db) -> None:
         logger.debug("DDL control_recepcion omitido/ya existe: %s", exc)
 
 
+def _parse_iso_date_param(raw: Any, field_name: str) -> Optional[date]:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Parámetro '{field_name}' inválido (se esperaba YYYY-MM-DD).",
+        ) from exc
+
+
+def _resolver_rango_periodo(periodo: Optional[str]) -> tuple[Optional[date], Optional[date]]:
+    p = str(periodo or "").strip().lower()
+    if not p or p == "todo":
+        return None, None
+    hoy = now_mexico_naive().date()
+    if p == "hoy":
+        return hoy, hoy
+    if p == "semana":
+        return hoy - timedelta(days=hoy.weekday()), hoy
+    if p == "mes":
+        return hoy.replace(day=1), hoy
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Parámetro 'periodo' inválido (use hoy, semana, mes o todo).",
+    )
+
+
 async def ejecutar_get_control_recepcion(
     db,
     current_user: dict,
@@ -73,6 +113,9 @@ async def ejecutar_get_control_recepcion(
     tecnico: str = "",
     kpi_filter: str = "",
     limit: int = 1200,
+    periodo: Optional[str] = None,
+    page: Optional[int] = None,
+    page_size: int = 35,
 ) -> dict[str, Any]:
     if not puede_ver_control_recepcion(current_user):
         raise HTTPException(
@@ -82,6 +125,11 @@ async def ejecutar_get_control_recepcion(
 
     await _asegurar_tabla_control_recepcion(db)
 
+    desde_dt = _parse_iso_date_param(desde, "desde")
+    hasta_dt = _parse_iso_date_param(hasta, "hasta")
+    if desde_dt is None and hasta_dt is None and periodo:
+        desde_dt, hasta_dt = _resolver_rango_periodo(periodo)
+
     where_parts: list[str] = [
         "COALESCE(os.es_entrenamiento, FALSE) = FALSE",
         "UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'",
@@ -90,13 +138,13 @@ async def ejecutar_get_control_recepcion(
     ]
     params: list[Any] = []
     idx = 1
-    if desde and desde.strip():
-        where_parts.append(f"os.fecha >= ${idx}::date")
-        params.append(desde.strip())
+    if desde_dt is not None:
+        where_parts.append(f"os.fecha::date >= ${idx}")
+        params.append(desde_dt)
         idx += 1
-    if hasta and hasta.strip():
-        where_parts.append(f"os.fecha <= ${idx}::date")
-        params.append(hasta.strip())
+    if hasta_dt is not None:
+        where_parts.append(f"os.fecha::date <= ${idx}")
+        params.append(hasta_dt)
         idx += 1
     where_sql = "WHERE " + " AND ".join(where_parts)
     params.append(max(1, min(int(limit), 3000)))
@@ -192,13 +240,28 @@ async def ejecutar_get_control_recepcion(
         tecnico=tecnico,
         kpi_filter=kpi_filter,
     )
+    p_size = max(1, min(int(page_size or 35), 200))
+    total_f = len(filas_filtradas)
+    total_pages = max(1, math.ceil(total_f / p_size))
+    if page is not None:
+        p_cur = max(1, min(int(page), total_pages))
+        start = (p_cur - 1) * p_size
+        filas_out = filas_filtradas[start:start + p_size]
+    else:
+        p_cur = 1
+        filas_out = filas_filtradas
     return {
         "ok": True,
-        "total": len(filas_filtradas),
+        "total": total_f,
         "total_sin_filtro": len(all_filas),
+        "page": p_cur,
+        "page_size": p_size,
+        "total_pages": total_pages,
         "kpis": kpis,
         "tecnicos": tecnicos_unicos,
-        "filas": filas_filtradas,
+        "responsables": tecnicos_unicos,
+        "filas": filas_out,
+        "items": filas_out,
     }
 
 
@@ -315,10 +378,13 @@ async def ejecutar_patch_control_recepcion(
 async def get_control_recepcion(
     desde: Optional[str] = Query(default=None, description="Fecha inicial YYYY-MM-DD"),
     hasta: Optional[str] = Query(default=None, description="Fecha final YYYY-MM-DD"),
+    periodo: Optional[str] = Query(default=None, description="hoy | semana | mes | todo"),
     q: str = Query(default="", description="Búsqueda por empresa, folio, servicio o responsable"),
     solo_pendientes: bool = Query(default=False, description="Mostrar solo filas con algún pendiente"),
     tecnico: str = Query(default="", description="Filtrar por nombre de responsable"),
     kpi_filter: str = Query(default="", description="factura | cert_bs | confirmacion | escaneo"),
+    page: Optional[int] = Query(default=None, ge=1, description="Página opcional (1-indexed)"),
+    page_size: int = Query(default=35, ge=1, le=200),
     limit: int = Query(default=1200, ge=1, le=3000),
     db=Depends(get_db),
     current_user: dict = Depends(require_control_recepcion),
@@ -333,6 +399,73 @@ async def get_control_recepcion(
         tecnico=tecnico,
         kpi_filter=kpi_filter,
         limit=limit,
+        periodo=periodo,
+        page=page,
+        page_size=page_size,
+    )
+
+
+async def ejecutar_export_control_recepcion_excel(
+    db,
+    current_user: dict,
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    periodo: Optional[str] = None,
+    q: str = "",
+    solo_pendientes: bool = False,
+    tecnico: str = "",
+    kpi_filter: str = "",
+    limit: int = 1500,
+) -> bytes:
+    data = await ejecutar_get_control_recepcion(
+        db=db,
+        current_user=current_user,
+        desde=desde,
+        hasta=hasta,
+        q=q,
+        solo_pendientes=solo_pendientes,
+        tecnico=tecnico,
+        kpi_filter=kpi_filter,
+        limit=limit,
+        periodo=periodo,
+        page=None,
+    )
+    return await asyncio.to_thread(exportar_control_recepcion_xlsx_bytes, data.get("filas") or [])
+
+
+@router.get("/control/excel", summary="Exportar Control de Recepción a Excel (.xlsx) (ADMIN / RECEPCION)")
+async def export_control_recepcion_excel(
+    desde: Optional[str] = Query(default=None, description="Fecha inicial YYYY-MM-DD"),
+    hasta: Optional[str] = Query(default=None, description="Fecha final YYYY-MM-DD"),
+    periodo: Optional[str] = Query(default=None, description="hoy | semana | mes | todo"),
+    q: str = Query(default=""),
+    solo_pendientes: bool = Query(default=False),
+    tecnico: str = Query(default=""),
+    kpi_filter: str = Query(default=""),
+    limit: int = Query(default=1500, ge=1, le=3000),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_control_recepcion),
+):
+    xlsx_bytes = await ejecutar_export_control_recepcion_excel(
+        db=db,
+        current_user=current_user,
+        desde=desde,
+        hasta=hasta,
+        periodo=periodo,
+        q=q,
+        solo_pendientes=solo_pendientes,
+        tecnico=tecnico,
+        kpi_filter=kpi_filter,
+        limit=limit,
+    )
+    fname = f"Control_Recepcion_PESA_{now_mexico_naive().date().isoformat()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
