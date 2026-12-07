@@ -8462,5 +8462,570 @@ class TestV450PortableDashboardApiRenderYResponsive1366(unittest.TestCase):
                 pass
 
 
+class TestV451InformesPreviewFirmasYEnvioCorreoAdmin(unittest.TestCase):
+    """Pruebas v4.5.1: Firmas reales en Vista Previa PDF + Envío múltiple por correo (solo ADMIN) con CC a Recepción."""
+
+    @staticmethod
+    def _make_png_sig_b64(color=(20, 40, 120, 255)) -> str:
+        import base64
+        import io
+        from PIL import Image, ImageDraw
+        im = Image.new("RGBA", (180, 70), (255, 255, 255, 0))
+        dr = ImageDraw.Draw(im)
+        dr.line([(12, 48), (65, 18), (118, 52), (166, 22)], fill=color, width=5)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    @staticmethod
+    def _save_session_state():
+        from auth.session_context import session
+        return {
+            "user_id": getattr(session, "_user_id", None),
+            "username": getattr(session, "_username", ""),
+            "nombre_completo": getattr(session, "_nombre_completo", ""),
+            "roles": list(getattr(session, "_roles", []) or []),
+            "id_tecnico": getattr(session, "_id_tecnico", None),
+        }
+
+    @staticmethod
+    def _restore_session_state(snap: dict) -> None:
+        from auth.session_context import session
+        if snap.get("roles"):
+            session.set(
+                user_id=snap["user_id"] or 1,
+                username=snap["username"] or "test",
+                nombre_completo=snap["nombre_completo"] or "Test",
+                roles=snap["roles"],
+                id_tecnico=snap["id_tecnico"],
+            )
+        else:
+            session.logout()
+
+    @staticmethod
+    def _stub_pesa_api_modules():
+        from types import SimpleNamespace
+        class _MockBaseSettings:
+            def __init__(self, **kwargs):
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+        return {
+            "asyncpg": SimpleNamespace(Pool=object, Record=dict),
+            "jose": SimpleNamespace(JWTError=Exception, jwt=SimpleNamespace(encode=lambda *a, **k: "", decode=lambda *a, **k: {})),
+            "passlib": SimpleNamespace(context=SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True))),
+            "passlib.context": SimpleNamespace(CryptContext=lambda *a, **k: SimpleNamespace(hash=lambda x: x, verify=lambda x, y: True)),
+            "pydantic_settings": SimpleNamespace(BaseSettings=_MockBaseSettings),
+            "aiosmtplib": SimpleNamespace(),
+            "python_multipart": SimpleNamespace(__version__="0.0.9"),
+            "multipart": SimpleNamespace(__version__="0.0.9"),
+        }
+
+    def test_01_pdf_aprobado_contiene_logo_y_dos_firmas_y_cache_control(self) -> None:
+        import asyncio
+        import json
+        from unittest import mock
+        import fitz
+
+        sig_tec = self._make_png_sig_b64((15, 35, 120, 255))
+        sig_rev = self._make_png_sig_b64((180, 16, 40, 255))
+        row_aprobado = {
+            "id": 910,
+            "numero_informe": "P2963",
+            "folio_bloqueado": True,
+            "os_id": 855,
+            "folio_os": "OS-26-855",
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Parque Industrial Querétaro",
+            "fecha_servicio": "2026-11-23",
+            "fecha_emision": "2026-12-07",
+            "marca": "Rice Lake",
+            "modelo": "920i-4A",
+            "numero_serie": "2006500030",
+            "id_instrumento": "BASC-01",
+            "ubicacion": "Producción",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 1000,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "patrones_json": json.dumps([
+                {
+                    "numero_certificado": "CCA.26.01762",
+                    "identificador": "BSD 121 a BSD 140",
+                    "descripcion": "Pesas paralelepipedas de 500kg M1",
+                    "clase_exactitud": "M1",
+                    "piezas": "20 Piezas",
+                }
+            ]),
+            "mediciones_json": json.dumps([
+                {"punto": 1, "carga_conocida": 100, "indicacion_inicial": 100.0, "indicacion_final": 100.0},
+                {"punto": 2, "carga_conocida": 500, "indicacion_inicial": 500.2, "indicacion_final": 500.0},
+                {"punto": 3, "carga_conocida": 1000, "indicacion_inicial": 1000.4, "indicacion_final": 1000.0},
+            ]),
+            "repetibilidad_json": json.dumps([
+                {"punto": 1, "carga_conocida": 500, "lectura_inicial": 500.0, "lectura_final": 500.0}
+            ]),
+            "excentricidad_json": json.dumps([
+                {"posicion": "Centro", "carga_conocida": 340, "lectura_inicial": 340.0, "lectura_final": 340.0}
+            ]),
+            "aplica_excentricidad": True,
+            "observaciones": "Ajuste realizado.",
+            "dictamen": "CUMPLE CON EMT EN SERVICIO (NOM-010-SCFI-1994)",
+            "tecnico_id": 7,
+            "tecnico_nombre": "Alan Terrazas",
+            "firma_tecnico_b64": sig_tec,
+            "reviso_usuario_id": 1,
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Administrador",
+            "reviso_firma_b64": sig_rev,
+            "reviso_fecha": "2026-12-07T10:30:00",
+            "estado": "APROBADO",
+            "es_entrenamiento": False,
+        }
+
+        class _FakeDb:
+            async def fetchrow(self, sql, *args):
+                if "FROM informes_servicio" in sql and "WHERE id =" in sql:
+                    return dict(row_aprobado)
+                return None
+
+        with mock.patch.dict(sys.modules, self._stub_pesa_api_modules()):
+            from pesa_api.routers.informes_ajuste_router import descargar_pdf_informe_ajuste
+
+            async def _call():
+                with mock.patch("pesa_api.routers.informes_ajuste_router.asegurar_tablas_informes_async", return_value=None):
+                    return await descargar_pdf_informe_ajuste(910, db=_FakeDb(), current_user={"id": 1, "rol": "ADMIN"})
+
+            resp = asyncio.run(_call())
+            self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
+            doc = fitz.open(stream=resp.body, filetype="pdf")
+            try:
+                self.assertEqual(len(doc), 2)
+                imgs_p1 = doc[0].get_images(full=True)
+                self.assertGreaterEqual(len(imgs_p1), 3, f"Se esperaban >=3 imágenes (logo + 2 firmas), got {len(imgs_p1)}")
+                txt_p1 = doc[0].get_text()
+                self.assertIn("Alan Terrazas", txt_p1)
+                self.assertIn("Iván Colín", txt_p1)
+                self.assertNotIn("Pendiente de firma", txt_p1)
+            finally:
+                doc.close()
+
+    def test_02_preview_tab_usa_pdf_oficial_en_aprobado_y_cache_lru_invalida(self) -> None:
+        import time as _t
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication
+        from auth.session_context import session
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+        from ui.widgets.informes_ajuste_tab import InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        sig_tec = self._make_png_sig_b64((15, 35, 120, 255))
+        sig_rev = self._make_png_sig_b64((180, 16, 40, 255))
+
+        inf_bandeja_sin_firmas = {
+            "id": 910,
+            "numero_informe": "P2963",
+            "folio_bloqueado": True,
+            "folio_os": "OS-26-855",
+            "cliente_nombre": "Plastics Technology",
+            "marca": "Rice Lake",
+            "modelo": "920i-4A",
+            "numero_serie": "2006500030",
+            "tecnico_nombre": "Alan Terrazas",
+            "fecha_servicio": "2026-11-23",
+            "capacidad_maxima": 1000,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Administrador",
+            "reviso_fecha": "2026-12-07T10:30:00",
+            "tiene_firma_revisor": True,
+            "estado": "APROBADO",
+            "updated_at": "2026-12-07T10:30:00",
+            "patrones_utilizados": [{"numero_certificado": "CCA.26.01762", "identificador": "BSD", "descripcion": "Pesas", "clase_exactitud": "M1"}],
+            "mediciones": [{"punto": 1, "carga_conocida": 500, "indicacion_inicial": 500.0, "indicacion_final": 500.0}],
+            "repetibilidad": [{"punto": 1, "carga_conocida": 500, "lectura_inicial": 500.0, "lectura_final": 500.0}],
+            "excentricidad": [{"posicion": "Centro", "carga_conocida": 340, "lectura_inicial": 340.0, "lectura_final": 340.0}],
+        }
+        inf_completo = dict(inf_bandeja_sin_firmas, firma_tecnico_b64=sig_tec, reviso_firma_b64=sig_rev)
+        pdf_oficial = generar_pdf_informe_ajuste(inf_completo)
+        pdf_sin_firmas = generar_pdf_informe_ajuste(inf_bandeja_sin_firmas)
+        self.assertGreater(len(pdf_oficial), len(pdf_sin_firmas))
+
+        calls_pdf: list[tuple[int, bool]] = []
+        snap_sess = self._save_session_state()
+        try:
+            session.set(
+                user_id=1,
+                username="icolin",
+                nombre_completo="Iván Colín",
+                roles=["ADMIN"],
+                id_tecnico=1,
+            )
+            GLOBAL_PDF_RENDER_CACHE.clear()
+
+            with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                repo = RepoCls.return_value
+                repo._use_api.return_value = True
+                repo.listar_patrones.return_value = []
+                repo.listar_bandeja.return_value = {"items": [inf_bandeja_sin_firmas], "conteos": {"aprobado": 1, "todos": 1}}
+                repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2964"}
+                repo.obtener_informe.return_value = dict(inf_completo)
+
+                def _fake_pdf_bytes(iid, no_store=True):
+                    calls_pdf.append((int(iid), bool(no_store)))
+                    return pdf_oficial, "P2963_OS-26-855.pdf"
+
+                repo.obtener_pdf_bytes.side_effect = _fake_pdf_bytes
+                repo.revisar_y_firmar_informe.return_value = dict(inf_completo, updated_at="2026-12-07T11:00:00")
+
+                tab = InformesAjusteTab()
+                QThreadPool.globalInstance().waitForDone(2000)
+                _app.processEvents()
+
+                # Abrir informe APROBADO usando el dict de bandeja (sin firmas): debe obtener PDF oficial del servidor
+                tab._abrir_informe_en_workspace(dict(inf_bandeja_sin_firmas), is_new=False)
+                for _ in range(40):
+                    _app.processEvents()
+                    if tab._last_pdf_bytes == pdf_oficial:
+                        break
+                    _t.sleep(0.03)
+                QThreadPool.globalInstance().waitForDone(2000)
+                _app.processEvents()
+
+                self.assertEqual(tab._last_pdf_bytes, pdf_oficial)
+                self.assertTrue(any(cid == 910 and ns is True for cid, ns in calls_pdf))
+                self.assertEqual(len(tab._last_qimages), 2)
+
+                # Confirmar invalidación de caché LRU por prefijo y recarga tras aprobar
+                k_cached = GLOBAL_PDF_RENDER_CACHE.build_key_informe(910, "APROBADO", "2026-12-07T10:30:00", pdf_oficial, 1.45)
+                GLOBAL_PDF_RENDER_CACHE.put(k_cached, tab._last_qimages)
+                self.assertIsNotNone(GLOBAL_PDF_RENDER_CACHE.get(k_cached))
+                tab._aprobar_y_firmar()
+                QThreadPool.globalInstance().waitForDone(2000)
+                _app.processEvents()
+                self.assertIsNone(GLOBAL_PDF_RENDER_CACHE.get(k_cached))
+                self.assertGreaterEqual(len(calls_pdf), 2)
+                tab.close()
+        finally:
+            self._restore_session_state(snap_sess)
+
+    def test_03_endpoint_enviar_correo_admin_rbac_validacion_mime_cc_zip_y_trazabilidad(self) -> None:
+        import asyncio
+        import email as _email_lib
+        import io
+        import json
+        import os
+        import zipfile
+        from unittest import mock
+        from fastapi import HTTPException
+        from services.informe_ajuste_service import preparar_adjuntos_multi_informes
+
+        sig_tec = self._make_png_sig_b64((15, 35, 120, 255))
+        sig_rev = self._make_png_sig_b64((180, 16, 40, 255))
+        base_inf = {
+            "folio_bloqueado": True,
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Querétaro",
+            "fecha_servicio": "2026-11-23",
+            "fecha_emision": "2026-12-07",
+            "marca": "Rice Lake",
+            "modelo": "920i-4A",
+            "numero_serie": "2006500030",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 1000,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "patrones_json": json.dumps([{"numero_certificado": "CCA.26.01762", "identificador": "BSD", "descripcion": "Pesas", "clase_exactitud": "M1"}]),
+            "mediciones_json": json.dumps([{"punto": 1, "carga_conocida": 500, "indicacion_inicial": 500.0, "indicacion_final": 500.0}]),
+            "repetibilidad_json": json.dumps([{"punto": 1, "carga_conocida": 500, "lectura_inicial": 500.0, "lectura_final": 500.0}]),
+            "excentricidad_json": json.dumps([{"posicion": "Centro", "carga_conocida": 340, "lectura_inicial": 340.0, "lectura_final": 340.0}]),
+            "tecnico_id": 7,
+            "tecnico_nombre": "Alan Terrazas",
+            "firma_tecnico_b64": sig_tec,
+            "reviso_usuario_id": 1,
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Administrador",
+            "reviso_firma_b64": sig_rev,
+            "reviso_fecha": "2026-12-07T10:30:00",
+            "es_entrenamiento": False,
+        }
+        rows_by_id = {
+            101: dict(base_inf, id=101, numero_informe="P2963", folio_os="OS-26-855", estado="APROBADO"),
+            102: dict(base_inf, id=102, numero_informe="P2962", folio_os="OS-26-854", estado="APROBADO"),
+            103: dict(base_inf, id=103, numero_informe="", folio_os="OS-26-856", estado="BORRADOR"),
+            104: dict(base_inf, id=104, numero_informe="P2964", folio_os="OS-26-857", estado="PENDIENTE_REVISION"),
+        }
+
+        class _MockDb:
+            def __init__(self):
+                self.updates: list[tuple] = []
+
+            async def fetchrow(self, sql, *args):
+                if "FROM informes_servicio" in sql and "WHERE id =" in sql:
+                    iid = int(args[0])
+                    r = rows_by_id.get(iid)
+                    return dict(r) if r else None
+                return None
+
+            async def execute(self, sql, *args):
+                self.updates.append((sql, args))
+                return "UPDATE 1"
+
+        sent_calls: list[dict] = []
+
+        class _FakeSmtp:
+            def __init__(self, host, port, timeout=30):
+                self.host = host
+                self.port = port
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def ehlo(self):
+                pass
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, user, pwd):
+                self.user = user
+
+            def sendmail(self, from_addr, rcpts, raw_msg):
+                sent_calls.append({"from": from_addr, "rcpts": list(rcpts), "raw": raw_msg})
+
+        with mock.patch.dict(sys.modules, self._stub_pesa_api_modules()):
+            from pesa_api.routers.informes_ajuste_router import (
+                EnviarInformesAdminBody,
+                ejecutar_enviar_informes_correo_admin,
+            )
+
+            db = _MockDb()
+            body_ok = EnviarInformesAdminBody(
+                informes_ids=[101, 102],
+                para="cliente@empresa.com",
+                cc_adicional="supervisor@empresa.com",
+                asunto="Informes P2963 y P2962",
+                mensaje="Buen día, adjuntamos sus informes aprobados.",
+            )
+
+            # 1) RBAC: TECNICO, RECEPCION y LOGISTICA deben recibir HTTP 403
+            for rol_no in ("TECNICO", "RECEPCION", "LOGISTICA"):
+                with self.assertRaises(HTTPException) as ctx_403:
+                    asyncio.run(
+                        ejecutar_enviar_informes_correo_admin(body_ok, db=db, current_user={"id": 5, "rol": rol_no})
+                    )
+                self.assertEqual(ctx_403.exception.status_code, 403)
+
+            # 2) Validación estricta de estado: BORRADOR y PENDIENTE_REVISION -> HTTP 400
+            for bad_ids in ([103], [101, 104]):
+                body_bad = EnviarInformesAdminBody(informes_ids=bad_ids, para="cliente@empresa.com")
+                with mock.patch("pesa_api.routers.informes_ajuste_router.asegurar_tablas_informes_async", return_value=None):
+                    with self.assertRaises(HTTPException) as ctx_400:
+                        asyncio.run(
+                            ejecutar_enviar_informes_correo_admin(
+                                body_bad,
+                                db=db,
+                                current_user={"id": 1, "rol": "ADMIN", "nombre_completo": "Iván Colín"},
+                            )
+                        )
+                    self.assertEqual(ctx_400.exception.status_code, 400)
+
+            # 3) Envío exitoso de 2 informes APROBADO como ADMIN con SMTP mockeado
+            with mock.patch("pesa_api.routers.informes_ajuste_router.asegurar_tablas_informes_async", return_value=None), \
+                 mock.patch.dict(os.environ, {"SMTP_HOST": "smtp.test.local", "SMTP_PORT": "587", "EMAIL_USER": "sistema@basculaspesa.com.mx", "EMAIL_PASS": "secret"}, clear=False), \
+                 mock.patch("services.informe_ajuste_service.smtplib.SMTP", _FakeSmtp):
+                res = asyncio.run(
+                    ejecutar_enviar_informes_correo_admin(
+                        body_ok,
+                        db=db,
+                        current_user={"id": 1, "rol": "ADMIN", "nombre_completo": "Iván Colín"},
+                    )
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["enviados"], 2)
+            self.assertEqual(res["folios"], ["P2963", "P2962"])
+            self.assertEqual(res["para"], ["cliente@empresa.com"])
+            self.assertEqual(res["cc"], ["recepcion@basculaspesa.com.mx", "supervisor@empresa.com"])
+            self.assertFalse(res["comprimido_zip"])
+
+            # Verificar MIME, CC obligatorio en cabecera y destinatarios SMTP sin duplicados, y 2 PDFs adjuntos
+            self.assertEqual(len(sent_calls), 1)
+            rcpts = sent_calls[0]["rcpts"]
+            self.assertIn("cliente@empresa.com", rcpts)
+            self.assertIn("recepcion@basculaspesa.com.mx", rcpts)
+            self.assertIn("supervisor@empresa.com", rcpts)
+            self.assertEqual(len(rcpts), 3)
+
+            mime_msg = _email_lib.message_from_string(sent_calls[0]["raw"])
+            self.assertIn("recepcion@basculaspesa.com.mx", mime_msg.get("Cc", ""))
+            attachments = [
+                part.get_filename()
+                for part in mime_msg.walk()
+                if part.get_content_disposition() == "attachment"
+            ]
+            self.assertEqual(attachments, ["P2963_OS-26-855.pdf", "P2962_OS-26-854.pdf"])
+
+            # Verificar persistencia de trazabilidad en BD sin alterar estado
+            upd_envios = [u for u in db.updates if "SET enviado_correo_at" in u[0]]
+            self.assertEqual(len(upd_envios), 2)
+            self.assertEqual(upd_envios[0][1][1], "cliente@empresa.com")
+            self.assertEqual(upd_envios[0][1][2], "Iván Colín")
+            self.assertEqual([u[1][4] for u in upd_envios], [101, 102])
+
+            # 4) Verificar empaquetado automático en .zip si supera límite (18 MB simulado con límite=100 bytes)
+            adj_zip, is_zip = preparar_adjuntos_multi_informes(
+                [rows_by_id[101], rows_by_id[102]],
+                max_bytes_sin_zip=100,
+            )
+            self.assertTrue(is_zip)
+            self.assertEqual(len(adj_zip), 1)
+            self.assertTrue(adj_zip[0][0].endswith(".zip"))
+            with zipfile.ZipFile(io.BytesIO(adj_zip[0][1]), "r") as zf:
+                self.assertEqual(sorted(zf.namelist()), ["P2962_OS-26-854.pdf", "P2963_OS-26-855.pdf"])
+
+    def test_04_ui_offscreen_bandeja_checkboxes_y_modal_correo_light_dark(self) -> None:
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication, QCheckBox
+        from auth.session_context import session
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import EnviarInformesCorreoDialog, InformesAjusteTab
+
+        _app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        snap_sess = self._save_session_state()
+
+        items_sample = [
+            {
+                "id": 101, "numero_informe": "P2963", "folio_os": "OS-26-855",
+                "cliente_nombre": "Plastics Tech", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-11-23", "estado": "APROBADO",
+                "correo_cliente_sugerido": "compras@plasticstech.com",
+                "enviado_correo_at": "2026-12-07T09:00:00", "enviado_a_correo": "compras@plasticstech.com",
+            },
+            {
+                "id": 102, "numero_informe": "P2962", "folio_os": "OS-26-854",
+                "cliente_nombre": "Plastics Tech", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-11-23", "estado": "APROBADO",
+                "correo_cliente_sugerido": "calidad@plasticstech.com",
+            },
+            {
+                "id": 103, "numero_informe": "", "folio_os": "OS-26-856",
+                "cliente_nombre": "Cliente B", "tecnico_nombre": "Néstor Arias",
+                "fecha_servicio": "2026-12-01", "estado": "BORRADOR",
+            },
+            {
+                "id": 104, "numero_informe": "P2964", "folio_os": "OS-26-857",
+                "cliente_nombre": "Cliente C", "tecnico_nombre": "Néstor Arias",
+                "fecha_servicio": "2026-12-02", "estado": "PENDIENTE_REVISION",
+            },
+            {
+                "id": None, "numero_informe": "", "folio_os": "OS-26-895",
+                "cliente_nombre": "Cliente D", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-11-30", "estado": "SIN_INFORME", "es_pendiente_sin_informe": True,
+            },
+        ]
+
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                # 1) Rol ADMIN: columna 0 con checkboxes habilitados SOLO en APROBADO
+                session.set(
+                    user_id=1,
+                    username="icolin",
+                    nombre_completo="Iván Colín",
+                    roles=["ADMIN"],
+                    id_tecnico=1,
+                )
+                with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                    repo = RepoCls.return_value
+                    repo._use_api.return_value = True
+                    repo.listar_patrones.return_value = []
+                    repo.listar_bandeja.return_value = {"items": items_sample, "conteos": {"aprobado": 2, "todos": 5}}
+                    repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2965"}
+                    repo.obtener_pdf_bytes.return_value = (b"%PDF-1.4\n", "test.pdf")
+
+                    tab = InformesAjusteTab()
+                    QThreadPool.globalInstance().waitForDone(2000)
+                    _app.processEvents()
+
+                    self.assertEqual(tab.tbl_bandeja.columnCount(), 9)
+                    self.assertEqual(tab.tbl_bandeja.rowCount(), 5)
+                    for row_idx, item_dict in enumerate(items_sample):
+                        cell = tab.tbl_bandeja.cellWidget(row_idx, 0)
+                        chk = cell.findChild(QCheckBox, "inf_row_chk")
+                        self.assertIsNotNone(chk)
+                        if item_dict["estado"] == "APROBADO":
+                            self.assertTrue(chk.isEnabled())
+                        else:
+                            self.assertFalse(chk.isEnabled())
+                            self.assertEqual(chk.toolTip(), "Solo se pueden enviar informes aprobados")
+
+                    # Seleccionar 2 aprobados -> aparece barra contextual con Enviar por Correo (2)
+                    tab.tbl_bandeja.cellWidget(0, 0).findChild(QCheckBox, "inf_row_chk").setChecked(True)
+                    tab.tbl_bandeja.cellWidget(1, 0).findChild(QCheckBox, "inf_row_chk").setChecked(True)
+                    _app.processEvents()
+                    self.assertFalse(tab._bar_envio_masivo.isHidden())
+                    self.assertEqual(tab.btn_enviar_correo_masivo.text(), "Enviar por Correo (2)")
+
+                    # En Workspace con informe APROBADO visible para ADMIN
+                    tab._cargar_en_formulario(items_sample[0], is_new=False)
+                    self.assertFalse(tab.btn_enviar_correo_ws.isHidden())
+
+                    # Modal de envío masivo en Light & Dark
+                    dlg = EnviarInformesCorreoDialog(
+                        items_sample[:2],
+                        repo,
+                        correo_recepcion="recepcion@basculaspesa.com.mx",
+                        rol_usuario="ADMIN",
+                        usuario_actual="Iván Colín",
+                        parent=tab,
+                    )
+                    self.assertEqual(dlg.lst_informes.count(), 2)
+                    self.assertEqual(dlg.lbl_cc_auto.text(), "CC automático: recepcion@basculaspesa.com.mx")
+                    self.assertIn("compras@plasticstech.com", dlg.ed_para.text())
+                    self.assertIn("calidad@plasticstech.com", dlg.ed_para.text())
+                    self.assertEqual(dlg.btn_enviar.text(), "Enviar 2 Informe(s)")
+                    dlg.close()
+                    tab.close()
+
+            # 2) Roles TECNICO, RECEPCION, LOGISTICA: sin columna checkbox ni botón Enviar por Correo
+            for rol_no in ("TECNICO", "RECEPCION", "LOGISTICA"):
+                session.set(
+                    user_id=2,
+                    username="rev",
+                    nombre_completo="Usuario Rol",
+                    roles=[rol_no],
+                    id_tecnico=2,
+                )
+                with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                    repo = RepoCls.return_value
+                    repo._use_api.return_value = True
+                    repo.listar_patrones.return_value = []
+                    repo.listar_bandeja.return_value = {"items": items_sample, "conteos": {"aprobado": 2, "todos": 5}}
+                    repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2965"}
+
+                    tab_ro = InformesAjusteTab()
+                    QThreadPool.globalInstance().waitForDone(2000)
+                    _app.processEvents()
+                    self.assertEqual(tab_ro.tbl_bandeja.columnCount(), 8)
+                    self.assertTrue(tab_ro._bar_envio_masivo.isHidden())
+                    tab_ro._cargar_en_formulario(items_sample[0], is_new=False)
+                    self.assertTrue(tab_ro.btn_enviar_correo_ws.isHidden())
+                    tab_ro.close()
+        finally:
+            self._restore_session_state(snap_sess)
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,7 @@ Gestiona:
 from __future__ import annotations
 
 import base64
+import html as _html
 import io
 import json
 import logging
@@ -22,6 +23,7 @@ import smtplib
 import sqlite3
 import ssl
 import threading
+import zipfile
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 try:
@@ -47,6 +49,13 @@ from informe_ajuste_pdf import generar_pdf_informe_ajuste
 logger = logging.getLogger("informe_ajuste_service")
 
 RECEPCION_EMAIL = "recepcion@basculaspesa.com.mx"
+CORREO_RECEPCION_DEFAULT = RECEPCION_EMAIL
+
+
+def obtener_correo_recepcion() -> str:
+    """Retorna el correo configurado para copia automática a Recepción."""
+    val = str(os.getenv("CORREO_RECEPCION") or os.getenv("PESA_CORREO_RECEPCION") or "").strip()
+    return val or CORREO_RECEPCION_DEFAULT
 DEFAULT_TRAZABILIDAD = (
     "Trazabilidad metrológica al CENAM mediante certificados de calibración vigentes conforme a NMX-CH-7550 / NOM-EM-020-SE-2020."
 )
@@ -456,6 +465,7 @@ def filtrar_y_unificar_bandeja(
         "items": unificados,
         "conteos": conteos,
         "tecnicos_disponibles": tecnicos_set,
+        "correo_recepcion": obtener_correo_recepcion(),
     }
 
 
@@ -626,6 +636,9 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
         correo_cc TEXT,
         correo_enviado BOOLEAN DEFAULT FALSE,
         fecha_envio_correo TIMESTAMP,
+        enviado_correo_at TIMESTAMP,
+        enviado_a_correo TEXT,
+        enviado_por TEXT,
         fecha_proximo_servicio DATE,
         metodo_ajuste TEXT,
         norma_aplicable TEXT,
@@ -652,6 +665,9 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS nota_correccion TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS folio_bloqueado BOOLEAN DEFAULT FALSE;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_correo_at TIMESTAMP;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_a_correo TEXT;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_por TEXT;",
     "ALTER TABLE informes_servicio ALTER COLUMN numero_informe DROP NOT NULL;",
     """UPDATE informes_servicio
        SET folio_bloqueado = TRUE
@@ -738,6 +754,9 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
     correo_cc TEXT,
     correo_enviado INTEGER DEFAULT 0,
     fecha_envio_correo TEXT,
+    enviado_correo_at TEXT,
+    enviado_a_correo TEXT,
+    enviado_por TEXT,
     fecha_proximo_servicio TEXT,
     metodo_ajuste TEXT,
     norma_aplicable TEXT,
@@ -856,6 +875,17 @@ def asegurar_tablas_informes_sqlite(conn: sqlite3.Connection) -> None:
     """Inicializa esquema SQLite idempotente con consecutivos_config e informes_servicio."""
     with _SQLITE_CONSECUTIVO_LOCK:
         conn.executescript(DDL_INFORMES_SQLITE)
+        try:
+            cols_info = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(informes_servicio)").fetchall()}
+            for col_name, col_type in (
+                ("enviado_correo_at", "TEXT"),
+                ("enviado_a_correo", "TEXT"),
+                ("enviado_por", "TEXT"),
+            ):
+                if col_name not in cols_info:
+                    conn.execute(f"ALTER TABLE informes_servicio ADD COLUMN {col_name} {col_type}")
+        except Exception as exc:
+            logger.debug("Migración SQLite informes omitida: %s", exc)
         _inicializar_consecutivos_sync(conn)
         conn.commit()
 
@@ -2332,12 +2362,32 @@ def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
             clase_forzada=out.get("clase_exactitud"),
         )
         out["tramos_emt"] = nom["tramos"]
-    for k in ("fecha_servicio", "fecha_emision", "fecha_proximo_servicio", "reviso_fecha", "fecha_envio_correo", "created_at", "updated_at"):
+    for k in ("fecha_servicio", "fecha_emision", "fecha_proximo_servicio", "reviso_fecha", "fecha_envio_correo", "enviado_correo_at", "created_at", "updated_at"):
         v = out.get(k)
         if hasattr(v, "isoformat"):
             out[k] = v.isoformat()
         elif v is None and k == "fecha_proximo_servicio":
             out[k] = ""
+    firma_tec = str(out.get("firma_tecnico_b64") or out.get("firma_tecnico_base64") or "").strip()
+    firma_rev = str(out.get("reviso_firma_b64") or out.get("firma_revisor_base64") or "").strip()
+    out["firma_tecnico_b64"] = firma_tec
+    out["firma_tecnico_base64"] = firma_tec
+    out["reviso_firma_b64"] = firma_rev
+    out["firma_revisor_base64"] = firma_rev
+
+    if not out.get("enviado_correo_at") and out.get("fecha_envio_correo"):
+        out["enviado_correo_at"] = out.get("fecha_envio_correo")
+    if not out.get("enviado_a_correo") and out.get("correo_enviado") and out.get("correo_destino"):
+        out["enviado_a_correo"] = str(out.get("correo_destino") or "").strip()
+    out["enviado_a_correo"] = str(out.get("enviado_a_correo") or "").strip()
+    out["enviado_por"] = str(out.get("enviado_por") or "").strip()
+    out["correo_cliente_sugerido"] = str(
+        out.get("correo_cliente_sugerido")
+        or out.get("enviado_a_correo")
+        or out.get("correo_destino")
+        or ""
+    ).strip()
+    out["correo_recepcion"] = obtener_correo_recepcion()
     out["es_entrenamiento"] = bool(out.get("es_entrenamiento")) or str(out.get("numero_informe") or "").startswith("ENT-")
     return out
 
@@ -2441,6 +2491,268 @@ def enviar_correo_informe_sync(
         srv.sendmail(user, destinos_smtp, msg.as_string())
 
     return True, cc_final, f"Correo enviado a {dest}" + (f" (CC: {cc_final})" if cc_final else "")
+
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def parsear_y_validar_correos(raw: Any, *, obligatorio: bool = True) -> List[str]:
+    """Separa correos por coma o punto y coma, deduplica y valida sintaxis estricta."""
+    texto = str(raw or "").strip()
+    if not texto:
+        if obligatorio:
+            raise ValueError("Debes ingresar al menos un correo destinatario válido en «Para».")
+        return []
+    partes = [p.strip() for p in re.split(r"[,;\s]+", texto) if p.strip()]
+    if not partes and obligatorio:
+        raise ValueError("Debes ingresar al menos un correo destinatario válido en «Para».")
+    vistos: set[str] = set()
+    validos: List[str] = []
+    invalidos: List[str] = []
+    for p in partes:
+        if not EMAIL_RE.match(p):
+            invalidos.append(p)
+            continue
+        k = p.lower()
+        if k not in vistos:
+            vistos.add(k)
+            validos.append(p)
+    if invalidos:
+        raise ValueError(f"Formato de correo inválido: {', '.join(invalidos)}")
+    if not validos and obligatorio:
+        raise ValueError("Debes ingresar al menos un correo destinatario válido en «Para».")
+    return validos
+
+
+def construir_destinatarios_con_cc_recepcion(
+    para_raw: Any,
+    cc_adicional_raw: Any = "",
+    correo_recepcion: Optional[str] = None,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Construye `(para_list, cc_list, smtp_recipients)` incluyendo siempre a Recepción sin duplicados."""
+    para_list = parsear_y_validar_correos(para_raw, obligatorio=True)
+    cc_extra = parsear_y_validar_correos(cc_adicional_raw, obligatorio=False)
+    recep = str(correo_recepcion or obtener_correo_recepcion()).strip() or CORREO_RECEPCION_DEFAULT
+
+    para_lower = {e.lower() for e in para_list}
+    cc_list: List[str] = []
+    cc_lower: set[str] = set()
+
+    if recep.lower() not in para_lower:
+        cc_list.append(recep)
+        cc_lower.add(recep.lower())
+
+    for c in cc_extra:
+        cl = c.lower()
+        if cl in para_lower or cl in cc_lower:
+            continue
+        cc_list.append(c)
+        cc_lower.add(cl)
+
+    smtp_recipients: List[str] = []
+    seen_smtp: set[str] = set()
+    for e in [*para_list, recep, *cc_list]:
+        el = e.lower()
+        if el not in seen_smtp:
+            seen_smtp.add(el)
+            smtp_recipients.append(e)
+    return para_list, cc_list, smtp_recipients
+
+
+def construir_nombre_adjunto_informe(inf: Dict[str, Any]) -> str:
+    """Genera nombre estándar `{numero_informe}_{folio_os}.pdf` saneado para adjunto."""
+    num = str(inf.get("numero_informe") or f"INF_{inf.get('id') or ''}").strip()
+    fol = str(inf.get("folio_os") or "OS").strip()
+    base = f"{num}_{fol}".strip("_")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_") or "Informe_Ajuste"
+    return f"{safe}.pdf"
+
+
+def construir_cuerpo_correo_multi_informes_html(
+    informes: List[Dict[str, Any]],
+    mensaje_personalizado: str = "",
+) -> str:
+    """Construye el HTML corporativo PESA para envío individual o masivo de informes aprobados."""
+    msg_txt = str(mensaje_personalizado or "").strip()
+    if msg_txt:
+        msg_html = "<p style='margin:0 0 14px 0; color:#1D1D1F;'>" + _html.escape(msg_txt).replace("\n", "<br>") + "</p>"
+    else:
+        msg_html = (
+            "<p style='margin:0 0 14px 0; color:#1D1D1F;'>"
+            "Estimado cliente, adjuntamos los Informes de Servicio (Ajuste Metrológico NOM-010-SCFI-1994) "
+            "debidamente revisados y autorizados correspondientes a los servicios indicados en la siguiente relación:</p>"
+        )
+
+    filas_html: List[str] = []
+    for inf in informes:
+        num = _html.escape(str(inf.get("numero_informe") or f"INF-{inf.get('id') or ''}"))
+        fol = _html.escape(str(inf.get("folio_os") or "-"))
+        cli = _html.escape(str(inf.get("cliente_nombre") or "-"))
+        marca_mod = f"{inf.get('marca') or ''} {inf.get('modelo') or ''}".strip()
+        serie = str(inf.get("numero_serie") or "").strip()
+        eq_txt = f"{marca_mod} · S/N {serie}".strip(" ·") if (marca_mod or serie) else "-"
+        eq_html = _html.escape(eq_txt)
+        fecha_srv = _html.escape(str(inf.get("fecha_servicio") or inf.get("fecha_emision") or "-")[:10])
+        filas_html.append(
+            "<tr>"
+            f"<td style='padding:8px 10px; border:1px solid #E5E5EA; font-weight:700; color:#C8102E;'>{num}</td>"
+            f"<td style='padding:8px 10px; border:1px solid #E5E5EA; font-weight:600;'>{fol}</td>"
+            f"<td style='padding:8px 10px; border:1px solid #E5E5EA;'>{cli}</td>"
+            f"<td style='padding:8px 10px; border:1px solid #E5E5EA;'>{eq_html}</td>"
+            f"<td style='padding:8px 10px; border:1px solid #E5E5EA; white-space:nowrap;'>{fecha_srv}</td>"
+            "</tr>"
+        )
+
+    titulo = (
+        f"Informe de Ajuste Metrológico { _html.escape(str(informes[0].get('numero_informe') or '')) }"
+        if len(informes) == 1
+        else f"Informes de Ajuste Metrológico ({len(informes)} documentos)"
+    )
+    return f"""
+    <html>
+    <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#1D1D1F;background:#F7F7F8;margin:0;padding:24px;">
+      <div style="max-width:680px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E5EA;border-radius:10px;overflow:hidden;">
+        <div style="background:#C8102E;color:#FFFFFF;padding:18px 22px;">
+          <div style="font-size:11px;letter-spacing:0.8px;text-transform:uppercase;opacity:0.92;">Pesaje Sistemas y Automatización · Básculas PESA</div>
+          <div style="font-size:18px;font-weight:700;margin-top:4px;">{titulo}</div>
+        </div>
+        <div style="padding:22px;font-size:13.5px;line-height:1.55;">
+          {msg_html}
+          <table style="width:100%;border-collapse:collapse;margin:12px 0 18px 0;font-size:12.5px;">
+            <thead>
+              <tr style="background:#F3F4F6;color:#374151;text-align:left;">
+                <th style="padding:8px 10px;border:1px solid #E5E5EA;">N° Informe</th>
+                <th style="padding:8px 10px;border:1px solid #E5E5EA;">Folio OS</th>
+                <th style="padding:8px 10px;border:1px solid #E5E5EA;">Cliente</th>
+                <th style="padding:8px 10px;border:1px solid #E5E5EA;">Equipo / Serie</th>
+                <th style="padding:8px 10px;border:1px solid #E5E5EA;">Fecha</th>
+              </tr>
+            </thead>
+            <tbody>
+              {''.join(filas_html)}
+            </tbody>
+          </table>
+          <p style="color:#5C5C62;font-size:12px;margin:0;">
+            Cada informe adjunto incluye las firmas digitales de elaboración y revisión conforme a la NOM-010-SCFI-1994.
+            Cualquier duda técnica o seguimiento, quedamos a su disposición.
+          </p>
+        </div>
+        <div style="background:#FAFAFB;border-top:1px solid #E5E5EA;padding:12px 22px;font-size:11px;color:#6B7280;">
+          Pesaje Sistemas y Automatización S.A. de C.V. · Copia interna automática: {_html.escape(obtener_correo_recepcion())}
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+
+def preparar_adjuntos_multi_informes(
+    informes: List[Dict[str, Any]],
+    *,
+    max_bytes_sin_zip: int = 18 * 1024 * 1024,
+) -> Tuple[List[Tuple[str, bytes, str]], bool]:
+    """Genera los PDFs oficiales de 2 páginas; si exceden `max_bytes_sin_zip`, empaqueta en un `.zip`."""
+    pdfs: List[Tuple[str, bytes, str]] = []
+    used_names: set[str] = set()
+    total_bytes = 0
+    for inf in informes:
+        pdf_bytes = generar_pdf_informe_ajuste(inf)
+        fname = construir_nombre_adjunto_informe(inf)
+        if fname.lower() in used_names:
+            stem = fname[:-4] if fname.lower().endswith(".pdf") else fname
+            fname = f"{stem}_{inf.get('id') or len(pdfs) + 1}.pdf"
+        used_names.add(fname.lower())
+        pdfs.append((fname, pdf_bytes, "application/pdf"))
+        total_bytes += len(pdf_bytes)
+
+    if total_bytes > max_bytes_sin_zip and pdfs:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, data, _mime in pdfs:
+                zf.writestr(fname, data)
+        zip_name = f"Informes_Ajuste_{ahora_mexico_naive().strftime('%Y%m%d_%H%M')}.zip"
+        return ([(zip_name, buf.getvalue(), "application/zip")], True)
+    return (pdfs, False)
+
+
+def _resolver_config_smtp() -> Tuple[str, int, str, str]:
+    host = ""
+    port = 587
+    user = ""
+    password = ""
+    try:
+        from pesa_api.core.config import settings as _pesa_settings  # type: ignore
+        host = str(getattr(_pesa_settings, "SMTP_HOST", "") or "")
+        port = int(getattr(_pesa_settings, "SMTP_PORT", 587) or 587)
+        user = str(getattr(_pesa_settings, "EMAIL_USER", "") or "")
+        password = str(getattr(_pesa_settings, "EMAIL_PASS", "") or "")
+    except Exception:
+        pass
+    host = host or os.environ.get("PESA_SMTP_HOST") or os.environ.get("SMTP_HOST") or "smtp.gmail.com"
+    try:
+        port = int(os.environ.get("PESA_SMTP_PORT") or os.environ.get("SMTP_PORT") or port or 587)
+    except Exception:
+        port = 587
+    user = user or os.environ.get("PESA_EMAIL_USER") or os.environ.get("SMTP_USER") or os.environ.get("EMAIL_USER") or ""
+    password = (
+        password
+        or os.environ.get("PESA_EMAIL_PASS")
+        or os.environ.get("SMTP_PASSWORD")
+        or os.environ.get("EMAIL_PASS")
+        or ""
+    )
+    if not user or not password:
+        raise RuntimeError("Credenciales SMTP no configuradas en el servidor (EMAIL_USER / EMAIL_PASS).")
+    return host, port, user, password
+
+
+def enviar_correo_multi_informes_smtp_sync(
+    *,
+    para: List[str],
+    cc: List[str],
+    smtp_recipients: List[str],
+    asunto: str,
+    html_body: str,
+    adjuntos: List[Tuple[str, bytes, str]],
+) -> None:
+    """Envía el correo multipart con 1 o más adjuntos PDF/ZIP por SMTP TLS/SSL."""
+    host, port, user, password = _resolver_config_smtp()
+
+    msg = MIMEMultipart("mixed")
+    msg["From"] = f"Básculas PESA Servicio Técnico <{user}>"
+    msg["To"] = ", ".join(para)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    msg["Subject"] = str(asunto or "Informes de Servicio - Básculas PESA").strip()
+
+    alt = MIMEMultipart("alternative")
+    plain_text = (
+        "Adjuntamos los Informes de Ajuste Metrológico solicitados.\n"
+        f"Copia automática: {', '.join(cc) if cc else obtener_correo_recepcion()}"
+    )
+    alt.attach(MIMEText(plain_text, "plain", "utf-8"))
+    alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg.attach(alt)
+
+    for fname, data, mime_type in adjuntos:
+        subtype = "zip" if mime_type == "application/zip" or fname.lower().endswith(".zip") else "pdf"
+        part = MIMEApplication(data, _subtype=subtype, Name=fname)
+        part.add_header("Content-Disposition", "attachment", filename=fname)
+        msg.attach(part)
+
+    ctx = ssl.create_default_context()
+    if int(port) == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=30, context=ctx) as srv:
+            srv.ehlo()
+            srv.login(user, password)
+            srv.sendmail(user, smtp_recipients, msg.as_string())
+    else:
+        with smtplib.SMTP(host, port, timeout=30) as srv:
+            srv.ehlo()
+            srv.starttls(context=ctx)
+            srv.ehlo()
+            srv.login(user, password)
+            srv.sendmail(user, smtp_recipients, msg.as_string())
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2914,7 +3226,8 @@ class InformeAjusteDesktopRepo:
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
                            estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
-                           correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+                           correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
+                           enviado_correo_at, enviado_a_correo, enviado_por, updated_at
                     FROM informes_servicio
                     WHERE {' AND '.join(clauses)}
                     ORDER BY id DESC
@@ -3054,7 +3367,8 @@ class InformeAjusteDesktopRepo:
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
                            estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
-                           correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+                           correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
+                           enviado_correo_at, enviado_a_correo, enviado_por, updated_at
                     FROM informes_servicio
                     WHERE id = %s
                     """,
@@ -3500,10 +3814,15 @@ class InformeAjusteDesktopRepo:
         finally:
             self._put_pg_conn(conn)
 
-    def obtener_pdf_bytes(self, informe_id: int) -> Tuple[bytes, str]:
+    def obtener_pdf_bytes(self, informe_id: int, *, no_store: bool = True) -> Tuple[bytes, str]:
         if self._use_api():
             from services.api_client import api_client
-            resp = api_client.get(f"/api/informes-ajuste/{int(informe_id)}/pdf", timeout=(10.0, 40.0))
+            hdrs = {"Cache-Control": "no-store"} if no_store else None
+            resp = api_client.get(
+                f"/api/informes-ajuste/{int(informe_id)}/pdf",
+                headers=hdrs,
+                timeout=(10.0, 40.0),
+            )
             if getattr(resp, "status_code", 0) != 200:
                 self._raise_api_error(resp, "Error descargando PDF de informe")
             cd = str(resp.headers.get("content-disposition") or "")
@@ -3564,6 +3883,119 @@ class InformeAjusteDesktopRepo:
             finally:
                 self._put_pg_conn(conn)
         return {"ok": True, "mensaje": msg, "cc": cc_final, "informe": self.obtener_informe(informe_id)}
+
+    def enviar_informes_correo_admin(
+        self,
+        *,
+        informes_ids: List[int],
+        para: str,
+        cc_adicional: str = "",
+        asunto: str = "",
+        mensaje: str = "",
+        rol_usuario: str = "admin",
+        enviado_por: str = "",
+    ) -> Dict[str, Any]:
+        """Envía 1 o más informes APROBADO por correo con CC automático a Recepción (solo ADMIN)."""
+        if not es_admin_informes(rol_usuario):
+            raise PermissionError("Acceso denegado: solo el rol ADMIN puede enviar Informes de Ajuste por correo.")
+        ids_clean: List[int] = []
+        seen_ids: set[int] = set()
+        for raw_id in informes_ids or []:
+            iid = int(raw_id)
+            if iid not in seen_ids:
+                seen_ids.add(iid)
+                ids_clean.append(iid)
+        if not ids_clean:
+            raise ValueError("Debes seleccionar al menos un informe aprobado para enviar.")
+
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.post(
+                "/api/admin/informes-ajuste/enviar-correo",
+                json_body={
+                    "informes_ids": ids_clean,
+                    "para": str(para or "").strip(),
+                    "cc_adicional": str(cc_adicional or "").strip(),
+                    "asunto": str(asunto or "").strip(),
+                    "mensaje": str(mensaje or "").strip(),
+                },
+                timeout=(10.0, 60.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "No se pudieron enviar los informes por correo")
+            return resp.json() or {}
+
+        para_list, cc_list, smtp_recipients = construir_destinatarios_con_cc_recepcion(para, cc_adicional)
+        informes: List[Dict[str, Any]] = []
+        no_aprobados: List[str] = []
+        for iid in ids_clean:
+            inf = self.obtener_informe(iid)
+            if not inf:
+                raise ValueError(f"Informe #{iid} no encontrado.")
+            if normalizar_estado_informe(inf.get("estado")) != ESTADO_APROBADO:
+                lbl = inf.get("numero_informe") or inf.get("folio_os") or f"#{iid}"
+                no_aprobados.append(str(lbl))
+            informes.append(inf)
+        if no_aprobados:
+            raise ValueError(
+                f"Solo se pueden enviar informes en estado APROBADO. No aprobados: {', '.join(no_aprobados)}"
+            )
+
+        adjuntos, comprimido_zip = preparar_adjuntos_multi_informes(informes)
+        folios = [str(inf.get("numero_informe") or inf.get("folio_os") or f"#{inf.get('id')}") for inf in informes]
+        asunto_final = str(asunto or "").strip()
+        if not asunto_final:
+            if len(informes) == 1:
+                asunto_final = f"Informe de Ajuste {folios[0]} — {informes[0].get('folio_os') or ''} — Básculas PESA"
+            else:
+                asunto_final = f"Informes de Ajuste ({', '.join(folios)}) — Básculas PESA"
+        html_body = construir_cuerpo_correo_multi_informes_html(informes, mensaje_personalizado=mensaje)
+
+        enviar_correo_multi_informes_smtp_sync(
+            para=para_list,
+            cc=cc_list,
+            smtp_recipients=smtp_recipients,
+            asunto=asunto_final,
+            html_body=html_body,
+            adjuntos=adjuntos,
+        )
+
+        conn = self._get_pg_conn()
+        if conn is not None:
+            try:
+                now_mx = ahora_mexico_naive()
+                para_txt = ", ".join(para_list)
+                cc_txt = ", ".join(cc_list)
+                actor_txt = str(enviado_por or "Admin").strip()
+                with conn.cursor() as cur:
+                    for iid in ids_clean:
+                        cur.execute(
+                            """
+                            UPDATE informes_servicio
+                            SET enviado_correo_at = %s,
+                                enviado_a_correo = %s,
+                                enviado_por = %s,
+                                correo_destino = %s,
+                                correo_cc = %s,
+                                correo_enviado = TRUE,
+                                fecha_envio_correo = %s,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = %s
+                            """,
+                            (now_mx, para_txt, actor_txt, para_txt, cc_txt, now_mx, int(iid)),
+                        )
+                    conn.commit()
+            finally:
+                self._put_pg_conn(conn)
+
+        return {
+            "ok": True,
+            "enviados": len(informes),
+            "folios": folios,
+            "para": para_list,
+            "cc": cc_list,
+            "comprimido_zip": comprimido_zip,
+        }
 
     # ── Handoff Mi Firma <-> Tablet ──────────────────────────────────────────
     def obtener_mi_firma(self, uid: Optional[int] = None) -> Dict[str, Any]:

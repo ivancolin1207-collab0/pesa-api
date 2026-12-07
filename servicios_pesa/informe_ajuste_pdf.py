@@ -1048,7 +1048,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Columna izquierda: Técnico
     left_cx = margin + col_w / 2.0
-    tec_img = _decode_b64_image(datos.get("firma_tecnico_b64"))
+    firma_tec_raw = datos.get("firma_tecnico_b64") or datos.get("firma_tecnico_base64") or ""
+    tec_img = _decode_b64_image(firma_tec_raw)
     if tec_img:
         try:
             c.drawImage(
@@ -1074,7 +1075,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Columna derecha: Revisó y Autorizó
     right_cx = margin + col_w + col_gap + col_w / 2.0
-    rev_img = _decode_b64_image(datos.get("reviso_firma_b64")) if esta_aprobado else None
+    firma_rev_raw = datos.get("reviso_firma_b64") or datos.get("firma_revisor_base64") or ""
+    rev_img = _decode_b64_image(firma_rev_raw) if esta_aprobado else None
     if esta_aprobado and rev_img:
         try:
             c.drawImage(

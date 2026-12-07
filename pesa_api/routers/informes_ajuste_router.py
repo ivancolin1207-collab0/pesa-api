@@ -4,6 +4,7 @@ Catálogo Editable de Pesas Patrón (11 juegos precargados) y Firma propia (/usu
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import asynccontextmanager
 import logging
@@ -47,10 +48,15 @@ from services.informe_ajuste_service import (  # noqa: E402
     asegurar_tablas_informes_async,
     construir_borrador_desde_os,
     construir_cuerpo_correo_informe_html,
+    construir_cuerpo_correo_multi_informes_html,
+    construir_destinatarios_con_cc_recepcion,
+    enviar_correo_multi_informes_smtp_sync,
     filtrar_y_unificar_bandeja,
     normalizar_estado_informe,
     obtener_consecutivo_config_async,
+    obtener_correo_recepcion,
     parsear_fecha_iso,
+    preparar_adjuntos_multi_informes,
     reservar_consecutivo_informe_async,
     sanear_firma_png_b64,
     validar_patrones_para_estado,
@@ -125,6 +131,14 @@ class DevolverCorreccionBody(BaseModel):
 class EnviarInformeBody(BaseModel):
     correo_destino: str
     cc_adicional: Optional[str] = ""
+
+
+class EnviarInformesAdminBody(BaseModel):
+    informes_ids: List[int] = Field(..., min_length=1)
+    para: str
+    cc_adicional: Optional[str] = ""
+    asunto: Optional[str] = ""
+    mensaje: Optional[str] = ""
 
 
 class MiFirmaBody(BaseModel):
@@ -535,6 +549,7 @@ async def precargar_desde_os(
                COALESCE(os.unidad_medida, 'kg') AS unidad_medida,
                COALESCE(os.observaciones_tecnico, os.observaciones, '') AS observaciones,
                os.correo_destino, os.correo_cliente,
+               COALESCE(NULLIF(TRIM(os.correo_destino), ''), NULLIF(TRIM(os.correo_cliente), ''), NULLIF(TRIM(cs.email), ''), NULLIF(TRIM(c.email), ''), '') AS correo_cliente_sugerido,
                COALESCE(os.usa_sustitucion, FALSE) AS usa_sustitucion,
                COALESCE(os.aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                COALESCE(os.aplica_enlaces_sustitucion, FALSE) AS aplica_enlaces_sustitucion,
@@ -660,7 +675,7 @@ async def precargar_desde_os(
         except Exception:
             eq_fb = None
 
-    return construir_borrador_desde_os(
+    borrador = construir_borrador_desde_os(
         dict(os_row),
         det_exactitud=[dict(r) for r in det],
         det_repetibilidad=[dict(r) for r in det_rep],
@@ -668,6 +683,19 @@ async def precargar_desde_os(
         pdf_bytes=pdf_bytes,
         equipo_fallback=eq_fb,
     )
+    ft = str(borrador.get("firma_tecnico_b64") or "").strip()
+    if ft:
+        try:
+            ft = sanear_firma_png_b64(ft)
+        except Exception:
+            pass
+    borrador["firma_tecnico_b64"] = ft
+    borrador["firma_tecnico_base64"] = ft
+    borrador["correo_cliente_sugerido"] = str(
+        os_row.get("correo_cliente_sugerido") or borrador.get("correo_destino") or ""
+    ).strip()
+    borrador["correo_recepcion"] = obtener_correo_recepcion()
+    return borrador
 
 
 @router.get("/informes-ajuste", summary="Listar Informes de Servicio (Ajuste)")
@@ -719,7 +747,8 @@ async def listar_informes_ajuste(
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
                (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
                estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
-               correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+               correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
+               enviado_correo_at, enviado_a_correo, enviado_por, updated_at
         FROM informes_servicio
         WHERE {' AND '.join(clauses)}
         ORDER BY id DESC
@@ -775,7 +804,8 @@ async def listar_bandeja_informes_ajuste(
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
                (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
                estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
-               correo_destino, correo_cc, correo_enviado, fecha_envio_correo
+               correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
+               enviado_correo_at, enviado_a_correo, enviado_por, updated_at
         FROM informes_servicio
         {ent_inf}
         ORDER BY id DESC
@@ -784,6 +814,39 @@ async def listar_bandeja_informes_ajuste(
         limit,
     )
     informes_list = [_hidrata_row_informe(dict(r)) for r in rows_inf]
+    # Enriquecer correo_cliente_sugerido desde OS / sucursal / cliente cuando el informe aún no tenga correo guardado
+    folios_sin_correo = list({
+        str(inf.get("folio_os") or "").strip().upper()
+        for inf in informes_list
+        if not str(inf.get("correo_cliente_sugerido") or "").strip() and str(inf.get("folio_os") or "").strip()
+    })
+    if folios_sin_correo:
+        try:
+            mail_rows = await db.fetch(
+                """
+                SELECT UPPER(TRIM(os.folio_os)) AS fol_u,
+                       COALESCE(
+                           NULLIF(TRIM(os.correo_destino), ''),
+                           NULLIF(TRIM(os.correo_cliente), ''),
+                           NULLIF(TRIM(cs.email), ''),
+                           NULLIF(TRIM(c.email), ''),
+                           ''
+                       ) AS correo_sug
+                FROM ordenes_servicio os
+                LEFT JOIN cat_clientes c ON c.id = os.id_cliente
+                LEFT JOIN cliente_sucursales cs ON cs.id = os.sucursal_id
+                WHERE UPPER(TRIM(os.folio_os)) = ANY($1::text[])
+                """,
+                folios_sin_correo,
+            )
+            correo_by_fol = {str(r["fol_u"]): str(r["correo_sug"] or "").strip() for r in (mail_rows or []) if str(r.get("correo_sug") or "").strip()}
+            for inf in informes_list:
+                if not inf.get("correo_cliente_sugerido"):
+                    fu = str(inf.get("folio_os") or "").strip().upper()
+                    if fu in correo_by_fol:
+                        inf["correo_cliente_sugerido"] = correo_by_fol[fu]
+        except Exception:
+            pass
 
     ent_os = "" if incluir_entrenamiento else "AND COALESCE(os.es_entrenamiento, FALSE) = FALSE AND os.folio_os NOT LIKE 'ENT-%'"
     rows_os = await db.fetch(
@@ -904,10 +967,7 @@ async def obtener_informe_ajuste(
     current_user: dict = Depends(get_current_user),
 ):
     await asegurar_tablas_informes_async(db)
-    row = await db.fetchrow("SELECT * FROM informes_servicio WHERE id = $1", int(informe_id))
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Informe no encontrado.")
-    out = _hidrata_row_informe(dict(row))
+    out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)
     return out
 
@@ -916,7 +976,77 @@ async def _fetch_informe_full(db, informe_id: int) -> dict:
     row = await db.fetchrow("SELECT * FROM informes_servicio WHERE id = $1", int(informe_id))
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Informe no encontrado.")
-    return _hidrata_row_informe(dict(row))
+    out = _hidrata_row_informe(dict(row))
+
+    # Backfill defensivo de firma técnica desde OS o catálogo si está vacía en informes_servicio
+    ft = str(out.get("firma_tecnico_b64") or "").strip()
+    if not ft:
+        try:
+            r_tec = await db.fetchrow(
+                """
+                SELECT COALESCE(
+                    NULLIF(TRIM(os.firma_tecnico_b64), ''),
+                    NULLIF(TRIM(os.firma_tecnico_descargada), ''),
+                    NULLIF(TRIM(t.firma_base64), ''),
+                    NULLIF(TRIM(t.firma_digital), ''),
+                    ''
+                ) AS fb64
+                FROM informes_servicio inf
+                LEFT JOIN ordenes_servicio os ON os.id = inf.os_id OR UPPER(TRIM(os.folio_os)) = UPPER(TRIM(inf.folio_os))
+                LEFT JOIN cat_tecnicos t ON t.id = COALESCE(inf.tecnico_id, os.id_tecnico)
+                WHERE inf.id = $1
+                LIMIT 1
+                """,
+                int(informe_id),
+            )
+            if r_tec and str(r_tec.get("fb64") or "").strip():
+                ft = str(r_tec["fb64"]).strip()
+        except Exception:
+            pass
+    if ft:
+        try:
+            ft = sanear_firma_png_b64(ft)
+        except Exception:
+            pass
+    out["firma_tecnico_b64"] = ft
+    out["firma_tecnico_base64"] = ft
+
+    fr = str(out.get("reviso_firma_b64") or "").strip()
+    if fr:
+        try:
+            fr = sanear_firma_png_b64(fr)
+        except Exception:
+            pass
+    out["reviso_firma_b64"] = fr
+    out["firma_revisor_base64"] = fr
+
+    if not str(out.get("correo_cliente_sugerido") or "").strip():
+        try:
+            r_mail = await db.fetchrow(
+                """
+                SELECT COALESCE(
+                    NULLIF(TRIM(os.correo_destino), ''),
+                    NULLIF(TRIM(os.correo_cliente), ''),
+                    NULLIF(TRIM(cs.email), ''),
+                    NULLIF(TRIM(c.email), ''),
+                    ''
+                ) AS correo_sug
+                FROM ordenes_servicio os
+                LEFT JOIN cat_clientes c ON c.id = os.id_cliente
+                LEFT JOIN cliente_sucursales cs ON cs.id = os.sucursal_id
+                WHERE (os.id = $1) OR ($2 <> '' AND UPPER(TRIM(os.folio_os)) = UPPER(TRIM($2)))
+                LIMIT 1
+                """,
+                out.get("os_id") or 0,
+                str(out.get("folio_os") or "").strip(),
+            )
+            if r_mail and str(r_mail.get("correo_sug") or "").strip():
+                out["correo_cliente_sugerido"] = str(r_mail["correo_sug"]).strip()
+        except Exception:
+            pass
+
+    out["correo_recepcion"] = obtener_correo_recepcion()
+    return out
 
 
 @router.post("/informes-ajuste", summary="Crear Informe de Ajuste (borrador sin folio o envío con reserva atómica)")
@@ -1309,7 +1439,7 @@ async def descargar_pdf_informe_ajuste(
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'inline; filename="{fname}"',
-            "Cache-Control": "no-store",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
         },
     )
 
@@ -1380,3 +1510,145 @@ async def enviar_informe_ajuste(
         cc_adicional=body.cc_adicional or "",
         db=db,
     )
+
+
+async def ejecutar_enviar_informes_correo_admin(
+    body: EnviarInformesAdminBody,
+    db,
+    current_user: dict,
+) -> dict:
+    """Envía 1 o más Informes de Ajuste en estado APROBADO con CC automático a Recepción (solo ADMIN)."""
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: solo el rol ADMIN puede enviar Informes de Ajuste por correo.",
+        )
+
+    await asegurar_tablas_informes_async(db)
+
+    ids_clean: List[int] = []
+    seen_ids: set[int] = set()
+    for raw_id in body.informes_ids or []:
+        iid = int(raw_id)
+        if iid not in seen_ids:
+            seen_ids.add(iid)
+            ids_clean.append(iid)
+    if not ids_clean:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Debes seleccionar al menos un informe aprobado para enviar.",
+        )
+
+    try:
+        para_list, cc_list, smtp_recipients = construir_destinatarios_con_cc_recepcion(
+            body.para,
+            body.cc_adicional or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    informes: List[dict] = []
+    faltantes: List[str] = []
+    no_aprobados: List[str] = []
+    for iid in ids_clean:
+        try:
+            inf = await _fetch_informe_full(db, iid)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                faltantes.append(f"#{iid}")
+                continue
+            raise
+        if normalizar_estado_informe(inf.get("estado")) != ESTADO_APROBADO:
+            lbl = inf.get("numero_informe") or inf.get("folio_os") or f"#{iid}"
+            no_aprobados.append(str(lbl))
+        informes.append(inf)
+
+    if faltantes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Informe(s) no encontrado(s): {', '.join(faltantes)}",
+        )
+    if no_aprobados:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Solo se pueden enviar informes en estado APROBADO. No aprobados: {', '.join(no_aprobados)}",
+        )
+
+    adjuntos, comprimido_zip = preparar_adjuntos_multi_informes(informes)
+    folios = [str(inf.get("numero_informe") or inf.get("folio_os") or f"#{inf.get('id')}") for inf in informes]
+    asunto_final = str(body.asunto or "").strip()
+    if not asunto_final:
+        if len(informes) == 1:
+            asunto_final = f"Informe de Ajuste {folios[0]} — OS {informes[0].get('folio_os') or ''} — Básculas PESA"
+        else:
+            asunto_final = f"Informes de Ajuste ({', '.join(folios)}) — Básculas PESA"
+    html_body = construir_cuerpo_correo_multi_informes_html(informes, mensaje_personalizado=body.mensaje or "")
+
+    try:
+        await asyncio.to_thread(
+            enviar_correo_multi_informes_smtp_sync,
+            para=para_list,
+            cc=cc_list,
+            smtp_recipients=smtp_recipients,
+            asunto=asunto_final,
+            html_body=html_body,
+            adjuntos=adjuntos,
+        )
+    except Exception as exc:
+        logger.error("Error enviando correo multi-informe Admin: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Error enviando correo SMTP: {exc}",
+        )
+
+    actor = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Administrador"
+    ).strip()
+    para_txt = ", ".join(para_list)
+    cc_txt = ", ".join(cc_list)
+    now_mx = ahora_mexico_naive()
+
+    for iid in ids_clean:
+        await db.execute(
+            """
+            UPDATE informes_servicio
+            SET enviado_correo_at = $1,
+                enviado_a_correo = $2,
+                enviado_por = $3,
+                correo_destino = $2,
+                correo_cc = $4,
+                correo_enviado = TRUE,
+                fecha_envio_correo = $1,
+                updated_at = NOW()
+            WHERE id = $5
+            """,
+            now_mx,
+            para_txt,
+            actor,
+            cc_txt,
+            int(iid),
+        )
+
+    return {
+        "ok": True,
+        "enviados": len(informes),
+        "folios": folios,
+        "para": para_list,
+        "cc": cc_list,
+        "comprimido_zip": comprimido_zip,
+    }
+
+
+@router.post(
+    "/admin/informes-ajuste/enviar-correo",
+    summary="Enviar 1 o más Informes de Ajuste APROBADOS por correo con CC automático a Recepción (Solo ADMIN)",
+)
+async def enviar_informes_correo_admin(
+    body: EnviarInformesAdminBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_enviar_informes_correo_admin(body=body, db=db, current_user=current_user)

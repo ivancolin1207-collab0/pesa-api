@@ -57,6 +57,30 @@ class PdfRenderLruCache:
         digest = hashlib.sha256(pdf_bytes or b"").hexdigest()
         return (str(folio or "").strip().upper(), digest, round(float(scale), 2))
 
+    @staticmethod
+    def build_key_informe(
+        informe_id: Any,
+        estado: str,
+        updated_at: str,
+        pdf_bytes: bytes,
+        scale: float,
+    ) -> tuple[str, str, float]:
+        ns = (
+            f"INF:{informe_id if informe_id is not None else 'NEW'}:"
+            f"{str(estado or '').strip().upper()}:{str(updated_at or '').strip()}"
+        )
+        return PdfRenderLruCache.build_key(ns, pdf_bytes, scale)
+
+    def invalidate_prefix(self, prefix: str) -> int:
+        pref = str(prefix or "").strip().upper()
+        if not pref:
+            return 0
+        with self._lock:
+            keys = [k for k in self._items.keys() if str(k[0]).upper().startswith(pref)]
+            for k in keys:
+                self._items.pop(k, None)
+            return len(keys)
+
     def get(self, key: tuple[str, str, float]) -> list[Any] | None:
         with self._lock:
             val = self._items.get(key)

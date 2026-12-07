@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QRect, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -34,13 +34,18 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionButton,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -77,6 +82,7 @@ from services.informe_ajuste_service import (
     formatear_folio_consecutivo,
     normalizar_estado_informe,
     normalizar_nombre_tecnico,
+    obtener_correo_recepcion,
     parsear_fecha_iso,
     parsear_int_seguro,
     puede_revisar_informe,
@@ -387,6 +393,8 @@ class _SignalsBridge(QObject):
     os_err = pyqtSignal(int, str)
     preload_done = pyqtSignal(int, dict)
     preload_err = pyqtSignal(int, str)
+    detail_done = pyqtSignal(int, dict)
+    detail_err = pyqtSignal(int, str)
     preview_done = pyqtSignal(int, bytes, list)
     preview_err = pyqtSignal(int, str)
 
@@ -481,21 +489,72 @@ class _PreloadOSWorker(QRunnable):
                 pass
 
 
+class _FetchInformeDetailWorker(QRunnable):
+    def __init__(self, seq: int, informe_id: int, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = int(seq)
+        self._informe_id = int(informe_id)
+        self._repo = repo
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            detail = self._repo.obtener_informe(self._informe_id) or {}
+            try:
+                self._bridge.detail_done.emit(self._seq, detail)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.detail_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
 class _PdfPreviewWorker(QRunnable):
-    def __init__(self, seq: int, payload: Dict[str, Any], scale: float, bridge: _SignalsBridge) -> None:
+    def __init__(
+        self,
+        seq: int,
+        payload: Dict[str, Any],
+        scale: float,
+        bridge: _SignalsBridge,
+        *,
+        repo: Optional[InformeAjusteDesktopRepo] = None,
+        informe_id: Optional[int] = None,
+        estado: str = "",
+        updated_at: str = "",
+        force_refresh: bool = False,
+    ) -> None:
         super().__init__()
         self._seq = seq
         self._payload = payload
         self._scale = scale
         self._bridge = bridge
+        self._repo = repo
+        self._informe_id = informe_id
+        self._estado = str(estado or payload.get("estado") or "")
+        self._updated_at = str(updated_at or payload.get("updated_at") or "")
+        self._force_refresh = bool(force_refresh)
 
     def run(self) -> None:
         try:
             from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
-            pdf_bytes = generar_pdf_informe_ajuste(self._payload)
-            folio = str(self._payload.get("numero_informe") or self._payload.get("folio_os") or "BORRADOR")
-            key = GLOBAL_PDF_RENDER_CACHE.build_key(folio, pdf_bytes, self._scale)
-            imgs = GLOBAL_PDF_RENDER_CACHE.get(key)
+
+            est_norm = normalizar_estado_informe(self._estado)
+            pdf_bytes = b""
+            if est_norm == ESTADO_APROBADO and self._informe_id and self._repo is not None:
+                pdf_bytes, _fname = self._repo.obtener_pdf_bytes(int(self._informe_id), no_store=True)
+            if not pdf_bytes:
+                pdf_bytes = generar_pdf_informe_ajuste(self._payload)
+
+            key = GLOBAL_PDF_RENDER_CACHE.build_key_informe(
+                self._informe_id,
+                est_norm,
+                self._updated_at,
+                pdf_bytes,
+                self._scale,
+            )
+            imgs = None if self._force_refresh else GLOBAL_PDF_RENDER_CACHE.get(key)
             if imgs is None:
                 imgs = render_pdf_pages_to_qimages(pdf_bytes, scale=self._scale)
                 GLOBAL_PDF_RENDER_CACHE.put(key, imgs)
@@ -508,6 +567,345 @@ class _PdfPreviewWorker(QRunnable):
                 self._bridge.preview_err.emit(self._seq, str(exc))
             except RuntimeError:
                 pass
+
+
+_ACTIVE_EMAIL_SIGNALS: set[QObject] = set()
+
+
+class _EmailSendSignals(QObject):
+    finished = pyqtSignal(object, str)
+
+
+class _EmailSendTask(QRunnable):
+    def __init__(self, fn, sig: _EmailSendSignals) -> None:
+        super().__init__()
+        self._fn = fn
+        self._sig = sig
+
+    def run(self) -> None:
+        res = None
+        err = ""
+        try:
+            res = self._fn()
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+        try:
+            self._sig.finished.emit(res, err)
+        except RuntimeError:
+            pass
+
+
+class _CheckableHeaderView(QHeaderView):
+    """Encabezado de tabla con checkbox maestro en sección 0 (solo visible para Admin)."""
+
+    select_all_toggled = pyqtSignal(bool)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._checkbox_enabled = False
+        self._checked = False
+
+    def set_checkbox_enabled(self, enabled: bool) -> None:
+        if self._checkbox_enabled != bool(enabled):
+            self._checkbox_enabled = bool(enabled)
+            if not self._checkbox_enabled:
+                self._checked = False
+            self.viewport().update()
+
+    def set_checked_silent(self, checked: bool) -> None:
+        val = bool(checked)
+        if self._checked != val:
+            self._checked = val
+            self.viewport().update()
+
+    def paintSection(self, painter: Optional[QPainter], rect: QRect, logicalIndex: int) -> None:
+        super().paintSection(painter, rect, logicalIndex)
+        if painter is None or logicalIndex != 0 or not self._checkbox_enabled:
+            return
+        painter.save()
+        try:
+            opt = QStyleOptionButton()
+            opt.state = QStyle.StateFlag.State_Enabled | (
+                QStyle.StateFlag.State_On if self._checked else QStyle.StateFlag.State_Off
+            )
+            ind_sz = self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth, opt, self)
+            ind_h = self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorHeight, opt, self)
+            w = max(14, ind_sz)
+            h = max(14, ind_h)
+            opt.rect = QRect(
+                rect.x() + (rect.width() - w) // 2,
+                rect.y() + (rect.height() - h) // 2,
+                w,
+                h,
+            )
+            self.style().drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorCheckBox, opt, painter, self)
+        finally:
+            painter.restore()
+
+    def mousePressEvent(self, event) -> None:
+        if event is not None and self._checkbox_enabled:
+            idx = self.logicalIndexAt(event.pos())
+            if idx == 0:
+                self._checked = not self._checked
+                self.viewport().update()
+                self.select_all_toggled.emit(self._checked)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
+class EnviarInformesCorreoDialog(QDialog):
+    """Modal no bloqueante para enviar 1 o más Informes APROBADOS por correo (solo ADMIN)."""
+
+    def __init__(
+        self,
+        informes: List[Dict[str, Any]],
+        repo: InformeAjusteDesktopRepo,
+        *,
+        correo_recepcion: str = "",
+        rol_usuario: str = "admin",
+        usuario_actual: str = "",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._informes = [dict(x) for x in (informes or []) if isinstance(x, dict)]
+        self._repo = repo
+        self._correo_recepcion = str(correo_recepcion or obtener_correo_recepcion()).strip()
+        self._rol_usuario = str(rol_usuario or "")
+        self._usuario_actual = str(usuario_actual or "")
+        self._sending = False
+        self.resultado: Optional[Dict[str, Any]] = None
+
+        self.setWindowTitle("Enviar Informes de Ajuste por Correo")
+        self.setMinimumSize(640, 560)
+        self.resize(680, 600)
+        self._build_ui()
+        self._prefill_fields()
+        theme_manager.subscribe(lambda _m: self._safe_apply_theme())
+        self._apply_theme()
+
+    def _safe_apply_theme(self) -> None:
+        try:
+            self._apply_theme()
+        except RuntimeError:
+            pass
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QVBoxLayout()
+        hdr.setSpacing(2)
+        self.lbl_title = QLabel("Enviar Informes Aprobados por Correo")
+        self.lbl_title.setProperty("role", "pageTitle")
+        n_sel = len(self._informes)
+        self.lbl_sub = QLabel(
+            f"{n_sel} informe{'s' if n_sel != 1 else ''} aprobado{'s' if n_sel != 1 else ''} "
+            "listo(s) para enviarse con sus firmas oficiales en PDF."
+        )
+        self.lbl_sub.setProperty("role", "muted")
+        hdr.addWidget(self.lbl_title)
+        hdr.addWidget(self.lbl_sub)
+        lay.addLayout(hdr)
+
+        lbl_sel = QLabel("Informes seleccionados (adjuntos en este correo):")
+        lbl_sel.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_sel)
+
+        self.lst_informes = QListWidget()
+        self.lst_informes.setFixedHeight(min(130, max(54, 28 * max(1, n_sel) + 10)))
+        self.lst_informes.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        for inf in self._informes:
+            num = str(inf.get("numero_informe") or f"INF-{inf.get('id') or ''}").strip()
+            fol = str(inf.get("folio_os") or "-").strip()
+            cli = str(inf.get("cliente_nombre") or "-").strip()
+            self.lst_informes.addItem(QListWidgetItem(f"{num}  ·  {fol}  ·  {cli}"))
+        lay.addWidget(self.lst_informes)
+
+        lbl_para = QLabel("Para (Correo del cliente) *")
+        lbl_para.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_para)
+
+        self.ed_para = QLineEdit()
+        self.ed_para.setPlaceholderText("correo@cliente.com, otro@cliente.com")
+        lay.addWidget(self.ed_para)
+
+        cc_row = QHBoxLayout()
+        cc_row.setSpacing(8)
+        self.lbl_cc_auto = QLabel(f"CC automático: {self._correo_recepcion}")
+        self.lbl_cc_auto.setObjectName("chip_cc_auto")
+        self.lbl_cc_auto.setToolTip("Copia obligatoria automática a Recepción en cada envío")
+        cc_row.addWidget(self.lbl_cc_auto)
+        cc_row.addStretch()
+        lay.addLayout(cc_row)
+
+        lbl_cc_ext = QLabel("CC adicional (opcional, separado por coma)")
+        lbl_cc_ext.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_cc_ext)
+
+        self.ed_cc_adicional = QLineEdit()
+        self.ed_cc_adicional.setPlaceholderText("opcional1@empresa.com, opcional2@empresa.com")
+        lay.addWidget(self.ed_cc_adicional)
+
+        lbl_asunto = QLabel("Asunto")
+        lbl_asunto.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_asunto)
+
+        self.ed_asunto = QLineEdit()
+        lay.addWidget(self.ed_asunto)
+
+        lbl_msg = QLabel("Mensaje")
+        lbl_msg.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_msg)
+
+        self.ed_mensaje = QPlainTextEdit()
+        self.ed_mensaje.setMinimumHeight(96)
+        lay.addWidget(self.ed_mensaje, 1)
+
+        self.lbl_estado = QLabel("")
+        self.lbl_estado.setWordWrap(True)
+        self.lbl_estado.setVisible(False)
+        lay.addWidget(self.lbl_estado)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        btns.addStretch()
+        self.btn_cancelar = QPushButton("Cancelar")
+        self.btn_cancelar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancelar.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancelar)
+
+        self.btn_enviar = QPushButton(f"Enviar {n_sel} Informe(s)")
+        self.btn_enviar.setProperty("variant", "primary")
+        self.btn_enviar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_enviar.clicked.connect(self._enviar_async)
+        btns.addWidget(self.btn_enviar)
+        lay.addLayout(btns)
+
+    def _prefill_fields(self) -> None:
+        correos_sug: List[str] = []
+        vistos: set[str] = set()
+        for inf in self._informes:
+            raw_c = str(
+                inf.get("correo_cliente_sugerido")
+                or inf.get("enviado_a_correo")
+                or inf.get("correo_destino")
+                or ""
+            ).strip()
+            if not raw_c:
+                continue
+            for part in raw_c.replace(";", ",").split(","):
+                c = part.strip()
+                if c and "@" in c and c.lower() not in vistos:
+                    vistos.add(c.lower())
+                    correos_sug.append(c)
+        if correos_sug:
+            self.ed_para.setText(", ".join(correos_sug))
+
+        folios = [str(inf.get("numero_informe") or inf.get("folio_os") or "") for inf in self._informes]
+        folios = [f for f in folios if f]
+        if len(self._informes) == 1:
+            inf0 = self._informes[0]
+            num0 = inf0.get("numero_informe") or ""
+            fol0 = inf0.get("folio_os") or ""
+            cli0 = inf0.get("cliente_nombre") or ""
+            self.ed_asunto.setText(f"Informe de Ajuste {num0} — {fol0} — {cli0}".strip(" —"))
+            self.ed_mensaje.setPlainText(
+                f"Estimado cliente {cli0},\n\n"
+                f"Adjuntamos el Informe de Ajuste Metrológico {num0} (OS {fol0}) "
+                "debidamente revisado y autorizado conforme a la NOM-010-SCFI-1994.\n\n"
+                "Quedamos a sus órdenes para cualquier duda o seguimiento."
+            )
+        else:
+            clientes_unicos = sorted({str(inf.get("cliente_nombre") or "").strip() for inf in self._informes if str(inf.get("cliente_nombre") or "").strip()})
+            cli_lbl = clientes_unicos[0] if len(clientes_unicos) == 1 else "Cliente"
+            self.ed_asunto.setText(f"Informes de Ajuste ({', '.join(folios)}) — {cli_lbl}".strip(" —"))
+            self.ed_mensaje.setPlainText(
+                f"Estimado cliente,\n\n"
+                f"Adjuntamos {len(self._informes)} Informes de Ajuste Metrológico ({', '.join(folios)}) "
+                "debidamente revisados y autorizados conforme a la NOM-010-SCFI-1994.\n\n"
+                "Quedamos a sus órdenes para cualquier duda o seguimiento."
+            )
+
+    def _apply_theme(self) -> None:
+        is_dark = PALETTE["canvas"] == "#121214"
+        chip_bg = "#252529" if is_dark else "#F2F2F7"
+        chip_fg = PALETTE["text_primary"]
+        self.setStyleSheet(
+            f"QDialog {{ background: {PALETTE['canvas']}; color: {PALETTE['text_primary']}; }}"
+            f"QLabel[role='muted'] {{ color: {PALETTE['text_secondary']}; font-size: 11.5px; }}"
+            f"QLabel[role='fieldLabel'] {{ color: {PALETTE['text_secondary']}; font-size: 11px; font-weight: 600; }}"
+            f"QLabel[role='pageTitle'] {{ color: {PALETTE['text_primary']}; font-size: 16px; font-weight: 700; }}"
+            f"QLineEdit, QPlainTextEdit, QListWidget {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 6px 8px; font-size: 12px; }}"
+            f"QLabel#chip_cc_auto {{ background: {chip_bg}; color: {chip_fg}; border: 1px solid {PALETTE['border']}; "
+            f"border-radius: 10px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; }}"
+        )
+
+    def _set_sending_state(self, sending: bool, info_msg: str = "", error_msg: str = "") -> None:
+        self._sending = bool(sending)
+        for w in (self.ed_para, self.ed_cc_adicional, self.ed_asunto, self.ed_mensaje, self.btn_enviar):
+            w.setEnabled(not self._sending)
+        self.btn_cancelar.setEnabled(not self._sending)
+        if error_msg:
+            self.lbl_estado.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: 600;")
+            self.lbl_estado.setText(error_msg)
+            self.lbl_estado.setVisible(True)
+        elif info_msg:
+            self.lbl_estado.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px; font-weight: 600;")
+            self.lbl_estado.setText(info_msg)
+            self.lbl_estado.setVisible(True)
+        else:
+            self.lbl_estado.setVisible(False)
+            self.lbl_estado.setText("")
+
+    def _enviar_async(self) -> None:
+        if self._sending:
+            return
+        para = self.ed_para.text().strip()
+        if not para or "@" not in para:
+            self._set_sending_state(False, error_msg="Ingresa al menos un correo destinatario válido en «Para».")
+            return
+        ids = [int(inf["id"]) for inf in self._informes if inf.get("id") is not None]
+        if not ids:
+            self._set_sending_state(False, error_msg="No hay informes válidos seleccionados para enviar.")
+            return
+
+        cc_ext = self.ed_cc_adicional.text().strip()
+        asunto = self.ed_asunto.text().strip()
+        mensaje = self.ed_mensaje.toPlainText().strip()
+        self._set_sending_state(True, info_msg=f"Enviando {len(ids)} informe(s) con copia automática a {self._correo_recepcion}...")
+
+        sig = _EmailSendSignals()
+        _ACTIVE_EMAIL_SIGNALS.add(sig)
+        dlg_ref = weakref.ref(self)
+
+        def _call():
+            return self._repo.enviar_informes_correo_admin(
+                informes_ids=ids,
+                para=para,
+                cc_adicional=cc_ext,
+                asunto=asunto,
+                mensaje=mensaje,
+                rol_usuario=self._rol_usuario,
+                enviado_por=self._usuario_actual,
+            )
+
+        def _done(res, err):
+            _ACTIVE_EMAIL_SIGNALS.discard(sig)
+            dlg = dlg_ref()
+            if dlg is None:
+                return
+            if err:
+                dlg._set_sending_state(False, error_msg=f"No se pudo enviar: {err}")
+                return
+            dlg.resultado = res if isinstance(res, dict) else {"ok": True}
+            dlg._set_sending_state(False)
+            dlg.accept()
+
+        sig.finished.connect(_done)
+        QThreadPool.globalInstance().start(_EmailSendTask(_call, sig))
 
 
 class SeleccionarOSDailog(QDialog):
@@ -841,7 +1239,12 @@ class InformesAjusteTab(QWidget):
         self._total_pages: int = 1
         self._list_seq: int = 0
         self._preload_seq: int = 0
+        self._detail_seq: int = 0
         self._preview_seq: int = 0
+        self._ws_dirty: bool = False
+        self._seleccionados_envio: set[int] = set()
+        self._correo_recepcion: str = obtener_correo_recepcion()
+        self._bandeja_has_checkbox_col: bool = False
         self._lecturas_d_invalidas_count: int = 0
         self._last_max_prima_leyenda: str = ""
         self._obs_max_prima_manual_edit: bool = False
@@ -852,6 +1255,8 @@ class InformesAjusteTab(QWidget):
         self._bridge.list_err.connect(self._on_list_err)
         self._bridge.preload_done.connect(self._on_preload_done)
         self._bridge.preload_err.connect(self._on_preload_err)
+        self._bridge.detail_done.connect(self._on_detail_done)
+        self._bridge.detail_err.connect(self._on_detail_err)
         self._bridge.preview_done.connect(self._on_preview_done)
         self._bridge.preview_err.connect(self._on_preview_err)
 
@@ -980,6 +1385,31 @@ class InformesAjusteTab(QWidget):
         fl.addWidget(self.lbl_bandeja_status)
         lay.addWidget(fbar)
 
+        # Barra contextual de envío masivo (visible únicamente para ADMIN cuando hay ≥1 seleccionado)
+        self._bar_envio_masivo = QFrame()
+        self._bar_envio_masivo.setProperty("card", True)
+        ebl = QHBoxLayout(self._bar_envio_masivo)
+        ebl.setContentsMargins(14, 8, 14, 8)
+        ebl.setSpacing(10)
+        self.lbl_sel_envio = QLabel("0 informes aprobados seleccionados")
+        self.lbl_sel_envio.setProperty("role", "subSectionTitle")
+        ebl.addWidget(self.lbl_sel_envio)
+        ebl.addStretch()
+        self.btn_limpiar_sel_envio = QPushButton("Limpiar selección")
+        self.btn_limpiar_sel_envio.setProperty("variant", "tableBtn")
+        self.btn_limpiar_sel_envio.setFixedHeight(30)
+        self.btn_limpiar_sel_envio.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_limpiar_sel_envio.clicked.connect(self._limpiar_seleccion_envio)
+        ebl.addWidget(self.btn_limpiar_sel_envio)
+        self.btn_enviar_correo_masivo = QPushButton("Enviar por Correo (0)")
+        self.btn_enviar_correo_masivo.setProperty("variant", "primary")
+        self.btn_enviar_correo_masivo.setFixedHeight(32)
+        self.btn_enviar_correo_masivo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_enviar_correo_masivo.clicked.connect(self._abrir_modal_envio_masivo)
+        ebl.addWidget(self.btn_enviar_correo_masivo)
+        self._bar_envio_masivo.setVisible(False)
+        lay.addWidget(self._bar_envio_masivo)
+
         # Tabla Bandeja 100% ancho (máx 35 filas/página)
         tcard = QFrame()
         tcard.setProperty("card", True)
@@ -988,9 +1418,9 @@ class InformesAjusteTab(QWidget):
         tl.setSpacing(0)
 
         self.tbl_bandeja = QTableWidget(0, 8)
-        self.tbl_bandeja.setHorizontalHeaderLabels([
-            "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Técnico", "Fecha", "Estado", "Acciones",
-        ])
+        self._bandeja_header = _CheckableHeaderView(self.tbl_bandeja)
+        self._bandeja_header.select_all_toggled.connect(self._on_toggle_select_all_visible)
+        self.tbl_bandeja.setHorizontalHeader(self._bandeja_header)
         self.tbl_bandeja.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_bandeja.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tbl_bandeja.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -998,21 +1428,7 @@ class InformesAjusteTab(QWidget):
         self.tbl_bandeja.setShowGrid(False)
         self.tbl_bandeja.verticalHeader().setMinimumSectionSize(44)
         self.tbl_bandeja.verticalHeader().setDefaultSectionSize(46)
-        bh = self.tbl_bandeja.horizontalHeader()
-        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(0, 95)
-        bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(1, 105)
-        bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        bh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(4, 135)
-        bh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(5, 98)
-        bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(6, 165)
-        bh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        self.tbl_bandeja.setColumnWidth(7, 156)
+        self._sync_bandeja_columns_for_role(force=True)
         self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
         tl.addWidget(self.tbl_bandeja, 1)
 
@@ -1110,6 +1526,13 @@ class InformesAjusteTab(QWidget):
         self.btn_descargar_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_descargar_pdf.clicked.connect(self._descargar_pdf_aprobado)
         tb.addWidget(self.btn_descargar_pdf)
+
+        self.btn_enviar_correo_ws = QPushButton("Enviar por Correo")
+        self.btn_enviar_correo_ws.setProperty("variant", "primary")
+        self.btn_enviar_correo_ws.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_enviar_correo_ws.setVisible(False)
+        self.btn_enviar_correo_ws.clicked.connect(self._abrir_modal_envio_correo_actual)
+        tb.addWidget(self.btn_enviar_correo_ws)
 
         self.btn_reabrir_admin = QPushButton("Reabrir a Corrección")
         self.btn_reabrir_admin.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1666,15 +2089,73 @@ class InformesAjusteTab(QWidget):
             rol = str(roles[0] or "").strip()
         return rol
 
+    def _sync_bandeja_columns_for_role(self, force: bool = False) -> None:
+        if not hasattr(self, "tbl_bandeja"):
+            return
+        is_admin = es_admin_informes(self._session_rol_efectivo())
+        if not force and is_admin == self._bandeja_has_checkbox_col:
+            return
+        self._bandeja_has_checkbox_col = is_admin
+        if not is_admin:
+            self._seleccionados_envio.clear()
+            if hasattr(self, "_bar_envio_masivo"):
+                self._bar_envio_masivo.setVisible(False)
+        if is_admin:
+            self.tbl_bandeja.setColumnCount(9)
+            self.tbl_bandeja.setHorizontalHeaderLabels([
+                "", "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Técnico", "Fecha", "Estado", "Acciones",
+            ])
+            bh = self.tbl_bandeja.horizontalHeader()
+            bh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(0, 40)
+            bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(1, 95)
+            bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(2, 105)
+            bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            bh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+            bh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(5, 130)
+            bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(6, 98)
+            bh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(7, 185)
+            bh.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(8, 148)
+        else:
+            self.tbl_bandeja.setColumnCount(8)
+            self.tbl_bandeja.setHorizontalHeaderLabels([
+                "Informe", "Folio OS", "Cliente", "Equipo / Serie", "Técnico", "Fecha", "Estado", "Acciones",
+            ])
+            bh = self.tbl_bandeja.horizontalHeader()
+            bh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(0, 95)
+            bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(1, 105)
+            bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            bh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(4, 135)
+            bh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(5, 98)
+            bh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(6, 165)
+            bh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+            self.tbl_bandeja.setColumnWidth(7, 156)
+        if hasattr(self, "_bandeja_header"):
+            self._bandeja_header.set_checkbox_enabled(is_admin)
+
     def _sync_bandeja_role_defaults(self) -> None:
+        self._sync_bandeja_columns_for_role()
         rol = self._session_rol_efectivo()
         es_revisor = (not rol) or puede_revisar_informe(rol)
+        col_off = 1 if self._bandeja_has_checkbox_col else 0
         if hasattr(self, "btn_consecutivo"):
             self.btn_consecutivo.setVisible(es_admin_informes(rol))
         if hasattr(self, "cmb_filtro_tecnico"):
             self.cmb_filtro_tecnico.setVisible(es_revisor)
         if hasattr(self, "tbl_bandeja"):
-            self.tbl_bandeja.setColumnHidden(4, not es_revisor)
+            self.tbl_bandeja.setColumnHidden(4 + col_off, not es_revisor)
         if not self._user_override_tab and hasattr(self, "_seg_buttons"):
             target = "TODOS" if es_revisor else ESTADO_SIN_INFORME
             self._filtro_estado_tab = target
@@ -1870,12 +2351,21 @@ class InformesAjusteTab(QWidget):
 
         self.tbl_bandeja.setUpdatesEnabled(False)
         self.tbl_bandeja.blockSignals(True)
+        visible_approved_ids: List[int] = []
         try:
+            self._sync_bandeja_columns_for_role()
+            is_admin = self._bandeja_has_checkbox_col
+            col_off = 1 if is_admin else 0
+            if hasattr(self, "tbl_bandeja"):
+                self.tbl_bandeja.setColumnHidden(4 + col_off, not es_revisor)
+
             self.tbl_bandeja.setRowCount(len(vis))
             for i, r in enumerate(vis):
                 self.tbl_bandeja.setRowHeight(i, 46)
                 est_norm = normalizar_estado_informe(r.get("estado"))
                 es_sin = est_norm == ESTADO_SIN_INFORME
+                raw_id = r.get("id")
+                inf_id_int = int(raw_id) if raw_id is not None else None
                 raw_num_inf = str(r.get("numero_informe") or "").strip()
                 es_bloq = bool(r.get("folio_bloqueado")) or (bool(raw_num_inf) and est_norm in (ESTADO_PENDIENTE_REVISION, ESTADO_APROBADO))
                 if es_sin:
@@ -1892,6 +2382,29 @@ class InformesAjusteTab(QWidget):
                 tec_nom = str(r.get("tecnico_nombre") or "—")
                 fecha = str(r.get("fecha_servicio") or r.get("fecha_emision") or "")[:10]
                 est_label, dot_color = _estado_badge_meta(est_norm)
+
+                if is_admin:
+                    chk_wrap = QWidget()
+                    chk_wrap.setObjectName("inf_chk_cell")
+                    chk_wrap.setStyleSheet("QWidget#inf_chk_cell { background: transparent; border: none; }")
+                    cl = QHBoxLayout(chk_wrap)
+                    cl.setContentsMargins(0, 0, 0, 0)
+                    cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    chk = QCheckBox()
+                    chk.setObjectName("inf_row_chk")
+                    if est_norm == ESTADO_APROBADO and inf_id_int is not None:
+                        visible_approved_ids.append(inf_id_int)
+                        chk.setEnabled(True)
+                        chk.setChecked(inf_id_int in self._seleccionados_envio)
+                        chk.setCursor(Qt.CursorShape.PointingHandCursor)
+                        chk.setToolTip("Seleccionar para envío por correo")
+                        chk.toggled.connect(lambda checked, iid=inf_id_int: self._on_row_checkbox_toggled(iid, checked))
+                    else:
+                        chk.setEnabled(False)
+                        chk.setChecked(False)
+                        chk.setToolTip("Solo se pueden enviar informes aprobados")
+                    cl.addWidget(chk)
+                    self.tbl_bandeja.setCellWidget(i, 0, chk_wrap)
 
                 for c_i, val in enumerate((num_inf, fol_os, cli, eq or "—", tec_nom, fecha)):
                     it = QTableWidgetItem(val)
@@ -1910,24 +2423,31 @@ class InformesAjusteTab(QWidget):
                         elif est_norm == ESTADO_BORRADOR and es_bloq:
                             it.setIcon(_make_lock_icon(PALETTE.get("text_secondary", "#6E6E73")))
                             it.setToolTip("Folio reservado y bloqueado (en corrección)")
-                    self.tbl_bandeja.setItem(i, c_i, it)
+                    self.tbl_bandeja.setItem(i, c_i + col_off, it)
 
                 # Celda monocromática de estado (sin fondos pastel)
+                enviado_at = str(r.get("enviado_correo_at") or r.get("fecha_envio_correo") or "").strip()
+                enviado_a = str(r.get("enviado_a_correo") or r.get("correo_destino") or "").strip()
+                fue_enviado = est_norm == ESTADO_APROBADO and (bool(enviado_at) or bool(r.get("correo_enviado")))
+                est_texto_celda = f"{est_label} · Enviado" if fue_enviado else est_label
+
                 est_wrap = QWidget()
                 est_wrap.setObjectName("inf_estado_cell")
                 est_wrap.setStyleSheet("QWidget#inf_estado_cell { background: transparent; border: none; }")
+                if fue_enviado:
+                    est_wrap.setToolTip(f"Enviado a {enviado_a or 'cliente'} el {enviado_at[:16].replace('T', ' ')}")
                 el = QHBoxLayout(est_wrap)
                 el.setContentsMargins(8, 0, 8, 0)
                 el.setSpacing(6)
                 dot = QLabel()
                 dot.setFixedSize(7, 7)
                 dot.setStyleSheet(f"background-color: {dot_color}; border-radius: 3.5px; border: none;")
-                lbl_e = QLabel(est_label)
+                lbl_e = QLabel(est_texto_celda)
                 lbl_e.setStyleSheet(f"color: {PALETTE['text_primary']}; font-size: 12px; font-weight: 600; background: transparent;")
                 el.addWidget(dot)
                 el.addWidget(lbl_e)
                 el.addStretch()
-                self.tbl_bandeja.setCellWidget(i, 6, est_wrap)
+                self.tbl_bandeja.setCellWidget(i, 6 + col_off, est_wrap)
 
                 act_wrap = QWidget()
                 act_wrap.setObjectName("inf_act_cell")
@@ -1950,16 +2470,138 @@ class InformesAjusteTab(QWidget):
                 else:
                     btn_act.clicked.connect(lambda _c, inf_dict=r: self._abrir_informe_en_workspace(inf_dict))
                 al.addWidget(btn_act)
-                self.tbl_bandeja.setCellWidget(i, 7, act_wrap)
+                self.tbl_bandeja.setCellWidget(i, 7 + col_off, act_wrap)
         finally:
             self.tbl_bandeja.blockSignals(False)
             self.tbl_bandeja.setUpdatesEnabled(True)
+        self._sync_header_checkbox_state(visible_approved_ids)
+        self._actualizar_barra_envio_masivo()
+
+    def _on_row_checkbox_toggled(self, informe_id: int, checked: bool) -> None:
+        if checked:
+            self._seleccionados_envio.add(int(informe_id))
+        else:
+            self._seleccionados_envio.discard(int(informe_id))
+        self._actualizar_barra_envio_masivo()
+        self._sync_header_checkbox_state()
+
+    def _visible_approved_ids_en_bandeja(self) -> List[int]:
+        if not self._bandeja_has_checkbox_col:
+            return []
+        ids: List[int] = []
+        col_off = 1
+        for row in range(self.tbl_bandeja.rowCount()):
+            w = self.tbl_bandeja.cellWidget(row, 0)
+            chk = w.findChild(QCheckBox, "inf_row_chk") if w is not None else None
+            it = self.tbl_bandeja.item(row, col_off)
+            if chk is not None and chk.isEnabled() and it is not None:
+                meta = it.data(Qt.ItemDataRole.UserRole)
+                if isinstance(meta, dict) and meta.get("id") is not None:
+                    ids.append(int(meta["id"]))
+        return ids
+
+    def _sync_header_checkbox_state(self, visible_approved_ids: Optional[List[int]] = None) -> None:
+        if not hasattr(self, "_bandeja_header"):
+            return
+        ids = visible_approved_ids if visible_approved_ids is not None else self._visible_approved_ids_en_bandeja()
+        all_checked = bool(ids) and all(iid in self._seleccionados_envio for iid in ids)
+        self._bandeja_header.set_checked_silent(all_checked)
+
+    def _on_toggle_select_all_visible(self, checked: bool) -> None:
+        if not es_admin_informes(self._session_rol_efectivo()):
+            return
+        ids = self._visible_approved_ids_en_bandeja()
+        if checked:
+            self._seleccionados_envio.update(ids)
+        else:
+            self._seleccionados_envio.difference_update(ids)
+        self._render_bandeja()
+
+    def _limpiar_seleccion_envio(self) -> None:
+        self._seleccionados_envio.clear()
+        self._render_bandeja()
+
+    def _actualizar_barra_envio_masivo(self) -> None:
+        if not hasattr(self, "_bar_envio_masivo"):
+            return
+        is_admin = es_admin_informes(self._session_rol_efectivo())
+        aprobados_ids = {
+            int(r["id"])
+            for r in self._informes
+            if r.get("id") is not None and normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO
+        }
+        if aprobados_ids:
+            self._seleccionados_envio.intersection_update(aprobados_ids)
+        n = len(self._seleccionados_envio) if is_admin else 0
+        self._bar_envio_masivo.setVisible(is_admin and n > 0)
+        if hasattr(self, "lbl_sel_envio"):
+            self.lbl_sel_envio.setText(f"{n} informe{'s' if n != 1 else ''} aprobado{'s' if n != 1 else ''} seleccionado{'s' if n != 1 else ''}")
+        if hasattr(self, "btn_enviar_correo_masivo"):
+            self.btn_enviar_correo_masivo.setText(f"Enviar por Correo ({n})")
+            self.btn_enviar_correo_masivo.setEnabled(n > 0)
+
+    def _abrir_modal_envio_masivo(self) -> None:
+        if not es_admin_informes(self._session_rol_efectivo()):
+            QMessageBox.warning(self, "Acceso restringido", "Solo el rol Administrador puede enviar informes por correo.")
+            return
+        sel = [
+            dict(r)
+            for r in self._informes
+            if r.get("id") is not None
+            and int(r["id"]) in self._seleccionados_envio
+            and normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO
+        ]
+        if not sel:
+            QMessageBox.information(self, "Selección vacía", "Selecciona al menos un informe aprobado para enviar.")
+            return
+        self._abrir_modal_envio_para_lista(sel, limpiar_bandeja=True)
+
+    def _abrir_modal_envio_correo_actual(self) -> None:
+        if not es_admin_informes(self._session_rol_efectivo()):
+            QMessageBox.warning(self, "Acceso restringido", "Solo el rol Administrador puede enviar informes por correo.")
+            return
+        if not self._current_id or normalizar_estado_informe(self._current_data.get("estado")) != ESTADO_APROBADO:
+            QMessageBox.warning(self, "Estado requerido", "Solo se pueden enviar informes en estado APROBADO.")
+            return
+        inf_actual = dict(self._current_data)
+        inf_actual["id"] = int(self._current_id)
+        self._abrir_modal_envio_para_lista([inf_actual], limpiar_bandeja=False)
+
+    def _abrir_modal_envio_para_lista(self, informes: List[Dict[str, Any]], *, limpiar_bandeja: bool = True) -> None:
+        rol = self._session_rol_efectivo()
+        actor = str(getattr(session, "nombre_completo", "") or getattr(session, "username", "") or "Admin")
+        dlg = EnviarInformesCorreoDialog(
+            informes,
+            self._repo,
+            correo_recepcion=self._correo_recepcion or obtener_correo_recepcion(),
+            rol_usuario=rol,
+            usuario_actual=actor,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and isinstance(dlg.resultado, dict):
+            folios = dlg.resultado.get("folios") or []
+            cc_list = dlg.resultado.get("cc") or [self._correo_recepcion]
+            if limpiar_bandeja:
+                self._seleccionados_envio.clear()
+                self._actualizar_barra_envio_masivo()
+            self.recargar_todo()
+            if self._stack.currentWidget() == self._page_workspace and self._current_id:
+                self._detail_seq += 1
+                QThreadPool.globalInstance().start(
+                    _FetchInformeDetailWorker(self._detail_seq, int(self._current_id), self._repo, self._bridge)
+                )
+            show_toast(
+                self,
+                f"Enviado(s) {', '.join(folios)} correctamente (CC: {', '.join(cc_list)}).",
+                level="success",
+            )
 
     def _on_bandeja_double_click(self, index) -> None:
         row = index.row()
         if row < 0:
             return
-        it = self.tbl_bandeja.item(row, 0)
+        col_off = 1 if self._bandeja_has_checkbox_col else 0
+        it = self.tbl_bandeja.item(row, col_off)
         if not it:
             return
         meta = it.data(Qt.ItemDataRole.UserRole)
@@ -2006,9 +2648,68 @@ class InformesAjusteTab(QWidget):
         self._volver_a_bandeja()
 
     def _abrir_informe_en_workspace(self, inf: Dict[str, Any], is_new: bool = False) -> None:
+        self._ws_dirty = False
+        self._last_pdf_bytes = None
         self._cargar_en_formulario(inf, is_new=is_new)
         self._stack.setCurrentWidget(self._page_workspace)
-        self._trigger_preview_now()
+
+        inf_id = None if is_new else inf.get("id")
+        est_norm = normalizar_estado_informe(inf.get("estado"))
+        has_sig_tec = bool(str(inf.get("firma_tecnico_b64") or inf.get("firma_tecnico_base64") or "").strip())
+        has_sig_rev = bool(str(inf.get("reviso_firma_b64") or inf.get("firma_revisor_base64") or "").strip())
+
+        if est_norm == ESTADO_APROBADO and inf_id:
+            # Para APROBADO, descargar y renderizar directamente el PDF oficial firmado desde Render
+            self._trigger_preview_now(force_refresh=True)
+            if not has_sig_tec or not has_sig_rev or not inf.get("correo_cliente_sugerido"):
+                self._detail_seq += 1
+                QThreadPool.globalInstance().start(
+                    _FetchInformeDetailWorker(self._detail_seq, int(inf_id), self._repo, self._bridge)
+                )
+        elif not is_new and inf_id and not has_sig_tec:
+            # Para BORRADOR / PENDIENTE_REVISION desde Bandeja, hidratar detalle completo con firmas en segundo plano
+            self._trigger_preview_now()
+            self._detail_seq += 1
+            QThreadPool.globalInstance().start(
+                _FetchInformeDetailWorker(self._detail_seq, int(inf_id), self._repo, self._bridge)
+            )
+        else:
+            self._trigger_preview_now()
+
+    def _on_detail_done(self, seq: int, detail: dict) -> None:
+        if seq != self._detail_seq or not isinstance(detail, dict) or not detail:
+            return
+        if self._current_id is None or int(detail.get("id") or 0) != int(self._current_id):
+            return
+        est_det = normalizar_estado_informe(detail.get("estado"))
+        if not self._ws_dirty and est_det != ESTADO_APROBADO:
+            self._cargar_en_formulario(detail, is_new=False)
+            self._ws_dirty = False
+        else:
+            for k in (
+                "firma_tecnico_b64",
+                "firma_tecnico_base64",
+                "reviso_firma_b64",
+                "firma_revisor_base64",
+                "correo_cliente_sugerido",
+                "correo_recepcion",
+                "enviado_correo_at",
+                "enviado_a_correo",
+                "enviado_por",
+                "updated_at",
+                "reviso_nombre",
+                "reviso_puesto",
+                "reviso_fecha",
+            ):
+                if k in detail and detail.get(k) not in (None, ""):
+                    self._current_data[k] = detail[k]
+            self._sync_action_buttons_by_state_and_role()
+
+        if est_det != ESTADO_APROBADO:
+            self._trigger_preview_now(force_refresh=True)
+
+    def _on_detail_err(self, _seq: int, msg: str) -> None:
+        logger.debug("Detalle completo de informe no disponible en segundo plano: %s", msg)
 
     def _volver_a_bandeja(self) -> None:
         self._stack.setCurrentWidget(self._page_bandeja)
@@ -2339,6 +3040,8 @@ class InformesAjusteTab(QWidget):
 
         self.btn_abrir_pdf.setVisible(bool(self._last_pdf_bytes or self._current_id))
         self.btn_descargar_pdf.setVisible(est == ESTADO_APROBADO)
+        if hasattr(self, "btn_enviar_correo_ws"):
+            self.btn_enviar_correo_ws.setVisible(es_admin_user and est == ESTADO_APROBADO and bool(self._current_id))
         self.btn_reabrir_admin.setVisible(est == ESTADO_APROBADO and es_admin_user and bool(self._current_id))
         if hasattr(self, "btn_regen_max_prima") and not editable:
             self.btn_regen_max_prima.setVisible(False)
@@ -2969,10 +3672,11 @@ class InformesAjusteTab(QWidget):
     def _schedule_preview_refresh(self, *_args: Any, delay_ms: Optional[int] = None) -> None:
         if self._updating_ui:
             return
+        self._ws_dirty = True
         eff_delay = parsear_int_seguro(delay_ms, 600)
         self._preview_timer.start(max(50, eff_delay if eff_delay is not None else 600))
 
-    def _trigger_preview_now(self) -> None:
+    def _trigger_preview_now(self, *, force_refresh: bool = False) -> None:
         if not self._current_data and not self.ed_folio_os.text().strip():
             return
         payload = self._recolectar_payload()
@@ -2980,7 +3684,17 @@ class InformesAjusteTab(QWidget):
         self.lbl_preview_status.setText("Renderizando vista previa PDF (2 páginas)...")
         self.lbl_preview_status.setVisible(True)
         QThreadPool.globalInstance().start(
-            _PdfPreviewWorker(self._preview_seq, payload, max(1.2, self._preview_scale), self._bridge)
+            _PdfPreviewWorker(
+                self._preview_seq,
+                payload,
+                max(1.2, self._preview_scale),
+                self._bridge,
+                repo=self._repo,
+                informe_id=self._current_id,
+                estado=str(payload.get("estado") or ""),
+                updated_at=str(self._current_data.get("updated_at") or ""),
+                force_refresh=bool(force_refresh),
+            )
         )
 
     def _on_preview_done(self, seq: int, pdf_bytes: bytes, qimages: list) -> None:
@@ -3063,9 +3777,16 @@ class InformesAjusteTab(QWidget):
                 usuario_actual=user,
                 enviar_a_revision=enviar_a_revision,
             )
+            if saved.get("id"):
+                try:
+                    from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+                    GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(f"INF:{int(saved['id'])}:")
+                except Exception:
+                    pass
+            self._last_pdf_bytes = None
             self._cargar_en_formulario(saved)
             self.recargar_todo()
-            self._trigger_preview_now()
+            self._trigger_preview_now(force_refresh=True)
             fol_res = str(saved.get("numero_informe") or "").strip()
             msg = (
                 f"Informe {fol_res} enviado a Revisión (folio bloqueado)."
@@ -3098,9 +3819,15 @@ class InformesAjusteTab(QWidget):
             return
         try:
             updated = self._repo.devolver_a_correccion(self._current_id, nota.strip(), rol)
+            try:
+                from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+                GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(f"INF:{int(self._current_id)}:")
+            except Exception:
+                pass
+            self._last_pdf_bytes = None
             self._cargar_en_formulario(updated)
             self.recargar_todo()
-            self._trigger_preview_now()
+            self._trigger_preview_now(force_refresh=True)
             show_toast(self, "Informe devuelto a Borrador con nota de corrección.", level="warning")
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"No se pudo devolver el informe:\n{exc}")
@@ -3126,9 +3853,15 @@ class InformesAjusteTab(QWidget):
             return
         try:
             updated = self._repo.revisar_y_firmar_informe(int(self._current_id), int(uid), rol)
+            try:
+                from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+                GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(f"INF:{int(self._current_id)}:")
+            except Exception:
+                pass
+            self._last_pdf_bytes = None
             self._cargar_en_formulario(updated)
             self.recargar_todo()
-            self._trigger_preview_now()
+            self._trigger_preview_now(force_refresh=True)
             show_toast(
                 self,
                 f"Informe {updated.get('numero_informe')} APROBADO con firma de {updated.get('reviso_nombre')}.",
@@ -3157,9 +3890,15 @@ class InformesAjusteTab(QWidget):
                 if dlg.exec() == QDialog.DialogCode.Accepted and dlg.firma_lista:
                     try:
                         updated = self._repo.revisar_y_firmar_informe(int(self._current_id), int(uid), rol)
+                        try:
+                            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+                            GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(f"INF:{int(self._current_id)}:")
+                        except Exception:
+                            pass
+                        self._last_pdf_bytes = None
                         self._cargar_en_formulario(updated)
                         self.recargar_todo()
-                        self._trigger_preview_now()
+                        self._trigger_preview_now(force_refresh=True)
                         show_toast(
                             self,
                             f"Firma recibida e Informe {updated.get('numero_informe')} APROBADO.",
@@ -3174,8 +3913,11 @@ class InformesAjusteTab(QWidget):
 
     def _abrir_pdf_externo(self) -> None:
         try:
+            est_norm = normalizar_estado_informe(self._current_data.get("estado"))
             if self._last_pdf_bytes:
                 pdf_bytes = self._last_pdf_bytes
+            elif est_norm == ESTADO_APROBADO and self._current_id:
+                pdf_bytes, _fn = self._repo.obtener_pdf_bytes(int(self._current_id), no_store=True)
             else:
                 pdf_bytes = generar_pdf_informe_ajuste(self._recolectar_payload())
             num = str(self._current_data.get("numero_informe") or "BORRADOR")
