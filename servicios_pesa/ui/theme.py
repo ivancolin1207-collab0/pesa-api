@@ -57,33 +57,77 @@ LIGHT_PALETTE: dict[str, str] = {
     "brand_hover":      "#A60D26",  # Rojo hover
     "brand_pressed":    "#880B20",  # Rojo pressed
     "brand_accent":     "#C8102E",  # Texto/borde/ícono activo sobre superficie clara
-    "dot_green":        "#34C759",  # Cerrado / Conectado
-    "dot_amber":        "#FF9500",  # En proceso / Offline
-    "dot_red":          "#C8102E",  # Pendiente / Alerta
-    "dot_neutral":      "#6E6E73",  # Neutro / Cancelada
+    "dot_green":           "#34C759",  # Cerrado / Conectado
+    "dot_amber":           "#FF9500",  # En proceso / Offline
+    "dot_red":             "#C8102E",  # Pendiente / Alerta
+    "dot_neutral":         "#6E6E73",  # Neutro / Cancelada
+    "sem_green_fg":        "#15803D",  # Texto verde estado completo
+    "sem_green_accent":    "#16A34A",  # Acento barra / borde / check verde
+    "sem_green_bg":        "#DCFCE7",  # Fondo píldora verde suave
+    "sem_amber_fg":        "#B45309",  # Texto ámbar pendiente administrativo
+    "sem_amber_accent":    "#D97706",  # Acento ámbar KPI / progreso
+    "sem_amber_bg":        "#FEF3C7",  # Fondo píldora ámbar suave
+    "sem_orange_accent":   "#EA580C",  # Acento naranja Sin Confirmar OS
+    "sem_blue_fg":         "#1D4ED8",  # Texto azul Cert. B&S
+    "sem_blue_accent":     "#2563EB",  # Acento azul Cert. B&S
+    "sem_blue_bg":         "#DBEAFE",  # Fondo píldora azul suave
+    "sem_red_fg":          "#B91C1C",  # Texto rojo alerta / faltan OS
+    "sem_red_accent":      "#C8102E",  # Acento rojo corporativo
+    "sem_red_bg":          "#FEE2E2",  # Fondo píldora rojo suave
+    "sem_neutral_fg":      "#9CA3AF",  # Texto apagado N/A
+    "sem_muted_zero":      "#CBD5E1",  # Cero discreto en columna En blanco
+    "sem_chip_digital_bg": "#EEF2F6",  # Chip folio Digital
+    "sem_chip_digital_fg": "#475569",  # Texto chip Digital
+    "sem_chip_fisico_bg":  "#FEF7E6",  # Chip folio Físico
+    "sem_chip_fisico_fg":  "#A16207",  # Texto chip Físico
+    "date_sep_bg":         "#F1F5F9",  # Separador de fecha tabla
+    "date_sep_border":     "#E2E8F0",  # Borde separador de fecha
+    "checkbox_border":     "#94A3B8",  # Borde visible checkbox en reposo
 }
 
 DARK_PALETTE: dict[str, str] = {
-    "canvas":           "#121214",  # Canvas / Fondo principal
-    "surface":          "#1C1C1E",  # Tarjetas, tablas y sidebar
-    "surface_elevated": "#2C2C2E",  # Inputs, encabezados de tabla, badges neutros
-    "surface_muted":    "#2C2C2E",  # Cápsulas neutras
-    "surface_hover":    "#323236",  # Hover de filas / botones secundarios
-    "table_header":     "#2C2C2E",  # Encabezados de tabla
-    "border":           "#38383A",  # Bordes y divisores finos
-    "border_strong":    "#38383A",  # Bordes inputs / botones
-    "divider":          "#38383A",  # Divisores finos
-    "text_primary":     "#F5F5F7",  # Texto primario
-    "text_secondary":   "#98989D",  # Texto secundario
-    "text_tertiary":    "#636366",  # Placeholder
-    "brand":            "#C8102E",  # Botón relleno principal (texto #FFFFFF)
-    "brand_hover":      "#A60D26",  # Rojo hover
-    "brand_pressed":    "#880B20",  # Rojo pressed
-    "brand_accent":     "#F03E55",  # Texto/borde/ícono activo sobre #1C1C1E (contraste AA/AAA)
-    "dot_green":        "#30D158",  # Cerrado / Conectado
-    "dot_amber":        "#FF9F0A",  # En proceso
-    "dot_red":          "#FF453A",  # Pendiente / Alerta
-    "dot_neutral":      "#98989D",  # Neutro / Cancelada
+    "canvas":              "#121214",  # Canvas / Fondo principal
+    "surface":             "#1C1C1E",  # Tarjetas, tablas y sidebar
+    "surface_elevated":    "#2C2C2E",  # Inputs, encabezados de tabla, badges neutros
+    "surface_muted":       "#2C2C2E",  # Cápsulas neutras
+    "surface_hover":       "#323236",  # Hover de filas / botones secundarios
+    "table_header":        "#2C2C2E",  # Encabezados de tabla
+    "border":              "#38383A",  # Bordes y divisores finos
+    "border_strong":       "#38383A",  # Bordes inputs / botones
+    "divider":             "#38383A",  # Divisores finos
+    "text_primary":        "#F5F5F7",  # Texto primario
+    "text_secondary":      "#98989D",  # Texto secundario
+    "text_tertiary":       "#636366",  # Placeholder
+    "brand":               "#C8102E",  # Botón relleno principal (texto #FFFFFF)
+    "brand_hover":         "#A60D26",  # Rojo hover
+    "brand_pressed":       "#880B20",  # Rojo pressed
+    "brand_accent":        "#F03E55",  # Texto/borde/ícono activo sobre #1C1C1E (contraste AA/AAA)
+    "dot_green":           "#30D158",  # Cerrado / Conectado
+    "dot_amber":           "#FF9F0A",  # En proceso
+    "dot_red":             "#FF453A",  # Pendiente / Alerta
+    "dot_neutral":         "#98989D",  # Neutro / Cancelada
+    "sem_green_fg":        "#4ADE80",  # Texto verde estado completo
+    "sem_green_accent":    "#4ADE80",  # Acento barra / borde / check verde
+    "sem_green_bg":        "#123320",  # Fondo píldora verde oscuro
+    "sem_amber_fg":        "#FBBF24",  # Texto ámbar pendiente administrativo
+    "sem_amber_accent":    "#FBBF24",  # Acento ámbar KPI / progreso
+    "sem_amber_bg":        "#3B2F13",  # Fondo píldora ámbar oscuro
+    "sem_orange_accent":   "#FB923C",  # Acento naranja Sin Confirmar OS
+    "sem_blue_fg":         "#60A5FA",  # Texto azul Cert. B&S
+    "sem_blue_accent":     "#60A5FA",  # Acento azul Cert. B&S
+    "sem_blue_bg":         "#172554",  # Fondo píldora azul oscuro
+    "sem_red_fg":          "#F87171",  # Texto rojo alerta / faltan OS
+    "sem_red_accent":      "#F87171",  # Acento rojo claro oscuro
+    "sem_red_bg":          "#3F1518",  # Fondo píldora rojo oscuro
+    "sem_neutral_fg":      "#6B7280",  # Texto apagado N/A
+    "sem_muted_zero":      "#4B5563",  # Cero discreto en columna En blanco
+    "sem_chip_digital_bg": "#27303F",  # Chip folio Digital oscuro
+    "sem_chip_digital_fg": "#CBD5E1",  # Texto chip Digital oscuro
+    "sem_chip_fisico_bg":  "#332914",  # Chip folio Físico oscuro
+    "sem_chip_fisico_fg":  "#FCD34D",  # Texto chip Físico oscuro
+    "date_sep_bg":         "#1F242D",  # Separador de fecha tabla oscuro
+    "date_sep_border":     "#2D333F",  # Borde separador de fecha oscuro
+    "checkbox_border":     "#64748B",  # Borde visible checkbox en reposo
 }
 
 # Diccionario mutable en vivo — leído por StatusBadge, delegates y vistas

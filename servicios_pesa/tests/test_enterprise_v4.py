@@ -10409,5 +10409,160 @@ class TestV455ControlRecepcionApiRenderYFechas(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV456ControlRecepcionSemaforoVisualYResponsive(unittest.TestCase):
+    """Regresión v4.5.6: Semáforo semántico KPIs/separadores/píldoras y render 1366×768 & 2560×1080 Claro/Oscuro."""
+
+    def test_01_semaforo_tarjetas_kpi_filtro_y_render_dual_resoluciones(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import PALETTE, theme_manager
+        from ui.widgets.control_recepcion_tab import (
+            ControlRecepcionTab,
+            _ROLE_ROW_KIND,
+            _ROLE_ROW_STATE,
+            _ROLE_STATUS_KIND,
+            calcular_estado_semaforo_fila,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+
+        filas_demo = [
+            {
+                "grupo_key": "OS-26-920",
+                "fecha": "2026-12-07",
+                "fecha_corta": "07-dic",
+                "empresa": "Multimatic S.A. de C.V.",
+                "tipo_servicio": "Ajuste y CCA",
+                "cantidad_asignadas": 2,
+                "folios_asignados": "OS-26-920 a OS-26-921 Digital",
+                "folios_lista": ["OS-26-920", "OS-26-921"],
+                "responsable": "Alan Terrazas",
+                "factura": "F-9021",
+                "factura_pendiente": False,
+                "certificado_bs": "ENTREGADO",
+                "certificado_bs_pendiente": False,
+                "confirmacion_os": True,
+                "check_os_escaneada": True,
+                "escaneadas_count": 2,
+                "activas_count": 2,
+                "check_os_escaneada_label": "2/2",
+                "no_os_realizadas": 2,
+                "no_os_en_blanco": 0,
+            },
+            {
+                "grupo_key": "OS-26-922",
+                "fecha": "2026-12-07",
+                "fecha_corta": "07-dic",
+                "empresa": "Industrias Sintoquim S.A.",
+                "tipo_servicio": "Ajuste y CCA",
+                "cantidad_asignadas": 1,
+                "folios_asignados": "OS-26-922 Físico",
+                "folios_lista": ["OS-26-922"],
+                "responsable": "Alessandro Segovia",
+                "factura": "PENDIENTE",
+                "factura_pendiente": True,
+                "certificado_bs": "PENDIENTE",
+                "certificado_bs_pendiente": True,
+                "confirmacion_os": False,
+                "check_os_escaneada": True,
+                "escaneadas_count": 1,
+                "activas_count": 1,
+                "check_os_escaneada_label": "1/1",
+                "no_os_realizadas": 1,
+                "no_os_en_blanco": 0,
+            },
+            {
+                "grupo_key": "OS-26-923",
+                "fecha": "2026-12-06",
+                "fecha_corta": "06-dic",
+                "empresa": "Molinera de México S.A.",
+                "tipo_servicio": "Revisión básculas",
+                "cantidad_asignadas": 2,
+                "folios_asignados": "OSOB-26-040 a OSOB-26-041 Digital",
+                "folios_lista": ["OSOB-26-040", "OSOB-26-041"],
+                "responsable": "Néstor Arias",
+                "factura": "PENDIENTE",
+                "factura_pendiente": True,
+                "certificado_bs": "N/A",
+                "certificado_bs_pendiente": False,
+                "confirmacion_os": False,
+                "check_os_escaneada": False,
+                "escaneadas_count": 0,
+                "activas_count": 2,
+                "check_os_escaneada_label": "0/2",
+                "no_os_realizadas": 0,
+                "no_os_en_blanco": 2,
+            },
+        ]
+
+        # Verificación directa de la lógica pura de semáforo
+        self.assertEqual(calcular_estado_semaforo_fila(filas_demo[0]), "green")
+        self.assertEqual(calcular_estado_semaforo_fila(filas_demo[1]), "amber")
+        self.assertEqual(calcular_estado_semaforo_fila(filas_demo[2]), "red")
+
+        try:
+            for tema in ("light", "dark"):
+                theme_manager.apply(tema, persist=False)
+                tab = ControlRecepcionTab(auto_load=False)
+                for width, height in ((1366, 768), (2560, 1080)):
+                    tab.resize(width, height)
+                    tab.show()
+                    tab.set_filas_for_test(filas_demo)
+                    app.processEvents()
+
+                    # Verificar leyenda y separación de fechas
+                    self.assertFalse(tab._lbl_legend.isHidden())
+                    self.assertIn("Completo", tab._lbl_legend.text())
+                    self.assertIn("N/A", tab._lbl_legend.text())
+                    # 2 fechas + 3 filas de datos = 5 filas en tabla
+                    self.assertEqual(tab._table.rowCount(), 5)
+                    self.assertEqual(tab._table.item(0, 0).data(_ROLE_ROW_KIND), "date_header")
+                    self.assertEqual(tab._table.item(1, 0).data(_ROLE_ROW_STATE), "green")
+                    self.assertEqual(tab._table.item(2, 0).data(_ROLE_ROW_STATE), "amber")
+                    self.assertEqual(tab._table.item(4, 0).data(_ROLE_ROW_STATE), "red")
+                    self.assertEqual(tab._table.item(4, 6).data(_ROLE_STATUS_KIND), "na")
+                    self.assertEqual(tab._table.item(4, 8).data(_ROLE_STATUS_KIND), "zero")
+
+                    # Validar anchos visibles en ambas resoluciones (0 columnas colapsadas)
+                    for col_i in range(tab._table.columnCount()):
+                        self.assertGreaterEqual(tab._table.columnWidth(col_i), 54)
+
+                    # Renderizado real via grab() (QPainter Claro y Oscuro)
+                    pm = tab.grab()
+                    self.assertFalse(pm.isNull())
+                    self.assertGreater(pm.width(), 1000)
+
+                # Clic en cada tarjeta KPI filtra y segundo clic restaura las 3 filas
+                esperados_kpi = {
+                    "factura": 2,       # filas 1 y 2
+                    "cert_bs": 1,       # fila 1
+                    "confirmacion": 2,  # filas 1 y 2
+                    "escaneo": 1,       # fila 2
+                }
+                for key, cnt_exp in esperados_kpi.items():
+                    tab._on_kpi_clicked(key)
+                    app.processEvents()
+                    self.assertEqual(len(tab._filtered_filas), cnt_exp, f"Filtro KPI '{key}' falló")
+                    self.assertFalse(tab._lbl_active_kpi_badge.isHidden())
+                    self.assertIn("Filtro activo", tab._kpi_cards[key]._lbl_sub.text())
+                    # Segundo clic restaura
+                    tab._on_kpi_clicked(key)
+                    app.processEvents()
+                    self.assertEqual(len(tab._filtered_filas), 3)
+                    self.assertTrue(tab._lbl_active_kpi_badge.isHidden())
+
+                # Verificar KPI en 0 muestra 'Al corriente' y acento verde
+                tab.set_filas_for_test([filas_demo[0]])
+                app.processEvents()
+                for card in tab._kpi_cards.values():
+                    self.assertEqual(card._lbl_val.text(), "0")
+                    self.assertEqual(card._lbl_sub.text(), "Al corriente")
+                    self.assertEqual(card._semantic_accent(PALETTE), PALETTE["sem_green_accent"])
+
+                tab.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -93,20 +93,55 @@ _HEADERS = [
 _STRETCH_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
 
 _FIXED_COL_WIDTHS: dict[int, int] = {
-    _COL_CANT: 65,
-    _COL_FACTURA: 115,
-    _COL_CERT_BS: 115,
+    _COL_CANT: 56,
+    _COL_FACTURA: 120,
+    _COL_CERT_BS: 114,
     _COL_CONF_OS: 98,
     _COL_ESCANEADA: 90,
-    _COL_REALIZADAS: 75,
-    _COL_EN_BLANCO: 92,
+    _COL_REALIZADAS: 72,
+    _COL_EN_BLANCO: 88,
 }
 
 _LEFT_ALIGN_COLS = frozenset({_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP})
 
 _ROLE_ROW_KIND = Qt.ItemDataRole.UserRole + 1     # "date_header" | "data"
-_ROLE_ROW_DATA = Qt.ItemDataRole.UserRole + 2     # dict fila completa
-_ROLE_STATUS_KIND = Qt.ItemDataRole.UserRole + 3  # "pendiente" | "ok" | "na" | "neutral"
+_ROLE_ROW_DATA = Qt.ItemDataRole.UserRole + 2     # dict fila completa / resumen fecha
+_ROLE_STATUS_KIND = Qt.ItemDataRole.UserRole + 3  # "pendiente" | "ok" | "partial" | "zero" | "na" | "neutral"
+_ROLE_ROW_STATE = Qt.ItemDataRole.UserRole + 4    # "green" | "amber" | "red"
+
+_KPI_TITLES_CORTOS: dict[str, str] = {
+    "factura": "Pendientes de Factura",
+    "cert_bs": "Certificados B&S Pendientes",
+    "confirmacion": "Sin Confirmar OS",
+    "escaneo": "Faltan de Escaneo / PDF",
+}
+
+
+def calcular_estado_semaforo_fila(fila: dict[str, Any]) -> str:
+    """Retorna el estado global de la fila para el semáforo lateral ('green' | 'amber' | 'red')."""
+    en_blanco = int(fila.get("no_os_en_blanco") or 0)
+    esc_ok = bool(fila.get("check_os_escaneada"))
+    if "escaneadas_count" in fila and fila.get("escaneadas_count") is not None:
+        esc_cnt = int(fila.get("escaneadas_count") or 0)
+    else:
+        lbl = str(fila.get("check_os_escaneada_label") or "")
+        try:
+            esc_cnt = int(lbl.split("/", 1)[0]) if "/" in lbl else (1 if esc_ok else 0)
+        except Exception:
+            esc_cnt = 1 if esc_ok else 0
+
+    if en_blanco > 0 or (not esc_ok and esc_cnt <= 0):
+        return "red"
+
+    fact_raw = str(fila.get("factura") or "PENDIENTE").strip().upper()
+    fact_pend = bool(fila.get("factura_pendiente")) or fact_raw == "PENDIENTE"
+    cert_raw = str(fila.get("certificado_bs") or "N/A").strip().upper()
+    cert_pend = bool(fila.get("certificado_bs_pendiente")) or cert_raw == "PENDIENTE"
+    conf_ok = bool(fila.get("confirmacion_os"))
+
+    if en_blanco == 0 and esc_ok and not fact_pend and not cert_pend and conf_ok:
+        return "green"
+    return "amber"
 
 
 def _make_export_icon(color_hex: str) -> QIcon:
@@ -222,10 +257,49 @@ class _ExportExcelTask(QRunnable):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Delegate QPainter monocromático Apple/Linear (0 píldoras pastel, 0 QWidgets)
+# Delegate QPainter semántico Apple/Linear (0 QWidgets en celdas, Claro & Oscuro)
 # ══════════════════════════════════════════════════════════════════════════════
 class ControlRecepcionCellDelegate(QStyledItemDelegate):
-    """Pinta celdas limpias sin fondos pastel en Modo Claro y Modo Oscuro."""
+    """Pinta separadores de fecha, barras de semáforo y píldoras limpias de estado."""
+
+    @staticmethod
+    def _draw_pill(
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        bg_hex: str,
+        fg_hex: str,
+        font: QFont,
+        *,
+        dot_hex: Optional[str] = None,
+        max_w: Optional[float] = None,
+        pill_h: float = 24.0,
+    ) -> None:
+        fm = QFontMetrics(font)
+        pad_x = 9.0
+        dot_w = 10.0 if dot_hex else 0.0
+        avail = max(32.0, (max_w if max_w is not None else rect.width() - 12.0))
+        elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(16, int(avail - pad_x * 2 - dot_w)))
+        tw = fm.horizontalAdvance(elided)
+        pw = min(avail, tw + pad_x * 2 + dot_w)
+        px = rect.center().x() - pw / 2.0
+        py = rect.center().y() - pill_h / 2.0
+        pill_r = QRectF(px, py, pw, pill_h)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(bg_hex))
+        painter.drawRoundedRect(pill_r, pill_h / 2.0, pill_h / 2.0)
+
+        painter.setFont(font)
+        if dot_hex:
+            painter.setBrush(QColor(dot_hex))
+            painter.drawEllipse(QRectF(px + pad_x - 1.0, rect.center().y() - 3.0, 6.0, 6.0))
+            t_rect = QRectF(px + pad_x + 9.0, py, max(10.0, pw - pad_x * 2 - 9.0), pill_h)
+            painter.setPen(QColor(fg_hex))
+            painter.drawText(t_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        else:
+            painter.setPen(QColor(fg_hex))
+            painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, elided)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         from ui.theme import PALETTE as _P, theme_manager
@@ -240,168 +314,347 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
 
         rect = option.rect
         if kind == "date_header":
-            # Fila separadora de fecha (span 11 cols)
-            bg = QColor(_P["surface_muted"])
-            painter.fillRect(rect, bg)
-            painter.setPen(QPen(QColor(_P["border"]), 1))
+            meta = index.data(_ROLE_ROW_DATA)
+            if not isinstance(meta, dict):
+                meta = {}
+            fecha_corta = str(meta.get("fecha_corta") or "")
+            fecha_iso = str(meta.get("fecha_iso") or "")
+            grupos_n = int(meta.get("grupos") or 0)
+            asig_n = int(meta.get("asignadas") or 0)
+            real_n = int(meta.get("realizadas") or 0)
+
+            if asig_n > 0 and real_n >= asig_n:
+                bar_hex = _P["sem_green_accent"]
+                p_bg, p_fg = _P["sem_green_bg"], _P["sem_green_fg"]
+            elif real_n <= 0:
+                bar_hex = _P["sem_red_accent"]
+                p_bg, p_fg = _P["sem_red_bg"], _P["sem_red_fg"]
+            else:
+                bar_hex = _P["sem_amber_accent"]
+                p_bg, p_fg = _P["sem_amber_bg"], _P["sem_amber_fg"]
+
+            painter.fillRect(rect, QColor(_P["date_sep_bg"]))
+            painter.setPen(QPen(QColor(_P["date_sep_border"]), 1))
             painter.drawLine(rect.left(), rect.top(), rect.right(), rect.top())
             painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+            painter.fillRect(QRectF(rect.left(), rect.top(), 3.5, rect.height()), QColor(bar_hex))
 
-            font = QFont(option.font)
-            font.setPixelSize(12)
-            font.setWeight(QFont.Weight.DemiBold)
-            painter.setFont(font)
-            painter.setPen(QColor(_P["text_primary"]))
-            painter.drawText(
-                rect.adjusted(14, 0, -14, 0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                text,
-            )
+            # Píldora derecha de progreso del día
+            badge_txt = f"{real_n} / {asig_n} OS realizadas"
+            b_font = QFont(option.font)
+            b_font.setPixelSize(11)
+            b_font.setWeight(QFont.Weight.DemiBold)
+            fm_b = QFontMetrics(b_font)
+            bw = fm_b.horizontalAdvance(badge_txt) + 20.0
+            bh = 22.0
+            bx = rect.right() - bw - 14.0
+            by = rect.center().y() - bh / 2.0
+            b_rect = QRectF(bx, by, bw, bh)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(p_bg))
+            painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
+            painter.setFont(b_font)
+            painter.setPen(QColor(p_fg))
+            painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+            # Fecha izquierda en negrita + subtexto de grupos
+            left_x = rect.left() + 14.0
+            max_left = max(80.0, bx - left_x - 12.0)
+            if fecha_corta:
+                bold_txt = f"{fecha_corta} · {fecha_iso}" if fecha_iso else fecha_corta
+                f_bold = QFont(option.font)
+                f_bold.setPixelSize(12)
+                f_bold.setWeight(QFont.Weight.Bold)
+                fm_f = QFontMetrics(f_bold)
+                painter.setFont(f_bold)
+                painter.setPen(QColor(_P["text_primary"]))
+                el_b = fm_f.elidedText(bold_txt, Qt.TextElideMode.ElideRight, int(max_left))
+                painter.drawText(
+                    QRectF(left_x, rect.top(), max_left, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    el_b,
+                )
+                sub_x = left_x + fm_f.horizontalAdvance(el_b) + 10.0
+                rem_w = bx - sub_x - 10.0
+                if rem_w > 40.0:
+                    f_sub = QFont(option.font)
+                    f_sub.setPixelSize(11)
+                    f_sub.setWeight(QFont.Weight.Normal)
+                    painter.setFont(f_sub)
+                    painter.setPen(QColor(_P["text_secondary"]))
+                    sub_txt = f"·  {grupos_n} registro(s)"
+                    el_s = QFontMetrics(f_sub).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(rem_w))
+                    painter.drawText(
+                        QRectF(sub_x, rect.top(), rem_w, rect.height()),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        el_s,
+                    )
+            else:
+                f_bold = QFont(option.font)
+                f_bold.setPixelSize(12)
+                f_bold.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(f_bold)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    QRectF(left_x, rect.top(), max_left, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    text,
+                )
             painter.restore()
             return
 
-        # Fondo base de fila (neutro puro, hover sutil neutro)
+        row_state = str(index.data(_ROLE_ROW_STATE) or "amber")
         is_sel_hover = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
-        bg_row = QColor(_P["surface_hover"] if is_sel_hover else _P["surface"])
+        if is_sel_hover:
+            bg_row = QColor(_P["surface_hover"])
+        elif row_state == "green":
+            bg_row = QColor(74, 222, 128, 15) if is_dark else QColor(22, 163, 74, 13)
+        else:
+            bg_row = QColor(_P["surface"])
         painter.fillRect(rect, bg_row)
+
+        # Barra lateral izquierda de semáforo en la primera columna (EMPRESA)
+        if col == _COL_EMPRESA:
+            bar_map = {
+                "green": _P["sem_green_accent"],
+                "amber": _P["sem_amber_accent"],
+                "red": _P["sem_red_accent"],
+            }
+            painter.fillRect(
+                QRectF(rect.left(), rect.top() + 1.0, 4.0, max(1.0, rect.height() - 2.0)),
+                QColor(bar_map.get(row_state, _P["sem_amber_accent"])),
+            )
 
         # Borde inferior sutil
         painter.setPen(QPen(QColor(_P["border"]), 1))
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
         status_kind = str(index.data(_ROLE_STATUS_KIND) or "")
-        txt_primary = QColor("#F5F5F7" if is_dark else "#1D1D1F")
-        txt_secondary = QColor("#98989D" if is_dark else "#6E6E73")
-        txt_na = QColor("#8E8E93")
-        dot_pesa = QColor("#F03E55" if is_dark else "#C8102E")
+        txt_primary = QColor(_P["text_primary"])
+        txt_secondary = QColor(_P["text_secondary"])
 
-        # ── Columna Factura (5) y Cert. B&S (6): cero píldoras pastel ────────
-        if col in (_COL_FACTURA, _COL_CERT_BS):
-            font = QFont(option.font)
-            font.setPixelSize(12)
-            if status_kind == "pendiente":
-                font.setWeight(QFont.Weight.Medium)
-                painter.setFont(font)
-                fm = QFontMetrics(font)
-                label = text or "Pendiente"
-                txt_w = fm.horizontalAdvance(label)
-                dot_d = 6.0
-                gap = 6.0
-                total_w = min(rect.width() - 16, dot_d + gap + txt_w)
-                start_x = rect.center().x() - total_w / 2.0
-                dot_y = rect.center().y() - (dot_d / 2.0)
+        # ── Columna Folios Asignados (3): folio nítido + chip Digital / Físico ──
+        if col == _COL_FOLIOS:
+            chip_lbl = ""
+            base_folio = text
+            m_mod = re.search(r"\s+(Digital|Físico|Fisico|Híbrido|Hibrido)\s*$", text, flags=re.IGNORECASE)
+            if m_mod:
+                raw_mod = m_mod.group(1)
+                low_mod = raw_mod.lower()
+                if "fisic" in low_mod or "físic" in low_mod:
+                    chip_lbl = "Físico"
+                elif "hibr" in low_mod or "híbr" in low_mod:
+                    chip_lbl = "Híbrido"
+                else:
+                    chip_lbl = "Digital"
+                base_folio = text[:m_mod.start()].strip()
 
+            f_fol = QFont(option.font)
+            f_fol.setPixelSize(11)
+            f_fol.setWeight(QFont.Weight.DemiBold)
+            fm_fol = QFontMetrics(f_fol)
+
+            if chip_lbl:
+                f_chip = QFont(option.font)
+                f_chip.setPixelSize(10)
+                f_chip.setWeight(QFont.Weight.DemiBold)
+                fm_c = QFontMetrics(f_chip)
+                cw = fm_c.horizontalAdvance(chip_lbl) + 14.0
+                ch = 20.0
+                gap = 8.0
+                avail_fol = max(40.0, rect.width() - cw - gap - 20.0)
+                el_fol = fm_fol.elidedText(base_folio, Qt.TextElideMode.ElideRight, int(avail_fol))
+                tw_fol = fm_fol.horizontalAdvance(el_fol)
+
+                painter.setFont(f_fol)
+                painter.setPen(txt_primary)
+                painter.drawText(
+                    QRectF(rect.left() + 10.0, rect.top(), avail_fol, rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    el_fol,
+                )
+
+                cx = min(rect.right() - cw - 8.0, rect.left() + 10.0 + tw_fol + gap)
+                cy = rect.center().y() - ch / 2.0
+                c_rect = QRectF(cx, cy, cw, ch)
+                is_fis = (chip_lbl == "Físico")
+                c_bg = _P["sem_chip_fisico_bg"] if is_fis else _P["sem_chip_digital_bg"]
+                c_fg = _P["sem_chip_fisico_fg"] if is_fis else _P["sem_chip_digital_fg"]
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(dot_pesa)
-                painter.drawEllipse(QRectF(start_x, dot_y, dot_d, dot_d))
-
-                painter.setPen(txt_primary)
-                t_rect = QRectF(start_x + dot_d + gap, rect.top(), rect.right() - (start_x + dot_d + gap + 6), rect.height())
-                elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, max(20, int(t_rect.width())))
-                painter.drawText(t_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
-            elif status_kind == "na":
-                font.setWeight(QFont.Weight.Normal)
-                painter.setFont(font)
-                painter.setPen(txt_na)
-                painter.drawText(rect.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignCenter, "N/A")
+                painter.setBrush(QColor(c_bg))
+                painter.drawRoundedRect(c_rect, 6.0, 6.0)
+                painter.setFont(f_chip)
+                painter.setPen(QColor(c_fg))
+                painter.drawText(c_rect, Qt.AlignmentFlag.AlignCenter, chip_lbl)
             else:
-                font.setWeight(QFont.Weight.DemiBold)
-                painter.setFont(font)
+                painter.setFont(f_fol)
                 painter.setPen(txt_primary)
-                fm = QFontMetrics(font)
-                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(24, rect.width() - 16))
-                painter.drawText(rect.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignCenter, elided)
-
+                painter.drawText(
+                    rect.adjusted(10, 4, -10, -4),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+                    text,
+                )
             painter.restore()
             return
 
-        # ── Columna Confirmada (7): Checkbox minimalista limpio centrado ─────
+        # ── Columna Factura (5) ────────────────────────────────────────────────
+        if col == _COL_FACTURA:
+            font = QFont(option.font)
+            font.setPixelSize(11)
+            if status_kind == "pendiente":
+                font.setWeight(QFont.Weight.DemiBold)
+                self._draw_pill(
+                    painter, QRectF(rect), "Pendiente",
+                    _P["sem_amber_bg"], _P["sem_amber_fg"], font,
+                    dot_hex=_P["sem_amber_accent"],
+                )
+            elif status_kind == "na":
+                font.setWeight(QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(QColor(_P["sem_neutral_fg"]))
+                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, "N/A")
+            else:
+                font.setWeight(QFont.Weight.DemiBold)
+                self._draw_pill(
+                    painter, QRectF(rect), f"✓ {text}",
+                    _P["sem_green_bg"], _P["sem_green_fg"], font,
+                )
+            painter.restore()
+            return
+
+        # ── Columna Cert. B&S (6) ──────────────────────────────────────────────
+        if col == _COL_CERT_BS:
+            font = QFont(option.font)
+            font.setPixelSize(11)
+            if status_kind == "na":
+                font.setWeight(QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(QColor(_P["sem_neutral_fg"]))
+                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, "N/A")
+            elif status_kind == "pendiente":
+                font.setWeight(QFont.Weight.DemiBold)
+                self._draw_pill(
+                    painter, QRectF(rect), "Pendiente",
+                    _P["sem_blue_bg"], _P["sem_blue_fg"], font,
+                    dot_hex=_P["sem_blue_accent"],
+                )
+            else:
+                font.setWeight(QFont.Weight.DemiBold)
+                lbl_ok = "✓ Listo" if text.strip().upper() in {"ENTREGADO", "LISTO", "EMITIDO"} else f"✓ {text}"
+                self._draw_pill(
+                    painter, QRectF(rect), lbl_ok,
+                    _P["sem_green_bg"], _P["sem_green_fg"], font,
+                )
+            painter.restore()
+            return
+
+        # ── Columna Confirmada (7): Checkbox 18×18 px ──────────────────────────
         if col == _COL_CONF_OS:
             checked = (status_kind == "ok")
-            box_s = 16.0
+            box_s = 18.0
             bx = rect.center().x() - box_s / 2.0
             by = rect.center().y() - box_s / 2.0
             box_rect = QRectF(bx, by, box_s, box_s)
 
             if checked:
-                fill_c = QColor("#F5F5F7" if is_dark else "#1D1D1F")
-                chk_c = QColor("#111113" if is_dark else "#FFFFFF")
+                fill_c = QColor("#16A34A")
                 painter.setBrush(fill_c)
                 painter.setPen(QPen(fill_c, 1.2))
-                painter.drawRoundedRect(box_rect, 4.0, 4.0)
+                painter.drawRoundedRect(box_rect, 4.5, 4.5)
 
                 path = QPainterPath()
-                path.moveTo(bx + 3.8, by + 8.3)
-                path.lineTo(bx + 6.7, by + 11.2)
-                path.lineTo(bx + 12.2, by + 5.0)
-                chk_pen = QPen(chk_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                path.moveTo(bx + 4.2, by + 9.2)
+                path.lineTo(bx + 7.6, by + 12.6)
+                path.lineTo(bx + 13.8, by + 5.6)
+                chk_pen = QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
                 painter.setPen(chk_pen)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(path)
             else:
-                brd_c = QColor("#48484A" if is_dark else "#D2D2D7")
+                brd_c = QColor(_P["checkbox_border"])
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(brd_c, 1.4))
-                painter.drawRoundedRect(box_rect, 4.0, 4.0)
+                painter.setPen(QPen(brd_c, 1.5))
+                painter.drawRoundedRect(box_rect, 4.5, 4.5)
 
             painter.restore()
             return
 
-        # ── Columna Escaneo (8): Texto tabular limpio (0/2 o ✓ 2/2) ──────────
+        # ── Columna Escaneo (8): píldora verde / ámbar / rojo ──────────────────
         if col == _COL_ESCANEADA:
             font = QFont(option.font)
+            font.setPixelSize(11)
+            font.setWeight(QFont.Weight.Bold)
+            if status_kind == "ok":
+                self._draw_pill(
+                    painter, QRectF(rect), f"✓ {text}",
+                    _P["sem_green_bg"], _P["sem_green_fg"], font,
+                )
+            elif status_kind == "partial":
+                self._draw_pill(
+                    painter, QRectF(rect), text,
+                    _P["sem_amber_bg"], _P["sem_amber_fg"], font,
+                )
+            else:
+                self._draw_pill(
+                    painter, QRectF(rect), text,
+                    _P["sem_red_bg"], _P["sem_red_fg"], font,
+                )
+            painter.restore()
+            return
+
+        # ── Columna Hechas (9) ─────────────────────────────────────────────────
+        if col == _COL_REALIZADAS:
+            font = QFont(option.font)
             font.setPixelSize(12)
-            completo = (status_kind == "ok")
-            if completo:
-                font.setWeight(QFont.Weight.DemiBold)
-                painter.setFont(font)
-                fm = QFontMetrics(font)
-                txt_w = fm.horizontalAdvance(text)
-                icon_w = 12.0
-                gap = 4.0
-                total_w = icon_w + gap + txt_w
-                sx = rect.center().x() - total_w / 2.0
-                cy = rect.center().y()
+            if status_kind == "ok":
+                font.setWeight(QFont.Weight.Bold)
+                fg = QColor(_P["sem_green_fg"])
+            elif status_kind == "partial":
+                font.setWeight(QFont.Weight.Bold)
+                fg = QColor(_P["sem_amber_fg"])
+            else:
+                font.setWeight(QFont.Weight.Normal)
+                fg = QColor(_P["sem_neutral_fg"])
+            painter.setFont(font)
+            painter.setPen(fg)
+            painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, text)
+            painter.restore()
+            return
 
-                # Check discreto 12px en #34C759 sin caja
-                chk_path = QPainterPath()
-                chk_path.moveTo(sx + 1.5, cy + 0.5)
-                chk_path.lineTo(sx + 4.8, cy + 3.8)
-                chk_path.lineTo(sx + 10.5, cy - 3.2)
-                painter.setPen(QPen(QColor("#34C759"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(chk_path)
-
-                painter.setPen(txt_primary)
-                painter.drawText(
-                    QRectF(sx + icon_w + gap, rect.top(), txt_w + 6, rect.height()),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    text,
+        # ── Columna En blanco (10) ─────────────────────────────────────────────
+        if col == _COL_EN_BLANCO:
+            font = QFont(option.font)
+            font.setPixelSize(12)
+            n_val = 0
+            try:
+                n_val = int(text.strip() or "0")
+            except Exception:
+                n_val = 0
+            if n_val > 0:
+                font.setWeight(QFont.Weight.Bold)
+                self._draw_pill(
+                    painter, QRectF(rect), text,
+                    _P["sem_red_bg"], _P["sem_red_fg"], font,
+                    max_w=46.0, pill_h=22.0,
                 )
             else:
                 font.setWeight(QFont.Weight.Normal)
                 painter.setFont(font)
-                painter.setPen(txt_secondary)
-                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, text)
-
+                painter.setPen(QColor(_P["sem_muted_zero"]))
+                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, "0")
             painter.restore()
             return
 
-        # ── Celdas de texto / numéricas tabulares monocromáticas ─────────────
+        # ── Celdas de texto / Cant. ────────────────────────────────────────────
         font = QFont(option.font)
-        if col in (_COL_CANT, _COL_REALIZADAS, _COL_EN_BLANCO):
+        if col == _COL_CANT:
             font.setPixelSize(12)
-            font.setWeight(QFont.Weight.DemiBold if col != _COL_EN_BLANCO else QFont.Weight.Normal)
+            font.setWeight(QFont.Weight.DemiBold)
             align = Qt.AlignmentFlag.AlignCenter
-            fg = txt_secondary if col == _COL_EN_BLANCO else txt_primary
+            fg = txt_primary
         elif col == _COL_EMPRESA:
             font.setPixelSize(12)
             font.setWeight(QFont.Weight.DemiBold)
-            align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            fg = txt_primary
-        elif col == _COL_FOLIOS:
-            font.setPixelSize(11)
-            font.setWeight(QFont.Weight.Medium)
             align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
             fg = txt_primary
         else:
@@ -412,8 +665,9 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
 
         painter.setFont(font)
         painter.setPen(fg)
-        txt_rect = rect.adjusted(10, 4, -10, -4)
-        if col in (_COL_EMPRESA, _COL_SERVICIO, _COL_FOLIOS, _COL_RESP):
+        pad_l = 14 if col == _COL_EMPRESA else 10
+        txt_rect = rect.adjusted(pad_l, 4, -10, -4)
+        if col in (_COL_EMPRESA, _COL_SERVICIO, _COL_RESP):
             painter.drawText(txt_rect, align | Qt.TextFlag.TextWordWrap, text)
         else:
             painter.drawText(txt_rect, align, text)
@@ -422,8 +676,8 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
         if index.data(_ROLE_ROW_KIND) == "date_header":
-            return QSize(120, 32)
-        return QSize(120, 44)
+            return QSize(120, 36)
+        return QSize(120, 46)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -627,7 +881,7 @@ class _DetalleEnBlancoDialog(QDialog):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Tarjeta KPI clicable monocromática (Apple Minimalista Claro & Oscuro)
+# Tarjeta KPI semántica y clicable (Apple Minimalista Claro & Oscuro)
 # ══════════════════════════════════════════════════════════════════════════════
 class _KpiFilterCard(QFrame):
     clicked = pyqtSignal(str)
@@ -636,14 +890,25 @@ class _KpiFilterCard(QFrame):
         super().__init__(parent)
         self._key = key
         self._active = False
+        self._value = 0
         self.setObjectName(f"kpi_rec_{key}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(76)
+        self.setFixedHeight(86)
+        self.setToolTip(f"Clic para filtrar por: {title}")
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(4)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(10, 10, 14, 10)
+        outer.setSpacing(10)
+
+        self._accent_bar = QFrame(self)
+        self._accent_bar.setObjectName(f"kpi_bar_{key}")
+        self._accent_bar.setFixedWidth(4)
+        outer.addWidget(self._accent_bar)
+
+        lay = QVBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
 
         self._lbl_title = QLabel(title.upper())
         lay.addWidget(self._lbl_title)
@@ -651,21 +916,47 @@ class _KpiFilterCard(QFrame):
         self._lbl_val = QLabel("0")
         lay.addWidget(self._lbl_val)
 
+        self._lbl_sub = QLabel("Al corriente")
+        lay.addWidget(self._lbl_sub)
+
+        outer.addLayout(lay, 1)
         self.apply_theme()
 
+    def _semantic_accent(self, palette: dict[str, str]) -> str:
+        if self._value <= 0:
+            return palette["sem_green_accent"]
+        mapping = {
+            "factura": palette["sem_amber_accent"],
+            "cert_bs": palette["sem_blue_accent"],
+            "confirmacion": palette["sem_orange_accent"],
+            "escaneo": palette["sem_red_accent"],
+        }
+        return mapping.get(self._key, palette["sem_amber_accent"])
+
     def set_value(self, value: int) -> None:
-        self._lbl_val.setText(str(int(value)))
+        self._value = max(0, int(value or 0))
+        self._lbl_val.setText(str(self._value))
+        self.apply_theme()
 
     def set_active(self, active: bool) -> None:
-        self._active = active
+        self._active = bool(active)
         self.apply_theme()
 
     def apply_theme(self, _is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
 
+        accent = self._semantic_accent(_P)
         card_bg = _P["surface_muted"] if self._active else _P["surface"]
-        brd = _P["brand_accent"] if self._active else _P["border"]
+        brd = accent if self._active else _P["border"]
         bw = 2 if self._active else 1
+
+        if self._value <= 0:
+            sub_txt = "Filtro activo · Al corriente" if self._active else "Al corriente"
+            sub_color = accent if self._active else _P["sem_green_fg"]
+        else:
+            sub_txt = "Filtro activo · clic para quitar" if self._active else "Clic para filtrar"
+            sub_color = accent if self._active else _P["text_secondary"]
+        self._lbl_sub.setText(sub_txt)
 
         self.setStyleSheet(
             f"QFrame#kpi_rec_{self._key} {{"
@@ -673,14 +964,24 @@ class _KpiFilterCard(QFrame):
             f" border: {bw}px solid {brd};"
             f" border-radius: 10px;"
             f"}}"
+            f"QFrame#kpi_rec_{self._key}:hover {{"
+            f" border: {bw if self._active else 1}px solid {accent};"
+            f"}}"
+        )
+        self._accent_bar.setStyleSheet(
+            f"QFrame#kpi_bar_{self._key} {{ background-color: {accent}; border-radius: 2px; border: none; }}"
         )
         self._lbl_title.setStyleSheet(
             f"font-size: 10px; font-weight: 600; letter-spacing: 0.45px;"
             f" color: {_P['text_secondary']}; background: transparent; border: none;"
         )
         self._lbl_val.setStyleSheet(
-            f"font-size: 22px; font-weight: 700; color: {_P['text_primary']};"
+            f"font-size: 22px; font-weight: 700; color: {accent};"
             f" background: transparent; border: none;"
+        )
+        self._lbl_sub.setStyleSheet(
+            f"font-size: 11px; font-weight: {'600' if self._active or self._value == 0 else '500'};"
+            f" color: {sub_color}; background: transparent; border: none;"
         )
 
     def mousePressEvent(self, event) -> None:
@@ -858,6 +1159,30 @@ class ControlRecepcionTab(QWidget):
         self._error_banner.hide()
         root.addWidget(self._error_banner)
 
+        # ── 3c. Leyenda minimalista semántica + indicador de filtro KPI activo ─
+        legend_row = QHBoxLayout()
+        legend_row.setContentsMargins(2, 0, 2, 0)
+        legend_row.setSpacing(8)
+
+        self._lbl_active_kpi_badge = QLabel("")
+        self._lbl_active_kpi_badge.hide()
+        legend_row.addWidget(self._lbl_active_kpi_badge)
+
+        self._btn_clear_kpi = QPushButton("Quitar filtro")
+        self._btn_clear_kpi.setProperty("variant", "secondary")
+        self._btn_clear_kpi.setFixedHeight(24)
+        self._btn_clear_kpi.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clear_kpi.clicked.connect(lambda: self._on_kpi_clicked(self._active_kpi) if self._active_kpi else None)
+        self._btn_clear_kpi.hide()
+        legend_row.addWidget(self._btn_clear_kpi)
+
+        legend_row.addStretch()
+
+        self._lbl_legend = QLabel("")
+        self._lbl_legend.setTextFormat(Qt.TextFormat.RichText)
+        legend_row.addWidget(self._lbl_legend)
+        root.addLayout(legend_row)
+
         # ── 4. Tabla operativa agrupada por Fecha ─────────────────────────────
         self._table_frame = QFrame()
         self._table_frame.setObjectName("control_rec_table_frame")
@@ -1010,7 +1335,7 @@ class ControlRecepcionTab(QWidget):
             f" border: none;"
             f" border-bottom: 1px solid {_P['border']};"
             f" font-size: 11px; font-weight: 600;"
-            f" padding: 0 10px;"
+            f" padding: 0 4px;"
             f"}}"
         )
         for key, btn in self._preset_btns.items():
@@ -1030,6 +1355,22 @@ class ControlRecepcionTab(QWidget):
                 )
         for card in self._kpi_cards.values():
             card.apply_theme(is_dark)
+        if hasattr(self, "_lbl_legend"):
+            self._lbl_legend.setText(
+                f"<span style='font-size:11px; color:{_P['text_secondary']};'>"
+                f"<span style='color:{_P['sem_green_accent']}; font-weight:700;'>●</span> Completo"
+                f"&nbsp;&nbsp;·&nbsp;&nbsp;"
+                f"<span style='color:{_P['sem_amber_accent']}; font-weight:700;'>●</span> Pendiente admin"
+                f"&nbsp;&nbsp;·&nbsp;&nbsp;"
+                f"<span style='color:{_P['sem_blue_accent']}; font-weight:700;'>●</span> Cert. B&amp;S"
+                f"&nbsp;&nbsp;·&nbsp;&nbsp;"
+                f"<span style='color:{_P['sem_red_accent']}; font-weight:700;'>●</span> Faltan OS / Escaneo"
+                f"&nbsp;&nbsp;·&nbsp;&nbsp;"
+                f"<span style='color:{_P['sem_neutral_fg']}; font-weight:600;'>N/A</span> No aplica"
+                f"</span>"
+            )
+        if hasattr(self, "_lbl_active_kpi_badge"):
+            self._sync_active_kpi_badge()
         if hasattr(self, "_table"):
             self._table.viewport().update()
 
@@ -1053,10 +1394,29 @@ class ControlRecepcionTab(QWidget):
         self.apply_theme()
         self.refresh()
 
+    def _sync_active_kpi_badge(self) -> None:
+        from ui.theme import PALETTE as _P
+        if not hasattr(self, "_lbl_active_kpi_badge"):
+            return
+        if not self._active_kpi:
+            self._lbl_active_kpi_badge.hide()
+            self._btn_clear_kpi.hide()
+            return
+        titulo_f = _KPI_TITLES_CORTOS.get(self._active_kpi, self._active_kpi)
+        self._lbl_active_kpi_badge.setText(f"Filtro rápido: {titulo_f}")
+        self._lbl_active_kpi_badge.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {_P['text_primary']};"
+            f" background-color: {_P['surface_muted']}; border: 1px solid {_P['border_strong']};"
+            f" border-radius: 6px; padding: 3px 8px;"
+        )
+        self._lbl_active_kpi_badge.show()
+        self._btn_clear_kpi.show()
+
     def _on_kpi_clicked(self, key: str) -> None:
         self._active_kpi = "" if self._active_kpi == key else key
         for k, card in self._kpi_cards.items():
             card.set_active(k == self._active_kpi)
+        self._sync_active_kpi_badge()
         self._current_page = 1
         self._apply_local_filters()
 
@@ -1205,14 +1565,21 @@ class ControlRecepcionTab(QWidget):
                 fecha_corta = grupo[0].get("fecha_corta") or formatear_fecha_corta_es(fecha_iso)
                 os_dia = sum(int(x.get("cantidad_asignadas") or 0) for x in grupo)
                 realizadas_dia = sum(int(x.get("no_os_realizadas") or 0) for x in grupo)
-                hdr_txt = f"Fecha · {fecha_corta}   ({fecha_iso})   —   {len(grupo)} registro(s) · {os_dia} OS asignadas · {realizadas_dia} realizadas"
+                hdr_txt = f"{fecha_corta} · {fecha_iso}   —   {len(grupo)} registro(s) · {realizadas_dia} / {os_dia} OS realizadas"
 
                 hdr_item = QTableWidgetItem(hdr_txt)
                 hdr_item.setData(_ROLE_ROW_KIND, "date_header")
+                hdr_item.setData(_ROLE_ROW_DATA, {
+                    "fecha_corta": fecha_corta,
+                    "fecha_iso": fecha_iso,
+                    "grupos": len(grupo),
+                    "asignadas": os_dia,
+                    "realizadas": realizadas_dia,
+                })
                 hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 self._table.setItem(r_idx, 0, hdr_item)
                 self._table.setSpan(r_idx, 0, 1, len(_HEADERS))
-                self._table.setRowHeight(r_idx, 32)
+                self._table.setRowHeight(r_idx, 36)
                 r_idx += 1
 
                 for f in grupo:
@@ -1250,20 +1617,43 @@ class ControlRecepcionTab(QWidget):
 
         esc_ok = bool(f.get("check_os_escaneada"))
         esc_lbl = str(f.get("check_os_escaneada_label") or "0/0")
+        if "escaneadas_count" in f and f.get("escaneadas_count") is not None:
+            esc_cnt = int(f.get("escaneadas_count") or 0)
+        else:
+            try:
+                esc_cnt = int(esc_lbl.split("/", 1)[0]) if "/" in esc_lbl else (1 if esc_ok else 0)
+            except Exception:
+                esc_cnt = 1 if esc_ok else 0
         esc_disp = esc_lbl
-        esc_kind = "ok" if esc_ok else "neutral"
+        if esc_ok:
+            esc_kind = "ok"
+        elif esc_cnt > 0:
+            esc_kind = "partial"
+        else:
+            esc_kind = "zero"
+
+        cant_n = int(f.get("cantidad_asignadas") or 0)
+        hechas_n = int(f.get("no_os_realizadas") or 0)
+        if hechas_n >= cant_n and cant_n > 0:
+            hechas_kind = "ok"
+        elif hechas_n > 0:
+            hechas_kind = "partial"
+        else:
+            hechas_kind = "zero"
+
+        row_state = calcular_estado_semaforo_fila(f)
 
         cells = [
             (_COL_EMPRESA, str(f.get("empresa") or ""), ""),
             (_COL_SERVICIO, str(f.get("tipo_servicio") or ""), ""),
-            (_COL_CANT, str(int(f.get("cantidad_asignadas") or 0)), ""),
+            (_COL_CANT, str(cant_n), ""),
             (_COL_FOLIOS, str(f.get("folios_asignados") or ""), ""),
             (_COL_RESP, str(f.get("responsable") or ""), ""),
             (_COL_FACTURA, fact_disp, fact_kind),
             (_COL_CERT_BS, cert_disp, cert_kind),
             (_COL_CONF_OS, conf_disp, conf_kind),
             (_COL_ESCANEADA, esc_disp, esc_kind),
-            (_COL_REALIZADAS, str(int(f.get("no_os_realizadas") or 0)), ""),
+            (_COL_REALIZADAS, str(hechas_n), hechas_kind),
             (_COL_EN_BLANCO, str(int(f.get("no_os_en_blanco") or 0)), ""),
         ]
 
@@ -1271,6 +1661,7 @@ class ControlRecepcionTab(QWidget):
             it = QTableWidgetItem(txt)
             it.setData(_ROLE_ROW_KIND, "data")
             it.setData(_ROLE_ROW_DATA, f)
+            it.setData(_ROLE_ROW_STATE, row_state)
             if st_kind:
                 it.setData(_ROLE_STATUS_KIND, st_kind)
             if col_i == _COL_FACTURA:
