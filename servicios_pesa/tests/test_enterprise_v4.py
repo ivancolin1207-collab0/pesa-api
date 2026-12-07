@@ -9027,5 +9027,590 @@ class TestV451InformesPreviewFirmasYEnvioCorreoAdmin(unittest.TestCase):
             theme_manager.apply(prev_theme, persist=False)
 
 
+class TestV452ModalSinSolapamientoYLotesEnviados(unittest.TestCase):
+    """Pruebas v4.5.2: Modal sin encimados (0 intersección), backfill de lotes y pestaña Aprobados y Enviados."""
+
+    def test_01_backend_lotes_8_y_4_reenvio_backfill_y_rbac(self) -> None:
+        import asyncio
+        import json
+        import os
+        import sqlite3
+        from datetime import datetime
+        from unittest import mock
+        from fastapi import HTTPException
+        from services.informe_ajuste_service import (
+            asegurar_tablas_informes_sqlite,
+            backfill_lotes_enviados_sync,
+            filtrar_y_unificar_bandeja,
+            registrar_lote_envio_sync,
+        )
+
+        sig_tec = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._make_png_sig_b64((15, 35, 120, 255))
+        sig_rev = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._make_png_sig_b64((180, 16, 40, 255))
+
+        # 1) Probar DDL + Backfill idempotente en SQLite real en memoria
+        sql_conn = sqlite3.connect(":memory:")
+        try:
+            asegurar_tablas_informes_sqlite(sql_conn)
+            for idx_h, folio_h in enumerate(("P2940", "P2941"), start=1):
+                sql_conn.execute(
+                    """
+                    INSERT INTO informes_servicio (
+                        id, numero_informe, folio_os, cliente_nombre, clase_exactitud,
+                        estado, enviado_correo_at, enviado_a_correo, enviado_por
+                    )
+                    VALUES (?, ?, ?, 'Plastics Tech', 'Media (III)', 'APROBADO', '2026-12-06T10:15:00', 'historico@ptmexico.com', 'Iván Colín')
+                    """,
+                    (idx_h, folio_h, f"OS-26-70{idx_h}"),
+                )
+            sql_conn.commit()
+            creados_bf1 = backfill_lotes_enviados_sync(sql_conn)
+            sql_conn.commit()
+            self.assertEqual(creados_bf1, 1)
+            lote_bf = sql_conn.execute("SELECT codigo_lote, total_informes, para_correos, cc_correos FROM informes_envios_lotes").fetchone()
+            self.assertEqual(lote_bf[1], 2)
+            self.assertEqual(lote_bf[2], "historico@ptmexico.com")
+            self.assertIn("recepcion@basculaspesa.com.mx", lote_bf[3])
+            # Idempotente: segunda corrida no duplica lotes
+            creados_bf2 = backfill_lotes_enviados_sync(sql_conn)
+            self.assertEqual(creados_bf2, 0)
+        finally:
+            sql_conn.close()
+
+        # 2) Probar FastAPI endpoints completos (envío de lote 8, envío de lote 4, listado, búsqueda, reenvío y RBAC)
+        informes_mem: dict[int, dict] = {}
+        lotes_mem: dict[int, dict] = {}
+        seq_lote = {"val": 0}
+
+        base_tpl = {
+            "folio_bloqueado": True,
+            "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+            "cliente_direccion": "Querétaro",
+            "fecha_servicio": "2026-11-23",
+            "fecha_emision": "2026-12-07",
+            "marca": "Rice Lake",
+            "modelo": "920i-4A",
+            "numero_serie": "2006500030",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 1000,
+            "division_e": 0.2,
+            "unidad_medida": "kg",
+            "clase_exactitud": "Media (III)",
+            "patrones_json": json.dumps([{"numero_certificado": "CCA.26.01762", "identificador": "BSD", "descripcion": "Pesas", "clase_exactitud": "M1"}]),
+            "mediciones_json": json.dumps([{"punto": 1, "carga_conocida": 500, "indicacion_inicial": 500.0, "indicacion_final": 500.0}]),
+            "repetibilidad_json": json.dumps([{"punto": 1, "carga_conocida": 500, "lectura_inicial": 500.0, "lectura_final": 500.0}]),
+            "excentricidad_json": json.dumps([{"posicion": "Centro", "carga_conocida": 340, "lectura_inicial": 340.0, "lectura_final": 340.0}]),
+            "tecnico_id": 7,
+            "tecnico_nombre": "Alan Terrazas",
+            "firma_tecnico_b64": sig_tec,
+            "reviso_usuario_id": 1,
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Administrador",
+            "reviso_firma_b64": sig_rev,
+            "reviso_fecha": "2026-12-07T10:30:00",
+            "estado": "APROBADO",
+            "es_entrenamiento": False,
+            "enviado_correo_at": None,
+            "enviado_a_correo": None,
+            "enviado_por": None,
+            "ultimo_lote_envio_id": None,
+        }
+        # 12 informes aprobados P2963..P2952 (IDs 1..12) + 1 histórico previo enviado sin lote (ID 99)
+        for idx in range(12):
+            iid = idx + 1
+            num = f"P{2963 - idx}"
+            fol = f"OS-26-{855 - idx}"
+            informes_mem[iid] = dict(base_tpl, id=iid, numero_informe=num, folio_os=fol)
+        informes_mem[99] = dict(
+            base_tpl,
+            id=99,
+            numero_informe="P2951",
+            folio_os="OS-26-843",
+            enviado_correo_at=datetime(2026, 12, 6, 12, 0, 0),
+            enviado_a_correo="previo@ptmexico.com",
+            enviado_por="Iván Colín",
+            correo_destino="previo@ptmexico.com",
+            correo_cc="recepcion@basculaspesa.com.mx",
+            correo_enviado=True,
+            fecha_envio_correo=datetime(2026, 12, 6, 12, 0, 0),
+            ultimo_lote_envio_id=None,
+        )
+
+        class _InMemAsyncDb:
+            async def fetch(self, sql, *args):
+                s = " ".join(sql.split())
+                if "FROM informes_servicio" in s and "ultimo_lote_envio_id IS NULL" in s:
+                    return [
+                        {
+                            "id": r["id"],
+                            "numero_informe": r["numero_informe"],
+                            "folio_os": r["folio_os"],
+                            "cliente_nombre": r["cliente_nombre"],
+                            "para_mail": r.get("enviado_a_correo") or r.get("correo_destino") or "",
+                            "cc_mail": r.get("correo_cc") or "",
+                            "actor": r.get("enviado_por") or "Administrador",
+                            "ts_envio": r.get("enviado_correo_at") or r.get("fecha_envio_correo"),
+                        }
+                        for r in informes_mem.values()
+                        if (r.get("enviado_correo_at") or r.get("fecha_envio_correo") or r.get("correo_enviado"))
+                        and r.get("ultimo_lote_envio_id") is None
+                    ]
+                if "SELECT codigo_lote FROM informes_envios_lotes" in s:
+                    return [{"codigo_lote": lt["codigo_lote"]} for lt in lotes_mem.values()]
+                if "FROM informes_envios_lotes" in s and "WHERE lote_origen_id IS NULL" in s:
+                    res = [dict(lt) for lt in lotes_mem.values() if lt.get("lote_origen_id") is None]
+                    res.sort(key=lambda x: ((x.get("ultimo_reenvio_at") or x.get("enviado_at")), x["id"]), reverse=True)
+                    return res
+                if "FROM informes_servicio" in s and "ANY($1::int[])" in s:
+                    want = set(args[0] or [])
+                    return [dict(r) for iid, r in informes_mem.items() if iid in want]
+                return []
+
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.split())
+                if "FROM informes_servicio WHERE id = $1" in s:
+                    iid = int(args[0])
+                    return dict(informes_mem[iid]) if iid in informes_mem else None
+                if "INSERT INTO informes_envios_lotes" in s:
+                    seq_lote["val"] += 1
+                    lid = seq_lote["val"]
+                    is_child = "$12" in s
+                    rec = {
+                        "id": lid,
+                        "codigo_lote": args[0],
+                        "cliente_resumen": args[1],
+                        "total_informes": args[2],
+                        "folios_resumen": args[3],
+                        "informes_ids_json": args[4],
+                        "para_correos": args[5],
+                        "cc_correos": args[6],
+                        "asunto": args[7],
+                        "mensaje": args[8],
+                        "enviado_por": args[9],
+                        "enviado_at": args[10],
+                        "lote_origen_id": args[11] if is_child else None,
+                        "total_reenvios": 0,
+                        "ultimo_reenvio_at": None,
+                    }
+                    lotes_mem[lid] = rec
+                    return {"id": lid}
+                if "SELECT id, codigo_lote, COALESCE(total_reenvios, 0) AS total_reenvios FROM informes_envios_lotes WHERE id = $1" in s:
+                    lid = int(args[0])
+                    lt = lotes_mem.get(lid)
+                    return dict(lt) if lt else None
+                return None
+
+            async def execute(self, sql, *args):
+                s = " ".join(sql.split())
+                if "UPDATE informes_envios_lotes SET total_reenvios" in s:
+                    lid = int(args[6])
+                    lt = lotes_mem[lid]
+                    lt["total_reenvios"] = args[0]
+                    lt["ultimo_reenvio_at"] = args[1]
+                    lt["para_correos"] = args[2]
+                    lt["cc_correos"] = args[3]
+                    lt["asunto"] = args[4]
+                    lt["mensaje"] = args[5]
+                    return "UPDATE 1"
+                if "UPDATE informes_servicio SET ultimo_lote_envio_id" in s:
+                    informes_mem[int(args[1])]["ultimo_lote_envio_id"] = int(args[0])
+                    return "UPDATE 1"
+                if "UPDATE informes_servicio SET enviado_correo_at" in s:
+                    iid = int(args[4])
+                    r = informes_mem[iid]
+                    r["enviado_correo_at"] = args[0]
+                    r["enviado_a_correo"] = args[1]
+                    r["enviado_por"] = args[2]
+                    r["correo_destino"] = args[1]
+                    r["correo_cc"] = args[3]
+                    r["correo_enviado"] = True
+                    r["fecha_envio_correo"] = args[0]
+                    if args[5] is not None:
+                        r["ultimo_lote_envio_id"] = int(args[5])
+                    return "UPDATE 1"
+                return "OK"
+
+        sent_calls: list[dict] = []
+
+        class _FakeSmtp:
+            def __init__(self, host, port, timeout=30):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def ehlo(self):
+                pass
+            def starttls(self, context=None):
+                pass
+            def login(self, user, pwd):
+                pass
+            def sendmail(self, from_addr, rcpts, raw_msg):
+                sent_calls.append({"rcpts": list(rcpts), "raw": raw_msg})
+
+        with mock.patch.dict(sys.modules, TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()):
+            from pesa_api.routers.informes_ajuste_router import (
+                EnviarInformesAdminBody,
+                ejecutar_enviar_informes_correo_admin,
+                ejecutar_listar_lotes_enviados,
+            )
+
+            db = _InMemAsyncDb()
+            admin_u = {"id": 1, "rol": "ADMIN", "nombre_completo": "Iván Colín"}
+
+            with mock.patch("pesa_api.routers.informes_ajuste_router.asegurar_tablas_informes_async", return_value=None), \
+                 mock.patch.dict(os.environ, {"SMTP_HOST": "smtp.test.local", "SMTP_PORT": "587", "EMAIL_USER": "sistema@basculaspesa.com.mx", "EMAIL_PASS": "secret"}, clear=False), \
+                 mock.patch("services.informe_ajuste_service.smtplib.SMTP", _FakeSmtp):
+
+                # Lote 1: 8 informes (IDs 1..8 = P2963..P2956)
+                res1 = asyncio.run(
+                    ejecutar_enviar_informes_correo_admin(
+                        EnviarInformesAdminBody(informes_ids=list(range(1, 9)), para="compras@ptmexico.com"),
+                        db=db,
+                        current_user=admin_u,
+                    )
+                )
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["enviados"], 8)
+                self.assertEqual(res1["codigo_lote"], "ENV-26-0001")
+                self.assertIn("recepcion@basculaspesa.com.mx", res1["cc"])
+
+                # Verificar conteos de bandeja: 4 aprobados pendientes de envío (9..12)
+                band = filtrar_y_unificar_bandeja(list(informes_mem.values()), [], rol="ADMIN", lotes_enviados_count=1)
+                self.assertEqual(band["conteos"]["aprobados_pendientes_envio"], 4)
+                self.assertEqual(band["conteos"]["aprobados_enviados"], 9)
+
+                # Lote 2: 4 informes (IDs 9..12 = P2955..P2952)
+                res2 = asyncio.run(
+                    ejecutar_enviar_informes_correo_admin(
+                        EnviarInformesAdminBody(informes_ids=[9, 10, 11, 12], para="calidad@ptmexico.com"),
+                        db=db,
+                        current_user=admin_u,
+                    )
+                )
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["enviados"], 4)
+                self.assertEqual(res2["codigo_lote"], "ENV-26-0002")
+                lote4_id = int(res2["lote_id"])
+
+                # GET lotes-enviados debe disparar backfill para P2951 y devolver 3 lotes (de 4, 8 y el histórico 1)
+                hist = asyncio.run(ejecutar_listar_lotes_enviados(db=db, current_user=admin_u))
+                self.assertEqual(hist["total"], 3)
+                sizes_by_cod = {it["codigo_lote"]: it["total_informes"] for it in hist["items"]}
+                self.assertEqual(sizes_by_cod["ENV-26-0001"], 8)
+                self.assertEqual(sizes_by_cod["ENV-26-0002"], 4)
+                lote_8 = next(x for x in hist["items"] if x["codigo_lote"] == "ENV-26-0001")
+                self.assertEqual(lote_8["folios_resumen"], "P2963 al P2956")
+                self.assertEqual(len(lote_8["informes"]), 8)
+
+                # Búsqueda por folio (P2960) y por correo destino (ptmexico.com)
+                hist_p = asyncio.run(ejecutar_listar_lotes_enviados(q="P2960", db=db, current_user=admin_u))
+                self.assertEqual(hist_p["total"], 1)
+                self.assertEqual(hist_p["items"][0]["codigo_lote"], "ENV-26-0001")
+                hist_mail = asyncio.run(ejecutar_listar_lotes_enviados(q="ptmexico.com", db=db, current_user=admin_u))
+                self.assertEqual(hist_mail["total"], 3)
+
+                # Reenvío del lote de 4 informes -> 200, CC recepción e incrementa total_reenvios == 1
+                res_re = asyncio.run(
+                    ejecutar_enviar_informes_correo_admin(
+                        EnviarInformesAdminBody(
+                            informes_ids=[9, 10, 11, 12],
+                            para="calidad@ptmexico.com",
+                            lote_origen_id=lote4_id,
+                        ),
+                        db=db,
+                        current_user=admin_u,
+                    )
+                )
+                self.assertTrue(res_re["ok"])
+                self.assertEqual(res_re["total_reenvios"], 1)
+                self.assertIsNotNone(res_re["ultimo_reenvio_at"])
+                self.assertIn("recepcion@basculaspesa.com.mx", sent_calls[-1]["rcpts"])
+
+                # RBAC: TECNICO, RECEPCION y LOGISTICA -> HTTP 403 en envío y reenvío
+                for rol_no in ("TECNICO", "RECEPCION", "LOGISTICA"):
+                    with self.assertRaises(HTTPException) as ctx403:
+                        asyncio.run(
+                            ejecutar_enviar_informes_correo_admin(
+                                EnviarInformesAdminBody(informes_ids=[9, 10, 11, 12], para="a@b.com", lote_origen_id=lote4_id),
+                                db=db,
+                                current_user={"id": 8, "rol": rol_no},
+                            )
+                        )
+                    self.assertEqual(ctx403.exception.status_code, 403)
+
+    def test_02_modal_correo_offscreen_cero_solapamiento_claro_y_oscuro(self) -> None:
+        from unittest import mock
+        from PyQt6.QtCore import QPoint, QRect
+        from PyQt6.QtWidgets import QApplication
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import EnviarInformesCorreoDialog
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        informes_8 = [
+            {
+                "id": i + 1,
+                "numero_informe": f"P{2963 - i}",
+                "folio_os": f"OS-26-{855 - i}",
+                "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+                "correo_cliente_sugerido": "compras@ptmexico.com",
+            }
+            for i in range(8)
+        ]
+
+        try:
+            for mode in ("light", "dark"):
+                theme_manager.apply(mode, persist=False)
+                with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                    repo = RepoCls.return_value
+                    dlg = EnviarInformesCorreoDialog(
+                        informes_8,
+                        repo,
+                        correo_recepcion="recepcion@basculaspesa.com.mx",
+                        rol_usuario="ADMIN",
+                        usuario_actual="Iván Colín",
+                    )
+                    dlg.show()
+                    app.processEvents()
+
+                    widgets = [
+                        ("lbl_title", dlg.lbl_title),
+                        ("lbl_sub", dlg.lbl_sub),
+                        ("lbl_lista_informes", dlg.lbl_lista_informes),
+                        ("lst_informes", dlg.lst_informes),
+                        ("lbl_para", dlg.lbl_para),
+                        ("ed_para", dlg.ed_para),
+                        ("lbl_cc_auto", dlg.lbl_cc_auto),
+                        ("lbl_cc_ext", dlg.lbl_cc_ext),
+                        ("ed_cc_adicional", dlg.ed_cc_adicional),
+                        ("lbl_asunto", dlg.lbl_asunto),
+                        ("ed_asunto", dlg.ed_asunto),
+                        ("lbl_mensaje", dlg.lbl_mensaje),
+                        ("ed_mensaje", dlg.ed_mensaje),
+                        ("lbl_estado", dlg.lbl_estado),
+                        ("btn_cancelar", dlg.btn_cancelar),
+                        ("btn_enviar", dlg.btn_enviar),
+                    ]
+
+                    for state_name, apply_state in (
+                        ("reposo", lambda: dlg._set_sending_state(False)),
+                        ("enviando", lambda: dlg._set_sending_state(True, info_msg="Enviando 8 informe(s) con copia automática a recepcion@basculaspesa.com.mx...")),
+                        ("error", lambda: dlg._set_sending_state(False, error_msg="No se pudo enviar: Error SMTP conectando al servidor de correo.")),
+                    ):
+                        apply_state()
+                        app.processEvents()
+                        dlg_rect = dlg.rect()
+                        rects = []
+                        for wname, w in widgets:
+                            tl = w.mapTo(dlg, QPoint(0, 0))
+                            r = QRect(tl, w.size())
+                            self.assertGreater(r.width(), 0, f"[{mode}/{state_name}] {wname} width<=0")
+                            self.assertGreater(r.height(), 0, f"[{mode}/{state_name}] {wname} height<=0")
+                            self.assertTrue(
+                                dlg_rect.contains(r),
+                                f"[{mode}/{state_name}] {wname} {r} sale de dlg {dlg_rect}",
+                            )
+                            rects.append((wname, r))
+                        for i_a in range(len(rects)):
+                            for i_b in range(i_a + 1, len(rects)):
+                                na, ra = rects[i_a]
+                                nb, rb = rects[i_b]
+                                self.assertFalse(
+                                    ra.intersects(rb),
+                                    f"[{mode}/{state_name}] Colisión entre {na} {ra} y {nb} {rb}",
+                                )
+                    dlg.close()
+        finally:
+            theme_manager.apply(prev_theme, persist=False)
+
+    def test_03_bandeja_aprobados_vs_aprobados_y_enviados_ver_y_reenviar_lote(self) -> None:
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication
+        from auth.session_context import session
+        from services.informe_ajuste_service import ESTADO_APROBADO, ESTADO_APROBADOS_Y_ENVIADOS
+        from ui.theme import theme_manager
+        from ui.widgets.informes_ajuste_tab import (
+            DetalleLoteEnvioDialog,
+            EnviarInformesCorreoDialog,
+            InformesAjusteTab,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        prev_theme = getattr(theme_manager, "_preference", "light")
+        snap_sess = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._save_session_state()
+
+        # 2 informes aprobados PENDIENTES de envío + 12 ya enviados en 2 lotes (8 y 4)
+        infs = [
+            {
+                "id": 201, "numero_informe": "P2965", "folio_os": "OS-26-860",
+                "cliente_nombre": "Cliente Pendiente", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-12-07", "estado": "APROBADO",
+                "enviado_correo_at": None, "correo_enviado": False,
+            },
+            {
+                "id": 202, "numero_informe": "P2964", "folio_os": "OS-26-859",
+                "cliente_nombre": "Cliente Pendiente", "tecnico_nombre": "Alan Terrazas",
+                "fecha_servicio": "2026-12-07", "estado": "APROBADO",
+                "enviado_correo_at": None, "correo_enviado": False,
+            },
+            {
+                "id": 101, "numero_informe": "P2963", "folio_os": "OS-26-855",
+                "cliente_nombre": "Plastics Technology de México S. de R.L. de C.V.",
+                "tecnico_nombre": "Alan Terrazas", "fecha_servicio": "2026-11-23",
+                "estado": "APROBADO", "enviado_correo_at": "2026-12-07T10:00:00",
+                "enviado_a_correo": "compras@ptmexico.com", "ultimo_lote_envio_id": 1,
+            },
+        ]
+        lote_8 = {
+            "id": 1,
+            "codigo_lote": "ENV-26-0001",
+            "cliente_resumen": "Plastics Technology de México S. de R.L. de C.V.",
+            "total_informes": 8,
+            "folios_resumen": "P2963 al P2956",
+            "informes_ids": list(range(101, 109)),
+            "para_correos": "compras@ptmexico.com",
+            "cc_correos": "recepcion@basculaspesa.com.mx",
+            "asunto": "Informes de Ajuste (P2963 al P2956)",
+            "mensaje": "Adjuntamos lote de 8 informes.",
+            "enviado_por": "Iván Colín",
+            "enviado_at": "2026-12-07T10:00:00",
+            "total_reenvios": 0,
+            "informes": [
+                {
+                    "id": 100 + i,
+                    "numero_informe": f"P{2964 - i}",
+                    "folio_os": f"OS-26-{856 - i}",
+                    "cliente": "Plastics Technology de México S. de R.L. de C.V.",
+                    "equipo_serie": "Rice Lake 920i · S/N 2006500030",
+                    "tecnico": "Alan Terrazas",
+                    "fecha_servicio": "2026-11-23",
+                    "estado": "APROBADO",
+                }
+                for i in range(1, 9)
+            ],
+        }
+        lote_4 = {
+            "id": 2,
+            "codigo_lote": "ENV-26-0002",
+            "cliente_resumen": "Plastics Technology de México S. de R.L. de C.V.",
+            "total_informes": 4,
+            "folios_resumen": "P2955, P2954, P2953, P2952",
+            "informes_ids": [109, 110, 111, 112],
+            "para_correos": "calidad@ptmexico.com",
+            "cc_correos": "recepcion@basculaspesa.com.mx",
+            "asunto": "Informes de Ajuste (P2955, P2954, P2953, P2952)",
+            "mensaje": "Adjuntamos lote de 4 informes.",
+            "enviado_por": "Iván Colín",
+            "enviado_at": "2026-12-07T11:15:00",
+            "total_reenvios": 1,
+            "ultimo_reenvio_at": "2026-12-07T12:00:00",
+            "informes": [
+                {
+                    "id": 108 + i,
+                    "numero_informe": f"P{2956 - i}",
+                    "folio_os": f"OS-26-{848 - i}",
+                    "cliente": "Plastics Technology de México S. de R.L. de C.V.",
+                    "equipo_serie": "Rice Lake 680 · S/N 19019",
+                    "tecnico": "Néstor Arias",
+                    "fecha_servicio": "2026-11-23",
+                    "estado": "APROBADO",
+                }
+                for i in range(1, 5)
+            ],
+        }
+
+        try:
+            theme_manager.apply("light", persist=False)
+            session.set(user_id=1, username="icolin", nombre_completo="Iván Colín", roles=["ADMIN"], id_tecnico=1)
+            with mock.patch("ui.widgets.informes_ajuste_tab.InformeAjusteDesktopRepo") as RepoCls:
+                repo = RepoCls.return_value
+                repo._use_api.return_value = True
+                repo.listar_patrones.return_value = []
+                repo.listar_bandeja.return_value = {"items": infs, "conteos": {"aprobados_pendientes_envio": 2, "todos": 3}}
+                repo.obtener_consecutivo_config.return_value = {"siguiente_folio": "P2966"}
+                repo.listar_lotes_enviados.return_value = {
+                    "items": [lote_8, lote_4],
+                    "total": 2,
+                    "total_informes_enviados": 12,
+                    "correo_recepcion": "recepcion@basculaspesa.com.mx",
+                }
+
+                tab = InformesAjusteTab()
+                QThreadPool.globalInstance().waitForDone(2000)
+                app.processEvents()
+
+                self.assertIn(ESTADO_APROBADO, tab._seg_buttons)
+                self.assertIn(ESTADO_APROBADOS_Y_ENVIADOS, tab._seg_buttons)
+                self.assertEqual(tab._seg_buttons[ESTADO_APROBADO].text(), "Aprobados (2)")
+                self.assertEqual(tab._seg_buttons[ESTADO_APROBADOS_Y_ENVIADOS].text(), "Aprobados y Enviados (2)")
+
+                # Pestaña "Aprobados" muestra SOLO los 2 pendientes de correo (excluye P2963 ya enviado)
+                tab._set_filtro_estado(ESTADO_APROBADO, manual=True)
+                app.processEvents()
+                self.assertIs(tab._bandeja_table_stack.currentWidget(), tab.tbl_bandeja)
+                self.assertEqual(tab.tbl_bandeja.rowCount(), 2)
+                self.assertEqual(tab.tbl_bandeja.item(0, 1).text(), "P2965")
+                self.assertEqual(tab.tbl_bandeja.item(1, 1).text(), "P2964")
+
+                # Pestaña "Aprobados y Enviados" muestra los 2 lotes (8 y 4) y filtra por P2960 y ptmexico.com
+                tab._set_filtro_estado(ESTADO_APROBADOS_Y_ENVIADOS, manual=True)
+                app.processEvents()
+                self.assertIs(tab._bandeja_table_stack.currentWidget(), tab.tbl_lotes)
+                self.assertEqual(tab.tbl_lotes.rowCount(), 2)
+                self.assertIn("ENV-26-0001", tab.tbl_lotes.item(0, 0).text())
+                self.assertIn("8 inf.", tab.tbl_lotes.item(0, 0).text())
+                self.assertEqual(tab.tbl_lotes.item(0, 1).text(), "P2963 al P2956")
+                self.assertIn("ENV-26-0002", tab.tbl_lotes.item(1, 0).text())
+                self.assertIn("4 inf.", tab.tbl_lotes.item(1, 0).text())
+
+                tab.ed_buscar.setText("P2960")
+                tab._on_debounced_search()
+                app.processEvents()
+                self.assertEqual(tab.tbl_lotes.rowCount(), 1)
+                self.assertIn("ENV-26-0001", tab.tbl_lotes.item(0, 0).text())
+
+                tab.ed_buscar.setText("ptmexico.com")
+                tab._on_debounced_search()
+                app.processEvents()
+                self.assertEqual(tab.tbl_lotes.rowCount(), 2)
+
+                # Ver Lote (DetalleLoteEnvioDialog) con 8 informes y botón Reenviar visible para ADMIN
+                dlg_ver = DetalleLoteEnvioDialog(lote_8, repo, es_admin=True, parent=tab)
+                self.assertEqual(dlg_ver.tbl_detalle_lote.rowCount(), 8)
+                self.assertFalse(dlg_ver.btn_reenviar_lote.isHidden())
+                dlg_ver.close()
+
+                # Ver Lote para rol no Admin -> botón Reenviar oculto
+                dlg_ver_ro = DetalleLoteEnvioDialog(lote_8, repo, es_admin=False, parent=tab)
+                self.assertTrue(dlg_ver_ro.btn_reenviar_lote.isHidden())
+                dlg_ver_ro.close()
+
+                # Modal Reenviar Lote (4 informes)
+                dlg_re = EnviarInformesCorreoDialog(
+                    lote_4["informes"],
+                    repo,
+                    correo_recepcion="recepcion@basculaspesa.com.mx",
+                    rol_usuario="ADMIN",
+                    usuario_actual="Iván Colín",
+                    lote_origen_id=lote_4["id"],
+                    codigo_lote=lote_4["codigo_lote"],
+                    para_inicial=lote_4["para_correos"],
+                    asunto_inicial=lote_4["asunto"],
+                    mensaje_inicial=lote_4["mensaje"],
+                    parent=tab,
+                )
+                self.assertIn("Reenviar Lote ENV-26-0002", dlg_re.lbl_title.text())
+                self.assertEqual(dlg_re.lst_informes.count(), 4)
+                self.assertEqual(dlg_re.btn_enviar.text(), "Reenviar 4 Informe(s)")
+                self.assertEqual(dlg_re.ed_para.text(), "calidad@ptmexico.com")
+                dlg_re.close()
+                tab.close()
+        finally:
+            TestV451InformesPreviewFirmasYEnvioCorreoAdmin._restore_session_state(snap_sess)
+            theme_manager.apply(prev_theme, persist=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -66,6 +66,7 @@ ESTADO_BORRADOR = "BORRADOR"
 ESTADO_PENDIENTE_REVISION = "PENDIENTE_REVISION"
 ESTADO_APROBADO = "APROBADO"
 ESTADO_SIN_INFORME = "SIN_INFORME"
+ESTADO_APROBADOS_Y_ENVIADOS = "APROBADOS_Y_ENVIADOS"
 
 CLAVE_CONSECUTIVO_PROD = "INFORME_AJUSTE"
 CLAVE_CONSECUTIVO_ENT = "INFORME_AJUSTE_ENT"
@@ -346,6 +347,82 @@ def es_folio_os_para_informe_ajuste(
     return True
 
 
+def es_informe_enviado_por_correo(row: Dict[str, Any]) -> bool:
+    """Retorna True si el informe ya fue enviado al menos una vez por correo."""
+    if not isinstance(row, dict):
+        return False
+    if bool(row.get("enviado_por_correo_flag")):
+        return True
+    if str(row.get("enviado_correo_at") or "").strip():
+        return True
+    if str(row.get("fecha_envio_correo") or "").strip():
+        return True
+    if bool(row.get("correo_enviado")):
+        return True
+    if row.get("ultimo_lote_envio_id") not in (None, "", 0, "0"):
+        return True
+    return False
+
+
+def formatear_folios_resumen(folios: List[str]) -> str:
+    """Resume los folios del lote de forma legible (`P2963 al P2956` o `P2955, P2954, ...`)."""
+    limpios = [str(f or "").strip() for f in (folios or []) if str(f or "").strip()]
+    if not limpios:
+        return "—"
+    if len(limpios) <= 4:
+        return ", ".join(limpios)
+    nums: List[Optional[int]] = []
+    prefs: set[str] = set()
+    for f in limpios:
+        m = re.match(r"^([A-Za-z-]+?)(\d+)$", f.upper())
+        if m:
+            prefs.add(m.group(1))
+            nums.append(int(m.group(2)))
+        else:
+            nums.append(None)
+    if len(prefs) == 1 and all(n is not None for n in nums):
+        ints = [int(n) for n in nums if n is not None]
+        diffs = {ints[i + 1] - ints[i] for i in range(len(ints) - 1)}
+        if diffs in ({-1}, {1}):
+            return f"{limpios[0]} al {limpios[-1]}"
+    return f"{limpios[0]} – {limpios[-1]} ({len(limpios)})"
+
+
+def formatear_cliente_resumen(informes: List[Dict[str, Any]]) -> str:
+    """Obtiene el cliente principal del lote y si hay más de uno agrega `(+N más)`."""
+    clientes: List[str] = []
+    vistos: set[str] = set()
+    for inf in informes or []:
+        c = str(inf.get("cliente_nombre") or inf.get("cliente") or "").strip()
+        if not c:
+            continue
+        cl = c.lower()
+        if cl not in vistos:
+            vistos.add(cl)
+            clientes.append(c)
+    if not clientes:
+        return "Cliente sin especificar"
+    if len(clientes) == 1:
+        return clientes[0]
+    return f"{clientes[0]} (+{len(clientes) - 1} más)"
+
+
+def generar_siguiente_codigo_lote_desde_lista(
+    codigos_existentes: List[str],
+    year_2d: Optional[str] = None,
+) -> str:
+    """Genera el siguiente código secuencial `ENV-{YY}-{NNNN}` sin colisión."""
+    yy = str(year_2d or ahora_mexico_naive().strftime("%y")).strip()[-2:]
+    prefix = f"ENV-{yy}-"
+    max_seq = 0
+    for c in codigos_existentes or []:
+        cu = str(c or "").strip().upper()
+        m = re.match(rf"^{re.escape(prefix)}(\d+)$", cu)
+        if m:
+            max_seq = max(max_seq, int(m.group(1)))
+    return f"{prefix}{max_seq + 1:04d}"
+
+
 def filtrar_y_unificar_bandeja(
     informes: List[Dict[str, Any]],
     os_pendientes: List[Dict[str, Any]],
@@ -357,6 +434,7 @@ def filtrar_y_unificar_bandeja(
     tecnico_filtro: str = "",
     estado_filtro: str = "",
     incluir_entrenamiento: bool = False,
+    lotes_enviados_count: int = 0,
 ) -> Dict[str, Any]:
     """Unifica informes existentes y OS de Ajuste sin informe aplicando RBAC por rol y técnico."""
     es_revisor = puede_revisar_informe(rol)
@@ -446,13 +524,26 @@ def filtrar_y_unificar_bandeja(
         "borrador": sum(1 for r in unificados if r.get("estado") == ESTADO_BORRADOR),
         "pendiente_revision": sum(1 for r in unificados if r.get("estado") == ESTADO_PENDIENTE_REVISION),
         "aprobado": sum(1 for r in unificados if r.get("estado") == ESTADO_APROBADO),
+        "aprobados_pendientes_envio": sum(
+            1 for r in unificados if r.get("estado") == ESTADO_APROBADO and not es_informe_enviado_por_correo(r)
+        ),
+        "aprobados_enviados": sum(
+            1 for r in unificados if r.get("estado") == ESTADO_APROBADO and es_informe_enviado_por_correo(r)
+        ),
+        "aprobados_y_enviados_lotes": int(lotes_enviados_count or 0),
         "todos": len(unificados),
     }
 
     est_q = str(estado_filtro or "").strip().upper()
     if est_q and est_q != "TODOS":
-        est_norm = normalizar_estado_informe(est_q)
-        unificados = [r for r in unificados if r.get("estado") == est_norm]
+        if est_q == ESTADO_APROBADOS_Y_ENVIADOS:
+            unificados = [
+                r for r in unificados
+                if r.get("estado") == ESTADO_APROBADO and es_informe_enviado_por_correo(r)
+            ]
+        else:
+            est_norm = normalizar_estado_informe(est_q)
+            unificados = [r for r in unificados if r.get("estado") == est_norm]
 
     # Orden: SIN_INFORME primero por fecha/folio descendente, luego informes por id/fecha descendente
     unificados.sort(
@@ -639,6 +730,7 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
         enviado_correo_at TIMESTAMP,
         enviado_a_correo TEXT,
         enviado_por TEXT,
+        ultimo_lote_envio_id INTEGER,
         fecha_proximo_servicio DATE,
         metodo_ajuste TEXT,
         norma_aplicable TEXT,
@@ -668,6 +760,7 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_correo_at TIMESTAMP;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_a_correo TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS enviado_por TEXT;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS ultimo_lote_envio_id INTEGER;",
     "ALTER TABLE informes_servicio ALTER COLUMN numero_informe DROP NOT NULL;",
     """UPDATE informes_servicio
        SET folio_bloqueado = TRUE
@@ -682,6 +775,24 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
         actualizado_por TEXT,
         actualizado_at TIMESTAMP
     );""",
+    """CREATE TABLE IF NOT EXISTS informes_envios_lotes (
+        id SERIAL PRIMARY KEY,
+        codigo_lote TEXT UNIQUE NOT NULL,
+        cliente_resumen TEXT NOT NULL,
+        total_informes INTEGER NOT NULL,
+        folios_resumen TEXT NOT NULL,
+        informes_ids_json TEXT NOT NULL,
+        para_correos TEXT NOT NULL,
+        cc_correos TEXT NOT NULL,
+        asunto TEXT,
+        mensaje TEXT,
+        enviado_por TEXT NOT NULL,
+        enviado_at TIMESTAMP NOT NULL,
+        lote_origen_id INTEGER,
+        total_reenvios INTEGER NOT NULL DEFAULT 0,
+        ultimo_reenvio_at TIMESTAMP
+    );""",
+    "CREATE INDEX IF NOT EXISTS idx_informes_envios_lotes_fecha ON informes_envios_lotes(enviado_at DESC);",
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_informes_servicio_numero_informe ON informes_servicio (numero_informe) WHERE numero_informe IS NOT NULL;",
     "CREATE INDEX IF NOT EXISTS idx_informes_folio_os ON informes_servicio (folio_os);",
     "CREATE INDEX IF NOT EXISTS idx_informes_estado ON informes_servicio (estado);",
@@ -757,6 +868,7 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
     enviado_correo_at TEXT,
     enviado_a_correo TEXT,
     enviado_por TEXT,
+    ultimo_lote_envio_id INTEGER,
     fecha_proximo_servicio TEXT,
     metodo_ajuste TEXT,
     norma_aplicable TEXT,
@@ -772,6 +884,24 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS informes_envios_lotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_lote TEXT UNIQUE NOT NULL,
+    cliente_resumen TEXT NOT NULL,
+    total_informes INTEGER NOT NULL,
+    folios_resumen TEXT NOT NULL,
+    informes_ids_json TEXT NOT NULL,
+    para_correos TEXT NOT NULL,
+    cc_correos TEXT NOT NULL,
+    asunto TEXT,
+    mensaje TEXT,
+    enviado_por TEXT NOT NULL,
+    enviado_at TEXT NOT NULL,
+    lote_origen_id INTEGER,
+    total_reenvios INTEGER NOT NULL DEFAULT 0,
+    ultimo_reenvio_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_informes_envios_lotes_fecha ON informes_envios_lotes(enviado_at DESC);
 """
 
 
@@ -881,13 +1011,460 @@ def asegurar_tablas_informes_sqlite(conn: sqlite3.Connection) -> None:
                 ("enviado_correo_at", "TEXT"),
                 ("enviado_a_correo", "TEXT"),
                 ("enviado_por", "TEXT"),
+                ("ultimo_lote_envio_id", "INTEGER"),
             ):
                 if col_name not in cols_info:
                     conn.execute(f"ALTER TABLE informes_servicio ADD COLUMN {col_name} {col_type}")
         except Exception as exc:
             logger.debug("Migración SQLite informes omitida: %s", exc)
         _inicializar_consecutivos_sync(conn)
+        backfill_lotes_enviados_sync(conn)
         conn.commit()
+
+
+def _parse_dt_para_agrupacion(raw_val: Any) -> datetime:
+    if isinstance(raw_val, datetime):
+        return raw_val.replace(tzinfo=None)
+    s = str(raw_val or "").strip()
+    if s:
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            pass
+    return ahora_mexico_naive()
+
+
+async def backfill_lotes_enviados_async(conn) -> int:
+    """Agrupa de forma idempotente informes ya enviados sin lote previo en `informes_envios_lotes`."""
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT id, numero_informe, folio_os, cliente_nombre,
+                   COALESCE(NULLIF(TRIM(enviado_a_correo), ''), NULLIF(TRIM(correo_destino), ''), '') AS para_mail,
+                   COALESCE(NULLIF(TRIM(correo_cc), ''), '') AS cc_mail,
+                   COALESCE(NULLIF(TRIM(enviado_por), ''), 'Administrador') AS actor,
+                   COALESCE(enviado_correo_at, fecha_envio_correo, updated_at, created_at) AS ts_envio
+            FROM informes_servicio
+            WHERE (
+                enviado_correo_at IS NOT NULL
+                OR fecha_envio_correo IS NOT NULL
+                OR COALESCE(correo_enviado, FALSE) = TRUE
+            )
+              AND ultimo_lote_envio_id IS NULL
+            ORDER BY COALESCE(enviado_correo_at, fecha_envio_correo, updated_at, created_at) ASC, id DESC
+            """
+        )
+    except Exception as exc:
+        logger.debug("Backfill lotes async omitido: %s", exc)
+        return 0
+    if not rows:
+        return 0
+
+    try:
+        cod_rows = await conn.fetch("SELECT codigo_lote FROM informes_envios_lotes")
+        codigos = [str(r["codigo_lote"]) for r in (cod_rows or []) if r and r.get("codigo_lote")]
+    except Exception:
+        codigos = []
+
+    grupos: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        rd = dict(r)
+        para_norm = str(rd.get("para_mail") or "").strip().lower()
+        dt_obj = _parse_dt_para_agrupacion(rd.get("ts_envio"))
+        min_key = dt_obj.strftime("%Y-%m-%d %H:%M")
+        rd["_dt_env"] = dt_obj
+        grupos.setdefault((para_norm, min_key), []).append(rd)
+
+    creados = 0
+    recep = obtener_correo_recepcion()
+    for (_para_norm, _min_key), items in sorted(grupos.items(), key=lambda kv: (kv[1][0]["_dt_env"], kv[1][0]["id"])):
+        dt_env = items[0]["_dt_env"]
+        yy = dt_env.strftime("%y")
+        cod = generar_siguiente_codigo_lote_desde_lista(codigos, year_2d=yy)
+        codigos.append(cod)
+
+        folios = [str(x.get("numero_informe") or x.get("folio_os") or f"#{x['id']}") for x in items]
+        folios_res = formatear_folios_resumen(folios)
+        cli_res = formatear_cliente_resumen(items)
+        ids_list = [int(x["id"]) for x in items]
+        para_txt = str(items[0].get("para_mail") or "").strip() or recep
+        cc_txt = str(items[0].get("cc_mail") or "").strip()
+        if recep.lower() not in cc_txt.lower():
+            cc_txt = f"{recep}, {cc_txt}".strip(", ") if cc_txt else recep
+        actor = str(items[0].get("actor") or "Administrador").strip() or "Administrador"
+        asunto_hist = (
+            f"Informe de Ajuste {folios[0]} — {items[0].get('folio_os') or ''} — Básculas PESA"
+            if len(items) == 1
+            else f"Informes de Ajuste ({folios_res}) — Básculas PESA"
+        )
+        ins_row = await conn.fetchrow(
+            """
+            INSERT INTO informes_envios_lotes (
+                codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, 0, NULL)
+            RETURNING id
+            """,
+            cod,
+            cli_res,
+            len(ids_list),
+            folios_res,
+            json.dumps(ids_list),
+            para_txt,
+            cc_txt,
+            asunto_hist,
+            "Envío histórico agrupado automáticamente.",
+            actor,
+            dt_env,
+        )
+        lote_id = int(ins_row["id"]) if ins_row and ins_row.get("id") is not None else None
+        if lote_id is not None:
+            for iid in ids_list:
+                await conn.execute(
+                    "UPDATE informes_servicio SET ultimo_lote_envio_id = $1 WHERE id = $2",
+                    lote_id,
+                    iid,
+                )
+            creados += 1
+    return creados
+
+
+def backfill_lotes_enviados_sync(conn) -> int:
+    """Versión síncrona idempotente (psycopg2 / SQLite) del backfill de lotes enviados."""
+    is_sqlite = isinstance(conn, sqlite3.Connection)
+    try:
+        sql_sel = """
+            SELECT id, numero_informe, folio_os, cliente_nombre,
+                   COALESCE(NULLIF(TRIM(enviado_a_correo), ''), NULLIF(TRIM(correo_destino), ''), '') AS para_mail,
+                   COALESCE(NULLIF(TRIM(correo_cc), ''), '') AS cc_mail,
+                   COALESCE(NULLIF(TRIM(enviado_por), ''), 'Administrador') AS actor,
+                   COALESCE(enviado_correo_at, fecha_envio_correo, updated_at, created_at) AS ts_envio
+            FROM informes_servicio
+            WHERE (
+                enviado_correo_at IS NOT NULL
+                OR fecha_envio_correo IS NOT NULL
+                OR COALESCE(correo_enviado, {false_lit}) = {true_lit}
+            )
+              AND ultimo_lote_envio_id IS NULL
+            ORDER BY COALESCE(enviado_correo_at, fecha_envio_correo, updated_at, created_at) ASC, id DESC
+        """.format(false_lit="0" if is_sqlite else "FALSE", true_lit="1" if is_sqlite else "TRUE")
+        if is_sqlite:
+            cur = conn.execute(sql_sel)
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        else:
+            with conn.cursor() as cur:
+                cur.execute(sql_sel)
+                cols = [d[0] for d in cur.description]
+                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception as exc:
+        logger.debug("Backfill lotes sync omitido: %s", exc)
+        return 0
+
+    if not rows:
+        return 0
+
+    try:
+        if is_sqlite:
+            codigos = [str(r[0]) for r in conn.execute("SELECT codigo_lote FROM informes_envios_lotes").fetchall()]
+        else:
+            with conn.cursor() as cur:
+                cur.execute("SELECT codigo_lote FROM informes_envios_lotes")
+                codigos = [str(r[0]) for r in cur.fetchall()]
+    except Exception:
+        codigos = []
+
+    grupos: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for rd in rows:
+        para_norm = str(rd.get("para_mail") or "").strip().lower()
+        dt_obj = _parse_dt_para_agrupacion(rd.get("ts_envio"))
+        min_key = dt_obj.strftime("%Y-%m-%d %H:%M")
+        rd["_dt_env"] = dt_obj
+        grupos.setdefault((para_norm, min_key), []).append(rd)
+
+    creados = 0
+    recep = obtener_correo_recepcion()
+    for (_para_norm, _min_key), items in sorted(grupos.items(), key=lambda kv: (kv[1][0]["_dt_env"], kv[1][0]["id"])):
+        dt_env = items[0]["_dt_env"]
+        cod = generar_siguiente_codigo_lote_desde_lista(codigos, year_2d=dt_env.strftime("%y"))
+        codigos.append(cod)
+        folios = [str(x.get("numero_informe") or x.get("folio_os") or f"#{x['id']}") for x in items]
+        folios_res = formatear_folios_resumen(folios)
+        cli_res = formatear_cliente_resumen(items)
+        ids_list = [int(x["id"]) for x in items]
+        para_txt = str(items[0].get("para_mail") or "").strip() or recep
+        cc_txt = str(items[0].get("cc_mail") or "").strip()
+        if recep.lower() not in cc_txt.lower():
+            cc_txt = f"{recep}, {cc_txt}".strip(", ") if cc_txt else recep
+        actor = str(items[0].get("actor") or "Administrador").strip() or "Administrador"
+        asunto_hist = (
+            f"Informe de Ajuste {folios[0]} — {items[0].get('folio_os') or ''} — Básculas PESA"
+            if len(items) == 1
+            else f"Informes de Ajuste ({folios_res}) — Básculas PESA"
+        )
+        if is_sqlite:
+            cur = conn.execute(
+                """
+                INSERT INTO informes_envios_lotes (
+                    codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                    informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                    enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)
+                """,
+                (
+                    cod, cli_res, len(ids_list), folios_res,
+                    json.dumps(ids_list), para_txt, cc_txt, asunto_hist,
+                    "Envío histórico agrupado automáticamente.", actor, dt_env.isoformat(),
+                ),
+            )
+            lote_id = int(cur.lastrowid)
+            for iid in ids_list:
+                conn.execute("UPDATE informes_servicio SET ultimo_lote_envio_id = ? WHERE id = ?", (lote_id, iid))
+        else:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO informes_envios_lotes (
+                        codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                        informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                        enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, 0, NULL)
+                    RETURNING id
+                    """,
+                    (
+                        cod, cli_res, len(ids_list), folios_res,
+                        json.dumps(ids_list), para_txt, cc_txt, asunto_hist,
+                        "Envío histórico agrupado automáticamente.", actor, dt_env,
+                    ),
+                )
+                lote_id = int(cur.fetchone()[0])
+                for iid in ids_list:
+                    cur.execute("UPDATE informes_servicio SET ultimo_lote_envio_id = %s WHERE id = %s", (lote_id, iid))
+        creados += 1
+    return creados
+
+
+async def registrar_lote_envio_async(
+    conn,
+    *,
+    informes: List[Dict[str, Any]],
+    para_list: List[str],
+    cc_list: List[str],
+    asunto: str,
+    mensaje: str,
+    enviado_por: str,
+    enviado_at: datetime,
+    lote_origen_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Registra un lote nuevo o incrementa el contador de reenvíos del lote padre."""
+    para_txt = ", ".join(para_list)
+    cc_txt = ", ".join(cc_list)
+    ids_list = [int(inf["id"]) for inf in informes if inf.get("id") is not None]
+    folios = [str(inf.get("numero_informe") or inf.get("folio_os") or f"#{inf.get('id')}") for inf in informes]
+    folios_res = formatear_folios_resumen(folios)
+    cli_res = formatear_cliente_resumen(informes)
+    actor = str(enviado_por or "Administrador").strip() or "Administrador"
+
+    if lote_origen_id is not None:
+        padre = await conn.fetchrow(
+            "SELECT id, codigo_lote, COALESCE(total_reenvios, 0) AS total_reenvios FROM informes_envios_lotes WHERE id = $1",
+            int(lote_origen_id),
+        )
+        if padre:
+            padre_id = int(padre["id"])
+            padre_cod = str(padre["codigo_lote"])
+            new_total = int(padre.get("total_reenvios") or 0) + 1
+            await conn.execute(
+                """
+                UPDATE informes_envios_lotes
+                SET total_reenvios = $1,
+                    ultimo_reenvio_at = $2,
+                    para_correos = $3,
+                    cc_correos = $4,
+                    asunto = $5,
+                    mensaje = $6
+                WHERE id = $7
+                """,
+                new_total,
+                enviado_at,
+                para_txt,
+                cc_txt,
+                asunto,
+                mensaje,
+                padre_id,
+            )
+            try:
+                cod_hijo = f"{padre_cod}-R{new_total}"
+                await conn.execute(
+                    """
+                    INSERT INTO informes_envios_lotes (
+                        codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                        informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                        enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, NULL)
+                    """,
+                    cod_hijo,
+                    cli_res,
+                    len(ids_list),
+                    folios_res,
+                    json.dumps(ids_list),
+                    para_txt,
+                    cc_txt,
+                    asunto,
+                    mensaje,
+                    actor,
+                    enviado_at,
+                    padre_id,
+                )
+            except Exception:
+                pass
+            return {
+                "lote_id": padre_id,
+                "codigo_lote": padre_cod,
+                "total_reenvios": new_total,
+                "ultimo_reenvio_at": enviado_at.isoformat(),
+            }
+
+    cod_rows = await conn.fetch("SELECT codigo_lote FROM informes_envios_lotes")
+    codigos = [str(r["codigo_lote"]) for r in (cod_rows or []) if r and r.get("codigo_lote")]
+    codigo_lote = generar_siguiente_codigo_lote_desde_lista(codigos, year_2d=enviado_at.strftime("%y"))
+    row_ins = await conn.fetchrow(
+        """
+        INSERT INTO informes_envios_lotes (
+            codigo_lote, cliente_resumen, total_informes, folios_resumen,
+            informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+            enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, 0, NULL)
+        RETURNING id
+        """,
+        codigo_lote,
+        cli_res,
+        len(ids_list),
+        folios_res,
+        json.dumps(ids_list),
+        para_txt,
+        cc_txt,
+        asunto,
+        mensaje,
+        actor,
+        enviado_at,
+    )
+    lote_id = int(row_ins["id"]) if row_ins and row_ins.get("id") is not None else None
+    return {
+        "lote_id": lote_id,
+        "codigo_lote": codigo_lote,
+        "total_reenvios": 0,
+        "ultimo_reenvio_at": None,
+    }
+
+
+def registrar_lote_envio_sync(
+    conn,
+    *,
+    informes: List[Dict[str, Any]],
+    para_list: List[str],
+    cc_list: List[str],
+    asunto: str,
+    mensaje: str,
+    enviado_por: str,
+    enviado_at: datetime,
+    lote_origen_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Versión síncrona (psycopg2 / SQLite) de registro de lote enviado y reenvíos."""
+    is_sqlite = isinstance(conn, sqlite3.Connection)
+    para_txt = ", ".join(para_list)
+    cc_txt = ", ".join(cc_list)
+    ids_list = [int(inf["id"]) for inf in informes if inf.get("id") is not None]
+    folios = [str(inf.get("numero_informe") or inf.get("folio_os") or f"#{inf.get('id')}") for inf in informes]
+    folios_res = formatear_folios_resumen(folios)
+    cli_res = formatear_cliente_resumen(informes)
+    actor = str(enviado_por or "Administrador").strip() or "Administrador"
+
+    if lote_origen_id is not None:
+        if is_sqlite:
+            padre = conn.execute(
+                "SELECT id, codigo_lote, COALESCE(total_reenvios, 0) FROM informes_envios_lotes WHERE id = ?",
+                (int(lote_origen_id),),
+            ).fetchone()
+        else:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, codigo_lote, COALESCE(total_reenvios, 0) FROM informes_envios_lotes WHERE id = %s",
+                    (int(lote_origen_id),),
+                )
+                padre = cur.fetchone()
+        if padre:
+            padre_id, padre_cod, old_tot = int(padre[0]), str(padre[1]), int(padre[2] or 0)
+            new_tot = old_tot + 1
+            if is_sqlite:
+                conn.execute(
+                    "UPDATE informes_envios_lotes SET total_reenvios = ?, ultimo_reenvio_at = ?, para_correos = ?, cc_correos = ?, asunto = ?, mensaje = ? WHERE id = ?",
+                    (new_tot, enviado_at.isoformat(), para_txt, cc_txt, asunto, mensaje, padre_id),
+                )
+            else:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE informes_envios_lotes SET total_reenvios = %s, ultimo_reenvio_at = %s, para_correos = %s, cc_correos = %s, asunto = %s, mensaje = %s WHERE id = %s",
+                        (new_tot, enviado_at, para_txt, cc_txt, asunto, mensaje, padre_id),
+                    )
+            return {
+                "lote_id": padre_id,
+                "codigo_lote": padre_cod,
+                "total_reenvios": new_tot,
+                "ultimo_reenvio_at": enviado_at.isoformat(),
+            }
+
+    if is_sqlite:
+        codigos = [str(r[0]) for r in conn.execute("SELECT codigo_lote FROM informes_envios_lotes").fetchall()]
+        codigo_lote = generar_siguiente_codigo_lote_desde_lista(codigos, year_2d=enviado_at.strftime("%y"))
+        cur = conn.execute(
+            """
+            INSERT INTO informes_envios_lotes (
+                codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)
+            """,
+            (
+                codigo_lote, cli_res, len(ids_list), folios_res,
+                json.dumps(ids_list), para_txt, cc_txt, asunto, mensaje, actor, enviado_at.isoformat(),
+            ),
+        )
+        lote_id = int(cur.lastrowid)
+    else:
+        with conn.cursor() as cur:
+            cur.execute("SELECT codigo_lote FROM informes_envios_lotes")
+            codigos = [str(r[0]) for r in cur.fetchall()]
+            codigo_lote = generar_siguiente_codigo_lote_desde_lista(codigos, year_2d=enviado_at.strftime("%y"))
+            cur.execute(
+                """
+                INSERT INTO informes_envios_lotes (
+                    codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                    informes_ids_json, para_correos, cc_correos, asunto, mensaje,
+                    enviado_por, enviado_at, lote_origen_id, total_reenvios, ultimo_reenvio_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, 0, NULL)
+                RETURNING id
+                """,
+                (
+                    codigo_lote, cli_res, len(ids_list), folios_res,
+                    json.dumps(ids_list), para_txt, cc_txt, asunto, mensaje, actor, enviado_at,
+                ),
+            )
+            lote_id = int(cur.fetchone()[0])
+    return {
+        "lote_id": lote_id,
+        "codigo_lote": codigo_lote,
+        "total_reenvios": 0,
+        "ultimo_reenvio_at": None,
+    }
 
 
 async def asegurar_tablas_informes_async(conn) -> None:
@@ -917,6 +1494,7 @@ async def asegurar_tablas_informes_async(conn) -> None:
             logger.debug("Seed patrón async (%s): %s", p["numero_certificado"], exc)
 
     await _inicializar_consecutivos_async(conn)
+    await backfill_lotes_enviados_async(conn)
 
 
 def asegurar_tablas_y_seed_pg_sync(conn) -> None:
@@ -950,6 +1528,10 @@ def asegurar_tablas_y_seed_pg_sync(conn) -> None:
         _inicializar_consecutivos_sync(conn)
     except Exception as exc:
         logger.debug("Seed consecutivos sync omitido: %s", exc)
+    try:
+        backfill_lotes_enviados_sync(conn)
+    except Exception as exc:
+        logger.debug("Backfill lotes sync omitido: %s", exc)
 
 
 def _siguiente_numero_desde_lista(existentes: List[str], es_entrenamiento: bool = False) -> str:
@@ -2381,6 +2963,7 @@ def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
         out["enviado_a_correo"] = str(out.get("correo_destino") or "").strip()
     out["enviado_a_correo"] = str(out.get("enviado_a_correo") or "").strip()
     out["enviado_por"] = str(out.get("enviado_por") or "").strip()
+    out["enviado_por_correo_flag"] = es_informe_enviado_por_correo(out)
     out["correo_cliente_sugerido"] = str(
         out.get("correo_cliente_sugerido")
         or out.get("enviado_a_correo")
@@ -3227,7 +3810,7 @@ class InformeAjusteDesktopRepo:
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
                            estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
                            correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
-                           enviado_correo_at, enviado_a_correo, enviado_por, updated_at
+                           enviado_correo_at, enviado_a_correo, enviado_por, ultimo_lote_envio_id, updated_at
                     FROM informes_servicio
                     WHERE {' AND '.join(clauses)}
                     ORDER BY id DESC
@@ -3323,6 +3906,13 @@ class InformeAjusteDesktopRepo:
                 )
                 cols_os = [d[0] for d in cur.description]
                 os_pendientes = [dict(zip(cols_os, r)) for r in cur.fetchall()]
+                lotes_cnt = 0
+                try:
+                    cur.execute("SELECT COUNT(*) FROM informes_envios_lotes WHERE lote_origen_id IS NULL")
+                    row_lc = cur.fetchone()
+                    lotes_cnt = int((row_lc[0] if row_lc else 0) or 0)
+                except Exception:
+                    lotes_cnt = 0
             return filtrar_y_unificar_bandeja(
                 informes,
                 os_pendientes,
@@ -3333,6 +3923,7 @@ class InformeAjusteDesktopRepo:
                 tecnico_filtro=tecnico_filtro,
                 estado_filtro=estado_filtro,
                 incluir_entrenamiento=incluir_entrenamiento,
+                lotes_enviados_count=lotes_cnt,
             )
         finally:
             self._put_pg_conn(conn)
@@ -3368,7 +3959,7 @@ class InformeAjusteDesktopRepo:
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
                            estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
                            correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
-                           enviado_correo_at, enviado_a_correo, enviado_por, updated_at
+                           enviado_correo_at, enviado_a_correo, enviado_por, ultimo_lote_envio_id, updated_at
                     FROM informes_servicio
                     WHERE id = %s
                     """,
@@ -3894,6 +4485,7 @@ class InformeAjusteDesktopRepo:
         mensaje: str = "",
         rol_usuario: str = "admin",
         enviado_por: str = "",
+        lote_origen_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Envía 1 o más informes APROBADO por correo con CC automático a Recepción (solo ADMIN)."""
         if not es_admin_informes(rol_usuario):
@@ -3910,15 +4502,18 @@ class InformeAjusteDesktopRepo:
 
         if self._use_api():
             from services.api_client import api_client
+            body_req: Dict[str, Any] = {
+                "informes_ids": ids_clean,
+                "para": str(para or "").strip(),
+                "cc_adicional": str(cc_adicional or "").strip(),
+                "asunto": str(asunto or "").strip(),
+                "mensaje": str(mensaje or "").strip(),
+            }
+            if lote_origen_id is not None:
+                body_req["lote_origen_id"] = int(lote_origen_id)
             resp = api_client.post(
                 "/api/admin/informes-ajuste/enviar-correo",
-                json_body={
-                    "informes_ids": ids_clean,
-                    "para": str(para or "").strip(),
-                    "cc_adicional": str(cc_adicional or "").strip(),
-                    "asunto": str(asunto or "").strip(),
-                    "mensaje": str(mensaje or "").strip(),
-                },
+                json_body=body_req,
                 timeout=(10.0, 60.0),
             )
             if getattr(resp, "status_code", 0) != 200:
@@ -3960,13 +4555,26 @@ class InformeAjusteDesktopRepo:
             adjuntos=adjuntos,
         )
 
+        lote_info: Dict[str, Any] = {}
+        now_mx = ahora_mexico_naive()
         conn = self._get_pg_conn()
         if conn is not None:
             try:
-                now_mx = ahora_mexico_naive()
                 para_txt = ", ".join(para_list)
                 cc_txt = ", ".join(cc_list)
                 actor_txt = str(enviado_por or "Admin").strip()
+                lote_info = registrar_lote_envio_sync(
+                    conn,
+                    informes=informes,
+                    para_list=para_list,
+                    cc_list=cc_list,
+                    asunto=asunto_final,
+                    mensaje=str(mensaje or "").strip(),
+                    enviado_por=actor_txt,
+                    enviado_at=now_mx,
+                    lote_origen_id=lote_origen_id,
+                )
+                lote_id = lote_info.get("lote_id")
                 with conn.cursor() as cur:
                     for iid in ids_clean:
                         cur.execute(
@@ -3979,10 +4587,11 @@ class InformeAjusteDesktopRepo:
                                 correo_cc = %s,
                                 correo_enviado = TRUE,
                                 fecha_envio_correo = %s,
+                                ultimo_lote_envio_id = %s,
                                 updated_at = CURRENT_TIMESTAMP
                             WHERE id = %s
                             """,
-                            (now_mx, para_txt, actor_txt, para_txt, cc_txt, now_mx, int(iid)),
+                            (now_mx, para_txt, actor_txt, para_txt, cc_txt, now_mx, lote_id, int(iid)),
                         )
                     conn.commit()
             finally:
@@ -3995,7 +4604,156 @@ class InformeAjusteDesktopRepo:
             "para": para_list,
             "cc": cc_list,
             "comprimido_zip": comprimido_zip,
+            "lote_id": lote_info.get("lote_id"),
+            "codigo_lote": lote_info.get("codigo_lote"),
+            "total_reenvios": lote_info.get("total_reenvios", 0),
+            "enviado_at": now_mx.isoformat(),
         }
+
+    def listar_lotes_enviados(
+        self,
+        *,
+        q: str = "",
+        desde: str = "",
+        hasta: str = "",
+        page: int = 1,
+        limit: int = 35,
+    ) -> Dict[str, Any]:
+        """Lista los lotes enviados (agrupación exacta de Aprobados y Enviados)."""
+        if self._use_api():
+            from services.api_client import api_client
+            resp = api_client.get(
+                "/api/admin/informes-ajuste/lotes-enviados",
+                params={
+                    "q": str(q or "").strip(),
+                    "desde": str(desde or "").strip(),
+                    "hasta": str(hasta or "").strip(),
+                    "page": int(page),
+                    "limit": int(limit),
+                },
+                timeout=(10.0, 35.0),
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                self._raise_api_error(resp, "Error cargando historial de lotes enviados")
+            return resp.json() or {"items": [], "total": 0, "total_informes_enviados": 0, "page": 1, "limit": limit, "pages": 1}
+
+        conn = self._get_pg_conn()
+        if conn is None:
+            return {"items": [], "total": 0, "total_informes_enviados": 0, "page": 1, "limit": limit, "pages": 1}
+        try:
+            backfill_lotes_enviados_sync(conn)
+            conn.commit()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, codigo_lote, cliente_resumen, total_informes, folios_resumen,
+                           informes_ids_json, para_correos, cc_correos, COALESCE(asunto, '') AS asunto,
+                           COALESCE(mensaje, '') AS mensaje, enviado_por, enviado_at,
+                           lote_origen_id, COALESCE(total_reenvios, 0) AS total_reenvios, ultimo_reenvio_at
+                    FROM informes_envios_lotes
+                    WHERE lote_origen_id IS NULL
+                    ORDER BY COALESCE(ultimo_reenvio_at, enviado_at) DESC, id DESC
+                    """
+                )
+                cols_l = [d[0] for d in cur.description]
+                lotes_raw = [dict(zip(cols_l, r)) for r in cur.fetchall()]
+                all_ids: List[int] = []
+                for lt in lotes_raw:
+                    raw_ids = _json_loads_safe(lt.get("informes_ids_json"), [])
+                    lt["_ids"] = [int(x) for x in raw_ids if str(x).isdigit()]
+                    all_ids.extend(lt["_ids"])
+                infs_by_id: Dict[int, Dict[str, Any]] = {}
+                if all_ids:
+                    cur.execute(
+                        """
+                        SELECT id, numero_informe, folio_os, cliente_nombre, marca, modelo,
+                               numero_serie, tecnico_nombre, fecha_servicio, fecha_emision, estado
+                        FROM informes_servicio
+                        WHERE id = ANY(%s)
+                        """,
+                        (list(set(all_ids)),),
+                    )
+                    cols_i = [d[0] for d in cur.description]
+                    for row in cur.fetchall():
+                        d = dict(zip(cols_i, row))
+                        marca_mod = f"{d.get('marca') or ''} {d.get('modelo') or ''}".strip()
+                        serie = str(d.get("numero_serie") or "").strip()
+                        eq = f"{marca_mod} · S/N {serie}".strip(" ·") if (marca_mod or serie) else "—"
+                        f_srv = d.get("fecha_servicio") or d.get("fecha_emision") or ""
+                        if hasattr(f_srv, "isoformat"):
+                            f_srv = f_srv.isoformat()[:10]
+                        infs_by_id[int(d["id"])] = {
+                            "id": int(d["id"]),
+                            "numero_informe": str(d.get("numero_informe") or f"INF-{d['id']}"),
+                            "folio_os": str(d.get("folio_os") or ""),
+                            "cliente": str(d.get("cliente_nombre") or ""),
+                            "cliente_nombre": str(d.get("cliente_nombre") or ""),
+                            "equipo_serie": eq,
+                            "tecnico": str(d.get("tecnico_nombre") or ""),
+                            "tecnico_nombre": str(d.get("tecnico_nombre") or ""),
+                            "fecha_servicio": str(f_srv)[:10],
+                            "estado": normalizar_estado_informe(d.get("estado")),
+                        }
+                out_items: List[Dict[str, Any]] = []
+                q_low = str(q or "").strip().lower()
+                for lt in lotes_raw:
+                    infs = [infs_by_id[iid] for iid in lt["_ids"] if iid in infs_by_id]
+                    env_at = lt.get("enviado_at")
+                    ult_r = lt.get("ultimo_reenvio_at")
+                    if hasattr(env_at, "isoformat"):
+                        env_at = env_at.isoformat()
+                    if hasattr(ult_r, "isoformat"):
+                        ult_r = ult_r.isoformat()
+                    fecha_cmp = str(env_at or "")[:10]
+                    if desde and fecha_cmp and fecha_cmp < str(desde)[:10]:
+                        continue
+                    if hasta and fecha_cmp and fecha_cmp > str(hasta)[:10]:
+                        continue
+                    rec = {
+                        "id": int(lt["id"]),
+                        "codigo_lote": str(lt.get("codigo_lote") or ""),
+                        "cliente_resumen": str(lt.get("cliente_resumen") or ""),
+                        "total_informes": int(lt.get("total_informes") or len(infs)),
+                        "folios_resumen": str(lt.get("folios_resumen") or ""),
+                        "informes_ids": lt["_ids"],
+                        "para_correos": str(lt.get("para_correos") or ""),
+                        "cc_correos": str(lt.get("cc_correos") or ""),
+                        "asunto": str(lt.get("asunto") or ""),
+                        "mensaje": str(lt.get("mensaje") or ""),
+                        "enviado_por": str(lt.get("enviado_por") or ""),
+                        "enviado_at": env_at,
+                        "total_reenvios": int(lt.get("total_reenvios") or 0),
+                        "ultimo_reenvio_at": ult_r,
+                        "informes": infs,
+                    }
+                    if q_low:
+                        hay = " ".join([
+                            rec["codigo_lote"],
+                            rec["cliente_resumen"],
+                            rec["folios_resumen"],
+                            rec["para_correos"],
+                            rec["cc_correos"],
+                            rec["enviado_por"],
+                            " ".join(f"{x['numero_informe']} {x['folio_os']} {x['cliente']} {x['equipo_serie']}" for x in infs),
+                        ]).lower()
+                        if q_low not in hay:
+                            continue
+                    out_items.append(rec)
+                total = len(out_items)
+                pages = max(1, (total + limit - 1) // max(1, limit))
+                p_cur = max(1, min(int(page), pages))
+                start = (p_cur - 1) * int(limit)
+                return {
+                    "items": out_items[start:start + int(limit)],
+                    "total": total,
+                    "total_informes_enviados": sum(int(x["total_informes"]) for x in out_items),
+                    "page": p_cur,
+                    "limit": int(limit),
+                    "pages": pages,
+                    "correo_recepcion": obtener_correo_recepcion(),
+                }
+        finally:
+            self._put_pg_conn(conn)
 
     # ── Handoff Mi Firma <-> Tablet ──────────────────────────────────────────
     def obtener_mi_firma(self, uid: Optional[int] = None) -> Dict[str, Any]:

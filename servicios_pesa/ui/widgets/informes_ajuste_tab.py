@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QObject, QRect, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QRect, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -72,6 +72,7 @@ from services.informe_ajuste_service import (
     DEFAULT_NORMA_APLICABLE,
     DEFAULT_TRAZABILIDAD,
     ESTADO_APROBADO,
+    ESTADO_APROBADOS_Y_ENVIADOS,
     ESTADO_BORRADOR,
     ESTADO_PENDIENTE_REVISION,
     ESTADO_SIN_INFORME,
@@ -79,6 +80,7 @@ from services.informe_ajuste_service import (
     SinFirmaRevisorError,
     coincide_tecnico_usuario,
     es_admin_informes,
+    es_informe_enviado_por_correo,
     formatear_folio_consecutivo,
     normalizar_estado_informe,
     normalizar_nombre_tecnico,
@@ -389,6 +391,8 @@ class ConsecutivoConfigDialog(QDialog):
 class _SignalsBridge(QObject):
     list_done = pyqtSignal(int, list, list, dict)
     list_err = pyqtSignal(int, str)
+    lotes_done = pyqtSignal(int, dict)
+    lotes_err = pyqtSignal(int, str)
     os_done = pyqtSignal(int, list)
     os_err = pyqtSignal(int, str)
     preload_done = pyqtSignal(int, dict)
@@ -442,6 +446,27 @@ class _ListWorker(QRunnable):
         except Exception as exc:
             try:
                 self._bridge.list_err.emit(self._seq, str(exc))
+            except RuntimeError:
+                pass
+
+
+class _LotesEnvioWorker(QRunnable):
+    def __init__(self, seq: int, repo: InformeAjusteDesktopRepo, bridge: _SignalsBridge) -> None:
+        super().__init__()
+        self._seq = int(seq)
+        self._repo = repo
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            data = self._repo.listar_lotes_enviados(page=1, limit=200) or {}
+            try:
+                self._bridge.lotes_done.emit(self._seq, data)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._bridge.lotes_err.emit(self._seq, str(exc))
             except RuntimeError:
                 pass
 
@@ -655,7 +680,7 @@ class _CheckableHeaderView(QHeaderView):
 
 
 class EnviarInformesCorreoDialog(QDialog):
-    """Modal no bloqueante para enviar 1 o más Informes APROBADOS por correo (solo ADMIN)."""
+    """Modal no bloqueante para enviar o reenviar Informes APROBADOS por correo (solo ADMIN)."""
 
     def __init__(
         self,
@@ -665,6 +690,12 @@ class EnviarInformesCorreoDialog(QDialog):
         correo_recepcion: str = "",
         rol_usuario: str = "admin",
         usuario_actual: str = "",
+        lote_origen_id: Optional[int] = None,
+        codigo_lote: str = "",
+        para_inicial: str = "",
+        cc_adicional_inicial: str = "",
+        asunto_inicial: str = "",
+        mensaje_inicial: str = "",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -673,12 +704,22 @@ class EnviarInformesCorreoDialog(QDialog):
         self._correo_recepcion = str(correo_recepcion or obtener_correo_recepcion()).strip()
         self._rol_usuario = str(rol_usuario or "")
         self._usuario_actual = str(usuario_actual or "")
+        self._lote_origen_id = int(lote_origen_id) if lote_origen_id is not None else None
+        self._codigo_lote = str(codigo_lote or "").strip()
+        self._para_inicial = str(para_inicial or "").strip()
+        self._cc_adicional_inicial = str(cc_adicional_inicial or "").strip()
+        self._asunto_inicial = str(asunto_inicial or "").strip()
+        self._mensaje_inicial = str(mensaje_inicial or "").strip()
         self._sending = False
         self.resultado: Optional[Dict[str, Any]] = None
 
-        self.setWindowTitle("Enviar Informes de Ajuste por Correo")
-        self.setMinimumSize(640, 560)
-        self.resize(680, 600)
+        self.setWindowTitle(
+            f"Reenviar Lote {self._codigo_lote}"
+            if self._lote_origen_id and self._codigo_lote
+            else "Enviar Informes de Ajuste por Correo"
+        )
+        self.setMinimumSize(660, 650)
+        self.resize(700, 680)
         self._build_ui()
         self._prefill_fields()
         theme_manager.subscribe(lambda _m: self._safe_apply_theme())
@@ -690,127 +731,186 @@ class EnviarInformesCorreoDialog(QDialog):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _wrap_field(label_w: QLabel, input_w: QWidget, *, spacing: int = 3) -> QVBoxLayout:
+        box = QVBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(spacing)
+        label_w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        box.addWidget(label_w)
+        box.addWidget(input_w)
+        return box
+
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(6)
 
-        hdr = QVBoxLayout()
-        hdr.setSpacing(2)
-        self.lbl_title = QLabel("Enviar Informes Aprobados por Correo")
-        self.lbl_title.setProperty("role", "pageTitle")
         n_sel = len(self._informes)
+        es_reenvio = self._lote_origen_id is not None
+        titulo_txt = (
+            f"Reenviar Lote {self._codigo_lote}".strip()
+            if es_reenvio
+            else "Enviar Informes Aprobados por Correo"
+        )
+        hdr = QVBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 2)
+        hdr.setSpacing(2)
+        self.lbl_title = QLabel(titulo_txt)
+        self.lbl_title.setProperty("role", "pageTitle")
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.lbl_sub = QLabel(
             f"{n_sel} informe{'s' if n_sel != 1 else ''} aprobado{'s' if n_sel != 1 else ''} "
             "listo(s) para enviarse con sus firmas oficiales en PDF."
         )
         self.lbl_sub.setProperty("role", "muted")
+        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         hdr.addWidget(self.lbl_title)
         hdr.addWidget(self.lbl_sub)
         lay.addLayout(hdr)
 
-        lbl_sel = QLabel("Informes seleccionados (adjuntos en este correo):")
-        lbl_sel.setProperty("role", "fieldLabel")
-        lay.addWidget(lbl_sel)
-
+        self.lbl_lista_informes = QLabel(f"Informes incluidos en este lote ({n_sel}):")
+        self.lbl_lista_informes.setProperty("role", "fieldLabel")
         self.lst_informes = QListWidget()
-        self.lst_informes.setFixedHeight(min(130, max(54, 28 * max(1, n_sel) + 10)))
+        self.lst_informes.setFixedHeight(120)
+        self.lst_informes.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.lst_informes.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.lst_informes.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         for inf in self._informes:
             num = str(inf.get("numero_informe") or f"INF-{inf.get('id') or ''}").strip()
             fol = str(inf.get("folio_os") or "-").strip()
-            cli = str(inf.get("cliente_nombre") or "-").strip()
-            self.lst_informes.addItem(QListWidgetItem(f"{num}  ·  {fol}  ·  {cli}"))
-        lay.addWidget(self.lst_informes)
+            cli = str(inf.get("cliente_nombre") or inf.get("cliente") or "-").strip()
+            it = QListWidgetItem(f"{num}  ·  {fol}  ·  {cli}")
+            it.setSizeHint(QSize(0, 24))
+            self.lst_informes.addItem(it)
+        lay.addLayout(self._wrap_field(self.lbl_lista_informes, self.lst_informes, spacing=4))
 
-        lbl_para = QLabel("Para (Correo del cliente) *")
-        lbl_para.setProperty("role", "fieldLabel")
-        lay.addWidget(lbl_para)
+        lay.addSpacing(4)
 
+        self.lbl_para = QLabel("Para (Correo del cliente) *")
+        self.lbl_para.setProperty("role", "fieldLabel")
         self.ed_para = QLineEdit()
+        self.ed_para.setFixedHeight(36)
+        self.ed_para.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.ed_para.setPlaceholderText("correo@cliente.com, otro@cliente.com")
-        lay.addWidget(self.ed_para)
+        lay.addLayout(self._wrap_field(self.lbl_para, self.ed_para))
 
         cc_row = QHBoxLayout()
+        cc_row.setContentsMargins(0, 2, 0, 2)
         cc_row.setSpacing(8)
         self.lbl_cc_auto = QLabel(f"CC automático: {self._correo_recepcion}")
         self.lbl_cc_auto.setObjectName("chip_cc_auto")
+        self.lbl_cc_auto.setFixedHeight(28)
+        self.lbl_cc_auto.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.lbl_cc_auto.setToolTip("Copia obligatoria automática a Recepción en cada envío")
         cc_row.addWidget(self.lbl_cc_auto)
         cc_row.addStretch()
         lay.addLayout(cc_row)
 
-        lbl_cc_ext = QLabel("CC adicional (opcional, separado por coma)")
-        lbl_cc_ext.setProperty("role", "fieldLabel")
-        lay.addWidget(lbl_cc_ext)
-
+        self.lbl_cc_ext = QLabel("CC adicional (opcional, separado por coma)")
+        self.lbl_cc_ext.setProperty("role", "fieldLabel")
         self.ed_cc_adicional = QLineEdit()
+        self.ed_cc_adicional.setFixedHeight(36)
+        self.ed_cc_adicional.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.ed_cc_adicional.setPlaceholderText("opcional1@empresa.com, opcional2@empresa.com")
-        lay.addWidget(self.ed_cc_adicional)
+        lay.addLayout(self._wrap_field(self.lbl_cc_ext, self.ed_cc_adicional))
 
-        lbl_asunto = QLabel("Asunto")
-        lbl_asunto.setProperty("role", "fieldLabel")
-        lay.addWidget(lbl_asunto)
-
+        self.lbl_asunto = QLabel("Asunto")
+        self.lbl_asunto.setProperty("role", "fieldLabel")
         self.ed_asunto = QLineEdit()
-        lay.addWidget(self.ed_asunto)
+        self.ed_asunto.setFixedHeight(36)
+        self.ed_asunto.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lay.addLayout(self._wrap_field(self.lbl_asunto, self.ed_asunto))
 
-        lbl_msg = QLabel("Mensaje")
-        lbl_msg.setProperty("role", "fieldLabel")
-        lay.addWidget(lbl_msg)
-
+        self.lbl_mensaje = QLabel("Mensaje")
+        self.lbl_mensaje.setProperty("role", "fieldLabel")
         self.ed_mensaje = QPlainTextEdit()
-        self.ed_mensaje.setMinimumHeight(96)
-        lay.addWidget(self.ed_mensaje, 1)
+        self.ed_mensaje.setMinimumHeight(95)
+        self.ed_mensaje.setMaximumHeight(130)
+        self.ed_mensaje.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        lay.addLayout(self._wrap_field(self.lbl_mensaje, self.ed_mensaje), 1)
 
+        # Fila dedicada de estado siempre reservada encima de los botones (0 encimado)
         self.lbl_estado = QLabel("")
+        self.lbl_estado.setMinimumHeight(22)
         self.lbl_estado.setWordWrap(True)
-        self.lbl_estado.setVisible(False)
+        self.lbl_estado.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_estado.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.lbl_estado)
 
         btns = QHBoxLayout()
+        btns.setContentsMargins(0, 4, 0, 0)
         btns.setSpacing(10)
         btns.addStretch()
         self.btn_cancelar = QPushButton("Cancelar")
+        self.btn_cancelar.setFixedHeight(36)
+        self.btn_cancelar.setMinimumWidth(104)
         self.btn_cancelar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancelar.clicked.connect(self.reject)
         btns.addWidget(self.btn_cancelar)
 
-        self.btn_enviar = QPushButton(f"Enviar {n_sel} Informe(s)")
+        verbo = "Reenviar" if es_reenvio else "Enviar"
+        self.btn_enviar = QPushButton(f"{verbo} {n_sel} Informe(s)")
         self.btn_enviar.setProperty("variant", "primary")
+        self.btn_enviar.setFixedHeight(36)
+        self.btn_enviar.setMinimumWidth(165)
         self.btn_enviar.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_enviar.clicked.connect(self._enviar_async)
         btns.addWidget(self.btn_enviar)
         lay.addLayout(btns)
 
     def _prefill_fields(self) -> None:
-        correos_sug: List[str] = []
-        vistos: set[str] = set()
-        for inf in self._informes:
-            raw_c = str(
-                inf.get("correo_cliente_sugerido")
-                or inf.get("enviado_a_correo")
-                or inf.get("correo_destino")
-                or ""
-            ).strip()
-            if not raw_c:
-                continue
-            for part in raw_c.replace(";", ",").split(","):
-                c = part.strip()
-                if c and "@" in c and c.lower() not in vistos:
-                    vistos.add(c.lower())
-                    correos_sug.append(c)
-        if correos_sug:
-            self.ed_para.setText(", ".join(correos_sug))
+        if self._para_inicial:
+            self.ed_para.setText(self._para_inicial)
+        else:
+            correos_sug: List[str] = []
+            vistos: set[str] = set()
+            for inf in self._informes:
+                raw_c = str(
+                    inf.get("correo_cliente_sugerido")
+                    or inf.get("enviado_a_correo")
+                    or inf.get("correo_destino")
+                    or ""
+                ).strip()
+                if not raw_c:
+                    continue
+                for part in raw_c.replace(";", ",").split(","):
+                    c = part.strip()
+                    if c and "@" in c and c.lower() not in vistos:
+                        vistos.add(c.lower())
+                        correos_sug.append(c)
+            if correos_sug:
+                self.ed_para.setText(", ".join(correos_sug))
+
+        if self._cc_adicional_inicial:
+            self.ed_cc_adicional.setText(self._cc_adicional_inicial)
 
         folios = [str(inf.get("numero_informe") or inf.get("folio_os") or "") for inf in self._informes]
         folios = [f for f in folios if f]
-        if len(self._informes) == 1:
+        if self._asunto_inicial:
+            self.ed_asunto.setText(self._asunto_inicial)
+        elif len(self._informes) == 1:
             inf0 = self._informes[0]
             num0 = inf0.get("numero_informe") or ""
             fol0 = inf0.get("folio_os") or ""
-            cli0 = inf0.get("cliente_nombre") or ""
+            cli0 = inf0.get("cliente_nombre") or inf0.get("cliente") or ""
             self.ed_asunto.setText(f"Informe de Ajuste {num0} — {fol0} — {cli0}".strip(" —"))
+        else:
+            clientes_unicos = sorted({
+                str(inf.get("cliente_nombre") or inf.get("cliente") or "").strip()
+                for inf in self._informes
+                if str(inf.get("cliente_nombre") or inf.get("cliente") or "").strip()
+            })
+            cli_lbl = clientes_unicos[0] if len(clientes_unicos) == 1 else "Cliente"
+            self.ed_asunto.setText(f"Informes de Ajuste ({', '.join(folios)}) — {cli_lbl}".strip(" —"))
+
+        if self._mensaje_inicial:
+            self.ed_mensaje.setPlainText(self._mensaje_inicial)
+        elif len(self._informes) == 1:
+            inf0 = self._informes[0]
+            num0 = inf0.get("numero_informe") or ""
+            fol0 = inf0.get("folio_os") or ""
+            cli0 = inf0.get("cliente_nombre") or inf0.get("cliente") or ""
             self.ed_mensaje.setPlainText(
                 f"Estimado cliente {cli0},\n\n"
                 f"Adjuntamos el Informe de Ajuste Metrológico {num0} (OS {fol0}) "
@@ -818,9 +918,6 @@ class EnviarInformesCorreoDialog(QDialog):
                 "Quedamos a sus órdenes para cualquier duda o seguimiento."
             )
         else:
-            clientes_unicos = sorted({str(inf.get("cliente_nombre") or "").strip() for inf in self._informes if str(inf.get("cliente_nombre") or "").strip()})
-            cli_lbl = clientes_unicos[0] if len(clientes_unicos) == 1 else "Cliente"
-            self.ed_asunto.setText(f"Informes de Ajuste ({', '.join(folios)}) — {cli_lbl}".strip(" —"))
             self.ed_mensaje.setPlainText(
                 f"Estimado cliente,\n\n"
                 f"Adjuntamos {len(self._informes)} Informes de Ajuste Metrológico ({', '.join(folios)}) "
@@ -837,10 +934,14 @@ class EnviarInformesCorreoDialog(QDialog):
             f"QLabel[role='muted'] {{ color: {PALETTE['text_secondary']}; font-size: 11.5px; }}"
             f"QLabel[role='fieldLabel'] {{ color: {PALETTE['text_secondary']}; font-size: 11px; font-weight: 600; }}"
             f"QLabel[role='pageTitle'] {{ color: {PALETTE['text_primary']}; font-size: 16px; font-weight: 700; }}"
-            f"QLineEdit, QPlainTextEdit, QListWidget {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
-            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 6px 8px; font-size: 12px; }}"
+            f"QLineEdit {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 4px 10px; font-size: 12px; }}"
+            f"QPlainTextEdit {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 6px 10px; font-size: 12px; }}"
+            f"QListWidget {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 7px; padding: 3px 6px; font-size: 12px; }}"
             f"QLabel#chip_cc_auto {{ background: {chip_bg}; color: {chip_fg}; border: 1px solid {PALETTE['border']}; "
-            f"border-radius: 10px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; }}"
+            f"border-radius: 10px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; }}"
         )
 
     def _set_sending_state(self, sending: bool, info_msg: str = "", error_msg: str = "") -> None:
@@ -849,15 +950,13 @@ class EnviarInformesCorreoDialog(QDialog):
             w.setEnabled(not self._sending)
         self.btn_cancelar.setEnabled(not self._sending)
         if error_msg:
-            self.lbl_estado.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: 600;")
+            self.lbl_estado.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: 600; background: transparent;")
             self.lbl_estado.setText(error_msg)
-            self.lbl_estado.setVisible(True)
         elif info_msg:
-            self.lbl_estado.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px; font-weight: 600;")
+            self.lbl_estado.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px; font-weight: 600; background: transparent;")
             self.lbl_estado.setText(info_msg)
-            self.lbl_estado.setVisible(True)
         else:
-            self.lbl_estado.setVisible(False)
+            self.lbl_estado.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px; background: transparent;")
             self.lbl_estado.setText("")
 
     def _enviar_async(self) -> None:
@@ -875,7 +974,11 @@ class EnviarInformesCorreoDialog(QDialog):
         cc_ext = self.ed_cc_adicional.text().strip()
         asunto = self.ed_asunto.text().strip()
         mensaje = self.ed_mensaje.toPlainText().strip()
-        self._set_sending_state(True, info_msg=f"Enviando {len(ids)} informe(s) con copia automática a {self._correo_recepcion}...")
+        verbo_prog = "Reenviando" if self._lote_origen_id is not None else "Enviando"
+        self._set_sending_state(
+            True,
+            info_msg=f"{verbo_prog} {len(ids)} informe(s) con copia automática a {self._correo_recepcion}...",
+        )
 
         sig = _EmailSendSignals()
         _ACTIVE_EMAIL_SIGNALS.add(sig)
@@ -890,6 +993,7 @@ class EnviarInformesCorreoDialog(QDialog):
                 mensaje=mensaje,
                 rol_usuario=self._rol_usuario,
                 enviado_por=self._usuario_actual,
+                lote_origen_id=self._lote_origen_id,
             )
 
         def _done(res, err):
@@ -906,6 +1010,221 @@ class EnviarInformesCorreoDialog(QDialog):
 
         sig.finished.connect(_done)
         QThreadPool.globalInstance().start(_EmailSendTask(_call, sig))
+
+
+class DetalleLoteEnvioDialog(QDialog):
+    """Modal para inspeccionar un lote enviado (Ver Lote), abrir/descargar PDFs o reenviar el lote."""
+
+    def __init__(
+        self,
+        lote: Dict[str, Any],
+        repo: InformeAjusteDesktopRepo,
+        *,
+        es_admin: bool = False,
+        on_open_informe=None,
+        on_resend_lote=None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._lote = dict(lote or {})
+        self._repo = repo
+        self._es_admin = bool(es_admin)
+        self._on_open_informe = on_open_informe
+        self._on_resend_lote = on_resend_lote
+
+        cod = str(self._lote.get("codigo_lote") or "Lote")
+        self.setWindowTitle(f"Detalle de Envío · {cod}")
+        self.setMinimumSize(780, 520)
+        self.resize(860, 580)
+        self._build_ui()
+        theme_manager.subscribe(lambda _m: self._safe_apply_theme())
+        self._apply_theme()
+
+    def _safe_apply_theme(self) -> None:
+        try:
+            self._apply_theme()
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _fmt_fecha(raw: Any) -> str:
+        s = str(raw or "").strip().replace("T", " ")
+        return s[:16] if len(s) >= 16 else (s or "—")
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(12)
+
+        cod = str(self._lote.get("codigo_lote") or "ENV")
+        tot = int(self._lote.get("total_informes") or len(self._lote.get("informes") or []))
+        tot_reenv = int(self._lote.get("total_reenvios") or 0)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        self.lbl_title = QLabel(f"Lote {cod} · {tot} informe{'s' if tot != 1 else ''}")
+        self.lbl_title.setProperty("role", "pageTitle")
+        self.lbl_sub = QLabel(str(self._lote.get("cliente_resumen") or "—"))
+        self.lbl_sub.setProperty("role", "muted")
+        tcol.addWidget(self.lbl_title)
+        tcol.addWidget(self.lbl_sub)
+        hdr.addLayout(tcol, 1)
+
+        if tot_reenv > 0:
+            chip_r = QLabel(f"Reenviado ×{tot_reenv}")
+            chip_r.setProperty("role", "chip")
+            hdr.addWidget(chip_r)
+        lay.addLayout(hdr)
+
+        meta_card = QFrame()
+        meta_card.setProperty("card", True)
+        mg = QGridLayout(meta_card)
+        mg.setContentsMargins(14, 10, 14, 10)
+        mg.setHorizontalSpacing(18)
+        mg.setVerticalSpacing(6)
+
+        ult_r = self._lote.get("ultimo_reenvio_at")
+        fecha_txt = self._fmt_fecha(self._lote.get("enviado_at"))
+        if ult_r:
+            fecha_txt = f"{fecha_txt}  (Último reenvío: {self._fmt_fecha(ult_r)})"
+
+        campos = [
+            ("Fecha de envío:", fecha_txt),
+            ("Enviado por:", str(self._lote.get("enviado_por") or "—")),
+            ("Para:", str(self._lote.get("para_correos") or "—")),
+            ("CC:", str(self._lote.get("cc_correos") or "—")),
+            ("Asunto:", str(self._lote.get("asunto") or "—")),
+        ]
+        for idx, (k_txt, v_txt) in enumerate(campos):
+            lk = QLabel(k_txt)
+            lk.setProperty("role", "fieldLabel")
+            lv = QLabel(v_txt)
+            lv.setWordWrap(True)
+            mg.addWidget(lk, idx, 0, Qt.AlignmentFlag.AlignTop)
+            mg.addWidget(lv, idx, 1)
+        mg.setColumnStretch(1, 1)
+        lay.addWidget(meta_card)
+
+        lbl_tbl = QLabel("Informes incluidos en este lote:")
+        lbl_tbl.setProperty("role", "fieldLabel")
+        lay.addWidget(lbl_tbl)
+
+        self.tbl_detalle_lote = QTableWidget(0, 7)
+        self.tbl_detalle_lote.setHorizontalHeaderLabels([
+            "N° Informe", "Folio OS", "Cliente", "Equipo / Serie", "Técnico", "Fecha", "Acciones",
+        ])
+        self.tbl_detalle_lote.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_detalle_lote.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_detalle_lote.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_detalle_lote.verticalHeader().setVisible(False)
+        self.tbl_detalle_lote.setShowGrid(False)
+        self.tbl_detalle_lote.verticalHeader().setDefaultSectionSize(44)
+        hh = self.tbl_detalle_lote.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_detalle_lote.setColumnWidth(0, 88)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tbl_detalle_lote.setColumnWidth(1, 95)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_detalle_lote.setColumnWidth(4, 120)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_detalle_lote.setColumnWidth(5, 90)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.tbl_detalle_lote.setColumnWidth(6, 200)
+
+        infs = list(self._lote.get("informes") or [])
+        self.tbl_detalle_lote.setRowCount(len(infs))
+        for r_idx, inf in enumerate(infs):
+            self.tbl_detalle_lote.setRowHeight(r_idx, 44)
+            vals = (
+                str(inf.get("numero_informe") or f"INF-{inf.get('id') or ''}"),
+                str(inf.get("folio_os") or "—"),
+                str(inf.get("cliente") or inf.get("cliente_nombre") or "—"),
+                str(inf.get("equipo_serie") or "—"),
+                str(inf.get("tecnico") or inf.get("tecnico_nombre") or "—"),
+                str(inf.get("fecha_servicio") or "")[:10],
+            )
+            for c_idx, val in enumerate(vals):
+                it = QTableWidgetItem(val)
+                if c_idx == 0:
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                self.tbl_detalle_lote.setItem(r_idx, c_idx, it)
+
+            act_w = QWidget()
+            al = QHBoxLayout(act_w)
+            al.setContentsMargins(4, 0, 4, 0)
+            al.setSpacing(6)
+            al.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            btn_prev = QPushButton("Abrir Preview")
+            btn_prev.setProperty("variant", "tableBtn")
+            btn_prev.setFixedHeight(28)
+            btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_prev.clicked.connect(lambda _c, d=inf: self._abrir_preview_item(d))
+            al.addWidget(btn_prev)
+
+            btn_dl = QPushButton("Descargar")
+            btn_dl.setProperty("variant", "tableBtn")
+            btn_dl.setFixedHeight(28)
+            btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_dl.clicked.connect(lambda _c, d=inf: self._descargar_pdf_item(d))
+            al.addWidget(btn_dl)
+            self.tbl_detalle_lote.setCellWidget(r_idx, 6, act_w)
+
+        lay.addWidget(self.tbl_detalle_lote, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        footer.addStretch()
+        self.btn_cerrar = QPushButton("Cerrar")
+        self.btn_cerrar.setFixedHeight(34)
+        self.btn_cerrar.clicked.connect(self.accept)
+        footer.addWidget(self.btn_cerrar)
+
+        self.btn_reenviar_lote = QPushButton("Reenviar este Lote")
+        self.btn_reenviar_lote.setProperty("variant", "primary")
+        self.btn_reenviar_lote.setFixedHeight(34)
+        self.btn_reenviar_lote.setVisible(self._es_admin)
+        self.btn_reenviar_lote.clicked.connect(self._on_click_reenviar)
+        footer.addWidget(self.btn_reenviar_lote)
+        lay.addLayout(footer)
+
+    def _abrir_preview_item(self, inf: Dict[str, Any]) -> None:
+        if callable(self._on_open_informe):
+            self.accept()
+            self._on_open_informe(dict(inf))
+
+    def _descargar_pdf_item(self, inf: Dict[str, Any]) -> None:
+        iid = inf.get("id")
+        if not iid:
+            return
+        try:
+            pdf_bytes, fname = self._repo.obtener_pdf_bytes(int(iid), no_store=True)
+            dest, _ = QFileDialog.getSaveFileName(self, "Guardar PDF del Informe", fname, "PDF (*.pdf)")
+            if not dest:
+                return
+            with open(dest, "wb") as f:
+                f.write(pdf_bytes)
+            show_toast(self, f"PDF guardado en {os.path.basename(dest)}", level="success")
+        except Exception as exc:
+            QMessageBox.warning(self, "Descargar PDF", f"No se pudo descargar el PDF:\n{exc}")
+
+    def _on_click_reenviar(self) -> None:
+        if callable(self._on_resend_lote):
+            self.accept()
+            self._on_resend_lote(dict(self._lote))
+
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QDialog {{ background: {PALETTE['canvas']}; color: {PALETTE['text_primary']}; }}"
+            f"QLabel[role='muted'] {{ color: {PALETTE['text_secondary']}; font-size: 11.5px; }}"
+            f"QLabel[role='fieldLabel'] {{ color: {PALETTE['text_secondary']}; font-size: 11px; font-weight: 600; }}"
+            f"QLabel[role='pageTitle'] {{ color: {PALETTE['text_primary']}; font-size: 16px; font-weight: 700; }}"
+        )
 
 
 class SeleccionarOSDailog(QDialog):
@@ -1238,10 +1557,12 @@ class InformesAjusteTab(QWidget):
         self._current_page: int = 1
         self._total_pages: int = 1
         self._list_seq: int = 0
+        self._lotes_seq: int = 0
         self._preload_seq: int = 0
         self._detail_seq: int = 0
         self._preview_seq: int = 0
         self._ws_dirty: bool = False
+        self._lotes_enviados: List[Dict[str, Any]] = []
         self._seleccionados_envio: set[int] = set()
         self._correo_recepcion: str = obtener_correo_recepcion()
         self._bandeja_has_checkbox_col: bool = False
@@ -1253,6 +1574,8 @@ class InformesAjusteTab(QWidget):
         self._bridge = _SignalsBridge(self)
         self._bridge.list_done.connect(self._on_list_done)
         self._bridge.list_err.connect(self._on_list_err)
+        self._bridge.lotes_done.connect(self._on_lotes_done)
+        self._bridge.lotes_err.connect(self._on_lotes_err)
         self._bridge.preload_done.connect(self._on_preload_done)
         self._bridge.preload_err.connect(self._on_preload_err)
         self._bridge.detail_done.connect(self._on_detail_done)
@@ -1351,6 +1674,7 @@ class InformesAjusteTab(QWidget):
             ("Borrador", ESTADO_BORRADOR),
             ("En Revisión", ESTADO_PENDIENTE_REVISION),
             ("Aprobados", ESTADO_APROBADO),
+            ("Aprobados y Enviados", ESTADO_APROBADOS_Y_ENVIADOS),
             ("Todos", "TODOS"),
         ):
             btn = QPushButton(lbl_txt)
@@ -1417,6 +1741,8 @@ class InformesAjusteTab(QWidget):
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(0)
 
+        self._bandeja_table_stack = QStackedWidget()
+
         self.tbl_bandeja = QTableWidget(0, 8)
         self._bandeja_header = _CheckableHeaderView(self.tbl_bandeja)
         self._bandeja_header.select_all_toggled.connect(self._on_toggle_select_all_visible)
@@ -1430,7 +1756,37 @@ class InformesAjusteTab(QWidget):
         self.tbl_bandeja.verticalHeader().setDefaultSectionSize(46)
         self._sync_bandeja_columns_for_role(force=True)
         self.tbl_bandeja.doubleClicked.connect(self._on_bandeja_double_click)
-        tl.addWidget(self.tbl_bandeja, 1)
+        self._bandeja_table_stack.addWidget(self.tbl_bandeja)
+
+        # Tabla exclusiva de historial agrupado por Lote ("Aprobados y Enviados")
+        self.tbl_lotes = QTableWidget(0, 7)
+        self.tbl_lotes.setHorizontalHeaderLabels([
+            "Lote", "Informes del Lote", "Cliente", "Fecha de Envío", "Correo Destino (Para / CC)", "Envió", "Acciones",
+        ])
+        self.tbl_lotes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_lotes.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_lotes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_lotes.verticalHeader().setVisible(False)
+        self.tbl_lotes.setShowGrid(False)
+        self.tbl_lotes.verticalHeader().setMinimumSectionSize(48)
+        self.tbl_lotes.verticalHeader().setDefaultSectionSize(52)
+        lh = self.tbl_lotes.horizontalHeader()
+        lh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_lotes.setColumnWidth(0, 150)
+        lh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        lh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        lh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_lotes.setColumnWidth(3, 145)
+        lh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        lh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_lotes.setColumnWidth(5, 125)
+        lh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.tbl_lotes.setColumnWidth(6, 224)
+        self.tbl_lotes.doubleClicked.connect(self._on_lote_double_click)
+        self._bandeja_table_stack.addWidget(self.tbl_lotes)
+        self._bandeja_table_stack.setCurrentWidget(self.tbl_bandeja)
+
+        tl.addWidget(self._bandeja_table_stack, 1)
 
         # Footer paginación
         pbar = QWidget()
@@ -2193,6 +2549,7 @@ class InformesAjusteTab(QWidget):
     def clear_cache(self) -> None:
         self._swr.invalidate(drop_data=True)
         self._informes = []
+        self._lotes_enviados = []
 
     def recargar_todo(self) -> None:
         self._swr.invalidate()
@@ -2214,6 +2571,22 @@ class InformesAjusteTab(QWidget):
                 incluir_entrenamiento=inc_ent,
             )
         )
+        if es_admin_informes(rol) or puede_revisar_informe(rol):
+            self._lotes_seq += 1
+            QThreadPool.globalInstance().start(_LotesEnvioWorker(self._lotes_seq, self._repo, self._bridge))
+
+    def _on_lotes_done(self, seq: int, data: dict) -> None:
+        if seq != self._lotes_seq or not isinstance(data, dict):
+            return
+        self._lotes_enviados = list(data.get("items") or [])
+        if data.get("correo_recepcion"):
+            self._correo_recepcion = str(data["correo_recepcion"]).strip()
+        self._render_bandeja()
+
+    def _on_lotes_err(self, seq: int, msg: str) -> None:
+        if seq != self._lotes_seq:
+            return
+        logger.debug("Error cargando lotes enviados: %s", msg)
 
     def _on_list_done(self, seq: int, informes: list, patrones: list, cfg_cons: Optional[dict] = None) -> None:
         if seq != self._list_seq:
@@ -2319,7 +2692,12 @@ class InformesAjusteTab(QWidget):
         cnt_sin = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_SIN_INFORME)
         cnt_borr = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_BORRADOR)
         cnt_rev = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_PENDIENTE_REVISION)
-        cnt_apr = sum(1 for r in base_filtrados if normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO)
+        cnt_apr_pend = sum(
+            1 for r in base_filtrados
+            if normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO
+            and not es_informe_enviado_por_correo(r)
+        )
+        cnt_lotes = len(self._lotes_enviados)
         if hasattr(self, "_seg_buttons"):
             if ESTADO_SIN_INFORME in self._seg_buttons:
                 self._seg_buttons[ESTADO_SIN_INFORME].setText(f"Pendientes de Informe ({cnt_sin})")
@@ -2328,12 +2706,35 @@ class InformesAjusteTab(QWidget):
             if ESTADO_PENDIENTE_REVISION in self._seg_buttons:
                 self._seg_buttons[ESTADO_PENDIENTE_REVISION].setText(f"En Revisión ({cnt_rev})" if cnt_rev else "En Revisión")
             if ESTADO_APROBADO in self._seg_buttons:
-                self._seg_buttons[ESTADO_APROBADO].setText(f"Aprobados ({cnt_apr})" if cnt_apr else "Aprobados")
+                self._seg_buttons[ESTADO_APROBADO].setText(f"Aprobados ({cnt_apr_pend})" if cnt_apr_pend else "Aprobados")
+            if ESTADO_APROBADOS_Y_ENVIADOS in self._seg_buttons:
+                self._seg_buttons[ESTADO_APROBADOS_Y_ENVIADOS].setText(
+                    f"Aprobados y Enviados ({cnt_lotes})" if cnt_lotes else "Aprobados y Enviados"
+                )
+                self._seg_buttons[ESTADO_APROBADOS_Y_ENVIADOS].setVisible(es_revisor)
 
-        filtrados = [
-            r for r in base_filtrados
-            if self._filtro_estado_tab == "TODOS" or normalizar_estado_informe(r.get("estado")) == self._filtro_estado_tab
-        ]
+        if self._filtro_estado_tab == ESTADO_APROBADOS_Y_ENVIADOS:
+            self._render_lotes_bandeja(q)
+            return
+
+        if hasattr(self, "_bandeja_table_stack") and hasattr(self, "tbl_bandeja"):
+            self._bandeja_table_stack.setCurrentWidget(self.tbl_bandeja)
+        if hasattr(self, "ed_buscar"):
+            self.ed_buscar.setPlaceholderText("Buscar por No. Informe, folio OS, cliente o serie...")
+
+        if self._filtro_estado_tab == "TODOS":
+            filtrados = list(base_filtrados)
+        elif self._filtro_estado_tab == ESTADO_APROBADO:
+            filtrados = [
+                r for r in base_filtrados
+                if normalizar_estado_informe(r.get("estado")) == ESTADO_APROBADO
+                and not es_informe_enviado_por_correo(r)
+            ]
+        else:
+            filtrados = [
+                r for r in base_filtrados
+                if normalizar_estado_informe(r.get("estado")) == self._filtro_estado_tab
+            ]
 
         total = len(filtrados)
         self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
@@ -2477,6 +2878,199 @@ class InformesAjusteTab(QWidget):
         self._sync_header_checkbox_state(visible_approved_ids)
         self._actualizar_barra_envio_masivo()
 
+    def _render_lotes_bandeja(self, q_low: str = "") -> None:
+        if hasattr(self, "_bandeja_table_stack") and hasattr(self, "tbl_lotes"):
+            self._bandeja_table_stack.setCurrentWidget(self.tbl_lotes)
+        if hasattr(self, "_bar_envio_masivo"):
+            self._bar_envio_masivo.setVisible(False)
+        if hasattr(self, "ed_buscar"):
+            self.ed_buscar.setPlaceholderText("Buscar por lote, folio (ej. P2960), correo destino o cliente...")
+
+        is_admin = es_admin_informes(self._session_rol_efectivo())
+        filtrados: List[Dict[str, Any]] = []
+        for lt in self._lotes_enviados:
+            if q_low:
+                infs_lt = lt.get("informes") or []
+                hay = " ".join([
+                    str(lt.get("codigo_lote") or ""),
+                    str(lt.get("cliente_resumen") or ""),
+                    str(lt.get("folios_resumen") or ""),
+                    str(lt.get("para_correos") or ""),
+                    str(lt.get("cc_correos") or ""),
+                    str(lt.get("enviado_por") or ""),
+                    " ".join(
+                        f"{x.get('numero_informe', '')} {x.get('folio_os', '')} {x.get('cliente', '')} {x.get('equipo_serie', '')}"
+                        for x in infs_lt
+                    ),
+                ]).lower()
+                if q_low not in hay:
+                    continue
+            filtrados.append(lt)
+
+        total = len(filtrados)
+        self._total_pages = max(1, (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE)
+        self._current_page = max(1, min(self._current_page, self._total_pages))
+        start = (self._current_page - 1) * self._PAGE_SIZE
+        vis = filtrados[start:start + self._PAGE_SIZE]
+
+        if total == 0:
+            self.lbl_page_summary.setText("Sin lotes enviados que coincidan")
+        else:
+            tot_infs = sum(int(x.get("total_informes") or len(x.get("informes") or [])) for x in filtrados)
+            self.lbl_page_summary.setText(
+                f"Mostrando {start + 1}–{start + len(vis)} de {total} lote(s) ({tot_infs} informes enviados)"
+            )
+        self.lbl_page_info.setText(f"Página {self._current_page} de {self._total_pages}")
+        self.btn_page_prev.setEnabled(self._current_page > 1)
+        self.btn_page_next.setEnabled(self._current_page < self._total_pages)
+
+        self.tbl_lotes.setUpdatesEnabled(False)
+        self.tbl_lotes.blockSignals(True)
+        try:
+            self.tbl_lotes.setRowCount(len(vis))
+            for i, lt in enumerate(vis):
+                self.tbl_lotes.setRowHeight(i, 52)
+                cod = str(lt.get("codigo_lote") or f"LOTE-{lt.get('id') or i + 1}")
+                tot_i = int(lt.get("total_informes") or len(lt.get("informes") or []))
+                tot_r = int(lt.get("total_reenvios") or 0)
+                lote_lbl = f"{cod}  ·  {tot_i} inf."
+                if tot_r > 0:
+                    lote_lbl += f" (Reenv ×{tot_r})"
+
+                folios_res = str(lt.get("folios_resumen") or "—")
+                infs_full = ", ".join(str(x.get("numero_informe") or "") for x in (lt.get("informes") or []) if x.get("numero_informe"))
+                cli_res = str(lt.get("cliente_resumen") or "—")
+
+                f_env = str(lt.get("enviado_at") or "").strip().replace("T", " ")[:16] or "—"
+                ult_r = str(lt.get("ultimo_reenvio_at") or "").strip().replace("T", " ")[:16]
+                fecha_tip = f"Envío inicial: {f_env}" + (f"\nÚltimo reenvío: {ult_r}" if ult_r else "")
+
+                para_c = str(lt.get("para_correos") or "—")
+                cc_c = str(lt.get("cc_correos") or "")
+                correo_lbl = f"Para: {para_c}" + (f"\nCC: {cc_c}" if cc_c else "")
+                envio_por = str(lt.get("enviado_por") or "—")
+
+                for c_i, val in enumerate((lote_lbl, folios_res, cli_res, f_env, correo_lbl, envio_por)):
+                    it = QTableWidgetItem(val)
+                    it.setData(Qt.ItemDataRole.UserRole, lt)
+                    if c_i == 0:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                    elif c_i == 1 and infs_full:
+                        it.setToolTip(f"Informes incluidos:\n{infs_full}")
+                    elif c_i == 3:
+                        it.setToolTip(fecha_tip)
+                    elif c_i == 4:
+                        it.setToolTip(correo_lbl)
+                    self.tbl_lotes.setItem(i, c_i, it)
+
+                act_w = QWidget()
+                act_w.setObjectName("inf_lote_act_cell")
+                act_w.setStyleSheet("QWidget#inf_lote_act_cell { background: transparent; border: none; }")
+                al = QHBoxLayout(act_w)
+                al.setContentsMargins(6, 0, 6, 0)
+                al.setSpacing(6)
+                al.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                btn_ver = QPushButton("Ver Lote")
+                btn_ver.setProperty("variant", "tableBtn")
+                btn_ver.setFixedHeight(30)
+                btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_ver.clicked.connect(lambda _c, d=lt: self._ver_detalle_lote(d))
+                al.addWidget(btn_ver)
+
+                if is_admin:
+                    btn_re = QPushButton("Reenviar Lote")
+                    btn_re.setProperty("variant", "primary")
+                    btn_re.setFixedHeight(30)
+                    btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_re.clicked.connect(lambda _c, d=lt: self._reenviar_lote(d))
+                    al.addWidget(btn_re)
+
+                self.tbl_lotes.setCellWidget(i, 6, act_w)
+        finally:
+            self.tbl_lotes.blockSignals(False)
+            self.tbl_lotes.setUpdatesEnabled(True)
+
+    def _on_lote_double_click(self, index) -> None:
+        row = index.row()
+        if row < 0 or not hasattr(self, "tbl_lotes"):
+            return
+        it = self.tbl_lotes.item(row, 0)
+        if it is None:
+            return
+        lt = it.data(Qt.ItemDataRole.UserRole)
+        if isinstance(lt, dict):
+            self._ver_detalle_lote(lt)
+
+    def _ver_detalle_lote(self, lote: Dict[str, Any]) -> None:
+        if not isinstance(lote, dict):
+            return
+        is_admin = es_admin_informes(self._session_rol_efectivo())
+
+        def _open_inf(inf_item: Dict[str, Any]) -> None:
+            iid = inf_item.get("id")
+            match = next((x for x in self._informes if x.get("id") == iid), None)
+            payload_open = dict(match or inf_item)
+            payload_open["estado"] = ESTADO_APROBADO
+            self._abrir_informe_en_workspace(payload_open, is_new=False)
+
+        dlg = DetalleLoteEnvioDialog(
+            lote,
+            self._repo,
+            es_admin=is_admin,
+            on_open_informe=_open_inf,
+            on_resend_lote=self._reenviar_lote,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _reenviar_lote(self, lote: Dict[str, Any]) -> None:
+        rol = self._session_rol_efectivo()
+        if not es_admin_informes(rol):
+            QMessageBox.warning(self, "Acceso restringido", "Solo el rol Administrador puede reenviar lotes por correo.")
+            return
+        infs_lote = list(lote.get("informes") or [])
+        if not infs_lote:
+            ids_raw = list(lote.get("informes_ids") or [])
+            infs_lote = [dict(r) for r in self._informes if r.get("id") in ids_raw]
+        if not infs_lote:
+            QMessageBox.warning(self, "Lote sin informes", "No se encontraron informes válidos en este lote para reenviar.")
+            return
+
+        recep_low = (self._correo_recepcion or obtener_correo_recepcion()).strip().lower()
+        cc_raw = str(lote.get("cc_correos") or "")
+        cc_extras = [
+            c.strip()
+            for c in cc_raw.replace(";", ",").split(",")
+            if c.strip() and c.strip().lower() != recep_low
+        ]
+        actor = str(getattr(session, "nombre_completo", "") or getattr(session, "username", "") or "Admin")
+        dlg = EnviarInformesCorreoDialog(
+            infs_lote,
+            self._repo,
+            correo_recepcion=self._correo_recepcion or obtener_correo_recepcion(),
+            rol_usuario=rol,
+            usuario_actual=actor,
+            lote_origen_id=lote.get("id"),
+            codigo_lote=str(lote.get("codigo_lote") or ""),
+            para_inicial=str(lote.get("para_correos") or ""),
+            cc_adicional_inicial=", ".join(cc_extras),
+            asunto_inicial=str(lote.get("asunto") or ""),
+            mensaje_inicial=str(lote.get("mensaje") or ""),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and isinstance(dlg.resultado, dict):
+            folios = dlg.resultado.get("folios") or []
+            cc_list = dlg.resultado.get("cc") or [self._correo_recepcion]
+            self.recargar_todo()
+            show_toast(
+                self,
+                f"Lote {lote.get('codigo_lote') or ''} reenviado ({', '.join(folios)}) · CC: {', '.join(cc_list)}.",
+                level="success",
+            )
+
     def _on_row_checkbox_toggled(self, informe_id: int, checked: bool) -> None:
         if checked:
             self._seleccionados_envio.add(int(informe_id))
@@ -2532,7 +3126,7 @@ class InformesAjusteTab(QWidget):
         }
         if aprobados_ids:
             self._seleccionados_envio.intersection_update(aprobados_ids)
-        n = len(self._seleccionados_envio) if is_admin else 0
+        n = len(self._seleccionados_envio) if (is_admin and self._filtro_estado_tab != ESTADO_APROBADOS_Y_ENVIADOS) else 0
         self._bar_envio_masivo.setVisible(is_admin and n > 0)
         if hasattr(self, "lbl_sel_envio"):
             self.lbl_sel_envio.setText(f"{n} informe{'s' if n != 1 else ''} aprobado{'s' if n != 1 else ''} seleccionado{'s' if n != 1 else ''}")

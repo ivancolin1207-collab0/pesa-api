@@ -36,16 +36,19 @@ from services.informe_ajuste_service import (  # noqa: E402
     DEFAULT_TRAZABILIDAD,
     ERROR_PATRONES_OBLIGATORIOS,
     ESTADO_APROBADO,
+    ESTADO_APROBADOS_Y_ENVIADOS,
     ESTADO_BORRADOR,
     ESTADO_PENDIENTE_REVISION,
     ESTADO_SIN_INFORME,
     _hidrata_row_informe,
     _json_dumps_safe,
+    _json_loads_safe,
     _recalcular_y_normalizar_payload,
     _to_float_opt,
     actualizar_consecutivo_config_async,
     ahora_mexico_naive,
     asegurar_tablas_informes_async,
+    backfill_lotes_enviados_async,
     construir_borrador_desde_os,
     construir_cuerpo_correo_informe_html,
     construir_cuerpo_correo_multi_informes_html,
@@ -57,6 +60,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     obtener_correo_recepcion,
     parsear_fecha_iso,
     preparar_adjuntos_multi_informes,
+    registrar_lote_envio_async,
     reservar_consecutivo_informe_async,
     sanear_firma_png_b64,
     validar_patrones_para_estado,
@@ -139,6 +143,7 @@ class EnviarInformesAdminBody(BaseModel):
     cc_adicional: Optional[str] = ""
     asunto: Optional[str] = ""
     mensaje: Optional[str] = ""
+    lote_origen_id: Optional[int] = None
 
 
 class MiFirmaBody(BaseModel):
@@ -748,7 +753,7 @@ async def listar_informes_ajuste(
                (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
                estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
                correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
-               enviado_correo_at, enviado_a_correo, enviado_por, updated_at
+               enviado_correo_at, enviado_a_correo, enviado_por, ultimo_lote_envio_id, updated_at
         FROM informes_servicio
         WHERE {' AND '.join(clauses)}
         ORDER BY id DESC
@@ -805,7 +810,7 @@ async def listar_bandeja_informes_ajuste(
                (reviso_firma_b64 IS NOT NULL AND TRIM(reviso_firma_b64) <> '') AS tiene_firma_revisor,
                estado, COALESCE(nota_correccion, '') AS nota_correccion, es_entrenamiento,
                correo_destino, correo_cc, correo_enviado, fecha_envio_correo,
-               enviado_correo_at, enviado_a_correo, enviado_por, updated_at
+               enviado_correo_at, enviado_a_correo, enviado_por, ultimo_lote_envio_id, updated_at
         FROM informes_servicio
         {ent_inf}
         ORDER BY id DESC
@@ -890,6 +895,13 @@ async def listar_bandeja_informes_ajuste(
         limit,
     )
     os_pendientes = [dict(r) for r in rows_os]
+    lotes_cnt = 0
+    try:
+        r_lc = await db.fetchrow("SELECT COUNT(*) AS cnt FROM informes_envios_lotes WHERE lote_origen_id IS NULL")
+        if r_lc:
+            lotes_cnt = int((r_lc["cnt"] if isinstance(r_lc, dict) else r_lc[0]) or 0)
+    except Exception:
+        lotes_cnt = 0
     return filtrar_y_unificar_bandeja(
         informes_list,
         os_pendientes,
@@ -900,6 +912,7 @@ async def listar_bandeja_informes_ajuste(
         tecnico_filtro=tecnico,
         estado_filtro=estado,
         incluir_entrenamiento=incluir_entrenamiento,
+        lotes_enviados_count=lotes_cnt,
     )
 
 
@@ -1611,6 +1624,25 @@ async def ejecutar_enviar_informes_correo_admin(
     cc_txt = ", ".join(cc_list)
     now_mx = ahora_mexico_naive()
 
+    lote_info: Dict[str, Any] = {}
+    if callable(getattr(db, "fetch", None)) and callable(getattr(db, "fetchrow", None)):
+        try:
+            lote_info = await registrar_lote_envio_async(
+                db,
+                informes=informes,
+                para_list=para_list,
+                cc_list=cc_list,
+                asunto=asunto_final,
+                mensaje=str(body.mensaje or "").strip(),
+                enviado_por=actor,
+                enviado_at=now_mx,
+                lote_origen_id=body.lote_origen_id,
+            )
+        except Exception as exc_lote:
+            logger.warning("No se pudo registrar lote de envío en informes_envios_lotes: %s", exc_lote)
+            lote_info = {}
+    lote_id = lote_info.get("lote_id")
+
     for iid in ids_clean:
         await db.execute(
             """
@@ -1622,6 +1654,7 @@ async def ejecutar_enviar_informes_correo_admin(
                 correo_cc = $4,
                 correo_enviado = TRUE,
                 fecha_envio_correo = $1,
+                ultimo_lote_envio_id = COALESCE($6, ultimo_lote_envio_id),
                 updated_at = NOW()
             WHERE id = $5
             """,
@@ -1630,6 +1663,7 @@ async def ejecutar_enviar_informes_correo_admin(
             actor,
             cc_txt,
             int(iid),
+            lote_id,
         )
 
     return {
@@ -1639,6 +1673,11 @@ async def ejecutar_enviar_informes_correo_admin(
         "para": para_list,
         "cc": cc_list,
         "comprimido_zip": comprimido_zip,
+        "lote_id": lote_id,
+        "codigo_lote": lote_info.get("codigo_lote"),
+        "total_reenvios": lote_info.get("total_reenvios", 0),
+        "ultimo_reenvio_at": lote_info.get("ultimo_reenvio_at"),
+        "enviado_at": now_mx.isoformat(),
     }
 
 
@@ -1652,3 +1691,167 @@ async def enviar_informes_correo_admin(
     current_user: dict = Depends(get_current_user),
 ):
     return await ejecutar_enviar_informes_correo_admin(body=body, db=db, current_user=current_user)
+
+
+async def ejecutar_listar_lotes_enviados(
+    *,
+    q: str = "",
+    desde: str = "",
+    hasta: str = "",
+    page: int = 1,
+    limit: int = 35,
+    db=None,
+    current_user: dict,
+) -> dict:
+    """Lista los lotes enviados (agrupación exacta de Aprobados y Enviados)."""
+    if not (es_admin(current_user) or puede_revisar_informe(current_user)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: no cuentas con permisos para consultar el historial de lotes enviados.",
+        )
+
+    await asegurar_tablas_informes_async(db)
+    await backfill_lotes_enviados_async(db)
+
+    rows_lotes = await db.fetch(
+        """
+        SELECT id, codigo_lote, cliente_resumen, total_informes, folios_resumen,
+               informes_ids_json, para_correos, cc_correos, COALESCE(asunto, '') AS asunto,
+               COALESCE(mensaje, '') AS mensaje, enviado_por, enviado_at,
+               lote_origen_id, COALESCE(total_reenvios, 0) AS total_reenvios, ultimo_reenvio_at
+        FROM informes_envios_lotes
+        WHERE lote_origen_id IS NULL
+        ORDER BY COALESCE(ultimo_reenvio_at, enviado_at) DESC, id DESC
+        """
+    )
+
+    lotes_raw: List[dict] = []
+    all_ids: List[int] = []
+    for r in (rows_lotes or []):
+        d = dict(r)
+        raw_ids = _json_loads_safe(d.get("informes_ids_json"), [])
+        ids_lt = [int(x) for x in raw_ids if str(x).isdigit()]
+        d["_ids"] = ids_lt
+        all_ids.extend(ids_lt)
+        lotes_raw.append(d)
+
+    infs_by_id: Dict[int, Dict[str, Any]] = {}
+    if all_ids:
+        rows_infs = await db.fetch(
+            """
+            SELECT id, numero_informe, folio_os, cliente_nombre, marca, modelo,
+                   numero_serie, tecnico_nombre, fecha_servicio, fecha_emision, estado
+            FROM informes_servicio
+            WHERE id = ANY($1::int[])
+            """,
+            list(set(all_ids)),
+        )
+        for ri in (rows_infs or []):
+            di = dict(ri)
+            marca_mod = f"{di.get('marca') or ''} {di.get('modelo') or ''}".strip()
+            serie = str(di.get("numero_serie") or "").strip()
+            eq = f"{marca_mod} · S/N {serie}".strip(" ·") if (marca_mod or serie) else "—"
+            f_srv = di.get("fecha_servicio") or di.get("fecha_emision") or ""
+            if hasattr(f_srv, "isoformat"):
+                f_srv = f_srv.isoformat()[:10]
+            infs_by_id[int(di["id"])] = {
+                "id": int(di["id"]),
+                "numero_informe": str(di.get("numero_informe") or f"INF-{di['id']}"),
+                "folio_os": str(di.get("folio_os") or ""),
+                "cliente": str(di.get("cliente_nombre") or ""),
+                "cliente_nombre": str(di.get("cliente_nombre") or ""),
+                "equipo_serie": eq,
+                "tecnico": str(di.get("tecnico_nombre") or ""),
+                "tecnico_nombre": str(di.get("tecnico_nombre") or ""),
+                "fecha_servicio": str(f_srv)[:10],
+                "estado": normalizar_estado_informe(di.get("estado")),
+            }
+
+    q_low = str(q or "").strip().lower()
+    desde_s = str(desde or "").strip()[:10]
+    hasta_s = str(hasta or "").strip()[:10]
+    filtrados: List[dict] = []
+    for lt in lotes_raw:
+        infs = [infs_by_id[iid] for iid in lt["_ids"] if iid in infs_by_id]
+        env_at = lt.get("enviado_at")
+        ult_r = lt.get("ultimo_reenvio_at")
+        if hasattr(env_at, "isoformat"):
+            env_at = env_at.isoformat()
+        if hasattr(ult_r, "isoformat"):
+            ult_r = ult_r.isoformat()
+        fecha_cmp = str(env_at or "")[:10]
+        if desde_s and fecha_cmp and fecha_cmp < desde_s:
+            continue
+        if hasta_s and fecha_cmp and fecha_cmp > hasta_s:
+            continue
+
+        item = {
+            "id": int(lt["id"]),
+            "codigo_lote": str(lt.get("codigo_lote") or ""),
+            "cliente_resumen": str(lt.get("cliente_resumen") or ""),
+            "total_informes": int(lt.get("total_informes") or len(infs)),
+            "folios_resumen": str(lt.get("folios_resumen") or ""),
+            "informes_ids": lt["_ids"],
+            "para_correos": str(lt.get("para_correos") or ""),
+            "cc_correos": str(lt.get("cc_correos") or ""),
+            "asunto": str(lt.get("asunto") or ""),
+            "mensaje": str(lt.get("mensaje") or ""),
+            "enviado_por": str(lt.get("enviado_por") or ""),
+            "enviado_at": env_at,
+            "total_reenvios": int(lt.get("total_reenvios") or 0),
+            "ultimo_reenvio_at": ult_r,
+            "informes": infs,
+        }
+        if q_low:
+            hay = " ".join([
+                item["codigo_lote"],
+                item["cliente_resumen"],
+                item["folios_resumen"],
+                item["para_correos"],
+                item["cc_correos"],
+                item["asunto"],
+                item["enviado_por"],
+                " ".join(f"{x['numero_informe']} {x['folio_os']} {x['cliente']} {x['equipo_serie']}" for x in infs),
+            ]).lower()
+            if q_low not in hay:
+                continue
+        filtrados.append(item)
+
+    total = len(filtrados)
+    lim = max(1, min(200, int(limit or 35)))
+    pages = max(1, (total + lim - 1) // lim)
+    p_cur = max(1, min(int(page or 1), pages))
+    start = (p_cur - 1) * lim
+    return {
+        "items": filtrados[start:start + lim],
+        "total": total,
+        "total_informes_enviados": sum(int(x["total_informes"]) for x in filtrados),
+        "page": p_cur,
+        "limit": lim,
+        "pages": pages,
+        "correo_recepcion": obtener_correo_recepcion(),
+    }
+
+
+@router.get(
+    "/admin/informes-ajuste/lotes-enviados",
+    summary="Listar historial de Informes de Ajuste Aprobados y Enviados agrupados por lote",
+)
+async def listar_lotes_enviados_endpoint(
+    q: str = Query("", description="Buscar por folio (ej. P2960), correo destino, cliente o código de lote"),
+    desde: str = Query("", description="Fecha inicial YYYY-MM-DD"),
+    hasta: str = Query("", description="Fecha final YYYY-MM-DD"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(35, ge=1, le=200),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_listar_lotes_enviados(
+        q=q,
+        desde=desde,
+        hasta=hasta,
+        page=page,
+        limit=limit,
+        db=db,
+        current_user=current_user,
+    )
