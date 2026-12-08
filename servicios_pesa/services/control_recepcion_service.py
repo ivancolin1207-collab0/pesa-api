@@ -16,7 +16,8 @@ import logging
 import re
 import unicodedata
 from collections import OrderedDict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -229,9 +230,32 @@ CREATE TABLE IF NOT EXISTS recepcion_descargas (
     tipo_descarga TEXT NOT NULL DEFAULT 'PDF',
     descargado_por TEXT NOT NULL,
     descargado_por_rol TEXT,
-    descargado_at TIMESTAMP NOT NULL
+    descargado_at TIMESTAMP NOT NULL,
+    evento_uuid TEXT,
+    empresa TEXT,
+    servicio TEXT,
+    id_instrumento TEXT,
+    cca_anotado TEXT,
+    nombre_archivo TEXT,
+    folios_resumen TEXT,
+    cantidad_archivos INTEGER NOT NULL DEFAULT 1
 )
 """
+
+DDL_RECEPCION_DESCARGAS_MIGRATE_PG = (
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS evento_uuid TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS empresa TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS servicio TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS id_instrumento TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS cca_anotado TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS nombre_archivo TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS folios_resumen TEXT",
+    "ALTER TABLE recepcion_descargas ADD COLUMN IF NOT EXISTS cantidad_archivos INTEGER NOT NULL DEFAULT 1",
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_folio ON recepcion_descargas(folio, descargado_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_grupo ON recepcion_descargas(grupo_key, descargado_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_fecha ON recepcion_descargas(descargado_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_evento ON recepcion_descargas(evento_uuid)",
+)
 
 DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG = (
     "CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_folio ON recepcion_descargas(folio, descargado_at DESC)"
@@ -249,9 +273,165 @@ CREATE TABLE IF NOT EXISTS recepcion_descargas (
     tipo_descarga TEXT NOT NULL DEFAULT 'PDF',
     descargado_por TEXT NOT NULL,
     descargado_por_rol TEXT,
-    descargado_at TEXT NOT NULL
+    descargado_at TEXT NOT NULL,
+    evento_uuid TEXT,
+    empresa TEXT,
+    servicio TEXT,
+    id_instrumento TEXT,
+    cca_anotado TEXT,
+    nombre_archivo TEXT,
+    folios_resumen TEXT,
+    cantidad_archivos INTEGER NOT NULL DEFAULT 1
 )
 """
+
+SQL_BACKFILL_RECEPCION_DESCARGAS_PG = """
+UPDATE recepcion_descargas rd
+SET
+    empresa = COALESCE(
+        NULLIF(TRIM(rd.empresa), ''),
+        src.empresa,
+        CASE WHEN UPPER(TRIM(COALESCE(rd.tipo_descarga, ''))) = 'EXCEL' THEN 'Control de Recepción' ELSE '' END
+    ),
+    servicio = COALESCE(NULLIF(TRIM(rd.servicio), ''), src.servicio, ''),
+    id_instrumento = COALESCE(NULLIF(TRIM(rd.id_instrumento), ''), src.id_instrumento, ''),
+    cca_anotado = COALESCE(NULLIF(TRIM(rd.cca_anotado), ''), src.cca_anotado, ''),
+    folios_resumen = COALESCE(NULLIF(TRIM(rd.folios_resumen), ''), NULLIF(TRIM(rd.folio), '')),
+    nombre_archivo = COALESCE(
+        NULLIF(TRIM(rd.nombre_archivo), ''),
+        CASE WHEN UPPER(TRIM(COALESCE(rd.tipo_descarga, 'PDF'))) = 'PDF' AND COALESCE(TRIM(rd.folio), '') <> ''
+             THEN TRIM(rd.folio) || '.pdf'
+             ELSE NULL END
+    )
+FROM (
+    SELECT DISTINCT ON (UPPER(TRIM(os.folio_os)))
+        UPPER(TRIM(os.folio_os)) AS f_key,
+        COALESCE(
+            cl.razon_social,
+            CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+                 THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
+                 ELSE 'Sin cliente' END
+        ) AS empresa,
+        COALESCE(ts.nombre, os.tipo_servicio, '') AS servicio,
+        COALESCE(os.id_equipo, '') AS id_instrumento,
+        COALESCE(os.numero_cca, '') AS cca_anotado
+    FROM ordenes_servicio os
+    LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+    LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+    WHERE COALESCE(TRIM(os.folio_os), '') <> ''
+    ORDER BY UPPER(TRIM(os.folio_os)), os.id DESC
+) src
+WHERE (rd.empresa IS NULL OR TRIM(rd.empresa) = '')
+  AND UPPER(TRIM(COALESCE(rd.folio, ''))) = src.f_key
+"""
+
+SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG = """
+UPDATE recepcion_descargas
+SET
+    empresa = COALESCE(
+        NULLIF(TRIM(empresa), ''),
+        CASE WHEN UPPER(TRIM(COALESCE(tipo_descarga, ''))) = 'EXCEL' THEN 'Control de Recepción' ELSE '' END
+    ),
+    folios_resumen = COALESCE(NULLIF(TRIM(folios_resumen), ''), NULLIF(TRIM(folio), ''))
+WHERE empresa IS NULL OR folios_resumen IS NULL
+"""
+
+
+def asegurar_migracion_recepcion_descargas_sqlite(conn) -> None:
+    """Migración idempotente + backfill de recepcion_descargas para SQLite."""
+    cur = conn.cursor()
+    cur.execute(DDL_RECEPCION_DESCARGAS_SQLITE)
+    cols_info = cur.execute("PRAGMA table_info(recepcion_descargas)").fetchall()
+    existing_cols = {str(r[1]).strip().lower() for r in cols_info}
+    add_cols = (
+        ("evento_uuid", "TEXT"),
+        ("empresa", "TEXT"),
+        ("servicio", "TEXT"),
+        ("id_instrumento", "TEXT"),
+        ("cca_anotado", "TEXT"),
+        ("nombre_archivo", "TEXT"),
+        ("folios_resumen", "TEXT"),
+        ("cantidad_archivos", "INTEGER NOT NULL DEFAULT 1"),
+    )
+    for col_name, col_def in add_cols:
+        if col_name not in existing_cols:
+            cur.execute(f"ALTER TABLE recepcion_descargas ADD COLUMN {col_name} {col_def}")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_folio ON recepcion_descargas(folio, descargado_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_grupo ON recepcion_descargas(grupo_key, descargado_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_fecha ON recepcion_descargas(descargado_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_recepcion_descargas_evento ON recepcion_descargas(evento_uuid)")
+
+    has_ord = cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ordenes_servicio'"
+    ).fetchone()
+    if has_ord:
+        ord_cols = {
+            str(r[1]).strip().lower()
+            for r in cur.execute("PRAGMA table_info(ordenes_servicio)").fetchall()
+        }
+        emp_expr = "COALESCE(cliente_nombre, '')" if "cliente_nombre" in ord_cols else "''"
+        if "empresa" in ord_cols:
+            emp_expr = "COALESCE(empresa, '')"
+        srv_expr = "COALESCE(tipo_servicio, '')" if "tipo_servicio" in ord_cols else "''"
+        eq_expr = "COALESCE(id_equipo, '')" if "id_equipo" in ord_cols else "''"
+        cca_expr = "COALESCE(numero_cca, '')" if "numero_cca" in ord_cols else "''"
+        order_clause = "ORDER BY os.id DESC" if "id" in ord_cols else "ORDER BY os.rowid DESC"
+        cur.execute(
+            f"""
+            UPDATE recepcion_descargas
+            SET
+                empresa = COALESCE(
+                    NULLIF(TRIM(empresa), ''),
+                    (SELECT {emp_expr} FROM ordenes_servicio os WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(recepcion_descargas.folio)) {order_clause} LIMIT 1),
+                    CASE WHEN UPPER(TRIM(COALESCE(tipo_descarga, ''))) = 'EXCEL' THEN 'Control de Recepción' ELSE '' END
+                ),
+                servicio = COALESCE(
+                    NULLIF(TRIM(servicio), ''),
+                    (SELECT {srv_expr} FROM ordenes_servicio os WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(recepcion_descargas.folio)) {order_clause} LIMIT 1),
+                    ''
+                ),
+                id_instrumento = COALESCE(
+                    NULLIF(TRIM(id_instrumento), ''),
+                    (SELECT {eq_expr} FROM ordenes_servicio os WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(recepcion_descargas.folio)) {order_clause} LIMIT 1),
+                    ''
+                ),
+                cca_anotado = COALESCE(
+                    NULLIF(TRIM(cca_anotado), ''),
+                    (SELECT {cca_expr} FROM ordenes_servicio os WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(recepcion_descargas.folio)) {order_clause} LIMIT 1),
+                    ''
+                ),
+                evento_uuid = COALESCE(
+                    NULLIF(TRIM(evento_uuid), ''),
+                    'legacy-' || COALESCE(CAST(id AS TEXT), CAST(rowid AS TEXT))
+                ),
+                folios_resumen = COALESCE(NULLIF(TRIM(folios_resumen), ''), NULLIF(TRIM(folio), '')),
+                nombre_archivo = COALESCE(
+                    NULLIF(TRIM(nombre_archivo), ''),
+                    CASE WHEN UPPER(TRIM(COALESCE(tipo_descarga, 'PDF'))) = 'PDF' AND COALESCE(TRIM(folio), '') <> ''
+                         THEN TRIM(folio) || '.pdf'
+                         ELSE NULL END
+                )
+            WHERE evento_uuid IS NULL
+               OR TRIM(evento_uuid) = ''
+               OR empresa IS NULL
+               OR TRIM(empresa) = ''
+               OR folios_resumen IS NULL
+            """
+        )
+    cur.execute(
+        """
+        UPDATE recepcion_descargas
+        SET
+            evento_uuid = COALESCE(NULLIF(TRIM(evento_uuid), ''), 'legacy-' || COALESCE(CAST(id AS TEXT), CAST(rowid AS TEXT))),
+            folios_resumen = COALESCE(NULLIF(TRIM(folios_resumen), ''), NULLIF(TRIM(folio), '')),
+            empresa = COALESCE(
+                NULLIF(TRIM(empresa), ''),
+                CASE WHEN UPPER(TRIM(COALESCE(tipo_descarga, ''))) = 'EXCEL' THEN 'Control de Recepción' ELSE '' END
+            )
+        WHERE evento_uuid IS NULL OR TRIM(evento_uuid) = '' OR folios_resumen IS NULL
+        """
+    )
+    conn.commit()
 
 DDL_FECHAS_TRAZABILIDAD_PG = (
     "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
@@ -1311,6 +1491,357 @@ def exportar_control_recepcion_xlsx_bytes(filas: list[dict[str, Any]]) -> bytes:
         return tmp_xlsx.read_bytes()
 
 
+# ── Bitácora de Historial de Descargas (PDF, Lote ZIP deduplicado y Excel) ────
+def _limpiar_cca_hist(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s or _norm_txt(s) in {"pendiente", "n/a", "na", "no aplica", "sin asignar", "entregado", "listo", "emitido", "-"}:
+        return ""
+    return s
+
+
+def _formatear_folios_resumen_hist(
+    tipo: str,
+    folios_lista: list[str],
+    resumen_guardado: str,
+    cant_archivos: int,
+) -> str:
+    t_up = str(tipo or "PDF").strip().upper()
+    if t_up == "EXCEL":
+        return resumen_guardado or "Control de Recepción (.xlsx)"
+    if t_up == "ZIP":
+        if folios_lista:
+            if len(folios_lista) == 1:
+                return f"{folios_lista[0]} (1 PDF)"
+            return f"{folios_lista[0]} a {folios_lista[-1]} ({len(folios_lista)} PDFs)"
+        return resumen_guardado or f"Lote ZIP ({max(1, cant_archivos)} PDFs)"
+    return (folios_lista[0] if folios_lista else "") or resumen_guardado or ""
+
+
+def agrupar_y_filtrar_historial_descargas(
+    raw_rows: list[dict[str, Any]],
+    *,
+    periodo: str = "mes",
+    usuario: str = "",
+    tipo: str = "todos",
+    folio: str = "",
+    q: str = "",
+    page: int = 1,
+    limit: int = 35,
+    hoy_ref: Optional[date] = None,
+) -> dict[str, Any]:
+    """Agrupa registros de recepcion_descargas por evento (deduplicando ZIPs), filtra y pagina."""
+    hoy = hoy_ref or now_mexico_naive().date()
+    per = _norm_txt(periodo) or "mes"
+    if per in ("este mes", "mensual"):
+        per = "mes"
+    elif per in ("esta semana", "semanal"):
+        per = "semana"
+    elif per in ("all", "todos"):
+        per = "todo"
+
+    if per == "hoy":
+        d_ini: Optional[date] = hoy
+        d_fin: Optional[date] = hoy
+    elif per == "semana":
+        d_ini = hoy - timedelta(days=hoy.weekday())
+        d_fin = hoy
+    elif per == "mes":
+        d_ini = hoy.replace(day=1)
+        d_fin = hoy
+    else:
+        d_ini = None
+        d_fin = None
+
+    grouped: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for idx_r, raw in enumerate(raw_rows or []):
+        r = dict(raw)
+        rid = int(r.get("id") or 0)
+        tipo_r = str(r.get("tipo_descarga") or "PDF").strip().upper() or "PDF"
+        if tipo_r not in ("PDF", "ZIP", "EXCEL"):
+            tipo_r = "ZIP" if "ZIP" in tipo_r else ("EXCEL" if "XLS" in tipo_r or "EXCEL" in tipo_r else "PDF")
+
+        fol_r = str(r.get("folio") or "").strip()
+        gkey_r = str(r.get("grupo_key") or "").strip()
+        por_r = str(r.get("descargado_por") or "").strip() or "Recepción"
+        rol_r = str(r.get("descargado_por_rol") or "").strip().upper()
+        ev_uuid = str(r.get("evento_uuid") or "").strip()
+        emp_r = str(r.get("empresa") or "").strip()
+        srv_r = str(r.get("servicio") or "").strip()
+        cca_r = _limpiar_cca_hist(r.get("cca_anotado"))
+        fname_r = str(r.get("nombre_archivo") or "").strip()
+        f_res_r = str(r.get("folios_resumen") or "").strip()
+        try:
+            cant_r = max(1, int(r.get("cantidad_archivos") or 1))
+        except Exception:
+            cant_r = 1
+
+        dt = parsear_timestamp_mexico_naive(r.get("descargado_at"))
+        ts_str = dt.strftime("%Y-%m-%d %H:%M") if dt else str(r.get("descargado_at") or "")[:16]
+
+        if ev_uuid:
+            ev_key = f"UUID:{ev_uuid}"
+        elif tipo_r == "ZIP":
+            g_part = _norm_txt(gkey_r or fname_r or emp_r)
+            ev_key = f"ZIP:{g_part}|{_norm_txt(por_r)}|{ts_str}"
+        else:
+            ev_key = f"ROW:{rid if rid > 0 else idx_r}"
+
+        ev = grouped.get(ev_key)
+        if ev is None:
+            fecha_iso = dt.date().isoformat() if dt else ""
+            dia_leg = f"{dt.day:02d}-{_MESES_ES[dt.month - 1]}-{dt.year}" if dt else ""
+            hora_s = dt.strftime("%H:%M") if dt else ""
+            ev = {
+                "id": rid,
+                "evento_uuid": ev_uuid,
+                "descargado_at_dt": dt,
+                "descargado_at_str": ts_str,
+                "fecha_iso": fecha_iso,
+                "dia_legible": dia_leg,
+                "hora_str": hora_s,
+                "descargado_por": por_r,
+                "descargado_por_rol": rol_r,
+                "tipo_descarga": tipo_r,
+                "grupo_key": gkey_r,
+                "folios_lista": [],
+                "ccas_lista": [],
+                "empresa": emp_r,
+                "servicio": srv_r,
+                "cca_anotado": cca_r,
+                "nombre_archivo": fname_r,
+                "folios_resumen_raw": f_res_r,
+                "cantidad_archivos": cant_r,
+            }
+            grouped[ev_key] = ev
+        else:
+            if rid > int(ev.get("id") or 0):
+                ev["id"] = rid
+            if not ev["empresa"] and emp_r:
+                ev["empresa"] = emp_r
+            if not ev["servicio"] and srv_r:
+                ev["servicio"] = srv_r
+            if not ev["nombre_archivo"] and fname_r:
+                ev["nombre_archivo"] = fname_r
+            if not ev["descargado_por_rol"] and rol_r:
+                ev["descargado_por_rol"] = rol_r
+            ev["cantidad_archivos"] = max(int(ev.get("cantidad_archivos") or 1), cant_r)
+
+        if fol_r and fol_r.upper() != "EXCEL" and fol_r not in ev["folios_lista"]:
+            ev["folios_lista"].append(fol_r)
+        if cca_r and cca_r not in ev["ccas_lista"]:
+            ev["ccas_lista"].append(cca_r)
+
+    all_events: list[dict[str, Any]] = []
+    for ev in grouped.values():
+        f_list = ev.pop("folios_lista")
+        ccas_list = ev.pop("ccas_lista")
+        raw_res = ev.pop("folios_resumen_raw", "")
+        dt_obj = ev.pop("descargado_at_dt", None)
+        ev["folios_lista"] = f_list
+        if ccas_list:
+            ev["cca_anotado"] = ", ".join(ccas_list)
+        if ev["tipo_descarga"] == "ZIP":
+            ev["cantidad_archivos"] = max(int(ev.get("cantidad_archivos") or 1), len(f_list) or 1)
+        ev["folios_resumen"] = _formatear_folios_resumen_hist(
+            ev["tipo_descarga"], f_list, raw_res, ev["cantidad_archivos"]
+        )
+        if not ev["nombre_archivo"] and f_list and ev["tipo_descarga"] == "PDF":
+            ev["nombre_archivo"] = f"{f_list[0]}.pdf"
+        if not ev["empresa"] and ev["tipo_descarga"] == "EXCEL":
+            ev["empresa"] = "Control de Recepción"
+        ev["_dt"] = dt_obj or datetime.min
+        all_events.append(ev)
+
+    all_events.sort(key=lambda e: (e["_dt"], int(e.get("id") or 0)), reverse=True)
+    usuarios_unicos = sorted({str(e["descargado_por"]).strip() for e in all_events if str(e.get("descargado_por") or "").strip()})
+
+    # Filtrar por período
+    in_period: list[dict[str, Any]] = []
+    for ev in all_events:
+        if d_ini is not None and d_fin is not None:
+            dt_ev = ev["_dt"]
+            if dt_ev == datetime.min:
+                continue
+            d_ev = dt_ev.date()
+            if d_ev < d_ini or d_ev > d_fin:
+                continue
+        in_period.append(ev)
+
+    # Filtro rápido por folio/lote (opcional)
+    folio_norm = _norm_txt(folio)
+    if folio_norm:
+        in_period_fol: list[dict[str, Any]] = []
+        for ev in in_period:
+            fol_hay = _norm_txt(
+                f"{ev.get('grupo_key', '')} {ev.get('folios_resumen', '')} {' '.join(ev.get('folios_lista') or [])}"
+            )
+            if folio_norm in fol_hay or any(folio_norm == _norm_txt(fl) for fl in (ev.get("folios_lista") or [])):
+                in_period_fol.append(ev)
+        base_summary = in_period_fol
+    else:
+        base_summary = in_period
+
+    # Resumen KPIs sobre período (+ folio si viene activo)
+    total_pdfs = sum(1 for e in base_summary if e["tipo_descarga"] == "PDF")
+    total_zips = sum(1 for e in base_summary if e["tipo_descarga"] == "ZIP")
+    total_excels = sum(1 for e in base_summary if e["tipo_descarga"] == "EXCEL")
+    eventos_hoy = sum(
+        1 for e in base_summary
+        if e["_dt"] != datetime.min and e["_dt"].date() == hoy
+    )
+    ult_ev = base_summary[0] if base_summary else None
+    resumen = {
+        "total_eventos": len(base_summary),
+        "eventos_hoy": eventos_hoy,
+        "total_pdfs": total_pdfs,
+        "total_zips": total_zips,
+        "total_excels": total_excels,
+        "ultimo_usuario": ult_ev["descargado_por"] if ult_ev else "",
+        "ultima_fecha_hora": ult_ev["descargado_at_str"] if ult_ev else "",
+    }
+
+    # Aplicar filtros de usuario, tipo y búsqueda libre
+    usr_norm = _norm_txt(usuario)
+    tipo_norm = str(tipo or "").strip().upper()
+    if tipo_norm in ("", "TODOS", "ALL"):
+        tipo_norm = ""
+    elif "ZIP" in tipo_norm or "LOTE" in tipo_norm:
+        tipo_norm = "ZIP"
+    elif "XLS" in tipo_norm or "EXCEL" in tipo_norm:
+        tipo_norm = "EXCEL"
+    elif "PDF" in tipo_norm:
+        tipo_norm = "PDF"
+    q_norm = _norm_txt(q)
+
+    filtrados: list[dict[str, Any]] = []
+    for ev in base_summary:
+        if usr_norm and usr_norm not in _norm_txt(ev.get("descargado_por")):
+            continue
+        if tipo_norm and str(ev.get("tipo_descarga") or "").upper() != tipo_norm:
+            continue
+        if q_norm:
+            hay = _norm_txt(
+                f"{ev.get('descargado_por', '')} {ev.get('descargado_por_rol', '')} "
+                f"{ev.get('tipo_descarga', '')} {ev.get('folios_resumen', '')} "
+                f"{' '.join(ev.get('folios_lista') or [])} {ev.get('grupo_key', '')} "
+                f"{ev.get('empresa', '')} {ev.get('servicio', '')} "
+                f"{ev.get('cca_anotado', '')} {ev.get('nombre_archivo', '')} "
+                f"{ev.get('descargado_at_str', '')}"
+            )
+            if q_norm not in hay:
+                continue
+        ev_clean = dict(ev)
+        ev_clean.pop("_dt", None)
+        filtrados.append(ev_clean)
+
+    lim = max(1, min(int(limit or 35), 200))
+    total_items = len(filtrados)
+    total_pages = max(1, (total_items + lim - 1) // lim)
+    pg = max(1, min(int(page or 1), total_pages))
+    start_i = (pg - 1) * lim
+    items_out = filtrados[start_i:start_i + lim]
+
+    return {
+        "ok": True,
+        "resumen": resumen,
+        "usuarios": usuarios_unicos,
+        "items": items_out,
+        "total": total_items,
+        "page": pg,
+        "limit": lim,
+        "total_pages": total_pages,
+    }
+
+
+def exportar_historial_descargas_xlsx(items: list[dict[str, Any]], output_path: str | Path) -> str:
+    """Exporta la bitácora filtrada de Historial de Descargas a un archivo Excel (.xlsx)."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Historial Descargas"
+    ws.views.sheetView[0].showGridLines = True
+
+    headers = [
+        "Fecha y Hora",
+        "Quién Descargó",
+        "Rol",
+        "Tipo",
+        "Folio(s)",
+        "Empresa",
+        "Servicio",
+        "CCA Anotado",
+        "Cant. Archivos",
+        "Archivo Descargado",
+    ]
+    thin = Side(style="thin", color="D1D5DB")
+    med = Side(style="medium", color="1D1D1F")
+    brd_c = Border(left=thin, right=thin, top=thin, bottom=thin)
+    brd_h = Border(left=thin, right=thin, top=med, bottom=med)
+    fill_h = PatternFill(start_color="F3F4F6", end_color="F3F4F6", fill_type="solid")
+    fill_pdf = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+    fill_zip = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    fill_xls = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    f_h = Font(name="Calibri", size=11, bold=True, color="111827")
+    f_d = Font(name="Calibri", size=10, bold=False, color="111827")
+
+    for col_i, h in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=col_i, value=h)
+        c.font = f_h
+        c.fill = fill_h
+        c.border = brd_h
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 24
+
+    for r_i, it in enumerate(items or [], start=2):
+        t_val = str(it.get("tipo_descarga") or "PDF").upper()
+        t_lbl = "Lote ZIP" if t_val == "ZIP" else ("Excel" if t_val == "EXCEL" else "PDF")
+        fol_txt = str(it.get("folios_resumen") or "")
+        if it.get("folios_lista") and len(it["folios_lista"]) > 1:
+            fol_txt = f"{fol_txt} [{', '.join(it['folios_lista'])}]"
+        vals = [
+            str(it.get("descargado_at_str") or ""),
+            str(it.get("descargado_por") or ""),
+            str(it.get("descargado_por_rol") or ""),
+            t_lbl,
+            fol_txt,
+            str(it.get("empresa") or ""),
+            str(it.get("servicio") or ""),
+            str(it.get("cca_anotado") or ""),
+            int(it.get("cantidad_archivos") or 1),
+            str(it.get("nombre_archivo") or ""),
+        ]
+        for col_i, val in enumerate(vals, start=1):
+            c = ws.cell(row=r_i, column=col_i, value=val)
+            c.font = f_d
+            c.border = brd_c
+            c.alignment = Alignment(
+                horizontal="center" if col_i in (1, 3, 4, 8, 9) else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+            if col_i == 4:
+                c.font = Font(name="Calibri", size=10, bold=True, color="111827")
+                if t_val == "ZIP":
+                    c.fill = fill_zip
+                elif t_val == "EXCEL":
+                    c.fill = fill_xls
+                else:
+                    c.fill = fill_pdf
+        ws.row_dimensions[r_i].height = 22
+
+    widths = [18, 22, 14, 13, 30, 30, 20, 16, 14, 48]
+    for col_i, w_val in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col_i)].width = w_val
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return str(out)
+
+
 # ── Repositorio síncrono PostgreSQL / API (Windows PyQt6 en QThreadPool) ─────
 _SQL_ORDENES_CONTROL_PG = """
 SELECT sub.id,
@@ -1411,6 +1942,8 @@ class ControlRecepcionDesktopRepo:
                 cur.execute(DDL_RECEPCION_DESCARGAS_PG)
                 cur.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
                 cur.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
+                for ddl_m in DDL_RECEPCION_DESCARGAS_MIGRATE_PG:
+                    cur.execute(ddl_m)
                 for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
                     cur.execute(ddl_f)
                 cls._ddl_done = True
@@ -1426,6 +1959,14 @@ class ControlRecepcionDesktopRepo:
                     cur.execute(SQL_BACKFILL_FIRMADO_PG)
                 except Exception as exc_bf:
                     logger.debug("Backfill firmado_at omitido en desktop: %s", exc_bf)
+                try:
+                    cur.execute("SAVEPOINT sp_backfill_desc")
+                    cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
+                    cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
+                    cur.execute("RELEASE SAVEPOINT sp_backfill_desc")
+                except Exception as exc_bd:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_desc")
+                    logger.debug("Backfill recepcion_descargas omitido en desktop: %s", exc_bd)
                 cls._backfill_done = True
         conn.commit()
 
@@ -1551,6 +2092,7 @@ class ControlRecepcionDesktopRepo:
                                COUNT(*)::int AS total_descargas
                         FROM recepcion_descargas
                         WHERE COALESCE(TRIM(folio), '') <> ''
+                          AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
                         GROUP BY UPPER(TRIM(folio))
                         """
                     )
@@ -1565,9 +2107,10 @@ class ControlRecepcionDesktopRepo:
                         SELECT UPPER(TRIM(grupo_key)) AS k,
                                MAX(descargado_at)::text AS ultimo_descargado_at,
                                (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
-                               COUNT(*)::int AS total_descargas
+                               COUNT(DISTINCT COALESCE(NULLIF(TRIM(evento_uuid), ''), id::text))::int AS total_descargas
                         FROM recepcion_descargas
                         WHERE COALESCE(TRIM(grupo_key), '') <> ''
+                          AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
                         GROUP BY UPPER(TRIM(grupo_key))
                         """
                     )
@@ -1723,28 +2266,50 @@ class ControlRecepcionDesktopRepo:
                         cert_bs_rec = r_cr[0]
                 except Exception:
                     pass
+                srv_lbl_fn = formatear_tipo_servicio_recepcion(row[8], actual_fol)
+                ord_meta_pdf = {
+                    "folio_os": actual_fol,
+                    "empresa": row[5],
+                    "id_equipo": row[6],
+                    "modelo": row[7],
+                    "tipo_servicio": srv_lbl_fn,
+                    "numero_cca": row[9],
+                    "datos_tecnicos_json": row[10],
+                }
+                from services.file_naming import extraer_cca_anotado, extraer_id_instrumento
                 suggested_fn = construir_nombre_archivo_pdf(
-                    {
-                        "folio_os": actual_fol,
-                        "empresa": row[5],
-                        "id_equipo": row[6],
-                        "modelo": row[7],
-                        "tipo_servicio": formatear_tipo_servicio_recepcion(row[8], actual_fol),
-                        "numero_cca": row[9],
-                        "datos_tecnicos_json": row[10],
-                    },
+                    ord_meta_pdf,
                     {"certificado_bs": cert_bs_rec},
                     es_lote=bool(row[11]),
                 )
+                id_inst_fn = extraer_id_instrumento(ord_meta_pdf)
+                cca_fn = extraer_cca_anotado(ord_meta_pdf, {"certificado_bs": cert_bs_rec}, es_lote=bool(row[11]))
+                ev_uuid = uuid.uuid4().hex
                 now_mx = now_mexico_naive()
                 por_nom = str(updated_by or "Recepción").strip() or "Recepción"
                 cur.execute(
                     """
                     INSERT INTO recepcion_descargas (
-                        folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
-                    ) VALUES (%s, %s, 'PDF', %s, %s, %s)
+                        folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                        evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                        folios_resumen, cantidad_archivos
+                    ) VALUES (%s, %s, 'PDF', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (actual_fol, grupo_key or actual_fol, por_nom, user_role or None, now_mx),
+                    (
+                        actual_fol,
+                        grupo_key or actual_fol,
+                        por_nom,
+                        user_role or None,
+                        now_mx,
+                        ev_uuid,
+                        str(row[5] or ""),
+                        srv_lbl_fn,
+                        id_inst_fn,
+                        cca_fn,
+                        suggested_fn,
+                        actual_fol,
+                        1,
+                    ),
                 )
             conn.commit()
             return raw_bytes, {
@@ -1843,6 +2408,7 @@ class ControlRecepcionDesktopRepo:
                 rec_meta = {"certificado_bs": cert_bs_rec}
                 es_lote_f = len(clean_folios) > 1 or bool(grupo_key)
 
+                meta_zip_items: list[dict[str, str]] = []
                 with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for fol in clean_folios:
                         cur.execute(
@@ -1898,20 +2464,51 @@ class ControlRecepcionDesktopRepo:
                             )
                             zf.writestr(inner_name, raw_bytes)
                             incluidos.append(actual_fol)
-                            ccas_zip.append(extraer_cca_anotado(ord_meta, rec_meta, es_lote=es_lote_f))
+                            cca_val_x = extraer_cca_anotado(ord_meta, rec_meta, es_lote=es_lote_f) or ""
+                            ccas_zip.append(cca_val_x or None)
+                            from services.file_naming import extraer_id_instrumento
+                            meta_zip_items.append({
+                                "folio": actual_fol,
+                                "empresa": str(ord_meta["empresa"] or emp_eff or ""),
+                                "servicio": srv_fol,
+                                "id_instrumento": extraer_id_instrumento(ord_meta),
+                                "cca_anotado": cca_val_x,
+                            })
                 if not incluidos:
                     raise RuntimeError("Ninguno de los folios del lote tiene PDF disponible.")
-                for fol_ok in incluidos:
+                zip_sug = construir_nombre_archivo_lote_zip(incluidos, emp_eff, srv_eff, ccas=ccas_zip)
+                ev_uuid = uuid.uuid4().hex
+                fol_resumen = (
+                    f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
+                    if len(incluidos) > 1
+                    else f"{incluidos[0]} (1 PDF)"
+                )
+                for m_item in meta_zip_items:
                     cur.execute(
                         """
                         INSERT INTO recepcion_descargas (
-                            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
-                        ) VALUES (%s, %s, 'ZIP', %s, %s, %s)
+                            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                            evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                            folios_resumen, cantidad_archivos
+                        ) VALUES (%s, %s, 'ZIP', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
-                        (fol_ok, grupo_key or clean_folios[0], por_nom, user_role or None, now_mx),
+                        (
+                            m_item["folio"],
+                            grupo_key or clean_folios[0],
+                            por_nom,
+                            user_role or None,
+                            now_mx,
+                            ev_uuid,
+                            m_item["empresa"] or emp_eff,
+                            m_item["servicio"] or srv_eff,
+                            m_item["id_instrumento"],
+                            m_item["cca_anotado"],
+                            zip_sug,
+                            fol_resumen,
+                            len(incluidos),
+                        ),
                     )
             conn.commit()
-            zip_sug = construir_nombre_archivo_lote_zip(incluidos, emp_eff, srv_eff, ccas=ccas_zip)
             return buf.getvalue(), {
                 "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
                 "descargado_por": por_nom,
@@ -2043,5 +2640,149 @@ class ControlRecepcionDesktopRepo:
                 "updated_at": now_mx.isoformat(timespec="seconds"),
                 "updated_by": updated_by,
             }
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def fetch_historial_descargas(
+        cls,
+        *,
+        periodo: str = "mes",
+        usuario: str = "",
+        tipo: str = "todos",
+        folio: str = "",
+        q: str = "",
+        page: int = 1,
+        limit: int = 35,
+    ) -> dict[str, Any]:
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            params: dict[str, Any] = {
+                "periodo": str(periodo or "mes").strip().lower(),
+                "usuario": usuario or "",
+                "tipo": str(tipo or "todos").strip().upper() if str(tipo or "").strip().upper() != "TODOS" else "todos",
+                "folio": folio or "",
+                "q": q or "",
+                "page": int(page or 1),
+                "limit": int(limit or 35),
+            }
+            resp = api_client.get(
+                "/api/recepcion/historial-descargas",
+                params=params,
+                timeout=(10.0, 35.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error cargando Historial de Descargas'}")
+            return dict(resp.json() or {})
+
+        from database.connection import db_pool
+        conn = db_pool.get_connection()
+        try:
+            cls.asegurar_tabla(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol,
+                           descargado_at::text AS descargado_at,
+                           evento_uuid, empresa, servicio, id_instrumento, cca_anotado,
+                           nombre_archivo, folios_resumen, cantidad_archivos
+                    FROM recepcion_descargas
+                    ORDER BY descargado_at DESC, id DESC
+                    LIMIT 3000
+                    """
+                )
+                cols = [d[0] for d in cur.description]
+                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            return agrupar_y_filtrar_historial_descargas(
+                rows,
+                periodo=periodo,
+                usuario=usuario,
+                tipo=tipo,
+                folio=folio,
+                q=q,
+                page=page,
+                limit=limit,
+            )
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def registrar_export_excel(
+        cls,
+        *,
+        nombre_archivo: str,
+        folios_resumen: str = "",
+        cantidad_archivos: int = 1,
+        empresa: str = "Control de Recepción",
+        servicio: str = "Exportación Excel (.xlsx)",
+        updated_by: str = "",
+        user_role: str = "",
+    ) -> dict[str, Any]:
+        from services.api_client import api_client
+        payload_body = {
+            "nombre_archivo": str(nombre_archivo or "").strip() or f"Control_Recepcion_PESA_{now_mexico_naive().date().isoformat()}.xlsx",
+            "folios_resumen": str(folios_resumen or "").strip() or "Control de Recepción (.xlsx)",
+            "cantidad_archivos": max(1, int(cantidad_archivos or 1)),
+            "empresa": str(empresa or "Control de Recepción").strip(),
+            "servicio": str(servicio or "Exportación Excel (.xlsx)").strip(),
+        }
+        if api_client.should_use_api():
+            resp = api_client.post(
+                "/api/recepcion/historial-descargas/registrar-excel",
+                json_body=payload_body,
+                timeout=(10.0, 20.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error registrando exportación Excel'}")
+            return dict(resp.json() or {})
+
+        from database.connection import db_pool
+        conn = db_pool.get_connection()
+        now_mx = now_mexico_naive()
+        ev_uuid = uuid.uuid4().hex
+        por_nom = str(updated_by or "Recepción").strip() or "Recepción"
+        try:
+            cls.asegurar_tabla(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO recepcion_descargas (
+                        folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                        evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                        folios_resumen, cantidad_archivos
+                    ) VALUES (%s, %s, 'EXCEL', %s, %s, %s, %s, %s, %s, '', '', %s, %s, %s)
+                    """,
+                    (
+                        "EXCEL",
+                        payload_body["folios_resumen"],
+                        por_nom,
+                        user_role or None,
+                        now_mx,
+                        ev_uuid,
+                        payload_body["empresa"],
+                        payload_body["servicio"],
+                        payload_body["nombre_archivo"],
+                        payload_body["folios_resumen"],
+                        payload_body["cantidad_archivos"],
+                    ),
+                )
+            conn.commit()
+            return {"ok": True, "evento_uuid": ev_uuid, "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M")}
         finally:
             db_pool.release_connection(conn)

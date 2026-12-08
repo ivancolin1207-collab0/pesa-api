@@ -5138,6 +5138,7 @@ class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
 
     def test_03_informes_tab_offscreen_pokayoke_patrones(self) -> None:
         from unittest.mock import patch
+        from PyQt6.QtCore import QThreadPool
         from PyQt6.QtWidgets import QApplication, QMessageBox
         from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
         from ui.theme import theme_manager
@@ -5201,8 +5202,13 @@ class TestV439PokaYokePatronesKpiSidebarYEmtDecimales(unittest.TestCase):
                     self.assertIsNotNone(res_ok)
                     self.assertEqual(len(saved_calls), 2)
                 inf.close()
+                inf.deleteLater()
+                QThreadPool.globalInstance().waitForDone(3000)
+                _app.processEvents()
         finally:
+            QThreadPool.globalInstance().waitForDone(3000)
             theme_manager.apply(prev_theme, persist=False)
+            _app.processEvents()
 
     def test_04_mainwindow_offscreen_sidebar_kpi_calidad_admin_vs_tecnico(self) -> None:
         from unittest.mock import patch
@@ -10761,6 +10767,7 @@ class TestV457RecepcionDescargasYFechasTrazabilidad(unittest.TestCase):
             exportar_control_recepcion_xlsx,
         )
 
+        from datetime import datetime
         # Ciclo real: creación 06-dic 18:15 sin firma -> firma 07-dic 11:05 (+1 día, creado_formato_at inmutable)
         raw_pend = {
             "id": 970,
@@ -10779,7 +10786,8 @@ class TestV457RecepcionDescargasYFechasTrazabilidad(unittest.TestCase):
             "tipo_servicio": "Ajuste y CCA",
             "tiene_pdf": False,
         }
-        grp_pend = agrupar_ordenes_control_recepcion([raw_pend], {}, criterio_fecha="creacion")
+        with mock.patch("services.control_recepcion_service.now_mexico_naive", return_value=datetime(2026, 12, 7, 14, 0)):
+            grp_pend = agrupar_ordenes_control_recepcion([raw_pend], {}, criterio_fecha="creacion")
         self.assertEqual(len(grp_pend), 1)
         self.assertEqual(grp_pend[0]["creado_at"], "2026-12-06 18:15")
         self.assertIsNone(grp_pend[0]["firmado_at"])
@@ -11971,17 +11979,43 @@ class TestV459InformePdfTipografiaYBalanceHoja1(unittest.TestCase):
                 self.assertEqual(pag_sp[0]["font"], "Helvetica-Bold")
                 self.assertAlmostEqual(pag_sp[0]["size"], 7.5, delta=0.1)
 
-            # 6. Equilibrio visual de Hoja 1: bloque Alcance presente justo encima de Firmas sin hueco vacío
-            alc_title = [sp for sp in sp_p1 if sp["text"].strip() == "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS"]
-            alc_last = [sp for sp in sp_p1 if "Recomendación de seguimiento:" in sp["text"]]
+            # 6. Gráfica vectorial nativa de Error de Linealidad entre Sec. 4 y Sec. 5 (sin Alcance)
+            self.assertNotIn("ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS", all_txt)
+            txt_p1 = doc[0].get_text("text")
+            for req in (
+                "GRÁFICA DE ERROR DE LINEALIDAD",
+                "±EMT en servicio (NOM-010)",
+                "Error inicial (Antes)",
+                "Error final (Después)",
+                "Error (kg)",
+                "Carga aplicada (kg)",
+            ):
+                self.assertIn(req, txt_p1)
+            self.assertGreaterEqual(len(doc[0].get_drawings()), 40)
+
+            chart_title_y = min(sp["bbox"][1] for sp in sp_p1 if "GRÁFICA DE ERROR DE LINEALIDAD" in sp["text"])
+            carga_lbl_bot = max(sp["bbox"][3] for sp in sp_p1 if "Carga aplicada (kg)" in sp["text"])
             sec5_sp = [sp for sp in sp_p1 if sp["text"].startswith("5. FIRMAS DE RESPONSABILIDAD")]
-            self.assertEqual(len(alc_title), 1)
-            self.assertEqual(len(alc_last), 1)
+            last_cert_y = max(sp["bbox"][3] for sp in sp_p1 if "CCA." in sp["text"])
+            err_lbl = [sp for sp in sp_p1 if sp["text"].strip() == "Error (kg)"]
             self.assertEqual(len(sec5_sp), 1)
-            alc_bottom_approx = alc_last[0]["bbox"][3] + 12.0  # +1 línea + pad inferior
+            self.assertEqual(len(err_lbl), 1)
             sec5_top = sec5_sp[0]["bbox"][1]
-            self.assertGreater(sec5_top, alc_last[0]["bbox"][3], msg="Alcance no debe solapar con Sección 5")
-            self.assertLess(sec5_top - alc_bottom_approx, 55.0, msg="Debe eliminar el hueco vacío entre Sec. 4 y Sec. 5")
+            self.assertLess(last_cert_y, chart_title_y)
+            self.assertLess(chart_title_y, carga_lbl_bot)
+            self.assertGreater(sec5_top, carga_lbl_bot, msg="Gráfica no debe solapar con Sección 5")
+            self.assertLess(sec5_top - carga_lbl_bot, 45.0, msg="Gráfica debe aprovechar el espacio entre Sec. 4 y Sec. 5")
+            # Confirmar despeje de "Error (kg)" frente a tick numérico superior del eje Y
+            y_tick_tops = [
+                sp["bbox"][1]
+                for sp in sp_p1
+                if chart_title_y < sp["bbox"][1] < carga_lbl_bot
+                and sp["bbox"][0] < err_lbl[0]["bbox"][2] + 5.0
+                and sp is not err_lbl[0]
+                and any(ch.isdigit() for ch in sp["text"])
+            ]
+            if y_tick_tops:
+                self.assertGreater(min(y_tick_tops), err_lbl[0]["bbox"][3] - 0.5)
         finally:
             doc.close()
 
@@ -12051,25 +12085,25 @@ class TestV459InformePdfTipografiaYBalanceHoja1(unittest.TestCase):
 
                 for pt in pats_5:
                     self.assertIn(pt["numero_certificado"], txt_p1, msg=label)
-                self.assertIn("ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS", txt_p1)
+                self.assertNotIn("ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS", txt_p1)
+                self.assertIn("GRÁFICA DE ERROR DE LINEALIDAD", txt_p1)
+                self.assertIn("±EMT en servicio (NOM-010)", txt_p1)
+                self.assertIn("Error (kg)", txt_p1)
+                self.assertIn("Carga aplicada (kg)", txt_p1)
+                self.assertGreaterEqual(len(doc[0].get_drawings()), 40, msg=label)
                 self.assertIn("5. FIRMAS DE RESPONSABILIDAD", txt_p1)
                 self.assertIn("Alessandro Segovia - Técnico calibración", " ".join(txt_p1.split()))
                 self.assertIn("Iván Colín - Gerente de operaciones", " ".join(txt_p1.split()))
 
                 # Orden vertical estricto sin traslapes en Hoja 1
-                self.assertIn("componentes de pesaje.", " ".join(txt_p1.split()), msg=label)
                 last_cert_y = max(sp["bbox"][3] for sp in sp_p1 if pats_5[-1]["numero_certificado"] in sp["text"])
-                alc_y = min(sp["bbox"][1] for sp in sp_p1 if "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS" in sp["text"])
-                alc_bot = max(
-                    sp["bbox"][3]
-                    for sp in sp_p1
-                    if sp["bbox"][1] >= alc_y and ("pesaje." in sp["text"] or "alcance acordado." in sp["text"])
-                )
+                chart_y = min(sp["bbox"][1] for sp in sp_p1 if "GRÁFICA DE ERROR DE LINEALIDAD" in sp["text"])
+                chart_bot = max(sp["bbox"][3] for sp in sp_p1 if "Carga aplicada (kg)" in sp["text"])
                 sec5_y = min(sp["bbox"][1] for sp in sp_p1 if "5. FIRMAS DE RESPONSABILIDAD" in sp["text"])
                 sig_bot = max(sp["bbox"][3] for sp in sp_p1 if "Alessandro Segovia" in sp["text"])
                 foot_y1 = min(sp["bbox"][1] for sp in sp_p1 if "Pág. 1 de 2" in sp["text"])
-                self.assertLess(last_cert_y, alc_y, msg=label)
-                self.assertLess(alc_bot, sec5_y, msg=label)
+                self.assertLess(last_cert_y, chart_y, msg=label)
+                self.assertLess(chart_bot, sec5_y, msg=label)
                 self.assertLess(sig_bot, foot_y1, msg=label)
 
                 # Orden vertical y presencia completa en Hoja 2 (incluye las 4 líneas de observaciones)
@@ -12095,6 +12129,471 @@ class TestV459InformePdfTipografiaYBalanceHoja1(unittest.TestCase):
                         self.assertAlmostEqual(sp["size"], 7.8, delta=0.1, msg=f"{label}: {sp}")
             finally:
                 doc.close()
+
+    def test_03_filtro_filas_vacias_os902_y_borrador_vacio(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import filtrar_puntos_linealidad_medidos, generar_pdf_informe_ajuste
+
+        base = self._base_p2964()
+        # Caso 1: OS-26-902 con 5 puntos reales y 5 filas fantasma sin capturar (puntos 6..10)
+        meds_con_fantasma = [
+            {"punto": 1, "carga_conocida": 160, "indicacion_inicial": 160.0, "indicacion_final": 160.0},
+            {"punto": 2, "carga_conocida": 320, "indicacion_inicial": 320.0, "indicacion_final": 320.0},
+            {"punto": 3, "carga_conocida": 480, "indicacion_inicial": 480.0, "indicacion_final": 480.0},
+            {"punto": 4, "carga_conocida": 640, "indicacion_inicial": 640.0, "indicacion_final": 640.0},
+            {"punto": 5, "carga_conocida": 800, "indicacion_inicial": 800.0, "indicacion_final": 800.0},
+            {"punto": 6, "carga_conocida": 0, "indicacion_inicial": None, "indicacion_final": None},
+            {"punto": 7, "carga_conocida": 0, "indicacion_inicial": "", "indicacion_final": ""},
+            {"punto": 8, "carga_conocida": 0, "indicacion_inicial": "-", "indicacion_final": "-"},
+            {"punto": 9, "carga_conocida": None, "indicacion_inicial": None, "indicacion_final": None},
+            {"punto": 10, "carga_conocida": 0, "indicacion_inicial": None, "indicacion_final": None},
+        ]
+        filtrados = filtrar_puntos_linealidad_medidos(meds_con_fantasma)
+        self.assertEqual(len(filtrados), 5)
+        self.assertEqual([r["punto"] for r in filtrados], [1, 2, 3, 4, 5])
+
+        os902_data = dict(base, folio_os="OS-26-902", mediciones=meds_con_fantasma, patrones_utilizados=[])
+        pdf_os902 = generar_pdf_informe_ajuste(os902_data)
+        doc1 = fitz.open(stream=pdf_os902, filetype="pdf")
+        try:
+            self.assertEqual(len(doc1), 2)
+            sp2 = self._extract_spans(doc1[1])
+            sec8_y = min(sp["bbox"][1] for sp in sp2 if "8. LINEALIDAD" in sp["text"])
+            sec9_y = min(sp["bbox"][1] for sp in sp2 if "9. OBSERVACIONES" in sp["text"])
+            sec8_tokens = {
+                sp["text"].strip()
+                for sp in sp2
+                if sec8_y < sp["bbox"][1] < sec9_y
+            }
+            for carga_ok in ("160", "320", "480", "640", "800"):
+                self.assertIn(carga_ok, sec8_tokens)
+            for phantom_pt in ("6", "7", "8", "9", "10", "-"):
+                self.assertNotIn(phantom_pt, sec8_tokens)
+        finally:
+            doc1.close()
+
+        # Caso 2: Borrador vacío (0 puntos de linealidad) debe generar 2 páginas limpias
+        draft_empty = dict(base, estado="BORRADOR", mediciones=[], patrones_utilizados=[])
+        pdf_empty = generar_pdf_informe_ajuste(draft_empty)
+        doc2 = fitz.open(stream=pdf_empty, filetype="pdf")
+        try:
+            self.assertEqual(len(doc2), 2)
+            self.assertIn("Capture puntos de linealidad para visualizar la gráfica de error.", " ".join(doc2[0].get_text("text").split()))
+            self.assertIn("Sin puntos de linealidad registrados en la orden.", " ".join(doc2[1].get_text("text").split()))
+        finally:
+            doc2.close()
+
+
+class TestV460RecepcionHistorialDescargas(unittest.TestCase):
+    """
+    Valida de punta a punta el sub-módulo 'Historial de Descargas' en Control de Recepción:
+    1) Migración idempotente + backfill en SQLite heredado.
+    2) Backend FastAPI: deduplicación ZIP por evento_uuid, registro EXCEL sin inflar PDF/ZIP, filtros, paginación y RBAC.
+    3) PyQt6 Offscreen Light/Dark + 1366x768 y 2560x1080: switch, 4 tarjetas, 6 columnas, chip de folio y Excel.
+    """
+
+    def test_01_migracion_sqlite_y_backfill_idempotente(self) -> None:
+        import os
+        import sqlite3
+        import tempfile
+        from services.control_recepcion_service import asegurar_migracion_recepcion_descargas_sqlite
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_recepcion.db")
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE ordenes_servicio (
+                        folio_os TEXT,
+                        empresa TEXT,
+                        tipo_servicio TEXT,
+                        numero_cca TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO ordenes_servicio (folio_os, empresa, tipo_servicio, numero_cca) VALUES (?, ?, ?, ?)",
+                    ("OS-26-990", "Molinera de México", "Ajuste y CCA", "CCA-990"),
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE recepcion_descargas (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        folio TEXT,
+                        grupo_key TEXT,
+                        tipo_descarga TEXT,
+                        descargado_por TEXT,
+                        descargado_por_rol TEXT,
+                        descargado_at TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO recepcion_descargas (folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("OS-26-990", "OS-26-990", "PDF", "Alejandra", "RECEPCION", "2026-12-08 09:15:00"),
+                )
+                conn.commit()
+
+                # Ejecutar dos veces para validar idempotencia total
+                asegurar_migracion_recepcion_descargas_sqlite(conn)
+                asegurar_migracion_recepcion_descargas_sqlite(conn)
+
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(recepcion_descargas)").fetchall()}
+                for expected_col in (
+                    "evento_uuid",
+                    "empresa",
+                    "servicio",
+                    "id_instrumento",
+                    "cca_anotado",
+                    "nombre_archivo",
+                    "folios_resumen",
+                    "cantidad_archivos",
+                ):
+                    self.assertIn(expected_col, cols)
+
+                row = conn.execute(
+                    "SELECT evento_uuid, empresa, servicio, folios_resumen, cantidad_archivos FROM recepcion_descargas LIMIT 1"
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertTrue(str(row[0] or "").strip())
+                self.assertEqual(row[1], "Molinera de México")
+                self.assertEqual(row[2], "Ajuste y CCA")
+                self.assertIn("OS-26-990", str(row[3] or ""))
+                self.assertEqual(int(row[4] or 0), 1)
+            finally:
+                conn.close()
+
+    def test_02_backend_historial_pdf_zip_dedup_excel_filtros_y_rbac(self) -> None:
+        import base64
+        import openpyxl
+        import os
+        import sys
+        import tempfile
+        from unittest import mock
+        from services.control_recepcion_service import exportar_historial_descargas_xlsx
+
+        sample_pdf = b"%PDF-1.4\n%PESA-HIST\n1 0 obj << /Type /Catalog >> endobj\n%%EOF"
+        descargas_log: list[dict] = []
+        seq_id = {"v": 0}
+
+        class _DB:
+            async def execute(self, sql, *args):
+                low = sql.lower()
+                if "insert into recepcion_descargas" in low:
+                    seq_id["v"] += 1
+                    tipo = "EXCEL" if "'excel'" in low else ("ZIP" if "'zip'" in low else "PDF")
+                    descargas_log.append({
+                        "id": seq_id["v"],
+                        "folio": args[0],
+                        "grupo_key": args[1],
+                        "tipo_descarga": tipo,
+                        "descargado_por": args[2],
+                        "descargado_por_rol": args[3],
+                        "descargado_at": args[4],
+                        "evento_uuid": args[5] if len(args) > 5 else f"ev-{seq_id['v']}",
+                        "empresa": args[6] if len(args) > 6 else "",
+                        "servicio": args[7] if len(args) > 7 else "",
+                        "id_instrumento": args[8] if len(args) > 8 else "",
+                        "cca_anotado": args[9] if len(args) > 9 else "",
+                        "nombre_archivo": args[10] if len(args) > 10 else "",
+                        "folios_resumen": args[11] if len(args) > 11 else args[0],
+                        "cantidad_archivos": int(args[12]) if len(args) > 12 else 1,
+                    })
+                return "OK"
+
+            async def fetch(self, sql, *args):
+                low = sql.lower()
+                if "from control_recepcion" in low:
+                    return []
+                if "from recepcion_descargas" in low and "group by upper(trim(folio))" in low:
+                    out = {}
+                    for d in descargas_log:
+                        if str(d.get("tipo_descarga") or "").upper() == "EXCEL":
+                            continue
+                        fk = str(d.get("folio") or "").strip().upper()
+                        if not fk:
+                            continue
+                        cur = out.get(fk, {"k": fk, "ultimo_descargado_at": "2026-12-08 10:00", "ultimo_descargado_por": d["descargado_por"], "total_descargas": 0})
+                        cur["total_descargas"] += 1
+                        out[fk] = cur
+                    return list(out.values())
+                if "from recepcion_descargas" in low and "group by upper(trim(grupo_key))" in low:
+                    out_g = {}
+                    for d in descargas_log:
+                        if str(d.get("tipo_descarga") or "").upper() == "EXCEL":
+                            continue
+                        gk = str(d.get("grupo_key") or "").strip().upper()
+                        if not gk:
+                            continue
+                        cur = out_g.get(gk, {"k": gk, "ultimo_descargado_at": "2026-12-08 10:00", "ultimo_descargado_por": d["descargado_por"], "total_descargas": 0})
+                        cur["total_descargas"] += 1
+                        out_g[gk] = cur
+                    return list(out_g.values())
+                if "from recepcion_descargas" in low:
+                    return list(descargas_log)
+                if "upper(trim(folio_os)) = upper(trim($1))" in low or "from ordenes_servicio" in low:
+                    rows_all = [
+                        {
+                            "id": 991, "folio_os": "OS-26-991", "fecha": "2026-12-08",
+                            "creado_formato_at": "2026-12-08 08:00", "creado_por": "Alejandra",
+                            "firmado_at": "2026-12-08 09:30", "id_lote": "LOTE-991",
+                            "modalidad": "DIGITAL", "estado": "COMPLETADA_DIGITAL", "estatus": "Cerrado",
+                            "pendiente_firma": False, "es_entrenamiento": False, "id_tecnico": 7,
+                            "responsable": "Alan Terrazas", "empresa": "Thor Químicos",
+                            "tipo_servicio": "Ajuste y CCA", "numero_cca": "CCA-991", "numero_dve": "",
+                            "id_equipo": "BSC-01", "tiene_pdf": True, "tiene_adjunto": False,
+                            "pdf_b64": base64.b64encode(sample_pdf).decode("ascii"),
+                            "pdf_base64": None, "pdf_path": None, "pdf_url": None,
+                        },
+                        {
+                            "id": 992, "folio_os": "OS-26-992", "fecha": "2026-12-08",
+                            "creado_formato_at": "2026-12-08 08:00", "creado_por": "Alejandra",
+                            "firmado_at": "2026-12-08 09:35", "id_lote": "LOTE-991",
+                            "modalidad": "DIGITAL", "estado": "COMPLETADA_DIGITAL", "estatus": "Cerrado",
+                            "pendiente_firma": False, "es_entrenamiento": False, "id_tecnico": 7,
+                            "responsable": "Alan Terrazas", "empresa": "Thor Químicos",
+                            "tipo_servicio": "Ajuste y CCA", "numero_cca": "CCA-992", "numero_dve": "",
+                            "id_equipo": "BSC-02", "tiene_pdf": True, "tiene_adjunto": False,
+                            "pdf_b64": base64.b64encode(sample_pdf).decode("ascii"),
+                            "pdf_base64": None, "pdf_path": None, "pdf_url": None,
+                        },
+                    ]
+                    if "upper(trim(folio_os)) = upper(trim($1))" in low and args:
+                        tgt = str(args[0]).strip().upper()
+                        return [r for r in rows_all if r["folio_os"].upper() == tgt]
+                    return rows_all
+                return []
+
+            async def fetchrow(self, sql, *args):
+                rows = await self.fetch(sql, *args)
+                return rows[0] if rows else None
+
+        stubs = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import control_recepcion as cr_router
+
+            app = FastAPI()
+            app.include_router(cr_router.router, prefix="/api/recepcion")
+            db_inst = _DB()
+            app.dependency_overrides[get_db] = lambda: db_inst
+            user_holder = {"user": {"id": 9, "username": "tec1", "nombre_completo": "Técnico", "role": "TECNICO"}}
+            app.dependency_overrides[get_current_user] = lambda: user_holder["user"]
+            client = TestClient(app)
+
+            # RBAC: TECNICO bloqueado (403) en lectura y registro Excel
+            self.assertEqual(client.get("/api/recepcion/historial-descargas").status_code, 403)
+            self.assertEqual(
+                client.post(
+                    "/api/recepcion/historial-descargas/registrar-excel",
+                    json={"nombre_archivo": "x.xlsx", "cantidad_archivos": 1},
+                ).status_code,
+                403,
+            )
+
+            # LOGISTICA, RECEPCION y ADMIN autorizados (200)
+            for role, uname in (("LOGISTICA", "Logística PESA"), ("RECEPCION", "Alejandra"), ("ADMIN", "Iván Colín")):
+                user_holder["user"] = {"id": 2, "username": uname, "nombre_completo": uname, "role": role}
+                self.assertEqual(client.get("/api/recepcion/historial-descargas").status_code, 200)
+
+            # 1 PDF + 1 Lote ZIP de 2 folios + 1 Excel (usando ruta principal y alias)
+            r_pdf = client.get("/api/recepcion/descargar/pdf/OS-26-991?grupo_key=LOTE-991")
+            self.assertEqual(r_pdf.status_code, 200)
+
+            r_zip = client.post(
+                "/api/recepcion/descargar/lote-zip",
+                json={"folios": ["OS-26-991", "OS-26-992"], "grupo_key": "LOTE-991", "empresa": "Thor Químicos"},
+            )
+            self.assertEqual(r_zip.status_code, 200)
+            # Dos registros en tabla cruda pero con el mismo evento_uuid -> deduplicado a 1 evento ZIP
+            zip_rows = [d for d in descargas_log if d["tipo_descarga"] == "ZIP"]
+            self.assertEqual(len(zip_rows), 2)
+            self.assertEqual(zip_rows[0]["evento_uuid"], zip_rows[1]["evento_uuid"])
+
+            r_ex1 = client.post(
+                "/api/recepcion/historial-descargas/registrar-excel",
+                json={"nombre_archivo": "Control_Recepcion_PESA_2026-12-08.xlsx", "folios_resumen": "2 grupos", "cantidad_archivos": 2},
+            )
+            self.assertEqual(r_ex1.status_code, 200)
+            r_ex2 = client.post(
+                "/api/recepcion/registrar-export-excel",
+                json={"nombre_archivo": "Control_Recepcion_Alias.xlsx", "folios_resumen": "1 grupo", "cantidad_archivos": 1},
+            )
+            self.assertEqual(r_ex2.status_code, 200)
+
+            # EXCEL NO debe inflar conteo total_descargas de seguimiento operativo
+            r_ctrl = client.get("/api/recepcion/control?desde=2026-12-01&hasta=2026-12-08")
+            self.assertEqual(r_ctrl.status_code, 200)
+            row_lote = r_ctrl.json()["filas"][0]
+            self.assertEqual(row_lote["total_descargas"], 3)  # 1 PDF + 2 folios ZIP (no 5 con Excel)
+
+            # Historial agrupado: 1 PDF + 1 ZIP dedup + 2 EXCEL = 4 eventos
+            r_hist = client.get("/api/recepcion/historial-descargas?periodo=todo")
+            self.assertEqual(r_hist.status_code, 200)
+            body = r_hist.json()
+            self.assertEqual(body["resumen"]["total_eventos"], 4)
+            self.assertEqual(body["resumen"]["total_pdfs"], 1)
+            self.assertEqual(body["resumen"]["total_zips"], 1)
+            self.assertEqual(body["resumen"]["total_excels"], 2)
+
+            # Filtro por tipo=ZIP devuelve 1 evento con cantidad_archivos=2
+            r_hz = client.get("/api/recepcion/historial-descargas?periodo=todo&tipo=ZIP")
+            self.assertEqual(len(r_hz.json()["items"]), 1)
+            self.assertEqual(r_hz.json()["items"][0]["cantidad_archivos"], 2)
+
+            # Filtro por folio=OS-26-992 devuelve el evento ZIP que incluyó OS-26-992
+            r_hf = client.get("/api/recepcion/historial-descargas?periodo=todo&folio=OS-26-992")
+            self.assertEqual(len(r_hf.json()["items"]), 1)
+            self.assertEqual(r_hf.json()["items"][0]["tipo_descarga"], "ZIP")
+
+            # Exportación Excel (.xlsx) válida con openpyxl
+            with tempfile.TemporaryDirectory() as tmpdir:
+                xlsx_out = os.path.join(tmpdir, "bitacora_test.xlsx")
+                exportar_historial_descargas_xlsx(body["items"], xlsx_out)
+                wb = openpyxl.load_workbook(xlsx_out)
+                ws = wb.active
+                self.assertEqual(ws.max_row, 5)  # 1 encabezado + 4 eventos
+                wb.close()
+
+    def test_03_pyqt6_offscreen_historial_descargas_1366_2560_light_dark(self) -> None:
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication
+        from services.control_recepcion_service import ControlRecepcionDesktopRepo
+        from ui.theme import theme_manager
+        from ui.widgets.control_recepcion_tab import ControlRecepcionTab
+
+        app = QApplication.instance() or QApplication([])
+        prev = getattr(theme_manager, "_preference", "light")
+
+        mock_hist_payload = {
+            "ok": True,
+            "resumen": {
+                "total_eventos": 3,
+                "eventos_hoy": 2,
+                "total_pdfs": 1,
+                "total_zips": 1,
+                "total_excels": 1,
+                "ultimo_usuario": "Alejandra",
+                "ultima_fecha_hora": "2026-12-08 11:20",
+            },
+            "usuarios": ["Alejandra", "Iván Colín"],
+            "items": [
+                {
+                    "id": 3,
+                    "evento_uuid": "uuid-3",
+                    "descargado_at_str": "2026-12-08 11:20",
+                    "fecha_iso": "2026-12-08",
+                    "dia_legible": "08-dic-2026",
+                    "hora_str": "11:20 h.",
+                    "descargado_por": "Alejandra",
+                    "descargado_por_rol": "RECEPCION",
+                    "tipo_descarga": "ZIP",
+                    "grupo_key": "LOTE-991",
+                    "folios_lista": ["OS-26-991", "OS-26-992"],
+                    "folios_resumen": "OS-26-991, OS-26-992",
+                    "empresa": "Thor Químicos",
+                    "servicio": "Ajuste y CCA",
+                    "cca_anotado": "CCA-991",
+                    "nombre_archivo": "OS-26-991_a_OS-26-992-Thor Quimicos.zip",
+                    "cantidad_archivos": 2,
+                },
+                {
+                    "id": 2,
+                    "evento_uuid": "uuid-2",
+                    "descargado_at_str": "2026-12-08 10:15",
+                    "fecha_iso": "2026-12-08",
+                    "dia_legible": "08-dic-2026",
+                    "hora_str": "10:15 h.",
+                    "descargado_por": "Iván Colín",
+                    "descargado_por_rol": "ADMIN",
+                    "tipo_descarga": "EXCEL",
+                    "grupo_key": "EXCEL-1",
+                    "folios_lista": [],
+                    "folios_resumen": "12 grupos",
+                    "empresa": "Control de Recepción",
+                    "servicio": "Exportación Excel (.xlsx)",
+                    "cca_anotado": "",
+                    "nombre_archivo": "Control_Recepcion_PESA_2026-12-08.xlsx",
+                    "cantidad_archivos": 12,
+                },
+                {
+                    "id": 1,
+                    "evento_uuid": "uuid-1",
+                    "descargado_at_str": "2026-12-07 16:40",
+                    "fecha_iso": "2026-12-07",
+                    "dia_legible": "07-dic-2026",
+                    "hora_str": "16:40 h.",
+                    "descargado_por": "Alejandra",
+                    "descargado_por_rol": "RECEPCION",
+                    "tipo_descarga": "PDF",
+                    "grupo_key": "OS-26-990",
+                    "folios_lista": ["OS-26-990"],
+                    "folios_resumen": "OS-26-990",
+                    "empresa": "Molinera de México",
+                    "servicio": "Ajuste",
+                    "cca_anotado": "",
+                    "nombre_archivo": "OS-26-990-Molinera de Mexico-Ajuste.pdf",
+                    "cantidad_archivos": 1,
+                },
+            ],
+            "total": 3,
+            "page": 1,
+            "limit": 35,
+            "total_pages": 1,
+        }
+
+        try:
+            with mock.patch.object(ControlRecepcionDesktopRepo, "fetch_historial_descargas", return_value=mock_hist_payload):
+                tab = ControlRecepcionTab(auto_load=False)
+                tab.show()
+                tab.set_historial_for_test(mock_hist_payload)
+                tab._switch_view("historial", auto_refresh=False)
+
+                self.assertEqual(tab._stacked.currentIndex(), 1)
+                self.assertEqual(tab._hist_table.columnCount(), 6)
+                self.assertEqual(tab._hist_table.rowCount(), 3)
+                self.assertEqual(tab._hist_cards["eventos"]._lbl_val.text(), "3")
+                self.assertEqual(tab._hist_cards["pdfs"]._lbl_val.text(), "1")
+                self.assertEqual(tab._hist_cards["zips"]._lbl_val.text(), "1")
+                self.assertEqual(tab._hist_cards["ultima"]._lbl_val.text(), "Alejandra")
+
+                # Probar apertura pre-filtrada por fila y limpieza del chip
+                tab.abrir_historial_para_fila({"folios_lista": ["OS-26-991"], "grupo_key": "LOTE-991"})
+                QThreadPool.globalInstance().waitForDone(3000)
+                app.processEvents()
+                self.assertFalse(tab._hist_chip_bar.isHidden())
+                self.assertTrue(tab._hist_chip_bar.isVisible())
+                self.assertIn("OS-26-991", tab._lbl_hist_chip.text())
+                tab._on_clear_hist_folio_filter()
+                QThreadPool.globalInstance().waitForDone(3000)
+                app.processEvents()
+                self.assertTrue(tab._hist_chip_bar.isHidden())
+
+                for theme_name in ("light", "dark"):
+                    theme_manager.apply(theme_name, persist=False)
+                    for w_sz, h_sz in ((1366, 768), (2560, 1080)):
+                        tab.resize(w_sz, h_sz)
+                        tab.show()
+                        app.processEvents()
+                        px = tab.grab()
+                        self.assertFalse(px.isNull())
+                        self.assertGreaterEqual(px.width(), 1300)
+                tab.close()
+        finally:
+            QThreadPool.globalInstance().waitForDone(3000)
+            theme_manager.apply(prev, persist=False)
+            app.processEvents()
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ import logging
 import math
 import os
 import sys
+import unicodedata
+import uuid
 import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -42,11 +44,15 @@ from services.control_recepcion_service import (  # noqa: E402
     DDL_FECHAS_TRAZABILIDAD_PG,
     DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG,
     DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG,
+    DDL_RECEPCION_DESCARGAS_MIGRATE_PG,
     DDL_RECEPCION_DESCARGAS_PG,
     SQL_BACKFILL_CREADO_FALLBACK_PG,
     SQL_BACKFILL_CREADO_PG,
     SQL_BACKFILL_FIRMADO_PG,
+    SQL_BACKFILL_RECEPCION_DESCARGAS_PG,
+    SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG,
     agrupar_ordenes_control_recepcion,
+    agrupar_y_filtrar_historial_descargas,
     calcular_kpis_control_recepcion,
     exportar_control_recepcion_xlsx_bytes,
     filtrar_filas_control_recepcion,
@@ -61,10 +67,17 @@ from services.file_naming import (  # noqa: E402
     construir_nombre_archivo_pdf,
     desambiguar_nombre_en_zip,
     extraer_cca_anotado,
+    extraer_id_instrumento,
 )
 
 logger = logging.getLogger("pesa_api.control_recepcion")
 router = APIRouter()
+
+
+def _safe_header_ascii(val: Any) -> str:
+    """Normaliza encabezados HTTP a ASCII seguro evitando UnicodeDecodeError en clientes UTF-8."""
+    txt = str(val or "").strip()
+    return unicodedata.normalize("NFKD", txt).encode("ascii", "ignore").decode("ascii")
 
 
 class ControlRecepcionPatchBody(BaseModel):
@@ -79,6 +92,14 @@ class DescargarLoteZipBody(BaseModel):
     folios: list[str]
     grupo_key: Optional[str] = None
     empresa: Optional[str] = None
+
+
+class RegistrarExportExcelBody(BaseModel):
+    nombre_archivo: Optional[str] = None
+    folios_resumen: Optional[str] = None
+    cantidad_archivos: int = 1
+    empresa: Optional[str] = "Control de Recepción"
+    servicio: Optional[str] = "Exportación Excel (.xlsx)"
 
 
 _FECHAS_BACKFILL_EJECUTADO = False
@@ -98,6 +119,8 @@ async def _asegurar_tabla_control_recepcion(db) -> None:
         await db.execute(DDL_RECEPCION_DESCARGAS_PG)
         await db.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
         await db.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
+        for ddl_m in DDL_RECEPCION_DESCARGAS_MIGRATE_PG:
+            await db.execute(ddl_m)
         for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
             await db.execute(ddl_f)
         if not _FECHAS_BACKFILL_EJECUTADO:
@@ -110,6 +133,11 @@ async def _asegurar_tabla_control_recepcion(db) -> None:
                 await db.execute(SQL_BACKFILL_FIRMADO_PG)
             except Exception as exc_bf:
                 logger.debug("Backfill firmado_at omitido: %s", exc_bf)
+            try:
+                await db.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
+                await db.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
+            except Exception as exc_bd:
+                logger.debug("Backfill recepcion_descargas omitido: %s", exc_bd)
     except Exception as exc:
         logger.debug("DDL control_recepcion omitido/ya existe: %s", exc)
 
@@ -325,6 +353,7 @@ async def ejecutar_get_control_recepcion(
                    COUNT(*)::int AS total_descargas
             FROM recepcion_descargas
             WHERE COALESCE(TRIM(folio), '') <> ''
+              AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
             GROUP BY UPPER(TRIM(folio))
             """
         )
@@ -342,9 +371,10 @@ async def ejecutar_get_control_recepcion(
             SELECT UPPER(TRIM(grupo_key)) AS k,
                    MAX(descargado_at)::text AS ultimo_descargado_at,
                    (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
-                   COUNT(*)::int AS total_descargas
+                   COUNT(DISTINCT COALESCE(NULLIF(TRIM(evento_uuid), ''), id::text))::int AS total_descargas
             FROM recepcion_descargas
             WHERE COALESCE(TRIM(grupo_key), '') <> ''
+              AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
             GROUP BY UPPER(TRIM(grupo_key))
             """
         )
@@ -719,18 +749,33 @@ async def ejecutar_descargar_pdf_recepcion(
         bool(grupo_key) and str(grupo_key).strip().upper() != actual_folio.upper()
     )
     suggested_name = construir_nombre_archivo_pdf(ord_meta, recep_meta, es_lote=es_lote_flag)
+    emp_nom = str(ord_meta.get("empresa") or "").strip()
+    srv_nom = str(ord_meta.get("tipo_servicio") or "").strip()
+    id_inst = extraer_id_instrumento(ord_meta)
+    cca_val = extraer_cca_anotado(ord_meta, recep_meta, es_lote=es_lote_flag) or ""
+    ev_uuid = uuid.uuid4().hex
 
     await db.execute(
         """
         INSERT INTO recepcion_descargas (
-            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
-        ) VALUES ($1, $2, 'PDF', $3, $4, $5)
+            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+            evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+            folios_resumen, cantidad_archivos
+        ) VALUES ($1, $2, 'PDF', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         """,
         actual_folio,
         gkey_eff,
         por_nom,
         por_rol,
         now_mx,
+        ev_uuid,
+        emp_nom,
+        srv_nom,
+        id_inst,
+        cca_val,
+        suggested_name,
+        actual_folio,
+        1,
     )
     ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
     return Response(
@@ -741,7 +786,7 @@ async def ejecutar_descargar_pdf_recepcion(
             "X-Suggested-Filename": suggested_name,
             "Cache-Control": "no-store",
             "X-Descargado-At": ts_str,
-            "X-Descargado-Por": por_nom,
+            "X-Descargado-Por": _safe_header_ascii(por_nom),
         },
     )
 
@@ -771,6 +816,7 @@ async def ejecutar_descargar_lote_zip_recepcion(
     usados_zip: dict[str, int] = {}
     es_lote_flag = len(clean_folios) > 1 or bool(str(body.grupo_key or "").strip())
 
+    zip_meta_items: list[dict[str, str]] = []
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fol in clean_folios:
             actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(
@@ -789,7 +835,15 @@ async def ejecutar_descargar_lote_zip_recepcion(
                 )
                 zf.writestr(inner_name, pdf_bytes)
                 incluidos.append(actual_folio)
-                ccas_lote.append(extraer_cca_anotado(ord_meta, recep_meta, es_lote=es_lote_flag))
+                cca_val_x = extraer_cca_anotado(ord_meta, recep_meta, es_lote=es_lote_flag) or ""
+                ccas_lote.append(cca_val_x or None)
+                zip_meta_items.append({
+                    "folio": actual_folio,
+                    "empresa": str(ord_meta.get("empresa") or empresa_eff or "").strip(),
+                    "servicio": str(ord_meta.get("tipo_servicio") or servicio_eff or "").strip(),
+                    "id_instrumento": extraer_id_instrumento(ord_meta),
+                    "cca_anotado": cca_val_x,
+                })
 
     if not incluidos:
         raise HTTPException(
@@ -806,28 +860,44 @@ async def ejecutar_descargar_lote_zip_recepcion(
     ).strip()
     por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
     gkey_eff = str(body.grupo_key or "").strip() or incluidos[0]
-
-    for fol_ok in incluidos:
-        await db.execute(
-            """
-            INSERT INTO recepcion_descargas (
-                folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at
-            ) VALUES ($1, $2, 'ZIP', $3, $4, $5)
-            """,
-            fol_ok,
-            gkey_eff,
-            por_nom,
-            por_rol,
-            now_mx,
-        )
-
-    ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
     zip_name = construir_nombre_archivo_lote_zip(
         incluidos,
         empresa_eff,
         servicio_eff,
         ccas=ccas_lote,
     )
+    ev_uuid = uuid.uuid4().hex
+    folios_resumen_zip = (
+        f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
+        if len(incluidos) > 1
+        else f"{incluidos[0]} (1 PDF)"
+    )
+
+    for z_item in zip_meta_items:
+        await db.execute(
+            """
+            INSERT INTO recepcion_descargas (
+                folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                folios_resumen, cantidad_archivos
+            ) VALUES ($1, $2, 'ZIP', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            """,
+            z_item["folio"],
+            gkey_eff,
+            por_nom,
+            por_rol,
+            now_mx,
+            ev_uuid,
+            z_item["empresa"] or empresa_eff,
+            z_item["servicio"] or servicio_eff,
+            z_item["id_instrumento"],
+            z_item["cca_anotado"],
+            zip_name,
+            folios_resumen_zip,
+            len(incluidos),
+        )
+
+    ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",
@@ -837,7 +907,7 @@ async def ejecutar_descargar_lote_zip_recepcion(
             "Cache-Control": "no-store",
             "X-Folios-Incluidos": ",".join(incluidos),
             "X-Descargado-At": ts_str,
-            "X-Descargado-Por": por_nom,
+            "X-Descargado-Por": _safe_header_ascii(por_nom),
         },
     )
 
@@ -933,6 +1003,40 @@ async def export_control_recepcion_excel(
         limit=limit,
     )
     fname = f"Control_Recepcion_PESA_{now_mexico_naive().date().isoformat()}.xlsx"
+    try:
+        por_nom = str(
+            current_user.get("nombre_completo")
+            or current_user.get("nombre")
+            or current_user.get("username")
+            or "Recepción"
+        ).strip()
+        por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
+        now_mx = now_mexico_naive()
+        ev_uuid = uuid.uuid4().hex
+        per_lbl = str(periodo or "todo").strip().capitalize()
+        resumen_xls = f"Control Recepción ({per_lbl})"
+        await db.execute(
+            """
+            INSERT INTO recepcion_descargas (
+                folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                folios_resumen, cantidad_archivos
+            ) VALUES ($1, $2, 'EXCEL', $3, $4, $5, $6, $7, $8, '', '', $9, $10, $11)
+            """,
+            "EXCEL",
+            resumen_xls,
+            por_nom,
+            por_rol,
+            now_mx,
+            ev_uuid,
+            "Control de Recepción",
+            "Exportación Excel (.xlsx)",
+            fname,
+            resumen_xls,
+            1,
+        )
+    except Exception as exc_xls_log:
+        logger.debug("Registro automático Excel omitido: %s", exc_xls_log)
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -940,6 +1044,155 @@ async def export_control_recepcion_excel(
             "Content-Disposition": f'attachment; filename="{fname}"',
             "Cache-Control": "no-store",
         },
+    )
+
+
+async def ejecutar_registrar_export_excel(
+    body: RegistrarExportExcelBody,
+    db,
+    current_user: dict,
+) -> dict[str, Any]:
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Recepción o Logística pueden registrar exportaciones.",
+        )
+
+    await _asegurar_tabla_control_recepcion(db)
+    now_mx = now_mexico_naive()
+    por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Recepción"
+    ).strip()
+    por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
+    fname = str(body.nombre_archivo or "").strip() or f"Control_Recepcion_PESA_{now_mx.date().isoformat()}.xlsx"
+    resumen_xls = str(body.folios_resumen or "").strip() or "Control de Recepción (.xlsx)"
+    emp_xls = str(body.empresa or "Control de Recepción").strip()
+    srv_xls = str(body.servicio or "Exportación Excel (.xlsx)").strip()
+    cant = max(1, int(body.cantidad_archivos or 1))
+    ev_uuid = uuid.uuid4().hex
+
+    await db.execute(
+        """
+        INSERT INTO recepcion_descargas (
+            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+            evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+            folios_resumen, cantidad_archivos
+        ) VALUES ($1, $2, 'EXCEL', $3, $4, $5, $6, $7, $8, '', '', $9, $10, $11)
+        """,
+        "EXCEL",
+        resumen_xls,
+        por_nom,
+        por_rol,
+        now_mx,
+        ev_uuid,
+        emp_xls,
+        srv_xls,
+        fname,
+        resumen_xls,
+        cant,
+    )
+    return {
+        "ok": True,
+        "evento_uuid": ev_uuid,
+        "tipo_descarga": "EXCEL",
+        "descargado_por": por_nom,
+        "descargado_por_rol": por_rol or "",
+        "descargado_at_str": now_mx.strftime("%Y-%m-%d %H:%M"),
+        "nombre_archivo": fname,
+        "folios_resumen": resumen_xls,
+    }
+
+
+async def ejecutar_get_historial_descargas(
+    db,
+    current_user: dict,
+    periodo: str = "mes",
+    usuario: str = "",
+    tipo: str = "todos",
+    folio: str = "",
+    q: str = "",
+    page: int = 1,
+    limit: int = 35,
+) -> dict[str, Any]:
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Historial de Descargas es exclusivo para Admin, Recepción o Logística.",
+        )
+
+    await _asegurar_tabla_control_recepcion(db)
+    rows = await db.fetch(
+        """
+        SELECT id, folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol,
+               descargado_at::text AS descargado_at,
+               evento_uuid, empresa, servicio, id_instrumento, cca_anotado,
+               nombre_archivo, folios_resumen, cantidad_archivos
+        FROM recepcion_descargas
+        ORDER BY descargado_at DESC, id DESC
+        LIMIT 3000
+        """
+    )
+    raw_list = [dict(r) for r in (rows or [])]
+    return agrupar_y_filtrar_historial_descargas(
+        raw_list,
+        periodo=periodo,
+        usuario=usuario,
+        tipo=tipo,
+        folio=folio,
+        q=q,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/historial-descargas",
+    summary="Bitácora paginada de Historial de Descargas (PDF, Lote ZIP y Excel) (ADMIN / RECEPCION / LOGISTICA)",
+)
+async def get_historial_descargas_recepcion(
+    periodo: str = Query(default="mes", description="hoy | semana | mes | todo"),
+    usuario: str = Query(default="", description="Filtrar por usuario que descargó"),
+    tipo: str = Query(default="todos", description="PDF | ZIP | EXCEL | todos"),
+    folio: str = Query(default="", description="Filtrar por folio o grupo"),
+    q: str = Query(default="", description="Búsqueda por empresa, folio, usuario o archivo"),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=35, ge=1, le=200),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_get_historial_descargas(
+        db=db,
+        current_user=current_user,
+        periodo=periodo,
+        usuario=usuario,
+        tipo=tipo,
+        folio=folio,
+        q=q,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/historial-descargas/registrar-excel",
+    summary="Registrar exportación Excel (.xlsx) en la bitácora de Recepción",
+)
+@router.post(
+    "/registrar-export-excel",
+    include_in_schema=False,
+)
+async def registrar_export_excel_recepcion(
+    body: RegistrarExportExcelBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_registrar_export_excel(
+        body=body,
+        db=db,
+        current_user=current_user,
     )
 
 

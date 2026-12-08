@@ -13,9 +13,12 @@ import io
 import os
 import sys
 from datetime import datetime
+import math
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
+from reportlab.graphics import renderPDF
+from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, Polygon, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import letter
@@ -25,7 +28,12 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
 
-from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom010, formatear_lectura_d
+from nom010_engine import (
+    _TRAMOS_NOM010,
+    clasificar_instrumento_nom010,
+    evaluar_mediciones_nom010,
+    formatear_lectura_d,
+)
 
 # Colores corporativos estrictamente claros (blindado contra Dark Mode)
 PESA_RED = colors.HexColor("#C8102E")
@@ -886,134 +894,351 @@ def _draw_summary_bar(
     return y - box_h - after_gap
 
 
-_ALCANCE_SERVICIO_ITEMS: Tuple[str, ...] = (
-    (
-        "<b>Metodología de servicio:</b> Se ejecutaron pruebas metrológicas iniciales "
-        "(As-Found), ajuste de indicación del instrumento y verificación final (As-Left) "
-        "tomando como referencia los Errores Máximos Tolerados (EMT) en servicio "
-        "establecidos en la norma <b>NOM-010-SCFI-1994</b>."
-    ),
-    (
-        "<b>Criterios de evaluación:</b> Prueba de repetibilidad con carga uniforme "
-        "(50 % de Máx o carga acordada Max'), prueba de excentricidad (1/3 de Máx en puntos "
-        "de apoyo cuando la geometría del receptor lo permite) y prueba de linealidad "
-        "ascendente hasta la capacidad máxima o alcance acordado."
-    ),
-    (
-        "<b>Alcance del documento:</b> Los resultados reportados aplican exclusivamente "
-        "al instrumento identificado bajo las condiciones operativas al momento del servicio. "
-        "Este documento corresponde a un Informe de Servicio y Ajuste Metrológico y no "
-        "sustituye un certificado de calibración acreditado."
-    ),
-    (
-        "<b>Recomendación de seguimiento:</b> Se sugiere conservar la periodicidad indicada "
-        "en Próximo Servicio o realizar una nueva verificación en caso de mantenimiento mayor, "
-        "traslado del equipo o reemplazo de componentes de pesaje."
-    ),
-)
+def _parse_real_num(val: Any) -> Optional[float]:
+    """Convierte valores numéricos válidos de tabla; retorna None para '', None, '-', '—', etc."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    s = str(val).strip()
+    if not s or s.lower() in ("-", "—", "–", "/", "null", "none", "nan", "n/a"):
+        return None
+    s_clean = s.replace(",", "").replace(" ", "")
+    try:
+        v = float(s_clean)
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    except ValueError:
+        import re as _re
+        m = _re.match(r"^([-+]?\d+(?:\.\d+)?)\s*(?:[a-zA-Z°/]+)?$", s.replace(",", "").strip())
+        if m:
+            try:
+                v = float(m.group(1))
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            except ValueError:
+                return None
+    return None
 
 
-def _draw_alcance_servicio_block(
+def filtrar_puntos_linealidad_medidos(puntos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Conserva únicamente puntos de Linealidad reales medidos y los renumera 1..N."""
+    filtrados: List[Dict[str, Any]] = []
+    for raw in puntos or []:
+        if not isinstance(raw, dict):
+            continue
+        p = dict(raw)
+        carga = _parse_real_num(p.get("carga_conocida") if p.get("carga_conocida") is not None else p.get("carga"))
+        pesas = _parse_real_num(p.get("pesas"))
+        agua = _parse_real_num(p.get("agua"))
+        agua_pesas = _parse_real_num(p.get("agua_pesas"))
+        regreso = _parse_real_num(p.get("regreso"))
+        ind_ini = _parse_real_num(
+            p.get("indicacion_inicial")
+            if p.get("indicacion_inicial") is not None
+            else (p.get("l_inicial") if p.get("l_inicial") is not None else p.get("lectura_inicial"))
+        )
+        ind_fin = _parse_real_num(
+            p.get("indicacion_final")
+            if p.get("indicacion_final") is not None
+            else (p.get("l_final") if p.get("l_final") is not None else p.get("lectura_final"))
+        )
+
+        es_sust = bool(p.get("es_sustitucion")) or (
+            agua is not None or agua_pesas is not None or regreso is not None
+        )
+        if es_sust:
+            valido = (
+                any(v is not None and v > 0 for v in (pesas, agua, agua_pesas, carga))
+                or ind_fin is not None
+                or regreso is not None
+            )
+        else:
+            valido = (carga is not None and carga > 0) or (ind_ini is not None) or (ind_fin is not None)
+
+        if not valido:
+            continue
+        p["punto"] = len(filtrados) + 1
+        filtrados.append(p)
+    return filtrados
+
+
+def _build_emt_step_segments(clase: str, e_load: float, x_max: float) -> List[Tuple[float, float, float]]:
+    """Devuelve lista de segmentos `(x_ini, x_fin, emt_abs)` escalonados NOM-010 en servicio."""
+    tramos_def = _TRAMOS_NOM010.get(str(clase or "III").upper()) or _TRAMOS_NOM010["III"]
+    e_val = max(float(e_load or 1.0), 1e-9)
+    lim_x = max(float(x_max or 1.0), e_val)
+    segs: List[Tuple[float, float, float]] = []
+    prev_x = 0.0
+    for max_e, mult, _desc in tramos_def:
+        seg_end = (float(max_e) * e_val) if max_e is not None else lim_x
+        seg_end = min(lim_x, seg_end)
+        emt_y = float(mult) * e_val
+        if seg_end > prev_x + 1e-12:
+            segs.append((prev_x, seg_end, emt_y))
+            prev_x = seg_end
+        elif not segs:
+            segs.append((0.0, lim_x, emt_y))
+            prev_x = lim_x
+        if prev_x >= lim_x - 1e-12:
+            break
+    if prev_x < lim_x - 1e-12 and segs:
+        last_mult = float(tramos_def[-1][1])
+        segs.append((prev_x, lim_x, last_mult * e_val))
+    return segs
+
+
+def _draw_grafica_error_linealidad(
     c: canvas.Canvas,
     x: float,
     y: float,
     width: float,
-    avail_h: float,
+    box_h: float,
     *,
-    compact: bool = False,
+    puntos: List[Dict[str, Any]],
+    clase: str,
+    div_e: Any,
+    e_en_unidad_carga: float,
+    unidad_med: str,
 ) -> float:
-    """Dibuja el bloque 'ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS' adaptándose a avail_h."""
-    accent_w = 2.0 * mm
-    pad_left = accent_w + 8.0
-    pad_right = 8.0
-    inner_w = max(40.0, width - pad_left - pad_right)
+    """Dibuja gráfica vectorial nativa (reportlab.graphics.shapes) de Error de Linealidad vs ±EMT."""
+    box_h = max(56.0, float(box_h))
+    d = Drawing(width, box_h)
 
-    # Perfiles: (fs, leading, title_fs, pad_v, title_gap, item_gap, two_col)
-    profiles = [
-        (FONT_NOTE_SMALL[1], 10.5, 7.8, 7.0, 4.5, 3.5, False),
-        (FONT_NOTE_SMALL[1], 9.8, 7.6, 5.5, 3.5, 2.5, False),
-        (7.2, 9.0, 7.4, 5.0, 3.0, 2.2, True),
-        (6.6, 8.0, 7.0, 4.0, 2.5, 1.8, True),
-        (5.8, 6.9, 6.4, 3.0, 2.0, 1.2, True),
-    ]
-    start_idx = 2 if (compact and avail_h < 92.0) else 0
+    col_border = SUMMARY_BORDER
+    col_hdr_bg = SUMMARY_BG
+    col_red = PESA_RED
+    col_dark = TEXT_DARK
+    col_lbl = TEXT_SUMMARY_LBL
+    col_grid = colors.HexColor("#F1F5F9")
+    col_axis = colors.HexColor("#CBD5E1")
+    col_zero = colors.HexColor("#9CA3AF")
+    col_emt_fill = colors.HexColor("#F8FAFC")
+    col_emt_line = colors.HexColor("#94A3B8")
+    col_err_ini = colors.HexColor("#64748B")
 
-    chosen = None
-    for fs, lead, title_fs, pad_v, t_gap, i_gap, two_col in profiles[start_idx:]:
-        st = ParagraphStyle(
-            name=f"_alc_{fs}_{two_col}",
-            fontName=FONT_REGULAR,
-            fontSize=fs,
-            leading=lead,
-            textColor=TEXT_SUMMARY_LBL,
-            alignment=TA_LEFT,
+    # Contenedor blanco sobrio + banda de cabecera con acento lateral rojo
+    d.add(Rect(0, 0, width, box_h, fillColor=colors.white, strokeColor=col_border, strokeWidth=0.6))
+    hdr_h = 15.5
+    hdr_y = box_h - hdr_h
+    d.add(Rect(0, hdr_y, width, hdr_h, fillColor=col_hdr_bg, strokeColor=col_border, strokeWidth=0.55))
+    d.add(Rect(0, hdr_y, 2.0 * mm, hdr_h, fillColor=col_red, strokeColor=None, strokeWidth=0))
+    d.add(
+        String(
+            4.0 * mm,
+            hdr_y + 4.8,
+            "GRÁFICA DE ERROR DE LINEALIDAD",
+            fontName=FONT_BOLD,
+            fontSize=7.8 if width >= 460 else 7.1,
+            fillColor=col_dark,
         )
-        if not two_col:
-            pars: List[Tuple[Paragraph, float]] = []
-            col_h = 0.0
-            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS):
-                par = Paragraph(raw_it, st)
-                _, ph = par.wrapOn(c, inner_w, 200.0)
-                pars.append((par, ph))
-                col_h += ph + (i_gap if idx_it > 0 else 0.0)
-            body_h = col_h
-            cols_pars = [pars]
+    )
+
+    # Leyenda horizontal compacta integrada arriba a la derecha (7.0 pt)
+    leg_fs = 7.0
+    leg_y = hdr_y + 7.7
+    # Item 3 (derecha): Error final (Después)
+    x_it3 = width - 92.0
+    d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_red, strokeWidth=1.6))
+    d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.4))
+    d.add(String(x_it3 + 17.5, hdr_y + 5.0, "Error final (Después)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+    # Item 2 (centro): Error inicial (Antes)
+    x_it2 = x_it3 - 86.0
+    d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
+    d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=0.9))
+    d.add(String(x_it2 + 17.5, hdr_y + 5.0, "Error inicial (Antes)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+    # Item 1 (izquierda de leyenda): ±EMT en servicio (NOM-010)
+    x_it1 = x_it2 - 114.0
+    if x_it1 >= 170.0:
+        d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
+        d.add(String(x_it1 + 17.5, hdr_y + 5.0, "±EMT en servicio (NOM-010)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+    # Área del plano cartesiano
+    pad_l = 50.0
+    pad_r = 16.0
+    pad_b = 22.0
+    pad_t = 18.0
+    px0 = pad_l
+    px1 = max(px0 + 40.0, width - pad_r)
+    py0 = pad_b
+    py1 = max(py0 + 20.0, hdr_y - pad_t)
+    pw = px1 - px0
+    ph = py1 - py0
+
+    # Título de eje Y encima del plano (despejado de tick superior) y título eje X centrado abajo
+    u_lbl = _clean_pdf_txt(unidad_med or "kg", "kg")
+    d.add(
+        String(
+            px0 - 4.0,
+            py1 + 7.5,
+            f"Error ({u_lbl})",
+            fontName=FONT_BOLD,
+            fontSize=6.6,
+            fillColor=col_lbl,
+            textAnchor="end",
+        )
+    )
+    d.add(
+        String(
+            px0 + pw / 2.0,
+            4.5,
+            f"Carga aplicada ({u_lbl})",
+            fontName=FONT_BOLD,
+            fontSize=6.7,
+            fillColor=col_lbl,
+            textAnchor="middle",
+        )
+    )
+
+    pts_valid = [pt for pt in (puntos or []) if _parse_real_num(pt.get("carga_conocida")) is not None]
+    xs_all = [float(_parse_real_num(pt.get("carga_conocida")) or 0.0) for pt in pts_valid]
+    x_max = max(xs_all) if xs_all else 0.0
+
+    if not pts_valid or x_max <= 0.0:
+        # Plano cartesiano vacío limpio para borradores sin capturas
+        mid_y = (py0 + py1) / 2.0
+        d.add(Rect(px0, py0, pw, ph, fillColor=colors.white, strokeColor=col_axis, strokeWidth=0.6))
+        d.add(Line(px0, mid_y, px1, mid_y, strokeColor=col_zero, strokeWidth=0.7, strokeDashArray=[3, 2]))
+        d.add(String(px0 - 5.0, mid_y - 2.3, _fmt_d(0.0, div_e, sep_miles=False), fontName=FONT_REGULAR, fontSize=6.8, fillColor=col_lbl, textAnchor="end"))
+        d.add(
+            String(
+                px0 + pw / 2.0,
+                mid_y + 4.5,
+                "Capture puntos de linealidad para visualizar la gráfica de error.",
+                fontName=FONT_REGULAR,
+                fontSize=7.5,
+                fillColor=TEXT_LABEL,
+                textAnchor="middle",
+            )
+        )
+        renderPDF.draw(d, c, x, y - box_h)
+        return y - box_h
+
+    # Extraer series Antes / Después ordenadas por carga
+    ordered = sorted(pts_valid, key=lambda r: float(_parse_real_num(r.get("carga_conocida")) or 0.0))
+    pts_ini: List[Tuple[float, float]] = []
+    pts_fin: List[Tuple[float, float]] = []
+    for pt in ordered:
+        xv = float(_parse_real_num(pt.get("carga_conocida")) or 0.0)
+        ei = _parse_real_num(pt.get("error_inicial"))
+        ef = _parse_real_num(pt.get("error_final"))
+        if ei is not None:
+            pts_ini.append((xv, ei))
+        if ef is not None:
+            pts_fin.append((xv, ef))
+
+    e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
+    emt_segs = _build_emt_step_segments(clase, e_load, x_max)
+    max_emt = max((seg[2] for seg in emt_segs), default=e_load)
+    max_ini = max((abs(v) for _, v in pts_ini), default=0.0)
+    max_fin = max((abs(v) for _, v in pts_fin), default=0.0)
+    y_max = max(max_ini, max_fin, max_emt) * 1.25
+    y_max = max(y_max, 2.0 * max(e_load, 1e-6))
+
+    def _mx(xv: float) -> float:
+        return px0 + (max(0.0, min(x_max, xv)) / x_max) * pw
+
+    def _my(yv: float) -> float:
+        clamped = max(-y_max, min(y_max, yv))
+        return py0 + ((clamped + y_max) / (2.0 * y_max)) * ph
+
+    # 1. Envolvente ±EMT escalonada (relleno #F8FAFC + contorno punteado #94A3B8)
+    upper_pts: List[Tuple[float, float]] = []
+    lower_pts: List[Tuple[float, float]] = []
+    for sx0, sx1, emt_y in emt_segs:
+        x_a = _mx(sx0)
+        x_b = _mx(sx1)
+        y_up = _my(emt_y)
+        y_dn = _my(-emt_y)
+        upper_pts.extend([(x_a, y_up), (x_b, y_up)])
+        lower_pts.extend([(x_a, y_dn), (x_b, y_dn)])
+
+    if upper_pts and lower_pts:
+        poly_coords: List[float] = []
+        for cx_p, cy_p in upper_pts:
+            poly_coords.extend([cx_p, cy_p])
+        for cx_p, cy_p in reversed(lower_pts):
+            poly_coords.extend([cx_p, cy_p])
+        d.add(Polygon(poly_coords, fillColor=col_emt_fill, strokeColor=None, strokeWidth=0))
+
+    # 2. Cuadrícula horizontal y etiquetas eje Y simétricas
+    y_ticks = [-y_max, -y_max * 0.5, 0.0, y_max * 0.5, y_max] if ph >= 64.0 else [-y_max, 0.0, y_max]
+    for yt in y_ticks:
+        yy = _my(yt)
+        if abs(yt) < 1e-12:
+            d.add(Line(px0, yy, px1, yy, strokeColor=col_zero, strokeWidth=0.7))
         else:
-            col_gap = 10.0
-            cw = (inner_w - col_gap) / 2.0
-            left_pars: List[Tuple[Paragraph, float]] = []
-            right_pars: List[Tuple[Paragraph, float]] = []
-            lh = 0.0
-            rh = 0.0
-            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS[:2]):
-                par = Paragraph(raw_it, st)
-                _, ph = par.wrapOn(c, cw, 200.0)
-                left_pars.append((par, ph))
-                lh += ph + (i_gap if idx_it > 0 else 0.0)
-            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS[2:]):
-                par = Paragraph(raw_it, st)
-                _, ph = par.wrapOn(c, cw, 200.0)
-                right_pars.append((par, ph))
-                rh += ph + (i_gap if idx_it > 0 else 0.0)
-            body_h = max(lh, rh)
-            cols_pars = [left_pars, right_pars]
+            d.add(Line(px0, yy, px1, yy, strokeColor=col_grid, strokeWidth=0.6))
+        d.add(Line(px0 - 2.5, yy, px0, yy, strokeColor=col_axis, strokeWidth=0.6))
+        lbl_y = _fmt_d(yt, div_e, sep_miles=True) if div_e else f"{yt:.2f}"
+        d.add(
+            String(
+                px0 - 4.5,
+                yy - 2.3,
+                lbl_y,
+                fontName=FONT_REGULAR,
+                fontSize=6.6,
+                fillColor=col_lbl,
+                textAnchor="end",
+            )
+        )
 
-        total_h = pad_v + title_fs + t_gap + body_h + pad_v
-        chosen = (fs, lead, title_fs, pad_v, t_gap, i_gap, two_col, total_h, cols_pars)
-        if total_h <= avail_h:
-            break
+    # Contornos ±EMT encima de cuadrícula tenue
+    if upper_pts and lower_pts:
+        u_flat = [coord for pt in upper_pts for coord in pt]
+        l_flat = [coord for pt in lower_pts for coord in pt]
+        d.add(PolyLine(u_flat, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
+        d.add(PolyLine(l_flat, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
 
-    assert chosen is not None
-    fs, _lead, title_fs, pad_v, t_gap, i_gap, two_col, box_h, cols_pars = chosen
+    # Ejes principales X / Y
+    d.add(Line(px0, py0, px0, py1, strokeColor=col_axis, strokeWidth=0.8))
+    d.add(Line(px0, py0, px1, py0, strokeColor=col_axis, strokeWidth=0.8))
 
-    c.setFillColor(SUMMARY_BG)
-    c.setStrokeColor(SUMMARY_BORDER)
-    c.setLineWidth(0.55)
-    c.rect(x, y - box_h, width, box_h, stroke=1, fill=1)
-    c.setFillColor(PESA_RED)
-    c.rect(x, y - box_h, accent_w, box_h, stroke=0, fill=1)
+    # Ticks eje X evitando solapamientos (0 + cargas medidas)
+    x_cands = [0.0] + sorted(set(xs_all))
+    last_lbl_x = -999.0
+    for xv in x_cands:
+        xx = _mx(xv)
+        d.add(Line(xx, py0 - 2.5, xx, py0, strokeColor=col_axis, strokeWidth=0.6))
+        d.add(Line(xx, py0, xx, py1, strokeColor=col_grid, strokeWidth=0.4))
+        is_last = abs(xv - x_cands[-1]) < 1e-9
+        if is_last or (xx - last_lbl_x >= 34.0 and (px1 - xx >= 24.0 or is_last)):
+            # Si el último tick chocaría con el anterior, omitir si está muy cerca salvo 0
+            if is_last and xx - last_lbl_x < 26.0 and last_lbl_x > px0:
+                pass
+            else:
+                lbl_x = _fmt_num(xv, sep_miles=True)
+                d.add(
+                    String(
+                        xx,
+                        py0 - 10.0,
+                        lbl_x,
+                        fontName=FONT_REGULAR,
+                        fontSize=6.6,
+                        fillColor=col_lbl,
+                        textAnchor="middle",
+                    )
+                )
+                last_lbl_x = xx
 
-    c.setFillColor(TEXT_DARK)
-    c.setFont(FONT_BOLD, title_fs)
-    title_y = y - pad_v - title_fs * 0.82
-    c.drawString(x + pad_left, title_y, "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS")
+    # 3. Serie Error Inicial (Antes): polilínea punteada gris oscuro + cuadrados huecos
+    if len(pts_ini) >= 2:
+        ini_flat = [coord for xv, yv in pts_ini for coord in (_mx(xv), _my(yv))]
+        d.add(PolyLine(ini_flat, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
+    for xv, yv in pts_ini:
+        cx_p, cy_p = _mx(xv), _my(yv)
+        d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=1.0))
 
-    start_body_y = title_y - title_fs * 0.2 - t_gap
-    if not two_col:
-        curr = start_body_y
-        for par, ph in cols_pars[0]:
-            par.drawOn(c, x + pad_left, curr - ph)
-            curr -= (ph + i_gap)
-    else:
-        col_gap = 10.0
-        cw = (inner_w - col_gap) / 2.0
-        for col_idx, col_list in enumerate(cols_pars):
-            cx = x + pad_left + col_idx * (cw + col_gap)
-            curr = start_body_y
-            for par, ph in col_list:
-                par.drawOn(c, cx, curr - ph)
-                curr -= (ph + i_gap)
+    # 4. Serie Error Final (Después): polilínea sólida roja + círculos rellenos
+    if len(pts_fin) >= 2:
+        fin_flat = [coord for xv, yv in pts_fin for coord in (_mx(xv), _my(yv))]
+        d.add(PolyLine(fin_flat, strokeColor=col_red, strokeWidth=1.6))
+    for xv, yv in pts_fin:
+        cx_p, cy_p = _mx(xv), _my(yv)
+        d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.45))
 
+    renderPDF.draw(d, c, x, y - box_h)
     return y - box_h
 
 
@@ -1046,7 +1271,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     clase = nom_info["clase"]
     tramos = nom_info["tramos"]
 
-    mediciones_raw = datos.get("mediciones") or []
+    mediciones_raw = filtrar_puntos_linealidad_medidos(datos.get("mediciones") or [])
     eval_res = evaluar_mediciones_nom010(
         clase=clase,
         division_e=div_e,
@@ -1077,15 +1302,16 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         "clase_exactitud": "M1 / F1",
         "material": "",
     }]
-    compact_p1 = len(pat_src) >= 4
-    sec_bar_h = 15.0 if compact_p1 else 16.0
-    sec_bar_after = 3.0 if compact_p1 else 4.0
-    sec_gap = 7.5 if compact_p1 else 10.5
-    kv_v_pad = 3.2 if compact_p1 else 4.5
-    kv_min_h = 24.5 if compact_p1 else 27.5
-    kv_lead = 9.8 if compact_p1 else FONT_FIELD_VALUE[3]
-    emt_hdr_h = 15.0 if compact_p1 else 16.5
-    emt_row_h = 15.0 if compact_p1 else 17.0
+    n_pat = len(pat_src)
+    compact_p1 = n_pat >= 4
+    sec_bar_h = 14.5 if compact_p1 else 15.0
+    sec_bar_after = 2.8 if compact_p1 else 3.2
+    sec_gap = 6.5 if compact_p1 else 7.5
+    kv_v_pad = 3.0 if compact_p1 else 3.5
+    kv_min_h = 23.5 if compact_p1 else 25.5
+    kv_lead = 9.6 if compact_p1 else 10.4
+    emt_hdr_h = 14.5 if compact_p1 else 15.0
+    emt_row_h = 14.5 if compact_p1 else 15.5
 
     # Sección 1: Cliente y Servicio
     y = _draw_section_bar(c, margin, y, usable_w, "1. DATOS DEL CLIENTE Y SERVICIO", bar_h=sec_bar_h, after_gap=sec_bar_after)
@@ -1193,20 +1419,26 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         or "Trazabilidad metrológica garantizada mediante certificados de calibración vigentes con referencia al CENAM conforme a NOM-EM-020-SE-2020."
     )
 
-    if len(pat_src) <= 3:
-        sig_target_top = 146.0
-    elif len(pat_src) <= 6:
-        sig_target_top = 138.0
+    if n_pat <= 2:
+        sig_target_top = 132.0
+        chart_target_h = 174.0
+    elif n_pat == 3:
+        sig_target_top = 130.0
+        chart_target_h = 145.0
+    elif n_pat <= 6:
+        sig_target_top = 126.0
+        chart_target_h = 120.0
     else:
-        sig_target_top = 124.0
+        sig_target_top = 118.0
+        chart_target_h = 88.0
 
     # Perfiles: (p_fs, p_lead, hdr_fs, hdr_h_pt, v_pad_pt, tr_fs, tr_lead, s_gap_mm, s_img_mm, reserve_below_pt)
     pat_profiles = [
-        (FONT_TABLE_CELL[1], 9.6, FONT_TABLE_HEADER[1], 16.5, 5.8, FONT_NOTE_SMALL[1], 10.0, 19.5, 16.0, 260.0),
-        (FONT_TABLE_CELL[1], 9.2, FONT_TABLE_HEADER[1], 15.0, 4.0, FONT_NOTE_SMALL[1], 9.5, 17.5, 14.5, 224.0),
-        (7.0, 8.2, 7.0, 13.5, 3.0, 7.0, 8.5, 15.5, 13.0, 190.0),
-        (5.5, 6.5, 6.0, 11.5, 2.0, 6.2, 7.2, 13.0, 10.5, 162.0),
-        (4.9, 5.8, 5.5, 10.5, 1.5, 5.6, 6.5, 12.0, 9.5, 150.0),
+        (FONT_TABLE_CELL[1], 9.4, FONT_TABLE_HEADER[1], 16.0, 5.2, FONT_NOTE_SMALL[1], 9.8, 17.0, 14.0, 302.0),
+        (FONT_TABLE_CELL[1], 9.0, FONT_TABLE_HEADER[1], 14.5, 3.8, FONT_NOTE_SMALL[1], 9.2, 16.0, 13.5, 278.0),
+        (7.0, 8.2, 7.0, 13.5, 3.0, 7.0, 8.5, 14.5, 12.5, 245.0),
+        (5.5, 6.5, 6.0, 11.5, 2.0, 6.2, 7.2, 12.5, 10.0, 195.0),
+        (4.8, 5.7, 5.4, 10.0, 1.4, 5.5, 6.4, 11.5, 9.0, 178.0),
     ]
 
     chosen_layout = None
@@ -1299,19 +1531,38 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             cx += cw
         y -= row_h
 
-    y -= 4.5
+    y -= 4.0
     par_traz.drawOn(c, margin + 3.0, y - traz_ph)
-    y -= (traz_ph + (6.5 if compact_p1 else 9.0))
+    y -= (traz_ph + (5.5 if compact_p1 else 7.0))
 
-    # Bloque técnico de equilibrio visual en Hoja 1 (entre Patrones y Firmas)
-    avail_alcance = max(32.0, y - sig_target_top - 10.0)
-    y_after_alc = _draw_alcance_servicio_block(c, margin, y, usable_w, avail_alcance, compact=compact_p1)
+    # Gráfica vectorial de Error de Linealidad (Antes vs. Después vs. ±EMT) entre Patrones y Firmas
+    avail_chart = max(56.0, y - sig_target_top - 8.0)
+    if n_pat <= 2:
+        eff_chart_h = max(145.0 if avail_chart >= 145.0 else avail_chart, min(180.0, max(chart_target_h, avail_chart - 4.0)))
+    elif n_pat == 3:
+        eff_chart_h = min(150.0, max(120.0 if avail_chart >= 120.0 else avail_chart, chart_target_h))
+    else:
+        eff_chart_h = min(125.0, chart_target_h)
+    eff_chart_h = max(56.0, min(avail_chart, eff_chart_h))
+
+    y_after_chart = _draw_grafica_error_linealidad(
+        c,
+        margin,
+        y,
+        usable_w,
+        eff_chart_h,
+        puntos=puntos,
+        clase=clase,
+        div_e=div_e,
+        e_en_unidad_carga=float(nom_info.get("e_en_unidad_carga") or _parse_real_num(div_e) or 1.0),
+        unidad_med=unidad_med,
+    )
 
     # Sección 5: Firmas abiertas minimalistas (SIN contornos ni textos duplicados)
-    if y_after_alc - sig_target_top > 28.0:
-        sig_top = min(y_after_alc - 12.0, min(sig_target_top + 26.0, y_after_alc - 20.0))
+    if y_after_chart - sig_target_top > 24.0:
+        sig_top = min(y_after_chart - 10.0, min(sig_target_top + 22.0, y_after_chart - 16.0))
     else:
-        sig_top = min(y_after_alc - 8.0, sig_target_top)
+        sig_top = min(y_after_chart - 6.0, sig_target_top)
     sig_bar_bottom = _draw_section_bar(
         c, margin, sig_top, usable_w,
         "5. FIRMAS DE RESPONSABILIDAD",
@@ -1703,24 +1954,30 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             0.14 * usable_w, 0.13 * usable_w, 0.12 * usable_w, 0.16 * usable_w,
         ]
         sust_headers = ["N", "Pesas", "Agua", "Agua+Pesas", "Indicación", "Regreso", "Error", "EMT Servicio"]
-        lin_src = puntos[:18] if puntos else [{}]
-        sust_rows: List[List[Tuple[str, Any, str]]] = []
-        for idx_s, pt in enumerate(lin_src, start=1):
-            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
-            sust_rows.append([
-                (str(pt.get("punto") or idx_s), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_num(pt.get("agua")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("regreso"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
-            ])
-        y = _draw_table_block(
-            c, margin, y, sust_cols, sust_headers, sust_rows,
-            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
-        )
+        if puntos:
+            sust_rows: List[List[Tuple[str, Any, str]]] = []
+            for idx_s, pt in enumerate(puntos[:18], start=1):
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+                sust_rows.append([
+                    (str(pt.get("punto") or idx_s), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_num(pt.get("agua")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("regreso"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
+                ])
+            y = _draw_table_block(
+                c, margin, y, sust_cols, sust_headers, sust_rows,
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+            )
+        else:
+            y = _draw_table_block(
+                c, margin, y, [usable_w], ["Puntos de Linealidad - Cargas de Sustitución"],
+                [[("Sin puntos de linealidad registrados en la orden.", TEXT_LABEL, FONT_OBLIQUE)]],
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+            )
     else:
         y = _draw_section_bar(
             c, margin, y, usable_w, "8. LINEALIDAD (ANTES VS. DESPUÉS)",
@@ -1731,26 +1988,29 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             0.16 * usable_w, 0.14 * usable_w, 0.18 * usable_w,
         ]
         lin_headers = ["Punto", f"Carga ({unidad_med})", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio"]
-        lin_src = puntos[:18] if puntos else [{
-            "punto": 1, "carga_conocida": 0, "indicacion_inicial": None, "error_inicial": None,
-            "indicacion_final": None, "error_final": None, "emt_valor": 0,
-        }]
-        lin_rows: List[List[Tuple[str, Any, str]]] = []
-        for idx_pt, pt in enumerate(lin_src, start=1):
-            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
-            lin_rows.append([
-                (str(pt.get("punto") or idx_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_num(pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("indicacion_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
-            ])
-        y = _draw_table_block(
-            c, margin, y, lin_cols, lin_headers, lin_rows,
-            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
-        )
+        if puntos:
+            lin_rows: List[List[Tuple[str, Any, str]]] = []
+            for idx_pt, pt in enumerate(puntos[:18], start=1):
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+                lin_rows.append([
+                    (str(pt.get("punto") or idx_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_num(pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
+                ])
+            y = _draw_table_block(
+                c, margin, y, lin_cols, lin_headers, lin_rows,
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+            )
+        else:
+            y = _draw_table_block(
+                c, margin, y, [usable_w], ["Puntos de Linealidad (Antes vs. Después)"],
+                [[("Sin puntos de linealidad registrados en la orden.", TEXT_LABEL, FONT_OBLIQUE)]],
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+            )
 
     # Barra resumen global homogénea con Secciones 6 y 7
     y -= 2.5

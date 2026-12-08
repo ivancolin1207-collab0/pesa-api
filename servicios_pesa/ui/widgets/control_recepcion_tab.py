@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 from PyQt6.QtCore import (
     QObject,
+    QRect,
     QRectF,
     QRunnable,
     QSettings,
@@ -29,7 +30,7 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -45,6 +46,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -58,6 +60,7 @@ from services.control_recepcion_service import (
     ControlRecepcionDesktopRepo,
     calcular_kpis_control_recepcion,
     exportar_control_recepcion_xlsx,
+    exportar_historial_descargas_xlsx,
     filtrar_filas_control_recepcion,
     formatear_fecha_corta_es,
     formatear_fecha_hora_corta_es,
@@ -108,7 +111,7 @@ _FIXED_COL_WIDTHS: dict[int, int] = {
     _COL_REALIZADAS: 68,
     _COL_EN_BLANCO: 80,
     _COL_FECHAS: 188,
-    _COL_DESCARGA: 158,
+    _COL_DESCARGA: 172,
 }
 
 _MIN_STRETCH_WIDTHS: dict[int, int] = {
@@ -482,6 +485,108 @@ class _ExportExcelTask(QRunnable):
                 pass
         except Exception as exc:
             logger.exception("Error exportando Control de Recepción a Excel")
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _FetchHistorialDescargasTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        periodo: str,
+        usuario: str,
+        tipo: str,
+        folio: str,
+        q: str,
+        page: int,
+        limit: int = 35,
+    ):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._periodo = periodo
+        self._usuario = usuario
+        self._tipo = tipo
+        self._folio = folio
+        self._q = q
+        self._page = page
+        self._limit = limit
+
+    def run(self) -> None:
+        try:
+            data = ControlRecepcionDesktopRepo.fetch_historial_descargas(
+                periodo=self._periodo,
+                usuario=self._usuario,
+                tipo=self._tipo,
+                folio=self._folio,
+                q=self._q,
+                page=self._page,
+                limit=self._limit,
+            )
+            try:
+                self.signals.finished.emit(data)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error cargando Historial de Descargas")
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _RegisterExcelExportTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        nombre_archivo: str,
+        folios_resumen: str,
+        cantidad_archivos: int,
+        updated_by: str,
+        user_role: str,
+    ):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._nombre_archivo = nombre_archivo
+        self._folios_resumen = folios_resumen
+        self._cantidad_archivos = cantidad_archivos
+        self._updated_by = updated_by
+        self._user_role = user_role
+
+    def run(self) -> None:
+        try:
+            res = ControlRecepcionDesktopRepo.registrar_export_excel(
+                nombre_archivo=self._nombre_archivo,
+                folios_resumen=self._folios_resumen,
+                cantidad_archivos=self._cantidad_archivos,
+                updated_by=self._updated_by,
+                user_role=self._user_role,
+            )
+            try:
+                self.signals.finished.emit(res)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.debug("Registro Excel omitido: %s", exc)
+
+
+class _ExportHistorialExcelTask(QRunnable):
+    def __init__(self, items: list[dict[str, Any]], output_path: str):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._items = items
+        self._output_path = output_path
+
+    def run(self) -> None:
+        try:
+            out = exportar_historial_descargas_xlsx(self._items, self._output_path)
+            try:
+                self.signals.finished.emit(out)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error exportando Historial de Descargas a Excel")
             try:
                 self.signals.error.emit(str(exc))
             except RuntimeError:
@@ -994,10 +1099,10 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 f_btn = QFont(option.font)
                 f_btn.setPixelSize(10)
                 f_btn.setWeight(QFont.Weight.DemiBold)
-                bw = min(max(118.0, rect.width() - 12.0), 144.0)
-                bh = 24.0
+                bw = min(max(126.0, rect.width() - 12.0), 156.0)
+                bh = 23.0
                 bx = rect.center().x() - bw / 2.0
-                by = rect.top() + 7.0
+                by = rect.top() + 5.0
                 b_rect = QRectF(bx, by, bw, bh)
                 painter.setBrush(QColor(_P["sem_green_btn_bg"]))
                 painter.setPen(QPen(QColor(_P["sem_green_btn_border"]), 1.0))
@@ -1008,13 +1113,38 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 el_ag = QFontMetrics(f_btn).elidedText(lbl_again, Qt.TextElideMode.ElideRight, int(bw - 10))
                 painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, el_ag)
 
+                tot_d = max(1, int(fila_d.get("total_descargas") or 1))
+                ts_short = formatear_fecha_hora_corta_es(ult_at) if len(ult_at) >= 10 else ult_at[:16]
+                hist_lbl = f"Hist. ({tot_d})"
+
                 f_ts = QFont(option.font)
                 f_ts.setPixelSize(10)
                 f_ts.setWeight(QFont.Weight.Normal)
+                f_hist = QFont(option.font)
+                f_hist.setPixelSize(10)
+                f_hist.setWeight(QFont.Weight.DemiBold)
+                f_hist.setUnderline(True)
+
+                ts_prefix = f"{ts_short} · "
+                w_ts = QFontMetrics(f_ts).horizontalAdvance(ts_prefix)
+                w_h = QFontMetrics(f_hist).horizontalAdvance(hist_lbl)
+                tot_w = w_ts + w_h
+                start_x = max(rect.left() + 4.0, rect.center().x() - tot_w / 2.0)
+
                 painter.setFont(f_ts)
                 painter.setPen(txt_secondary)
-                ts_rect = QRectF(rect.left() + 4.0, rect.top() + 34.0, rect.width() - 8.0, 16.0)
-                painter.drawText(ts_rect, Qt.AlignmentFlag.AlignCenter, ult_at[:16])
+                painter.drawText(
+                    QRectF(start_x, rect.top() + 33.0, w_ts + 2.0, 17.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    ts_prefix,
+                )
+                painter.setFont(f_hist)
+                painter.setPen(QColor(_P["brand_accent"]))
+                painter.drawText(
+                    QRectF(start_x + w_ts, rect.top() + 33.0, w_h + 4.0, 17.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    hist_lbl,
+                )
 
             painter.restore()
             return
@@ -1729,6 +1859,297 @@ class DescargarLoteDialog(QDialog):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Historial de Descargas — Tarjetas Resumen y Delegate Minimalista (6 columnas)
+# ══════════════════════════════════════════════════════════════════════════════
+_HIST_COL_FECHA = 0
+_HIST_COL_USUARIO = 1
+_HIST_COL_TIPO = 2
+_HIST_COL_FOLIOS = 3
+_HIST_COL_EMPRESA = 4
+_HIST_COL_ARCHIVO = 5
+
+_HIST_HEADERS = [
+    "FECHA Y HORA",
+    "QUIÉN DESCARGÓ",
+    "TIPO",
+    "FOLIO(S)",
+    "EMPRESA / SERVICIO",
+    "ARCHIVO DESCARGADO",
+]
+_HIST_ROW_H = 48
+
+
+class _HistSummaryCard(QFrame):
+    """Tarjeta métrica minimalista para el resumen de Historial de Descargas."""
+
+    def __init__(
+        self,
+        title: str,
+        accent_role: str = "neutral",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("hist_summary_card")
+        self._accent_role = accent_role
+        self.setMinimumHeight(68)
+        self.setMaximumHeight(82)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+
+        self._lbl_title = QLabel(title.upper())
+        f_t = QFont()
+        f_t.setPointSize(8)
+        f_t.setWeight(QFont.Weight.DemiBold)
+        self._lbl_title.setFont(f_t)
+        lay.addWidget(self._lbl_title)
+
+        self._lbl_val = QLabel("0")
+        f_v = QFont()
+        f_v.setPointSize(15)
+        f_v.setWeight(QFont.Weight.Bold)
+        self._lbl_val.setFont(f_v)
+        lay.addWidget(self._lbl_val)
+
+        self._lbl_sub = QLabel("—")
+        f_s = QFont()
+        f_s.setPointSize(8)
+        self._lbl_sub.setFont(f_s)
+        lay.addWidget(self._lbl_sub)
+
+        self.apply_theme(False)
+
+    def set_data(self, value: str, subtitle: str = "") -> None:
+        self._lbl_val.setText(str(value or "0"))
+        sub_txt = str(subtitle or "").strip() or "Sin actividad en el periodo"
+        self._lbl_sub.setText(sub_txt)
+        self._lbl_sub.setToolTip(f"{self._lbl_val.text()} — {sub_txt}")
+
+    def apply_theme(self, is_dark: bool = False) -> None:
+        from ui.theme import PALETTE as _P
+        _ = is_dark
+        accent_map = {
+            "brand": _P["brand_accent"],
+            "blue": _P["sem_blue_accent"],
+            "green": _P["sem_green_accent"],
+            "amber": _P["sem_amber_accent"],
+            "neutral": _P["text_primary"],
+        }
+        val_color = accent_map.get(self._accent_role, _P["text_primary"])
+        self.setStyleSheet(
+            f"QFrame#hist_summary_card {{"
+            f" background-color: {_P['surface']};"
+            f" border: 1px solid {_P['border']};"
+            f" border-radius: 10px;"
+            f"}}"
+        )
+        self._lbl_title.setStyleSheet(f"color: {_P['text_secondary']}; background: transparent; border: none;")
+        self._lbl_val.setStyleSheet(f"color: {val_color}; background: transparent; border: none;")
+        self._lbl_sub.setStyleSheet(f"color: {_P['text_tertiary']}; background: transparent; border: none;")
+
+
+class HistorialDescargasCellDelegate(QStyledItemDelegate):
+    """Delegate de dos niveles para las 6 columnas del Historial de Descargas."""
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(max(40, option.rect.width()), _HIST_ROW_H)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        from ui.theme import PALETTE as _P
+        if not painter.isActive():
+            return
+
+        ev = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(ev, dict):
+            ev = index.sibling(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+        if not isinstance(ev, dict):
+            super().paint(painter, option, index)
+            return
+
+        col = index.column()
+        row = index.row()
+        rect = option.rect
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            bg_key = "surface_hover" if hovered else ("surface" if row % 2 == 0 else "surface_muted")
+            painter.fillRect(rect, QColor(_P[bg_key]))
+            painter.setPen(QColor(_P["border"]))
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+
+            r = rect.adjusted(10, 5, -10, -5)
+            f_main = QFont(option.font)
+            f_main.setPointSizeF(9.0)
+            f_main.setWeight(QFont.Weight.DemiBold)
+            f_sub = QFont(option.font)
+            f_sub.setPointSizeF(8.0)
+            f_sub.setWeight(QFont.Weight.Normal)
+            fm_main = QFontMetrics(f_main)
+            fm_sub = QFontMetrics(f_sub)
+
+            top_rect = QRect(r.left(), r.top() + 1, r.width(), 19)
+            bot_rect = QRect(r.left(), r.top() + 20, r.width(), 17)
+
+            if col == _HIST_COL_FECHA:
+                l1 = str(ev.get("dia_legible") or ev.get("fecha_iso") or "").strip()
+                l2 = str(ev.get("hora_str") or "").strip()
+                if not l1:
+                    raw_ts = str(ev.get("descargado_at_str") or "").strip()
+                    parts = raw_ts.split()
+                    l1 = parts[0] if parts else "—"
+                    l2 = parts[1] if len(parts) > 1 else l2
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(l1 or "—", Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(l2 or "h.", Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _HIST_COL_USUARIO:
+                usr = str(ev.get("descargado_por") or "Usuario").strip()
+                rol = str(ev.get("descargado_por_rol") or "Control de Recepción").strip()
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(usr, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(rol, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _HIST_COL_TIPO:
+                tipo = str(ev.get("tipo_descarga") or "PDF").strip().upper()
+                if tipo == "ZIP":
+                    bg_c, fg_c, dot_c, lbl = (
+                        _P["sem_blue_bg"], _P["sem_blue_fg"], _P["sem_blue_accent"], "Lote ZIP"
+                    )
+                elif tipo == "EXCEL":
+                    bg_c, fg_c, dot_c, lbl = (
+                        _P["sem_green_bg"], _P["sem_green_fg"], _P["sem_green_accent"], "Excel"
+                    )
+                else:
+                    bg_c, fg_c, dot_c, lbl = (
+                        _P["sem_amber_bg"], _P["sem_amber_fg"], _P["brand_accent"], "PDF"
+                    )
+                f_pill = QFont(option.font)
+                f_pill.setPointSizeF(8.3)
+                f_pill.setWeight(QFont.Weight.DemiBold)
+                fm_pill = QFontMetrics(f_pill)
+                pw = min(r.width(), fm_pill.horizontalAdvance(lbl) + 24)
+                ph = 22
+                py = rect.top() + (rect.height() - ph) // 2
+                pill_rect = QRectF(float(r.left()), float(py), float(max(pw, 56)), float(ph))
+                painter.setBrush(QColor(bg_c))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(pill_rect, 11.0, 11.0)
+                painter.setBrush(QColor(dot_c))
+                painter.drawEllipse(QRectF(pill_rect.left() + 8.0, pill_rect.center().y() - 3.0, 6.0, 6.0))
+                painter.setFont(f_pill)
+                painter.setPen(QColor(fg_c))
+                txt_r = QRectF(pill_rect.left() + 18.0, pill_rect.top(), pill_rect.width() - 22.0, pill_rect.height())
+                painter.drawText(txt_r, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
+
+            elif col == _HIST_COL_FOLIOS:
+                l1 = str(ev.get("folios_resumen") or ev.get("grupo_key") or "—").strip()
+                cca = str(ev.get("cca_anotado") or "").strip()
+                id_inst = str(ev.get("id_instrumento") or "").strip()
+                sub_parts: list[str] = []
+                if cca:
+                    sub_parts.append(f"CCA: {cca}")
+                if id_inst:
+                    sub_parts.append(id_inst)
+                if not sub_parts:
+                    cant = int(ev.get("cantidad_archivos") or 1)
+                    gk = str(ev.get("grupo_key") or "").strip()
+                    if gk and gk != l1:
+                        sub_parts.append(gk)
+                    elif cant > 1:
+                        sub_parts.append(f"{cant} archivos")
+                l2 = " · ".join(sub_parts) if sub_parts else "Registro individual"
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(l1, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(l2, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _HIST_COL_EMPRESA:
+                emp = str(ev.get("empresa") or "—").strip()
+                srv = str(ev.get("servicio") or "Control de Recepción").strip()
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(emp, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(srv, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _HIST_COL_ARCHIVO:
+                fname = str(ev.get("nombre_archivo") or "").strip()
+                if not fname:
+                    gk = str(ev.get("grupo_key") or ev.get("folios_resumen") or "documento").strip()
+                    ext = {"ZIP": ".zip", "EXCEL": ".xlsx"}.get(
+                        str(ev.get("tipo_descarga") or "PDF").upper(), ".pdf"
+                    )
+                    fname = f"{gk}{ext}"
+                cant = int(ev.get("cantidad_archivos") or 1)
+                tipo = str(ev.get("tipo_descarga") or "PDF").upper()
+                sub_f = (
+                    f"{cant} archivo(s) empaquetados"
+                    if tipo == "ZIP" and cant > 1
+                    else (f"{cant} grupo(s) exportados" if tipo == "EXCEL" else "Archivo descargado")
+                )
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(fname, Qt.TextElideMode.ElideMiddle, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(sub_f, Qt.TextElideMode.ElideRight, r.width()),
+                )
+        finally:
+            painter.restore()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # ControlRecepcionTab — Pestaña Principal
 # ══════════════════════════════════════════════════════════════════════════════
 class ControlRecepcionTab(QWidget):
@@ -1744,6 +2165,7 @@ class ControlRecepcionTab(QWidget):
         self.setProperty("canvas", True)
 
         self._pool = QThreadPool.globalInstance()
+        self._active_view: str = "seguimiento"  # seguimiento | historial
         self._all_filas: list[dict[str, Any]] = []
         self._filtered_filas: list[dict[str, Any]] = []
         self._preset_fecha: str = "mes"  # hoy | semana | mes | todo
@@ -1756,10 +2178,28 @@ class ControlRecepcionTab(QWidget):
         self._swr_cache: dict[tuple[str, Optional[str], Optional[str], str], dict[str, Any]] = {}
         self._last_cache_key: Optional[tuple[str, Optional[str], Optional[str], str]] = None
 
+        # Estado de vista Historial de Descargas
+        self._hist_items: list[dict[str, Any]] = []
+        self._hist_resumen: dict[str, Any] = {}
+        self._hist_usuarios: list[str] = []
+        self._hist_periodo: str = "mes"  # hoy | semana | mes | todo
+        self._hist_folio_filter: str = ""
+        self._hist_page: int = 1
+        self._hist_total_pages: int = 1
+        self._hist_total: int = 0
+        self._hist_loading: bool = False
+        self._hist_fetch_seq: int = 0
+        self._hist_swr_cache: dict[tuple[str, str, str, str, str, int], dict[str, Any]] = {}
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(300)
         self._search_timer.timeout.connect(self._apply_local_filters)
+
+        self._hist_search_timer = QTimer(self)
+        self._hist_search_timer.setSingleShot(True)
+        self._hist_search_timer.setInterval(300)
+        self._hist_search_timer.timeout.connect(lambda: self.refresh_historial(page=1))
 
         self._build_ui()
         self.apply_theme()
@@ -1775,9 +2215,9 @@ class ControlRecepcionTab(QWidget):
             QTimer.singleShot(40, self.refresh)
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 14)
-        root.setSpacing(12)
+        root_outer = QVBoxLayout(self)
+        root_outer.setContentsMargins(20, 16, 20, 14)
+        root_outer.setSpacing(10)
 
         # ── 1. Cabecera con título + acciones ─────────────────────────────────
         hdr = QHBoxLayout()
@@ -1807,7 +2247,7 @@ class ControlRecepcionTab(QWidget):
         self._btn_refresh.setProperty("variant", "secondary")
         self._btn_refresh.setFixedHeight(36)
         self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_refresh.clicked.connect(self.refresh)
+        self._btn_refresh.clicked.connect(self._on_header_refresh_clicked)
         hdr.addWidget(self._btn_refresh)
 
         self._btn_export = QPushButton("Exportar Excel (.xlsx)")
@@ -1818,7 +2258,45 @@ class ControlRecepcionTab(QWidget):
         self._btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_export.clicked.connect(self._on_export_excel)
         hdr.addWidget(self._btn_export)
-        root.addLayout(hdr)
+        root_outer.addLayout(hdr)
+
+        # ── 1B. Selector segmentado de sub-vista ──────────────────────────────
+        seg_row = QHBoxLayout()
+        seg_row.setSpacing(10)
+        self._view_switch_frame = QFrame()
+        self._view_switch_frame.setObjectName("control_rec_view_switch")
+        sw_lay = QHBoxLayout(self._view_switch_frame)
+        sw_lay.setContentsMargins(4, 4, 4, 4)
+        sw_lay.setSpacing(4)
+
+        self._btn_view_seg = QPushButton("Seguimiento Operativo")
+        self._btn_view_seg.setCheckable(True)
+        self._btn_view_seg.setChecked(True)
+        self._btn_view_seg.setFixedHeight(30)
+        self._btn_view_seg.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_view_seg.clicked.connect(lambda: self._switch_view("seguimiento"))
+        sw_lay.addWidget(self._btn_view_seg)
+
+        self._btn_view_hist = QPushButton("Historial de Descargas")
+        self._btn_view_hist.setCheckable(True)
+        self._btn_view_hist.setChecked(False)
+        self._btn_view_hist.setFixedHeight(30)
+        self._btn_view_hist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_view_hist.clicked.connect(lambda: self._switch_view("historial"))
+        sw_lay.addWidget(self._btn_view_hist)
+
+        seg_row.addWidget(self._view_switch_frame)
+        seg_row.addStretch(1)
+        root_outer.addLayout(seg_row)
+
+        self._stacked = QStackedWidget()
+        root_outer.addWidget(self._stacked, 1)
+
+        # Página 0: Seguimiento Operativo (mismo layout operativo original)
+        self._page_seguimiento = QWidget()
+        root = QVBoxLayout(self._page_seguimiento)
+        root.setContentsMargins(0, 2, 0, 0)
+        root.setSpacing(12)
 
         # ── 2. Barra de 4 KPIs clicables monocromáticos ───────────────────────
         kpi_row = QHBoxLayout()
@@ -2012,6 +2490,171 @@ class ControlRecepcionTab(QWidget):
         pag.addWidget(self._btn_next)
         root.addLayout(pag)
 
+        self._stacked.addWidget(self._page_seguimiento)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Página 1: Historial de Descargas (Auditoría PDF / ZIP / Excel)
+        # ══════════════════════════════════════════════════════════════════════
+        self._page_historial = QWidget()
+        h_lay = QVBoxLayout(self._page_historial)
+        h_lay.setContentsMargins(0, 2, 0, 0)
+        h_lay.setSpacing(10)
+
+        h_cards_row = QHBoxLayout()
+        h_cards_row.setSpacing(12)
+        self._hist_cards: dict[str, _HistSummaryCard] = {
+            "eventos": _HistSummaryCard("Descargas Registradas", accent_role="brand"),
+            "pdfs": _HistSummaryCard("PDF Individuales", accent_role="amber"),
+            "zips": _HistSummaryCard("Lotes ZIP", accent_role="blue"),
+            "ultima": _HistSummaryCard("Última Descarga", accent_role="green"),
+        }
+        for c in self._hist_cards.values():
+            h_cards_row.addWidget(c, 1)
+        h_lay.addLayout(h_cards_row)
+
+        self._hist_filter_bar = QFrame()
+        self._hist_filter_bar.setObjectName("hist_rec_filter_bar")
+        hf_lay = QHBoxLayout(self._hist_filter_bar)
+        hf_lay.setContentsMargins(12, 8, 12, 8)
+        hf_lay.setSpacing(8)
+
+        self._hist_preset_btns: dict[str, QPushButton] = {}
+        for p_key, p_lbl in (
+            ("hoy", "Hoy"),
+            ("semana", "Esta Semana"),
+            ("mes", "Este Mes"),
+            ("todo", "Todo"),
+        ):
+            p_btn = QPushButton(p_lbl)
+            p_btn.setCheckable(True)
+            p_btn.setChecked(p_key == self._hist_periodo)
+            p_btn.setFixedHeight(32)
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            p_btn.clicked.connect(lambda _, k=p_key: self._on_hist_periodo_clicked(k))
+            self._hist_preset_btns[p_key] = p_btn
+            hf_lay.addWidget(p_btn)
+
+        self._cmb_hist_usuario = QComboBox()
+        self._cmb_hist_usuario.setMinimumWidth(165)
+        self._cmb_hist_usuario.setFixedHeight(32)
+        self._cmb_hist_usuario.addItem("Todos los usuarios", "")
+        self._cmb_hist_usuario.currentIndexChanged.connect(self._on_hist_filter_changed)
+        hf_lay.addWidget(self._cmb_hist_usuario)
+
+        self._cmb_hist_tipo = QComboBox()
+        self._cmb_hist_tipo.setMinimumWidth(145)
+        self._cmb_hist_tipo.setFixedHeight(32)
+        self._cmb_hist_tipo.addItem("Todos los tipos", "todos")
+        self._cmb_hist_tipo.addItem("PDF Individual", "PDF")
+        self._cmb_hist_tipo.addItem("Lote ZIP", "ZIP")
+        self._cmb_hist_tipo.addItem("Excel (.xlsx)", "EXCEL")
+        self._cmb_hist_tipo.currentIndexChanged.connect(self._on_hist_filter_changed)
+        hf_lay.addWidget(self._cmb_hist_tipo)
+
+        self._inp_hist_search = QLineEdit()
+        self._inp_hist_search.setMinimumWidth(150)
+        self._inp_hist_search.setFixedHeight(32)
+        self._inp_hist_search.setClearButtonEnabled(True)
+        self._inp_hist_search.setPlaceholderText("Buscar folio, usuario, empresa o archivo...")
+        self._inp_hist_search.textChanged.connect(lambda _: self._hist_search_timer.start())
+        hf_lay.addWidget(self._inp_hist_search, 1)
+
+        self._btn_hist_refresh = QPushButton("↻")
+        self._btn_hist_refresh.setToolTip("Actualizar bitácora de descargas")
+        self._btn_hist_refresh.setProperty("variant", "secondary")
+        self._btn_hist_refresh.setFixedSize(34, 32)
+        self._btn_hist_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hist_refresh.clicked.connect(lambda: self.refresh_historial(force_network=True))
+        hf_lay.addWidget(self._btn_hist_refresh)
+
+        self._btn_hist_export = QPushButton("Exportar Bitácora (.xlsx)")
+        self._btn_hist_export.setObjectName("btn_export_hist_xlsx")
+        self._btn_hist_export.setProperty("variant", "secondary")
+        self._btn_hist_export.setFixedHeight(32)
+        self._btn_hist_export.setIconSize(QSize(15, 15))
+        self._btn_hist_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hist_export.clicked.connect(self._on_export_historial)
+        hf_lay.addWidget(self._btn_hist_export)
+        h_lay.addWidget(self._hist_filter_bar)
+
+        # Chip de folio filtrado (cuando se llega desde "Hist. (N)")
+        self._hist_chip_bar = QFrame()
+        self._hist_chip_bar.setObjectName("hist_rec_chip_bar")
+        self._hist_chip_bar.setVisible(False)
+        hc_lay = QHBoxLayout(self._hist_chip_bar)
+        hc_lay.setContentsMargins(12, 6, 12, 6)
+        hc_lay.setSpacing(8)
+        self._lbl_hist_chip = QLabel("")
+        hc_lay.addWidget(self._lbl_hist_chip)
+        self._btn_hist_clear_folio = QPushButton("✕ Ver todos")
+        self._btn_hist_clear_folio.setFixedHeight(24)
+        self._btn_hist_clear_folio.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hist_clear_folio.clicked.connect(self._on_clear_hist_folio_filter)
+        hc_lay.addWidget(self._btn_hist_clear_folio)
+        hc_lay.addStretch(1)
+        h_lay.addWidget(self._hist_chip_bar)
+
+        # Tabla de Historial
+        self._hist_table_frame = QFrame()
+        self._hist_table_frame.setObjectName("hist_rec_table_frame")
+        htf_lay = QVBoxLayout(self._hist_table_frame)
+        htf_lay.setContentsMargins(1, 1, 1, 1)
+        htf_lay.setSpacing(0)
+
+        self._hist_table = QTableWidget(0, len(_HIST_HEADERS))
+        self._hist_table.setHorizontalHeaderLabels(_HIST_HEADERS)
+        self._hist_table.verticalHeader().setVisible(False)
+        self._hist_table.verticalHeader().setDefaultSectionSize(_HIST_ROW_H)
+        self._hist_table.setAlternatingRowColors(False)
+        self._hist_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._hist_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._hist_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._hist_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hist_table.setMouseTracking(True)
+        self._hist_table.setShowGrid(False)
+        self._hist_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._hist_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._hist_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._hist_table.horizontalHeader().setFixedHeight(34)
+        self._hist_table.horizontalHeader().setHighlightSections(False)
+        self._hist_delegate = HistorialDescargasCellDelegate(self._hist_table)
+        self._hist_table.setItemDelegate(self._hist_delegate)
+        htf_lay.addWidget(self._hist_table, 1)
+
+        self._lbl_hist_empty = QLabel("Sin descargas registradas para los filtros seleccionados.")
+        self._lbl_hist_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_hist_empty.setFixedHeight(36)
+        self._lbl_hist_empty.setVisible(False)
+        htf_lay.addWidget(self._lbl_hist_empty)
+        h_lay.addWidget(self._hist_table_frame, 1)
+
+        # Barra de paginación del historial
+        h_pag = QHBoxLayout()
+        h_pag.setSpacing(10)
+        self._lbl_hist_pag_info = QLabel("0 eventos")
+        self._lbl_hist_pag_info.setProperty("role", "muted")
+        h_pag.addWidget(self._lbl_hist_pag_info)
+        h_pag.addStretch(1)
+
+        self._btn_hist_prev = QPushButton("Anterior")
+        self._btn_hist_prev.setProperty("variant", "secondary")
+        self._btn_hist_prev.setFixedHeight(30)
+        self._btn_hist_prev.clicked.connect(self._on_hist_prev_page)
+        h_pag.addWidget(self._btn_hist_prev)
+
+        self._lbl_hist_page = QLabel("Página 1 de 1")
+        self._lbl_hist_page.setProperty("role", "fieldLabel")
+        h_pag.addWidget(self._lbl_hist_page)
+
+        self._btn_hist_next = QPushButton("Siguiente")
+        self._btn_hist_next.setProperty("variant", "secondary")
+        self._btn_hist_next.setFixedHeight(30)
+        self._btn_hist_next.clicked.connect(self._on_hist_next_page)
+        h_pag.addWidget(self._btn_hist_next)
+        h_lay.addLayout(h_pag)
+
+        self._stacked.addWidget(self._page_historial)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._distribute_column_widths()
@@ -2022,30 +2665,81 @@ class ControlRecepcionTab(QWidget):
 
     def _distribute_column_widths(self) -> None:
         """Respeta anchos mínimos en laptops 1366×768 (scroll horizontal) y usa Stretch en 2560×1080."""
-        if not hasattr(self, "_table"):
-            return
-        hdr = self._table.horizontalHeader()
-        vp_w = self._table.viewport().width() if self._table.viewport() else self.width()
-        total_min_need = sum(_FIXED_COL_WIDTHS.values()) + sum(_MIN_STRETCH_WIDTHS.values())
-        use_stretch = vp_w >= total_min_need
+        if hasattr(self, "_table"):
+            hdr = self._table.horizontalHeader()
+            vp_w = self._table.viewport().width() if self._table.viewport() else self.width()
+            total_min_need = sum(_FIXED_COL_WIDTHS.values()) + sum(_MIN_STRETCH_WIDTHS.values())
+            use_stretch = vp_w >= total_min_need
 
-        for col_i in range(len(_HEADERS)):
-            if col_i in _STRETCH_COLS:
-                if use_stretch:
-                    if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Stretch:
-                        hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+            for col_i in range(len(_HEADERS)):
+                if col_i in _STRETCH_COLS:
+                    if use_stretch:
+                        if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Stretch:
+                            hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+                    else:
+                        if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Interactive:
+                            hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
+                        self._table.setColumnWidth(col_i, _MIN_STRETCH_WIDTHS[col_i])
                 else:
-                    if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Interactive:
-                        hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
-                    self._table.setColumnWidth(col_i, _MIN_STRETCH_WIDTHS[col_i])
-            else:
-                if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Fixed:
-                    hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
-                self._table.setColumnWidth(col_i, _FIXED_COL_WIDTHS[col_i])
-        hdr.resizeSections()
+                    if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Fixed:
+                        hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
+                    self._table.setColumnWidth(col_i, _FIXED_COL_WIDTHS[col_i])
+            hdr.resizeSections()
+
+        if hasattr(self, "_hist_table"):
+            hhdr = self._hist_table.horizontalHeader()
+            h_vp_w = self._hist_table.viewport().width() if self._hist_table.viewport() else self.width()
+            min_w = {
+                _HIST_COL_FECHA: 140,
+                _HIST_COL_USUARIO: 175,
+                _HIST_COL_TIPO: 105,
+                _HIST_COL_FOLIOS: 165,
+                _HIST_COL_EMPRESA: 210,
+                _HIST_COL_ARCHIVO: 220,
+            }
+            use_h_stretch = h_vp_w >= sum(min_w.values())
+            for ci in range(len(_HIST_HEADERS)):
+                if ci in (_HIST_COL_FECHA, _HIST_COL_TIPO):
+                    if hhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Fixed:
+                        hhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
+                    self._hist_table.setColumnWidth(ci, min_w[ci])
+                elif use_h_stretch and ci in (_HIST_COL_EMPRESA, _HIST_COL_ARCHIVO):
+                    if hhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Stretch:
+                        hhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Stretch)
+                else:
+                    if hhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Interactive:
+                        hhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Interactive)
+                    extra_w = min_w[ci] + (20 if use_h_stretch and h_vp_w >= 1450 else 0)
+                    self._hist_table.setColumnWidth(ci, extra_w)
+            hhdr.resizeSections()
 
     def apply_theme(self, is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
+
+        if hasattr(self, "_view_switch_frame"):
+            self._view_switch_frame.setStyleSheet(
+                f"QFrame#control_rec_view_switch {{"
+                f" background-color: {_P['surface_muted']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 9px;"
+                f"}}"
+            )
+            for v_key, v_btn in (
+                ("seguimiento", self._btn_view_seg),
+                ("historial", self._btn_view_hist),
+            ):
+                active = (v_key == self._active_view)
+                if active:
+                    v_btn.setStyleSheet(
+                        f"QPushButton {{ background-color: {_P['brand_accent']}; color: #FFFFFF;"
+                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 700; padding: 0 14px; }}"
+                    )
+                else:
+                    v_btn.setStyleSheet(
+                        f"QPushButton {{ background-color: transparent; color: {_P['text_secondary']};"
+                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 600; padding: 0 14px; }}"
+                        f"QPushButton:hover {{ background-color: {_P['surface_hover']}; color: {_P['text_primary']}; }}"
+                    )
 
         self._filter_bar.setStyleSheet(
             f"QFrame#control_rec_filter_bar {{"
@@ -2115,6 +2809,88 @@ class ControlRecepcionTab(QWidget):
                 )
         for card in self._kpi_cards.values():
             card.apply_theme(is_dark)
+
+        # Tema para sub-vista Historial de Descargas
+        if hasattr(self, "_hist_cards"):
+            for hcard in self._hist_cards.values():
+                hcard.apply_theme(is_dark)
+        if hasattr(self, "_hist_filter_bar"):
+            self._hist_filter_bar.setStyleSheet(
+                f"QFrame#hist_rec_filter_bar {{"
+                f" background-color: {_P['surface']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+            for hkey, hbtn in self._hist_preset_btns.items():
+                h_act = (hkey == self._hist_periodo)
+                if h_act:
+                    hbtn.setStyleSheet(
+                        f"QPushButton {{ background-color: {_P['brand_accent']}; color: #FFFFFF;"
+                        f" border: 1px solid {_P['brand_accent']}; border-radius: 7px;"
+                        f" font-size: 12px; font-weight: 700; padding: 0 11px; }}"
+                    )
+                else:
+                    hbtn.setStyleSheet(
+                        f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']};"
+                        f" border: 1px solid {_P['border']}; border-radius: 7px;"
+                        f" font-size: 12px; font-weight: 600; padding: 0 11px; }}"
+                        f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+                    )
+            self._btn_hist_export.setIcon(_make_export_icon(_P["text_primary"]))
+            self._btn_hist_export.setStyleSheet(
+                f"QPushButton#btn_export_hist_xlsx {{"
+                f" background-color: {_P['surface']};"
+                f" color: {_P['text_primary']};"
+                f" border: 1px solid {_P['border_strong']};"
+                f" border-radius: 8px;"
+                f" font-size: 12px; font-weight: 600; padding: 0 12px;"
+                f"}}"
+                f"QPushButton#btn_export_hist_xlsx:hover {{ background-color: {_P['surface_hover']}; }}"
+            )
+        if hasattr(self, "_hist_chip_bar"):
+            self._hist_chip_bar.setStyleSheet(
+                f"QFrame#hist_rec_chip_bar {{"
+                f" background-color: {_P['sem_blue_bg']};"
+                f" border: 1px solid {_P['sem_blue_accent']};"
+                f" border-radius: 8px;"
+                f"}}"
+            )
+            self._lbl_hist_chip.setStyleSheet(
+                f"color: {_P['sem_blue_fg']}; font-size: 12px; font-weight: 600; background: transparent; border: none;"
+            )
+            self._btn_hist_clear_folio.setStyleSheet(
+                f"QPushButton {{ background-color: {_P['surface']}; color: {_P['sem_blue_fg']};"
+                f" border: 1px solid {_P['sem_blue_accent']}; border-radius: 6px; font-size: 11px; font-weight: 600; padding: 0 8px; }}"
+                f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+            )
+        if hasattr(self, "_hist_table_frame"):
+            self._hist_table_frame.setStyleSheet(
+                f"QFrame#hist_rec_table_frame {{"
+                f" background-color: {_P['surface']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+            self._hist_table.setStyleSheet(
+                f"QTableWidget {{ background-color: {_P['surface']}; border: none; color: {_P['text_primary']}; }}"
+            )
+            self._hist_table.horizontalHeader().setStyleSheet(
+                f"QHeaderView::section {{"
+                f" background-color: {_P['surface_muted']};"
+                f" color: {_P['text_secondary']};"
+                f" border: none;"
+                f" border-bottom: 1px solid {_P['border']};"
+                f" font-size: 11px; font-weight: 600;"
+                f" padding: 0 8px;"
+                f"}}"
+            )
+            self._lbl_hist_empty.setStyleSheet(
+                f"color: {_P['text_secondary']}; font-size: 12px; background-color: {_P['surface']};"
+                f" border-top: 1px solid {_P['border']};"
+            )
+            self._hist_table.viewport().update()
+
         if hasattr(self, "_lbl_legend"):
             self._lbl_legend.setText(
                 f"<span style='font-size:11px; color:{_P['text_secondary']};'>"
@@ -2616,6 +3392,20 @@ class ControlRecepcionTab(QWidget):
                 _DetalleEnBlancoDialog(fila, parent=self).exec()
 
         elif col == _COL_DESCARGA:
+            has_trace = (
+                bool(str(fila.get("ultimo_descargado_at") or "").strip())
+                or int(fila.get("total_descargas") or 0) > 0
+            )
+            vp_pos = self._table.viewport().mapFromGlobal(QCursor.pos())
+            cell_rect = self._table.visualItemRect(item)
+            if (
+                has_trace
+                and cell_rect.contains(vp_pos)
+                and vp_pos.y() >= cell_rect.top() + 31
+                and vp_pos.x() >= cell_rect.center().x() - 6
+            ):
+                self.abrir_historial_para_fila(fila)
+                return
             self._on_download_cell_clicked(fila)
 
     def _on_download_cell_clicked(self, fila: dict[str, Any]) -> None:
@@ -2708,6 +3498,7 @@ class ControlRecepcionTab(QWidget):
         """Limpia la caché SWR en memoria para forzar recarga limpia desde Render."""
         self._swr_cache.clear()
         self._last_cache_key = None
+        self._hist_swr_cache.clear()
 
     def _on_descarga_trace_updated(
         self,
@@ -2729,9 +3520,12 @@ class ControlRecepcionTab(QWidget):
         if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
             self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
+        self._hist_swr_cache.clear()
         if saved_filename:
             self._lbl_status.setText(f"✓ Guardado {saved_filename}")
         self._render_current_page()
+        if self._active_view == "historial":
+            self.refresh_historial(force_network=True)
 
     def _apply_optimistic_and_save(self, fila: dict[str, Any], updates: dict[str, Any]) -> None:
         gkey = str(fila.get("grupo_key") or "").strip()
@@ -2817,6 +3611,8 @@ class ControlRecepcionTab(QWidget):
         if not dest_path.lower().endswith(".xlsx"):
             dest_path += ".xlsx"
 
+        self._last_export_count = len(filas_exp)
+        self._last_export_resumen = f"{len(filas_exp)} grupo(s) ({self._preset_fecha})"
         self._btn_export.setEnabled(False)
         self._lbl_status.setText("Generando Excel (.xlsx)...")
         task = _ExportExcelTask(list(filas_exp), dest_path)
@@ -2827,6 +3623,15 @@ class ControlRecepcionTab(QWidget):
     def _on_export_ok(self, out_path: str) -> None:
         self._btn_export.setEnabled(True)
         self._lbl_status.setText("Excel exportado")
+        self._hist_swr_cache.clear()
+        reg_task = _RegisterExcelExportTask(
+            nombre_archivo=Path(out_path).name,
+            folios_resumen=getattr(self, "_last_export_resumen", "Exportación Excel"),
+            cantidad_archivos=max(1, int(getattr(self, "_last_export_count", 1))),
+            updated_by=self._current_user_name(),
+            user_role=self._current_user_role(),
+        )
+        self._pool.start(reg_task)
         QMessageBox.information(
             self,
             "Excel Exportado",
@@ -2836,4 +3641,252 @@ class ControlRecepcionTab(QWidget):
     def _on_export_err(self, err: str) -> None:
         self._btn_export.setEnabled(True)
         self._lbl_status.setText("Error exportando Excel")
+        QMessageBox.critical(self, "Error al exportar", f"No se pudo generar el archivo .xlsx:\n{err}")
+
+    # ── Sub-vista Historial de Descargas (Auditoría PDF / ZIP / Excel) ────────
+    def _on_header_refresh_clicked(self) -> None:
+        if self._active_view == "historial":
+            self.refresh_historial(force_network=True)
+        else:
+            self.refresh()
+
+    def _switch_view(self, view: str, *, auto_refresh: bool = True) -> None:
+        target = "historial" if view == "historial" else "seguimiento"
+        self._active_view = target
+        self._btn_view_seg.setChecked(target == "seguimiento")
+        self._btn_view_hist.setChecked(target == "historial")
+        self._stacked.setCurrentIndex(1 if target == "historial" else 0)
+        self.apply_theme()
+        self._distribute_column_widths()
+        if target == "historial" and auto_refresh:
+            self.refresh_historial()
+
+    def abrir_historial_para_fila(self, fila: dict[str, Any]) -> None:
+        folios_list = [str(f).strip() for f in (fila.get("folios_lista") or []) if str(f).strip()]
+        folio_target = folios_list[0] if folios_list else str(fila.get("grupo_key") or "").strip()
+        if not folio_target:
+            return
+        self._hist_folio_filter = folio_target
+        self._hist_periodo = "todo"
+        for k, b in self._hist_preset_btns.items():
+            b.setChecked(k == "todo")
+        self._lbl_hist_chip.setText(f"Filtrado por folio/grupo: {folio_target}")
+        self._hist_chip_bar.setVisible(True)
+        self._switch_view("historial", auto_refresh=False)
+        self.refresh_historial(page=1, force_network=True)
+
+    def _on_clear_hist_folio_filter(self) -> None:
+        self._hist_folio_filter = ""
+        self._hist_chip_bar.setVisible(False)
+        self.refresh_historial(page=1)
+
+    def _on_hist_periodo_clicked(self, key: str) -> None:
+        self._hist_periodo = key
+        for k, b in self._hist_preset_btns.items():
+            b.setChecked(k == key)
+        self.apply_theme()
+        self.refresh_historial(page=1)
+
+    def _on_hist_filter_changed(self) -> None:
+        self.refresh_historial(page=1)
+
+    def _on_hist_prev_page(self) -> None:
+        if self._hist_page > 1:
+            self._hist_page -= 1
+            self.refresh_historial(page=self._hist_page)
+
+    def _on_hist_next_page(self) -> None:
+        if self._hist_page < self._hist_total_pages:
+            self._hist_page += 1
+            self.refresh_historial(page=self._hist_page)
+
+    def refresh_historial(self, *, page: Optional[int] = None, force_network: bool = False) -> None:
+        if not hasattr(self, "_hist_table"):
+            return
+        page_n = max(1, int(page if page is not None else self._hist_page))
+        self._hist_page = page_n
+        usuario = str(self._cmb_hist_usuario.currentData() or "").strip()
+        tipo = str(self._cmb_hist_tipo.currentData() or "todos").strip()
+        folio = str(self._hist_folio_filter or "").strip()
+        q = self._inp_hist_search.text().strip()
+        cache_key = (self._hist_periodo, usuario, tipo, folio, q, page_n)
+
+        cached = self._hist_swr_cache.get(cache_key)
+        if isinstance(cached, dict) and not force_network:
+            self._apply_hist_payload(cached, status_prefix="Historial en caché")
+
+        self._hist_fetch_seq += 1
+        seq = self._hist_fetch_seq
+        self._hist_loading = True
+        self._lbl_status.setText("Cargando historial de descargas...")
+        task = _FetchHistorialDescargasTask(
+            periodo=self._hist_periodo,
+            usuario=usuario,
+            tipo=tipo,
+            folio=folio,
+            q=q,
+            page=page_n,
+            limit=self.PAGE_SIZE,
+        )
+        task.signals.finished.connect(
+            lambda data, s=seq, ck=cache_key: self._on_hist_fetch_ok(data, seq=s, cache_key=ck)
+        )
+        task.signals.error.connect(lambda err, s=seq: self._on_hist_fetch_err(err, seq=s))
+        self._pool.start(task)
+
+    def _on_hist_fetch_ok(
+        self,
+        data: dict[str, Any],
+        *,
+        seq: int,
+        cache_key: tuple[str, str, str, str, str, int],
+    ) -> None:
+        if seq != self._hist_fetch_seq:
+            return
+        self._hist_loading = False
+        if isinstance(data, dict):
+            self._hist_swr_cache[cache_key] = data
+            self._apply_hist_payload(data)
+
+    def _on_hist_fetch_err(self, err: str, *, seq: int) -> None:
+        if seq != self._hist_fetch_seq:
+            return
+        self._hist_loading = False
+        raw = str(err or "Error desconocido").strip()
+        m_http = re.search(r"HTTP\s+(\d{3})", raw, flags=re.IGNORECASE)
+        short = f"HTTP {m_http.group(1)}" if m_http else raw.splitlines()[0][:55]
+        self._lbl_status.setText(f"Error historial ({short})")
+        self._lbl_status.setToolTip(raw)
+
+    def set_historial_for_test(self, payload: dict[str, Any]) -> None:
+        """Permite inyectar un payload del historial en pruebas automatizadas PyQt6 Offscreen."""
+        self._apply_hist_payload(payload, status_prefix="Historial (test)")
+
+    def _apply_hist_payload(self, data: dict[str, Any], *, status_prefix: Optional[str] = None) -> None:
+        items = list(data.get("items") or [])
+        res = dict(data.get("resumen") or {})
+        usuarios_raw = list(data.get("usuarios") or [])
+        self._hist_items = items
+        self._hist_resumen = res
+        self._hist_total = int(data.get("total") or len(items))
+        self._hist_page = max(1, int(data.get("page") or 1))
+        self._hist_total_pages = max(1, int(data.get("total_pages") or 1))
+
+        # 4 tarjetas de resumen
+        tot_ev = int(res.get("total_eventos") or 0)
+        hoy_ev = int(res.get("eventos_hoy") or 0)
+        tot_pdf = int(res.get("total_pdfs") or 0)
+        tot_zip = int(res.get("total_zips") or 0)
+        tot_xls = int(res.get("total_excels") or 0)
+        ult_usr = str(res.get("ultimo_usuario") or "").strip() or "—"
+        ult_ts = str(res.get("ultima_fecha_hora") or "").strip()
+
+        self._hist_cards["eventos"].set_data(f"{tot_ev:,}", f"{hoy_ev} hoy")
+        self._hist_cards["pdfs"].set_data(f"{tot_pdf:,}", "Descargas 1 en 1")
+        self._hist_cards["zips"].set_data(f"{tot_zip:,}", "Paquetes comprimidos")
+        ult_sub = f"{ult_ts} · {tot_xls} Excel" if ult_ts else f"{tot_xls} Excel registrados"
+        self._hist_cards["ultima"].set_data(ult_usr, ult_sub)
+
+        # Repoblar combo de usuarios preservando selección actual
+        prev_usr = str(self._cmb_hist_usuario.currentData() or "").strip()
+        u_set: dict[str, str] = {}
+        for u in usuarios_raw:
+            us = str(u or "").strip()
+            if us:
+                u_set.setdefault(us.lower(), us)
+        for ev in items:
+            if isinstance(ev, dict):
+                us = str(ev.get("descargado_por") or "").strip()
+                if us:
+                    u_set.setdefault(us.lower(), us)
+        usuarios_sorted = sorted(u_set.values(), key=lambda s: s.lower())
+        self._hist_usuarios = usuarios_sorted
+
+        self._cmb_hist_usuario.blockSignals(True)
+        try:
+            self._cmb_hist_usuario.clear()
+            self._cmb_hist_usuario.addItem("Todos los usuarios", "")
+            for u_name in usuarios_sorted:
+                self._cmb_hist_usuario.addItem(u_name, u_name)
+            idx = self._cmb_hist_usuario.findData(prev_usr)
+            self._cmb_hist_usuario.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._cmb_hist_usuario.blockSignals(False)
+
+        self._lbl_status.setText(f"{status_prefix or 'Historial actualizado'} · {self._hist_total} evento(s)")
+        self._render_hist_table()
+
+    def _render_hist_table(self) -> None:
+        items = list(self._hist_items or [])
+        self._hist_table.setUpdatesEnabled(False)
+        try:
+            self._hist_table.setRowCount(len(items))
+            for r_idx, ev in enumerate(items):
+                self._hist_table.setRowHeight(r_idx, _HIST_ROW_H)
+                tip = (
+                    f"Fecha/Hora: {ev.get('descargado_at_str') or ev.get('fecha_iso') or '—'}\n"
+                    f"Quién: {ev.get('descargado_por') or '—'} ({ev.get('descargado_por_rol') or '—'})\n"
+                    f"Tipo: {ev.get('tipo_descarga') or 'PDF'}\n"
+                    f"Folio(s): {ev.get('folios_resumen') or ev.get('grupo_key') or '—'}\n"
+                    f"Empresa: {ev.get('empresa') or '—'}\n"
+                    f"Servicio: {ev.get('servicio') or '—'}\n"
+                    f"Archivo: {ev.get('nombre_archivo') or '—'}"
+                )
+                for col_i in range(len(_HIST_HEADERS)):
+                    it = QTableWidgetItem("")
+                    it.setData(Qt.ItemDataRole.UserRole, ev)
+                    it.setToolTip(tip)
+                    self._hist_table.setItem(r_idx, col_i, it)
+        finally:
+            self._hist_table.setUpdatesEnabled(True)
+
+        self._lbl_hist_empty.setVisible(len(items) == 0)
+        self._lbl_hist_pag_info.setText(f"Mostrando {len(items)} de {self._hist_total} evento(s)")
+        self._lbl_hist_page.setText(f"Página {self._hist_page} de {self._hist_total_pages}")
+        self._btn_hist_prev.setEnabled(self._hist_page > 1)
+        self._btn_hist_next.setEnabled(self._hist_page < self._hist_total_pages)
+        self._distribute_column_widths()
+        self._hist_table.viewport().update()
+
+    def _on_export_historial(self) -> None:
+        items_exp = list(self._hist_items or [])
+        if not items_exp:
+            QMessageBox.information(
+                self,
+                "Sin registros",
+                "No hay eventos visibles en el Historial de Descargas para exportar.",
+            )
+            return
+
+        default_name = str(Path.home() / "Desktop" / f"Bitacora_Descargas_PESA_{date.today().isoformat()}.xlsx")
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exportar Bitácora de Descargas a Excel",
+            default_name,
+            "Libro de Excel (*.xlsx)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".xlsx"):
+            dest_path += ".xlsx"
+
+        self._btn_hist_export.setEnabled(False)
+        self._lbl_status.setText("Generando Bitácora (.xlsx)...")
+        task = _ExportHistorialExcelTask(items_exp, dest_path)
+        task.signals.finished.connect(self._on_export_hist_ok)
+        task.signals.error.connect(self._on_export_hist_err)
+        self._pool.start(task)
+
+    def _on_export_hist_ok(self, out_path: str) -> None:
+        self._btn_hist_export.setEnabled(True)
+        self._lbl_status.setText("Bitácora Excel exportada")
+        QMessageBox.information(
+            self,
+            "Bitácora Exportada",
+            f"Bitácora de Descargas guardada correctamente en:\n\n{out_path}",
+        )
+
+    def _on_export_hist_err(self, err: str) -> None:
+        self._btn_hist_export.setEnabled(True)
+        self._lbl_status.setText("Error exportando Bitácora")
         QMessageBox.critical(self, "Error al exportar", f"No se pudo generar el archivo .xlsx:\n{err}")
