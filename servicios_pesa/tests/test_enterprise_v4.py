@@ -11997,7 +11997,7 @@ class TestV459InformePdfTipografiaYBalanceHoja1(unittest.TestCase):
             carga_lbl_bot = max(sp["bbox"][3] for sp in sp_p1 if "Carga aplicada (kg)" in sp["text"])
             sec5_sp = [sp for sp in sp_p1 if sp["text"].startswith("5. FIRMAS DE RESPONSABILIDAD")]
             last_cert_y = max(sp["bbox"][3] for sp in sp_p1 if "CCA." in sp["text"])
-            err_lbl = [sp for sp in sp_p1 if sp["text"].strip() == "Error (kg)"]
+            err_lbl = [sp for sp in sp_p1 if sp["text"].strip().startswith("Error (kg) \u00b7 d =")]
             self.assertEqual(len(sec5_sp), 1)
             self.assertEqual(len(err_lbl), 1)
             sec5_top = sec5_sp[0]["bbox"][1]
@@ -12594,6 +12594,191 @@ class TestV460RecepcionHistorialDescargas(unittest.TestCase):
             QThreadPool.globalInstance().waitForDone(3000)
             theme_manager.apply(prev, persist=False)
             app.processEvents()
+
+
+class TestV461GraficaLinealidadEscalaDivisionD(unittest.TestCase):
+    """
+    Valida escalado metrológico del eje Y en múltiplos enteros de la división `d` (`e`),
+    banda ±EMT escalonada visible y acotación de picos iniciales extremos (▲/▼).
+    """
+
+    @staticmethod
+    def _spans(page) -> list[dict]:
+        return TestV459InformePdfTipografiaYBalanceHoja1._extract_spans(page)
+
+    @staticmethod
+    def _base_datos() -> dict:
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+        sig = TestV459InformePdfTipografiaYBalanceHoja1._dummy_sig_b64()
+        return {
+            "numero_informe": "P3010",
+            "folio_os": "OS-26-995",
+            "fecha_servicio": "2026-12-08",
+            "fecha_proximo_servicio": "2027-04-08",
+            "cliente_nombre": "Básculas Cliente Demo S.A. de C.V.",
+            "cliente_direccion": "Parque Industrial Querétaro",
+            "marca": "Rice Lake",
+            "modelo": "920i",
+            "numero_serie": "SN-3010",
+            "id_instrumento": "BSC-3010",
+            "ubicacion": "Pesaje",
+            "tipo_instrumento": "Báscula de plataforma",
+            "unidad_medida": "kg",
+            "clase_exactitud": "III",
+            "estado": "APROBADO",
+            "aplica_excentricidad": True,
+            "forma_excentricidad": "rectangular",
+            "patrones_utilizados": [dict(SEED_PATRONES_OFICIALES[2])],
+            "observaciones": "Ajuste y verificación de linealidad NOM-010-SCFI-1994.",
+            "tecnico_nombre": "Alan Terrazas",
+            "tecnico_puesto": "Auxiliar técnico",
+            "firma_tecnico_b64": sig,
+            "reviso_nombre": "Alan Guevara",
+            "reviso_puesto": "Jefe de Servicio",
+            "reviso_firma_b64": sig,
+        }
+
+    def test_01_helper_calcular_escala_y_por_division(self) -> None:
+        from informe_ajuste_pdf import calcular_escala_y_por_division
+
+        # Caso 1: 50 kg x 0.01 kg, EMT_max = 0.03 kg, picos iniciales extremos +4.40 / +0.40
+        e1 = calcular_escala_y_por_division(0.01, 0.03, [4.40, 4.40, 0.40, 0.40, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertTrue(e1["modo_pico_acotado"])
+        self.assertAlmostEqual(e1["step_y"], 0.01, places=8)
+        self.assertAlmostEqual(e1["y_max"], 0.04, places=8)
+        self.assertEqual(e1["n_pasos"], 4)
+        self.assertEqual([round(t, 4) for t in e1["ticks"]], [-0.04, -0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04])
+
+        # Caso 2: 2000 kg x 0.5 kg normal (err_ini max = 2.0 <= 9.0 -> sin acotar)
+        e2 = calcular_escala_y_por_division(0.5, 1.5, [-0.5, -1.0, -1.5, -2.0], [0.0, 0.0, 0.0, 0.0])
+        self.assertFalse(e2["modo_pico_acotado"])
+        self.assertAlmostEqual(e2["step_y"], 0.5, places=8)
+        self.assertAlmostEqual(e2["y_max"], 2.5, places=8)
+        self.assertEqual(e2["n_pasos"], 5)
+        self.assertEqual([round(t, 2) for t in e2["ticks"]], [-2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+
+        # Caso 3: Camionera 80 000 kg x 10 kg, EMT_max = 30 kg
+        e3 = calcular_escala_y_por_division(10.0, 30.0, [0.0, 10.0, -10.0, 20.0], [0.0, 0.0, 0.0, 0.0])
+        self.assertFalse(e3["modo_pico_acotado"])
+        self.assertAlmostEqual(e3["step_y"], 10.0, places=6)
+        self.assertAlmostEqual(e3["y_max"], 40.0, places=6)
+        self.assertEqual([round(t, 1) for t in e3["ticks"]], [-40.0, -30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0])
+
+        # Error final fuera de umbral nunca se recorta
+        e4 = calcular_escala_y_por_division(0.01, 0.03, [4.40], [0.25])
+        self.assertFalse(e4["modo_pico_acotado"])
+        self.assertGreaterEqual(e4["y_max"], 0.25)
+
+    def test_02_pymupdf_tres_divisiones_001_05_10kg_siempre_2_paginas(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+
+        base = self._base_datos()
+
+        # 1) Caso de la captura: Max = 50 kg, d = 0.01 kg, EMT = ±0.03 kg, err_ini = [4.40, 4.40, 0.40, 0.40, 0.00]
+        d_001 = dict(
+            base,
+            capacidad_maxima=50,
+            division_e=0.01,
+            repetibilidad=[
+                {"punto": i, "carga_conocida": 25, "indicacion_inicial": 25.40, "indicacion_final": 25.00}
+                for i in range(1, 4)
+            ],
+            excentricidad=[
+                {"posicion": p, "carga_conocida": 15, "indicacion_inicial": 15.10, "indicacion_final": 15.00}
+                for p in ("Centro", "Esquina 1", "Esquina 2", "Esquina 3", "Esquina 4")
+            ],
+            mediciones=[
+                {"punto": 1, "carga_conocida": 10, "indicacion_inicial": 14.40, "indicacion_final": 10.00},
+                {"punto": 2, "carga_conocida": 20, "indicacion_inicial": 24.40, "indicacion_final": 20.00},
+                {"punto": 3, "carga_conocida": 30, "indicacion_inicial": 30.40, "indicacion_final": 30.00},
+                {"punto": 4, "carga_conocida": 40, "indicacion_inicial": 40.40, "indicacion_final": 40.00},
+                {"punto": 5, "carga_conocida": 50, "indicacion_inicial": 50.00, "indicacion_final": 50.00},
+            ],
+        )
+        doc1 = fitz.open(stream=generar_pdf_informe_ajuste(d_001), filetype="pdf")
+        try:
+            self.assertEqual(len(doc1), 2)
+            txt1 = doc1[0].get_text("text")
+            sp1 = self._spans(doc1[0])
+            self.assertIn("Error (kg) \u00b7 d = 0.01 kg", txt1)
+            self.assertNotIn("5.50", txt1)
+            self.assertNotIn("2.75", txt1)
+            self.assertNotIn("(\nL", txt1)
+            for exp_tick in ("+0.04", "+0.03", "+0.02", "+0.01", "0.00", "-0.01", "-0.02", "-0.03", "-0.04"):
+                self.assertTrue(any(sp["text"].strip() == exp_tick for sp in sp1), msg=f"Falta tick {exp_tick}")
+            for pk in ("+4.40", "+0.40"):
+                self.assertEqual(sum(1 for sp in sp1 if sp["text"].strip() == pk), 2, msg=f"Esperados 2 badges {pk}")
+            self.assertIn("Escala ajustada a d = 0.01 kg (", " ".join(txt1.split()))
+            self.assertIn("indica error inicial fuera de escala)", " ".join(txt1.split()))
+            self.assertGreaterEqual(len(doc1[0].get_drawings()), 60)
+
+            # Confirmar que ningún badge de pico se solapa entre sí
+            pk_boxes = [sp["bbox"] for sp in sp1 if sp["text"].strip() in ("+4.40", "+0.40")]
+            for i in range(len(pk_boxes)):
+                for j in range(i + 1, len(pk_boxes)):
+                    a, b = pk_boxes[i], pk_boxes[j]
+                    overlap_x = min(a[2], b[2]) - max(a[0], b[0]) > 0.0
+                    overlap_y = min(a[3], b[3]) - max(a[1], b[1]) > 0.0
+                    self.assertFalse(overlap_x and overlap_y, msg=f"Badges solapados: {a} vs {b}")
+        finally:
+            doc1.close()
+
+        # 2) Caso normal: Max = 2 000 kg, d = 0.5 kg, EMT = ±1.5 kg, err_ini = [-0.5, -1.0, -1.5, -2.0]
+        d_05 = dict(
+            base,
+            capacidad_maxima=2000,
+            division_e=0.5,
+            repetibilidad=[{"punto": i, "carga_conocida": 600, "indicacion_inicial": 599.0, "indicacion_final": 600.0} for i in range(1, 4)],
+            excentricidad=[{"posicion": p, "carga_conocida": 500, "indicacion_inicial": 499.0, "indicacion_final": 500.0} for p in ("Centro", "Esquina 1", "Esquina 2", "Esquina 3", "Esquina 4")],
+            mediciones=[
+                {"punto": 1, "carga_conocida": 500, "indicacion_inicial": 499.5, "indicacion_final": 500.0},
+                {"punto": 2, "carga_conocida": 1000, "indicacion_inicial": 999.0, "indicacion_final": 1000.0},
+                {"punto": 3, "carga_conocida": 1500, "indicacion_inicial": 1498.5, "indicacion_final": 1500.0},
+                {"punto": 4, "carga_conocida": 2000, "indicacion_inicial": 1998.0, "indicacion_final": 2000.0},
+            ],
+        )
+        doc2 = fitz.open(stream=generar_pdf_informe_ajuste(d_05), filetype="pdf")
+        try:
+            self.assertEqual(len(doc2), 2)
+            txt2 = doc2[0].get_text("text")
+            sp2 = self._spans(doc2[0])
+            self.assertIn("Error (kg) \u00b7 d = 0.5 kg", txt2)
+            self.assertNotIn("fuera de escala", txt2)
+            for exp_tick in ("+2.5", "+2.0", "+1.5", "+1.0", "+0.5", "0.0", "-0.5", "-1.0", "-1.5", "-2.0", "-2.5"):
+                self.assertTrue(any(sp["text"].strip() == exp_tick for sp in sp2), msg=f"Falta tick d=0.5: {exp_tick}")
+        finally:
+            doc2.close()
+
+        # 3) Caso camionera: Max = 80 000 kg, d = 10 kg, EMT = ±30 kg
+        d_10 = dict(
+            base,
+            tipo_instrumento="Báscula camionera",
+            capacidad_maxima=80000,
+            division_e=10,
+            repetibilidad=[{"punto": i, "carga_conocida": 20000, "indicacion_inicial": 20010, "indicacion_final": 20000} for i in range(1, 4)],
+            excentricidad=[{"posicion": p, "carga_conocida": 15000, "indicacion_inicial": 15000, "indicacion_final": 15000} for p in ("Centro", "Esquina 1", "Esquina 2", "Esquina 3", "Esquina 4")],
+            mediciones=[
+                {"punto": 1, "carga_conocida": 20000, "indicacion_inicial": 20000, "indicacion_final": 20000},
+                {"punto": 2, "carga_conocida": 40000, "indicacion_inicial": 40010, "indicacion_final": 40000},
+                {"punto": 3, "carga_conocida": 60000, "indicacion_inicial": 59990, "indicacion_final": 60000},
+                {"punto": 4, "carga_conocida": 80000, "indicacion_inicial": 80020, "indicacion_final": 80000},
+            ],
+        )
+        doc3 = fitz.open(stream=generar_pdf_informe_ajuste(d_10), filetype="pdf")
+        try:
+            self.assertEqual(len(doc3), 2)
+            txt3 = doc3[0].get_text("text")
+            sp3 = self._spans(doc3[0])
+            self.assertIn("Error (kg) \u00b7 d = 10 kg", txt3)
+            self.assertNotIn("fuera de escala", txt3)
+            for exp_tick in ("+40", "+30", "+20", "+10", "0", "-10", "-20", "-30", "-40"):
+                self.assertTrue(any(sp["text"].strip() == exp_tick for sp in sp3), msg=f"Falta tick d=10: {exp_tick}")
+        finally:
+            doc3.close()
 
 
 if __name__ == "__main__":

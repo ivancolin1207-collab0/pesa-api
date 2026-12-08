@@ -12,6 +12,7 @@ import base64
 import io
 import os
 import sys
+import threading
 from datetime import datetime
 import math
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,6 +26,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
 
@@ -987,6 +989,94 @@ def _build_emt_step_segments(clase: str, e_load: float, x_max: float) -> List[Tu
     return segs
 
 
+def calcular_escala_y_por_division(
+    d: float,
+    emt_max: float,
+    err_inicial_vals: Any,
+    err_final_vals: Any,
+) -> Dict[str, Any]:
+    """Calcula escala simétrica del eje Y en múltiplos enteros exactos de la división `d`.
+
+    Cuando el Error Inicial excede `max(6*EMT_max, 6*d)` y el Error Final está contenido dentro
+    de ese umbral, ancla la escala a `max(EMT_max, err_fin_max)` y activa `modo_pico_acotado`
+    para proteger la lectura de la envolvente ±EMT y del Error Final.
+    """
+    d_val = max(float(d or 1.0), 1e-9)
+    emt_val = max(float(emt_max or d_val), d_val)
+    err_ini_max = max((abs(float(v)) for v in (err_inicial_vals or []) if v is not None), default=0.0)
+    err_fin_max = max((abs(float(v)) for v in (err_final_vals or []) if v is not None), default=0.0)
+
+    umbral_pico = max(6.0 * emt_val, 6.0 * d_val)
+    modo_pico_acotado = (err_ini_max > umbral_pico + 1e-12) and (err_fin_max <= umbral_pico + 1e-12)
+    valor_referencia = max(emt_val, err_fin_max) if modo_pico_acotado else max(emt_val, err_fin_max, err_ini_max)
+
+    ratio_d = round(valor_referencia / d_val, 9)
+    target_d = max(4, math.ceil(ratio_d) + 1)
+
+    candidates = [m * (10 ** k) for k in range(13) for m in (1, 2, 5)]
+    step_d = candidates[-1]
+    n_pasos = math.ceil(target_d / step_d)
+    for cand in candidates:
+        np_cand = math.ceil(target_d / cand)
+        if 3 <= np_cand <= 5:
+            step_d = cand
+            n_pasos = np_cand
+            break
+    else:
+        for cand in candidates:
+            np_cand = math.ceil(target_d / cand)
+            if np_cand <= 5:
+                step_d = cand
+                n_pasos = max(1, np_cand)
+                break
+
+    step_y = step_d * d_val
+    y_max = n_pasos * step_y
+    ticks = [0.0 if k == 0 else round(k * step_y, 10) for k in range(-n_pasos, n_pasos + 1)]
+    return {
+        "d": d_val,
+        "step_d": step_d,
+        "step_y": step_y,
+        "n_pasos": n_pasos,
+        "y_max": y_max,
+        "ticks": ticks,
+        "modo_pico_acotado": modo_pico_acotado,
+        "umbral_pico": umbral_pico,
+    }
+
+
+def _fmt_tick_y(val: float, div_e: Any, *, signed: bool = True) -> str:
+    """Formatea un valor del eje Y con los decimales exactos de `d` y signo explícito."""
+    if abs(float(val or 0.0)) < 1e-12:
+        return _fmt_d(0.0, div_e, sep_miles=True)
+    mag = _fmt_d(abs(float(val)), div_e, sep_miles=True)
+    if val > 0:
+        return f"+{mag}" if signed else mag
+    return f"-{mag}"
+
+
+def _add_vector_triangle(
+    d: Drawing,
+    cx: float,
+    tip_y: float,
+    *,
+    up: bool,
+    half_w: float = 3.2,
+    height: float = 4.8,
+    fill_color=None,
+    stroke_color=None,
+    stroke_width: float = 0.45,
+) -> None:
+    """Dibuja un triángulo vectorial limpio (evita glifos Unicode rotos en Type1 Helvetica)."""
+    base_y = (tip_y - height) if up else (tip_y + height)
+    coords = [
+        cx, tip_y,
+        cx - half_w, base_y,
+        cx + half_w, base_y,
+    ]
+    d.add(Polygon(coords, fillColor=fill_color, strokeColor=stroke_color, strokeWidth=stroke_width))
+
+
 def _draw_grafica_error_linealidad(
     c: canvas.Canvas,
     x: float,
@@ -1036,60 +1126,25 @@ def _draw_grafica_error_linealidad(
     # Leyenda horizontal compacta integrada arriba a la derecha (7.0 pt)
     leg_fs = 7.0
     leg_y = hdr_y + 7.7
-    # Item 3 (derecha): Error final (Después)
     x_it3 = width - 92.0
     d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_red, strokeWidth=1.6))
     d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.4))
     d.add(String(x_it3 + 17.5, hdr_y + 5.0, "Error final (Después)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
-    # Item 2 (centro): Error inicial (Antes)
     x_it2 = x_it3 - 86.0
     d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
     d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=0.9))
     d.add(String(x_it2 + 17.5, hdr_y + 5.0, "Error inicial (Antes)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
-    # Item 1 (izquierda de leyenda): ±EMT en servicio (NOM-010)
     x_it1 = x_it2 - 114.0
     if x_it1 >= 170.0:
         d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
         d.add(String(x_it1 + 17.5, hdr_y + 5.0, "±EMT en servicio (NOM-010)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
-    # Área del plano cartesiano
-    pad_l = 50.0
-    pad_r = 16.0
-    pad_b = 22.0
-    pad_t = 18.0
-    px0 = pad_l
-    px1 = max(px0 + 40.0, width - pad_r)
-    py0 = pad_b
-    py1 = max(py0 + 20.0, hdr_y - pad_t)
-    pw = px1 - px0
-    ph = py1 - py0
-
-    # Título de eje Y encima del plano (despejado de tick superior) y título eje X centrado abajo
     u_lbl = _clean_pdf_txt(unidad_med or "kg", "kg")
-    d.add(
-        String(
-            px0 - 4.0,
-            py1 + 7.5,
-            f"Error ({u_lbl})",
-            fontName=FONT_BOLD,
-            fontSize=6.6,
-            fillColor=col_lbl,
-            textAnchor="end",
-        )
-    )
-    d.add(
-        String(
-            px0 + pw / 2.0,
-            4.5,
-            f"Carga aplicada ({u_lbl})",
-            fontName=FONT_BOLD,
-            fontSize=6.7,
-            fillColor=col_lbl,
-            textAnchor="middle",
-        )
-    )
+    e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
+    d_fmt = _fmt_d(e_load, div_e, sep_miles=True)
+    y_axis_title = f"Error ({u_lbl}) \u00b7 d = {d_fmt} {u_lbl}"
 
     pts_valid = [pt for pt in (puntos or []) if _parse_real_num(pt.get("carga_conocida")) is not None]
     xs_all = [float(_parse_real_num(pt.get("carga_conocida")) or 0.0) for pt in pts_valid]
@@ -1097,7 +1152,15 @@ def _draw_grafica_error_linealidad(
 
     if not pts_valid or x_max <= 0.0:
         # Plano cartesiano vacío limpio para borradores sin capturas
+        px0 = 50.0
+        px1 = max(px0 + 40.0, width - 16.0)
+        py0 = 22.0
+        py1 = max(py0 + 20.0, hdr_y - 18.0)
+        pw = px1 - px0
+        ph = py1 - py0
         mid_y = (py0 + py1) / 2.0
+        d.add(String(8.0, py1 + 7.5, y_axis_title, fontName=FONT_BOLD, fontSize=6.6, fillColor=col_lbl, textAnchor="start"))
+        d.add(String(px0 + pw / 2.0, 4.5, f"Carga aplicada ({u_lbl})", fontName=FONT_BOLD, fontSize=6.7, fillColor=col_lbl, textAnchor="middle"))
         d.add(Rect(px0, py0, pw, ph, fillColor=colors.white, strokeColor=col_axis, strokeWidth=0.6))
         d.add(Line(px0, mid_y, px1, mid_y, strokeColor=col_zero, strokeWidth=0.7, strokeDashArray=[3, 2]))
         d.add(String(px0 - 5.0, mid_y - 2.3, _fmt_d(0.0, div_e, sep_miles=False), fontName=FONT_REGULAR, fontSize=6.8, fillColor=col_lbl, textAnchor="end"))
@@ -1128,13 +1191,58 @@ def _draw_grafica_error_linealidad(
         if ef is not None:
             pts_fin.append((xv, ef))
 
-    e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
     emt_segs = _build_emt_step_segments(clase, e_load, x_max)
     max_emt = max((seg[2] for seg in emt_segs), default=e_load)
-    max_ini = max((abs(v) for _, v in pts_ini), default=0.0)
-    max_fin = max((abs(v) for _, v in pts_fin), default=0.0)
-    y_max = max(max_ini, max_fin, max_emt) * 1.25
-    y_max = max(y_max, 2.0 * max(e_load, 1e-6))
+    escala = calcular_escala_y_por_division(
+        e_load,
+        max_emt,
+        [v for _, v in pts_ini],
+        [v for _, v in pts_fin],
+    )
+    y_max = float(escala["y_max"])
+    ticks = list(escala["ticks"])
+    n_pasos = int(escala["n_pasos"])
+    modo_pico_acotado = bool(escala["modo_pico_acotado"])
+
+    # Área del plano cartesiano con margen izquierdo adaptable al ancho de ticks
+    max_tick_w = max(
+        (pdfmetrics.stringWidth(_fmt_tick_y(yt, div_e), FONT_REGULAR, 6.4) for yt in ticks),
+        default=24.0,
+    )
+    pad_l = max(50.0, max_tick_w + 14.0)
+    pad_r = 16.0
+    pad_b = 29.0 if modo_pico_acotado else 22.0
+    pad_t = 18.0
+    px0 = pad_l
+    px1 = max(px0 + 40.0, width - pad_r)
+    py0 = pad_b
+    py1 = max(py0 + 20.0, hdr_y - pad_t)
+    pw = px1 - px0
+    ph = py1 - py0
+
+    # Título de eje Y alineado a la izquierda (despejado) y título eje X centrado abajo
+    d.add(
+        String(
+            8.0,
+            py1 + 7.5,
+            y_axis_title,
+            fontName=FONT_BOLD,
+            fontSize=6.6,
+            fillColor=col_lbl,
+            textAnchor="start",
+        )
+    )
+    d.add(
+        String(
+            px0 + pw / 2.0,
+            11.5 if modo_pico_acotado else 4.5,
+            f"Carga aplicada ({u_lbl})",
+            fontName=FONT_BOLD,
+            fontSize=6.7,
+            fillColor=col_lbl,
+            textAnchor="middle",
+        )
+    )
 
     def _mx(xv: float) -> float:
         return px0 + (max(0.0, min(x_max, xv)) / x_max) * pw
@@ -1143,7 +1251,7 @@ def _draw_grafica_error_linealidad(
         clamped = max(-y_max, min(y_max, yv))
         return py0 + ((clamped + y_max) / (2.0 * y_max)) * ph
 
-    # 1. Envolvente ±EMT escalonada (relleno #F8FAFC + contorno punteado #94A3B8)
+    # 1. Envolvente ±EMT escalonada real (relleno #F8FAFC)
     upper_pts: List[Tuple[float, float]] = []
     lower_pts: List[Tuple[float, float]] = []
     for sx0, sx1, emt_y in emt_segs:
@@ -1162,34 +1270,38 @@ def _draw_grafica_error_linealidad(
             poly_coords.extend([cx_p, cy_p])
         d.add(Polygon(poly_coords, fillColor=col_emt_fill, strokeColor=None, strokeWidth=0))
 
-    # 2. Cuadrícula horizontal y etiquetas eje Y simétricas
-    y_ticks = [-y_max, -y_max * 0.5, 0.0, y_max * 0.5, y_max] if ph >= 64.0 else [-y_max, 0.0, y_max]
-    for yt in y_ticks:
+    # 2. Cuadrícula horizontal y etiquetas eje Y exactas en múltiplos de d
+    px_per_step = ph / float(max(1, 2 * n_pasos))
+    tick_fs = 6.4 if px_per_step >= 9.0 else 5.6
+    draw_all_labels = px_per_step >= 6.4
+    for k_idx, yt in enumerate(ticks):
+        k_signed = k_idx - n_pasos
         yy = _my(yt)
-        if abs(yt) < 1e-12:
-            d.add(Line(px0, yy, px1, yy, strokeColor=col_zero, strokeWidth=0.7))
+        if k_signed == 0:
+            d.add(Line(px0, yy, px1, yy, strokeColor=col_zero, strokeWidth=0.75))
         else:
             d.add(Line(px0, yy, px1, yy, strokeColor=col_grid, strokeWidth=0.6))
         d.add(Line(px0 - 2.5, yy, px0, yy, strokeColor=col_axis, strokeWidth=0.6))
-        lbl_y = _fmt_d(yt, div_e, sep_miles=True) if div_e else f"{yt:.2f}"
-        d.add(
-            String(
-                px0 - 4.5,
-                yy - 2.3,
-                lbl_y,
-                fontName=FONT_REGULAR,
-                fontSize=6.6,
-                fillColor=col_lbl,
-                textAnchor="end",
+        if draw_all_labels or abs(k_signed) in (0, n_pasos) or (n_pasos - abs(k_signed)) % 2 == 0:
+            lbl_y = _fmt_tick_y(yt, div_e, signed=True)
+            d.add(
+                String(
+                    px0 - 4.5,
+                    yy - 2.1,
+                    lbl_y,
+                    fontName=FONT_REGULAR,
+                    fontSize=tick_fs,
+                    fillColor=col_lbl,
+                    textAnchor="end",
+                )
             )
-        )
 
-    # Contornos ±EMT encima de cuadrícula tenue
+    # Contornos ±EMT encima de cuadrícula tenue (con saltos verticales reales)
     if upper_pts and lower_pts:
         u_flat = [coord for pt in upper_pts for coord in pt]
         l_flat = [coord for pt in lower_pts for coord in pt]
-        d.add(PolyLine(u_flat, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
-        d.add(PolyLine(l_flat, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
+        d.add(PolyLine(u_flat, strokeColor=col_emt_line, strokeWidth=0.95, strokeDashArray=[3, 2]))
+        d.add(PolyLine(l_flat, strokeColor=col_emt_line, strokeWidth=0.95, strokeDashArray=[3, 2]))
 
     # Ejes principales X / Y
     d.add(Line(px0, py0, px0, py1, strokeColor=col_axis, strokeWidth=0.8))
@@ -1198,13 +1310,13 @@ def _draw_grafica_error_linealidad(
     # Ticks eje X evitando solapamientos (0 + cargas medidas)
     x_cands = [0.0] + sorted(set(xs_all))
     last_lbl_x = -999.0
+    lbl_x_y = (py0 - 9.0) if modo_pico_acotado else (py0 - 10.0)
     for xv in x_cands:
         xx = _mx(xv)
         d.add(Line(xx, py0 - 2.5, xx, py0, strokeColor=col_axis, strokeWidth=0.6))
         d.add(Line(xx, py0, xx, py1, strokeColor=col_grid, strokeWidth=0.4))
         is_last = abs(xv - x_cands[-1]) < 1e-9
         if is_last or (xx - last_lbl_x >= 34.0 and (px1 - xx >= 24.0 or is_last)):
-            # Si el último tick chocaría con el anterior, omitir si está muy cerca salvo 0
             if is_last and xx - last_lbl_x < 26.0 and last_lbl_x > px0:
                 pass
             else:
@@ -1212,7 +1324,7 @@ def _draw_grafica_error_linealidad(
                 d.add(
                     String(
                         xx,
-                        py0 - 10.0,
+                        lbl_x_y,
                         lbl_x,
                         fontName=FONT_REGULAR,
                         fontSize=6.6,
@@ -1222,21 +1334,103 @@ def _draw_grafica_error_linealidad(
                 )
                 last_lbl_x = xx
 
-    # 3. Serie Error Inicial (Antes): polilínea punteada gris oscuro + cuadrados huecos
+    # 3. Serie Error Inicial (Antes): polilínea recortada al marco + cuadrados huecos / indicadores ▲▼
     if len(pts_ini) >= 2:
         ini_flat = [coord for xv, yv in pts_ini for coord in (_mx(xv), _my(yv))]
         d.add(PolyLine(ini_flat, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
-    for xv, yv in pts_ini:
-        cx_p, cy_p = _mx(xv), _my(yv)
-        d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=1.0))
 
-    # 4. Serie Error Final (Después): polilínea sólida roja + círculos rellenos
+    placed_top: List[Tuple[float, float]] = []
+    placed_bot: List[Tuple[float, float]] = []
+    for xv, yv in pts_ini:
+        cx_p = _mx(xv)
+        if not modo_pico_acotado or abs(yv) <= y_max + 1e-12:
+            cy_p = _my(yv)
+            d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=1.0))
+        else:
+            is_up = yv > 0.0
+            tip_y = (py1 - 0.6) if is_up else (py0 + 0.6)
+            _add_vector_triangle(
+                d,
+                cx_p,
+                tip_y,
+                up=is_up,
+                half_w=3.2,
+                height=4.8,
+                fill_color=col_err_ini,
+                stroke_color=colors.white,
+                stroke_width=0.45,
+            )
+            peak_lbl = _fmt_tick_y(yv, div_e, signed=True)
+            lbl_w = pdfmetrics.stringWidth(peak_lbl, FONT_BOLD, 6.4)
+            lx = max(px0 + lbl_w / 2.0 + 3.0, min(px1 - lbl_w / 2.0 - 3.0, cx_p))
+
+            target_list = placed_top if is_up else placed_bot
+            # Si otro rótulo cercano en nivel 0 colisiona horizontalmente, escalonar al nivel 1
+            collide_l0 = any(
+                lvl == 0 and abs(lx - px_prev) < (lbl_w + pw_prev) / 2.0 + 5.5
+                for px_prev, pw_prev, lvl in target_list
+            )
+            lvl = 1 if collide_l0 else 0
+            target_list.append((lx, lbl_w, lvl))
+
+            if is_up:
+                ly = (py1 - 13.5) if lvl == 0 else (py1 - 22.8)
+            else:
+                ly = (py0 + 8.0) if lvl == 0 else (py0 + 17.2)
+
+            d.add(
+                Rect(
+                    lx - lbl_w / 2.0 - 2.2,
+                    ly - 1.5,
+                    lbl_w + 4.4,
+                    8.4,
+                    fillColor=colors.white,
+                    strokeColor=col_axis,
+                    strokeWidth=0.35,
+                )
+            )
+            d.add(
+                String(
+                    lx,
+                    ly,
+                    peak_lbl,
+                    fontName=FONT_BOLD,
+                    fontSize=6.4,
+                    fillColor=col_err_ini,
+                    textAnchor="middle",
+                )
+            )
+
+    # 4. Serie Error Final (Después): polilínea sólida roja + círculos rellenos siempre visibles encima
     if len(pts_fin) >= 2:
         fin_flat = [coord for xv, yv in pts_fin for coord in (_mx(xv), _my(yv))]
         d.add(PolyLine(fin_flat, strokeColor=col_red, strokeWidth=1.6))
     for xv, yv in pts_fin:
         cx_p, cy_p = _mx(xv), _my(yv)
         d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.45))
+
+    # 5. Nota discreta cuando existe acotación de picos iniciales extremos
+    if modo_pico_acotado:
+        note_fs = 6.5
+        t_pre = f"Escala ajustada a d = {d_fmt} {u_lbl} ("
+        t_mid = "/"
+        t_suf = " indica error inicial fuera de escala)"
+        w_pre = pdfmetrics.stringWidth(t_pre, FONT_REGULAR, note_fs)
+        w_mid = pdfmetrics.stringWidth(t_mid, FONT_REGULAR, note_fs)
+        w_suf = pdfmetrics.stringWidth(t_suf, FONT_REGULAR, note_fs)
+        tri_slot = 6.0
+        tot_note_w = w_pre + tri_slot + w_mid + tri_slot + w_suf
+        x_note = max(px0, px1 - tot_note_w)
+        y_note = 2.6
+        d.add(String(x_note, y_note, t_pre, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
+        x_cur = x_note + w_pre
+        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 4.5, up=True, half_w=2.1, height=4.0, fill_color=col_err_ini, stroke_color=None, stroke_width=0)
+        x_cur += tri_slot
+        d.add(String(x_cur, y_note, t_mid, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
+        x_cur += w_mid
+        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 0.5, up=False, half_w=2.1, height=4.0, fill_color=col_err_ini, stroke_color=None, stroke_width=0)
+        x_cur += tri_slot
+        d.add(String(x_cur, y_note, t_suf, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
 
     renderPDF.draw(d, c, x, y - box_h)
     return y - box_h
@@ -2092,11 +2286,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     return pdf_bytes
 
 
+_PDF_RENDER_LOCK = threading.Lock()
+
+
 def render_pdf_pages_to_qimages(pdf_bytes: bytes, scale: float = 1.6) -> List[Any]:
     """Renderiza bytes de PDF en una lista de QImage independientes (thread-safe).
 
     Prioriza `pypdfium2` si está instalado y utiliza `pymupdf` (`fitz`) como respaldo
-    nativo ya empaquetado en la distribución Windows.
+    nativo ya empaquetado en la distribución Windows. PDFium no es reentrante entre
+    hilos nativos, por lo que todas las llamadas se serializan mediante `_PDF_RENDER_LOCK`.
     """
     if not pdf_bytes:
         return []
@@ -2105,44 +2303,45 @@ def render_pdf_pages_to_qimages(pdf_bytes: bytes, scale: float = 1.6) -> List[An
     eff_scale = max(0.5, min(3.0, float(scale or 1.6)))
     images: List[Any] = []
 
-    try:
-        import pypdfium2 as pdfium  # type: ignore
-        doc = pdfium.PdfDocument(pdf_bytes)
+    with _PDF_RENDER_LOCK:
         try:
-            for idx in range(len(doc)):
-                page = doc[idx]
-                bitmap = page.render(scale=eff_scale)
-                pil_img = bitmap.to_pil().convert("RGBA")
-                raw = pil_img.tobytes("raw", "RGBA")
+            import pypdfium2 as pdfium  # type: ignore
+            doc = pdfium.PdfDocument(pdf_bytes)
+            try:
+                for idx in range(len(doc)):
+                    page = doc[idx]
+                    bitmap = page.render(scale=eff_scale)
+                    pil_img = bitmap.to_pil().convert("RGBA")
+                    raw = pil_img.tobytes("raw", "RGBA")
+                    qimg = QImage(
+                        raw, pil_img.width, pil_img.height,
+                        pil_img.width * 4, QImage.Format.Format_RGBA8888,
+                    ).copy()
+                    images.append(qimg)
+            finally:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            return images
+        except ImportError:
+            pass
+
+        try:
+            import pymupdf as fitz  # type: ignore
+        except ImportError:
+            import fitz  # type: ignore
+
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            mat = fitz.Matrix(eff_scale, eff_scale)
+            for page in doc:
+                pix = page.get_pixmap(matrix=mat, alpha=False)
                 qimg = QImage(
-                    raw, pil_img.width, pil_img.height,
-                    pil_img.width * 4, QImage.Format.Format_RGBA8888,
+                    pix.samples, pix.width, pix.height, pix.stride,
+                    QImage.Format.Format_RGB888,
                 ).copy()
                 images.append(qimg)
         finally:
-            try:
-                doc.close()
-            except Exception:
-                pass
+            doc.close()
         return images
-    except ImportError:
-        pass
-
-    try:
-        import pymupdf as fitz  # type: ignore
-    except ImportError:
-        import fitz  # type: ignore
-
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    try:
-        mat = fitz.Matrix(eff_scale, eff_scale)
-        for page in doc:
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            qimg = QImage(
-                pix.samples, pix.width, pix.height, pix.stride,
-                QImage.Format.Format_RGB888,
-            ).copy()
-            images.append(qimg)
-    finally:
-        doc.close()
-    return images
