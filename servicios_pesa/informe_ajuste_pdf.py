@@ -31,16 +31,38 @@ from nom010_engine import clasificar_instrumento_nom010, evaluar_mediciones_nom0
 PESA_RED = colors.HexColor("#C8102E")
 TEXT_DARK = colors.HexColor("#1D1D1F")
 TEXT_MUTED = colors.HexColor("#5C5C62")
+TEXT_LABEL = colors.HexColor("#6B7280")
+TEXT_SUMMARY_LBL = colors.HexColor("#4B5563")
 TEXT_LIGHT_HINT = colors.HexColor("#86868B")
 BORDER_GRAY = colors.HexColor("#D2D2D7")
+SUMMARY_BORDER = colors.HexColor("#E5E7EB")
 LINE_GRAY = colors.HexColor("#E5E5EA")
 BG_SUBTLE = colors.HexColor("#F5F5F7")
 BG_CARD = colors.HexColor("#FAFAFC")
+SUMMARY_BG = colors.HexColor("#F8F9FA")
 BG_TINT_RED = colors.HexColor("#FDF2F4")
 GREEN_OK = colors.HexColor("#15803D")
 RED_FAIL = colors.HexColor("#B91C1C")
 WATERMARK_COLOR = colors.Color(0.78, 0.06, 0.18, alpha=0.14)
 REVIEW_WATERMARK_COLOR = colors.Color(0.42, 0.08, 0.14, alpha=0.10)
+
+HEX_TEXT_DARK = "#1D1D1F"
+HEX_SUMMARY_LBL = "#4B5563"
+
+# Escala tipográfica única y centralizada (Helvetica / Helvetica-Bold)
+FONT_REGULAR = "Helvetica"
+FONT_BOLD = "Helvetica-Bold"
+FONT_OBLIQUE = "Helvetica-Oblique"
+FONT_SECTION_TITLE = (FONT_BOLD, 9.0, TEXT_DARK)
+FONT_FIELD_LABEL = (FONT_BOLD, 6.8, TEXT_LABEL)
+FONT_FIELD_VALUE = (FONT_REGULAR, 8.5, TEXT_DARK, 11.0)
+FONT_TABLE_HEADER = (FONT_BOLD, 7.5, TEXT_DARK)
+FONT_TABLE_CELL = (FONT_REGULAR, 7.8, TEXT_DARK)
+FONT_SUMMARY_LABEL = (FONT_REGULAR, 7.5, TEXT_SUMMARY_LBL)
+FONT_SUMMARY_VALUE = (FONT_BOLD, 7.8, TEXT_DARK)
+FONT_NOTE_SMALL = (FONT_REGULAR, 7.5, TEXT_SUMMARY_LBL, 10.5)
+FONT_FOOTER = (FONT_REGULAR, 7.5, TEXT_LABEL)
+FONT_FOOTER_PAGE = (FONT_BOLD, 7.5, TEXT_DARK)
 
 
 def _clean_pdf_txt(val: Any, fallback: str = "-") -> str:
@@ -309,29 +331,38 @@ def _draw_footer(c: canvas.Canvas, w: float, margin: float, page_num: int, total
     c.setStrokeColor(BORDER_GRAY)
     c.setLineWidth(0.7)
     c.line(margin, fy + 3.8 * mm, w - margin, fy + 3.8 * mm)
-    c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica", 7.1)
+    c.setFillColor(FONT_FOOTER[2])
+    c.setFont(FONT_FOOTER[0], FONT_FOOTER[1])
     c.drawString(
         margin,
         fy,
         "Pesaje Sistemas y Automatización - Servicio Técnico y Metrología | Informe de Ajuste conforme a NOM-010-SCFI-1994",
     )
-    c.setFont("Helvetica-Bold", 7.8)
-    c.setFillColor(TEXT_DARK)
+    c.setFont(FONT_FOOTER_PAGE[0], FONT_FOOTER_PAGE[1])
+    c.setFillColor(FONT_FOOTER_PAGE[2])
     c.drawRightString(w - margin, fy, f"Pág. {page_num} de {total_pages}")
 
 
-def _draw_section_bar(c: canvas.Canvas, x: float, y: float, width: float, title: str, bar_h: float = 5.4 * mm) -> float:
+def _draw_section_bar(
+    c: canvas.Canvas,
+    x: float,
+    y: float,
+    width: float,
+    title: str,
+    bar_h: float = 16.0,
+    after_gap: float = 4.0,
+) -> float:
     c.setFillColor(BG_SUBTLE)
     c.setStrokeColor(BORDER_GRAY)
     c.setLineWidth(0.55)
     c.rect(x, y - bar_h, width, bar_h, stroke=1, fill=1)
     c.setFillColor(PESA_RED)
     c.rect(x, y - bar_h, 2.0 * mm, bar_h, stroke=0, fill=1)
-    c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 8.1)
-    c.drawString(x + 4.0 * mm, y - bar_h + 1.6 * mm, _clean_pdf_txt(title))
-    return y - bar_h - 1.3 * mm
+    c.setFillColor(FONT_SECTION_TITLE[2])
+    c.setFont(FONT_SECTION_TITLE[0], FONT_SECTION_TITLE[1])
+    text_y = y - bar_h + (bar_h - FONT_SECTION_TITLE[1]) * 0.42 + 1.0
+    c.drawString(x + 4.0 * mm, text_y, _clean_pdf_txt(title))
+    return y - bar_h - after_gap
 
 
 def _draw_kv_grid_wrapped(
@@ -340,11 +371,17 @@ def _draw_kv_grid_wrapped(
     y: float,
     width: float,
     rows: List[List[Tuple[str, str, Optional[float]]]],
-    min_row_h: float = 7.2 * mm,
+    min_row_h: float = 27.5,
+    v_pad_pt: float = 4.5,
+    after_gap_pt: float = 10.0,
+    val_leading: Optional[float] = None,
 ) -> float:
-    """Cuadrícula KV con envoltura de texto real (cero truncamientos '...')."""
+    """Cuadrícula KV con envoltura de texto real (cero truncamientos '...') y escala tipográfica fija."""
     curr_y = y
     c.setLineWidth(0.5)
+    eff_leading = val_leading if val_leading is not None else FONT_FIELD_VALUE[3]
+    lbl_font, lbl_size, lbl_color = FONT_FIELD_LABEL
+    val_font, val_size, val_color, _ = FONT_FIELD_VALUE
     for row in rows:
         col_widths: List[float] = []
         specified = [r[2] for r in row if r[2] is not None]
@@ -363,15 +400,15 @@ def _draw_kv_grid_wrapped(
             clean_val = _clean_pdf_txt(val, "-")
             style = ParagraphStyle(
                 name="_kv_v",
-                fontName="Helvetica",
-                fontSize=7.7,
-                leading=9.2,
-                textColor=TEXT_DARK,
+                fontName=val_font,
+                fontSize=val_size,
+                leading=eff_leading,
+                textColor=val_color,
                 alignment=TA_LEFT,
             )
             p = Paragraph(_xml_escape(clean_val), style)
-            _, ph = p.wrapOn(c, max(12.0, cw - 3.6 * mm), 80 * mm)
-            needed_h = max(min_row_h, ph + 4.3 * mm)
+            _, ph = p.wrapOn(c, max(12.0, cw - 11.0), 80 * mm)
+            needed_h = max(min_row_h, v_pad_pt + lbl_size + 1.8 + ph + v_pad_pt - 1.2)
             if needed_h > max_h:
                 max_h = needed_h
             rendered_cells.append((label, p, cw))
@@ -381,14 +418,16 @@ def _draw_kv_grid_wrapped(
             c.setStrokeColor(BORDER_GRAY)
             c.setFillColor(colors.white)
             c.rect(cx, curr_y - max_h, cw, max_h, stroke=1, fill=1)
-            c.setFillColor(TEXT_MUTED)
-            c.setFont("Helvetica-Bold", 6.2)
-            c.drawString(cx + 1.8 * mm, curr_y - 2.4 * mm, _clean_pdf_txt(label).upper())
-            _, ph = p.wrapOn(c, max(12.0, cw - 3.6 * mm), max_h)
-            p.drawOn(c, cx + 1.8 * mm, curr_y - 3.2 * mm - ph)
+            c.setFillColor(lbl_color)
+            c.setFont(lbl_font, lbl_size)
+            lbl_baseline_y = curr_y - v_pad_pt - 5.2
+            c.drawString(cx + 5.5, lbl_baseline_y, _clean_pdf_txt(label).upper())
+            _, ph = p.wrapOn(c, max(12.0, cw - 11.0), max_h)
+            p_top = lbl_baseline_y - 2.2
+            p.drawOn(c, cx + 5.5, p_top - ph)
             cx += cw
         curr_y -= max_h
-    return curr_y - 2.4 * mm
+    return curr_y - after_gap_pt
 
 
 # -----------------------------------------------------------------------------
@@ -605,8 +644,8 @@ def _draw_receptor_diagram(
     c.roundRect(x, y, w, h, 2.0 * mm, stroke=1, fill=1)
 
     # Título arriba y etiqueta abajo
-    c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica-Bold", 6.3)
+    c.setFillColor(FONT_FIELD_LABEL[2])
+    c.setFont(FONT_FIELD_LABEL[0], FONT_FIELD_LABEL[1])
     c.drawCentredString(x + w / 2.0, y + h - 3.6 * mm, "DIAGRAMA DE CARGA")
 
     draw_cx = x + w / 2.0
@@ -684,10 +723,10 @@ def _draw_receptor_diagram(
         y + 1.2 * mm,
         w - 4 * mm,
         6.5 * mm,
-        font_name="Helvetica",
-        font_size=6.3,
-        leading=7.4,
-        color=TEXT_MUTED,
+        font_name=FONT_REGULAR,
+        font_size=6.8,
+        leading=8.0,
+        color=TEXT_LABEL,
         align=TA_CENTER,
         valign="bottom",
     )
@@ -752,10 +791,10 @@ def _draw_table_block(
     headers: List[str],
     rows_data: List[List[Tuple[str, Any, str]]],
     *,
-    hdr_h: float = 4.9 * mm,
-    row_h: float = 4.6 * mm,
-    hdr_font_size: float = 6.5,
-    cell_font_size: float = 7.0,
+    hdr_h: float = 15.5,
+    row_h: float = 16.0,
+    hdr_font_size: float = FONT_TABLE_HEADER[1],
+    cell_font_size: float = FONT_TABLE_CELL[1],
 ) -> float:
     """Dibuja una tabla estructurada minimalista y devuelve el cursor Y resultante."""
     cx = x
@@ -764,9 +803,9 @@ def _draw_table_block(
         c.setStrokeColor(BORDER_GRAY)
         c.setLineWidth(0.5)
         c.rect(cx, y - hdr_h, cw, hdr_h, stroke=1, fill=1)
-        c.setFillColor(TEXT_DARK)
-        c.setFont("Helvetica-Bold", hdr_font_size)
-        c.drawCentredString(cx + cw / 2.0, y - hdr_h + (hdr_h - hdr_font_size) * 0.45, _clean_pdf_txt(htxt))
+        c.setFillColor(FONT_TABLE_HEADER[2])
+        c.setFont(FONT_TABLE_HEADER[0], hdr_font_size)
+        c.drawCentredString(cx + cw / 2.0, y - hdr_h + (hdr_h - hdr_font_size) * 0.44 + 0.4, _clean_pdf_txt(htxt))
         cx += cw
     curr_y = y - hdr_h
 
@@ -780,10 +819,202 @@ def _draw_table_block(
             c.rect(cx, curr_y - row_h, cw, row_h, stroke=1, fill=1)
             c.setFillColor(txt_col)
             c.setFont(f_name, cell_font_size)
-            c.drawCentredString(cx + cw / 2.0, curr_y - row_h + (row_h - cell_font_size) * 0.42, _clean_pdf_txt(vtxt))
+            c.drawCentredString(cx + cw / 2.0, curr_y - row_h + (row_h - cell_font_size) * 0.42 + 0.3, _clean_pdf_txt(vtxt))
             cx += cw
         curr_y -= row_h
     return curr_y
+
+
+def _draw_summary_bar(
+    c: canvas.Canvas,
+    x: float,
+    y: float,
+    width: float,
+    items: List[Tuple[str, str]],
+    *,
+    pad_v: float = 5.0,
+    pad_h: float = 8.0,
+    after_gap: float = 6.5,
+) -> float:
+    """Dibuja la barra resumen homogénea de las secciones 6, 7 y 8 sin partir frases por línea."""
+    lbl_font, lbl_size, lbl_col = FONT_SUMMARY_LABEL
+    val_font, val_size, _ = FONT_SUMMARY_VALUE
+    chunks = [
+        (
+            f'<font name="{lbl_font}" size="{lbl_size:.1f}" color="{HEX_SUMMARY_LBL}">'
+            f'{_xml_escape(_clean_pdf_txt(lbl))}: </font>'
+            f'<font name="{val_font}" size="{val_size:.1f}" color="{HEX_TEXT_DARK}">'
+            f'{_xml_escape(_clean_pdf_txt(val))}</font>'
+        )
+        for lbl, val in items
+    ]
+    sep = f'<font name="{lbl_font}" size="{lbl_size:.1f}" color="#9CA3AF">  |  </font>'
+    lead = 10.4
+    style = ParagraphStyle(
+        name="_sum_bar",
+        fontName=lbl_font,
+        fontSize=lbl_size,
+        leading=lead,
+        textColor=lbl_col,
+        alignment=TA_LEFT,
+    )
+    inner_w = max(16.0, width - 2.0 * pad_h)
+
+    # Agrupar bloques completos por línea para no partir ningún par etiqueta-valor entre líneas
+    lines: List[str] = []
+    curr_line = ""
+    for ch in chunks:
+        cand = f"{curr_line}{sep}{ch}" if curr_line else ch
+        _, cand_h = Paragraph(cand, style).wrapOn(c, inner_w, 80.0)
+        if curr_line and cand_h > lead * 1.35:
+            lines.append(curr_line)
+            curr_line = ch
+        else:
+            curr_line = cand
+    if curr_line:
+        lines.append(curr_line)
+
+    par = Paragraph("<br/>".join(lines), style)
+    _, ph = par.wrapOn(c, inner_w, 80.0)
+    box_h = ph + 2.0 * pad_v
+
+    c.setFillColor(SUMMARY_BG)
+    c.setStrokeColor(SUMMARY_BORDER)
+    c.setLineWidth(0.55)
+    c.rect(x, y - box_h, width, box_h, stroke=1, fill=1)
+    par.drawOn(c, x + pad_h, y - box_h + pad_v)
+    return y - box_h - after_gap
+
+
+_ALCANCE_SERVICIO_ITEMS: Tuple[str, ...] = (
+    (
+        "<b>Metodología de servicio:</b> Se ejecutaron pruebas metrológicas iniciales "
+        "(As-Found), ajuste de indicación del instrumento y verificación final (As-Left) "
+        "tomando como referencia los Errores Máximos Tolerados (EMT) en servicio "
+        "establecidos en la norma <b>NOM-010-SCFI-1994</b>."
+    ),
+    (
+        "<b>Criterios de evaluación:</b> Prueba de repetibilidad con carga uniforme "
+        "(50 % de Máx o carga acordada Max'), prueba de excentricidad (1/3 de Máx en puntos "
+        "de apoyo cuando la geometría del receptor lo permite) y prueba de linealidad "
+        "ascendente hasta la capacidad máxima o alcance acordado."
+    ),
+    (
+        "<b>Alcance del documento:</b> Los resultados reportados aplican exclusivamente "
+        "al instrumento identificado bajo las condiciones operativas al momento del servicio. "
+        "Este documento corresponde a un Informe de Servicio y Ajuste Metrológico y no "
+        "sustituye un certificado de calibración acreditado."
+    ),
+    (
+        "<b>Recomendación de seguimiento:</b> Se sugiere conservar la periodicidad indicada "
+        "en Próximo Servicio o realizar una nueva verificación en caso de mantenimiento mayor, "
+        "traslado del equipo o reemplazo de componentes de pesaje."
+    ),
+)
+
+
+def _draw_alcance_servicio_block(
+    c: canvas.Canvas,
+    x: float,
+    y: float,
+    width: float,
+    avail_h: float,
+    *,
+    compact: bool = False,
+) -> float:
+    """Dibuja el bloque 'ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS' adaptándose a avail_h."""
+    accent_w = 2.0 * mm
+    pad_left = accent_w + 8.0
+    pad_right = 8.0
+    inner_w = max(40.0, width - pad_left - pad_right)
+
+    # Perfiles: (fs, leading, title_fs, pad_v, title_gap, item_gap, two_col)
+    profiles = [
+        (FONT_NOTE_SMALL[1], 10.5, 7.8, 7.0, 4.5, 3.5, False),
+        (FONT_NOTE_SMALL[1], 9.8, 7.6, 5.5, 3.5, 2.5, False),
+        (7.2, 9.0, 7.4, 5.0, 3.0, 2.2, True),
+        (6.6, 8.0, 7.0, 4.0, 2.5, 1.8, True),
+        (5.8, 6.9, 6.4, 3.0, 2.0, 1.2, True),
+    ]
+    start_idx = 2 if (compact and avail_h < 92.0) else 0
+
+    chosen = None
+    for fs, lead, title_fs, pad_v, t_gap, i_gap, two_col in profiles[start_idx:]:
+        st = ParagraphStyle(
+            name=f"_alc_{fs}_{two_col}",
+            fontName=FONT_REGULAR,
+            fontSize=fs,
+            leading=lead,
+            textColor=TEXT_SUMMARY_LBL,
+            alignment=TA_LEFT,
+        )
+        if not two_col:
+            pars: List[Tuple[Paragraph, float]] = []
+            col_h = 0.0
+            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS):
+                par = Paragraph(raw_it, st)
+                _, ph = par.wrapOn(c, inner_w, 200.0)
+                pars.append((par, ph))
+                col_h += ph + (i_gap if idx_it > 0 else 0.0)
+            body_h = col_h
+            cols_pars = [pars]
+        else:
+            col_gap = 10.0
+            cw = (inner_w - col_gap) / 2.0
+            left_pars: List[Tuple[Paragraph, float]] = []
+            right_pars: List[Tuple[Paragraph, float]] = []
+            lh = 0.0
+            rh = 0.0
+            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS[:2]):
+                par = Paragraph(raw_it, st)
+                _, ph = par.wrapOn(c, cw, 200.0)
+                left_pars.append((par, ph))
+                lh += ph + (i_gap if idx_it > 0 else 0.0)
+            for idx_it, raw_it in enumerate(_ALCANCE_SERVICIO_ITEMS[2:]):
+                par = Paragraph(raw_it, st)
+                _, ph = par.wrapOn(c, cw, 200.0)
+                right_pars.append((par, ph))
+                rh += ph + (i_gap if idx_it > 0 else 0.0)
+            body_h = max(lh, rh)
+            cols_pars = [left_pars, right_pars]
+
+        total_h = pad_v + title_fs + t_gap + body_h + pad_v
+        chosen = (fs, lead, title_fs, pad_v, t_gap, i_gap, two_col, total_h, cols_pars)
+        if total_h <= avail_h:
+            break
+
+    assert chosen is not None
+    fs, _lead, title_fs, pad_v, t_gap, i_gap, two_col, box_h, cols_pars = chosen
+
+    c.setFillColor(SUMMARY_BG)
+    c.setStrokeColor(SUMMARY_BORDER)
+    c.setLineWidth(0.55)
+    c.rect(x, y - box_h, width, box_h, stroke=1, fill=1)
+    c.setFillColor(PESA_RED)
+    c.rect(x, y - box_h, accent_w, box_h, stroke=0, fill=1)
+
+    c.setFillColor(TEXT_DARK)
+    c.setFont(FONT_BOLD, title_fs)
+    title_y = y - pad_v - title_fs * 0.82
+    c.drawString(x + pad_left, title_y, "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS")
+
+    start_body_y = title_y - title_fs * 0.2 - t_gap
+    if not two_col:
+        curr = start_body_y
+        for par, ph in cols_pars[0]:
+            par.drawOn(c, x + pad_left, curr - ph)
+            curr -= (ph + i_gap)
+    else:
+        col_gap = 10.0
+        cw = (inner_w - col_gap) / 2.0
+        for col_idx, col_list in enumerate(cols_pars):
+            cx = x + pad_left + col_idx * (cw + col_gap)
+            curr = start_body_y
+            for par, ph in col_list:
+                par.drawOn(c, cx, curr - ph)
+                curr -= (ph + i_gap)
+
+    return y - box_h
 
 
 def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str] = None) -> bytes:
@@ -837,8 +1068,27 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     c.rect(0, 0, w, h, stroke=0, fill=1)
     y = _draw_header(c, w, h, margin, datos)
 
+    patrones = datos.get("patrones_utilizados") or datos.get("patrones_snapshot") or []
+    pat_src = list(patrones) if patrones else [{
+        "numero_certificado": "Sin patrón asignado",
+        "identificador": "-",
+        "descripcion": "Seleccione al menos un juego de pesas patrón",
+        "piezas": "-",
+        "clase_exactitud": "M1 / F1",
+        "material": "",
+    }]
+    compact_p1 = len(pat_src) >= 4
+    sec_bar_h = 15.0 if compact_p1 else 16.0
+    sec_bar_after = 3.0 if compact_p1 else 4.0
+    sec_gap = 7.5 if compact_p1 else 10.5
+    kv_v_pad = 3.2 if compact_p1 else 4.5
+    kv_min_h = 24.5 if compact_p1 else 27.5
+    kv_lead = 9.8 if compact_p1 else FONT_FIELD_VALUE[3]
+    emt_hdr_h = 15.0 if compact_p1 else 16.5
+    emt_row_h = 15.0 if compact_p1 else 17.0
+
     # Sección 1: Cliente y Servicio
-    y = _draw_section_bar(c, margin, y, usable_w, "1. DATOS DEL CLIENTE Y SERVICIO")
+    y = _draw_section_bar(c, margin, y, usable_w, "1. DATOS DEL CLIENTE Y SERVICIO", bar_h=sec_bar_h, after_gap=sec_bar_after)
     prox_raw = _clean_pdf_txt(datos.get("fecha_proximo_servicio") or "", "")
     fila2_sec1: List[Tuple[str, str, Optional[float]]] = [
         ("Dirección / Planta / Sucursal", _clean_pdf_txt(datos.get("cliente_direccion") or datos.get("sucursal_nombre")), None),
@@ -858,10 +1108,14 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             ],
             fila2_sec1,
         ],
+        min_row_h=kv_min_h,
+        v_pad_pt=kv_v_pad,
+        after_gap_pt=sec_gap,
+        val_leading=kv_lead,
     )
 
     # Sección 2: Instrumento
-    y = _draw_section_bar(c, margin, y, usable_w, "2. IDENTIFICACIÓN DEL INSTRUMENTO BAJO SERVICIO")
+    y = _draw_section_bar(c, margin, y, usable_w, "2. IDENTIFICACIÓN DEL INSTRUMENTO BAJO SERVICIO", bar_h=sec_bar_h, after_gap=sec_bar_after)
     y = _draw_kv_grid_wrapped(
         c,
         margin,
@@ -884,63 +1138,80 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                 ("Clase de Exactitud (NOM-010)", _clean_pdf_txt(nom_info["clase_etiqueta"]), None),
             ],
         ],
+        min_row_h=kv_min_h,
+        v_pad_pt=kv_v_pad,
+        after_gap_pt=sec_gap,
+        val_leading=kv_lead,
     )
 
-    # Sección 3: EMT en Servicio NOM-010-SCFI-1994 (3 columnas equilibradas)
-    y = _draw_section_bar(c, margin, y, usable_w, "3. ERRORES MÁXIMOS TOLERADOS (EMT) EN SERVICIO - NOM-010-SCFI-1994")
-    c.setFillColor(TEXT_MUTED)
-    c.setFont("Helvetica", 7.3)
+    # Sección 3: EMT en Servicio NOM-010-SCFI-1994 (3 columnas uniformes)
+    y = _draw_section_bar(
+        c, margin, y, usable_w,
+        "3. ERRORES MÁXIMOS TOLERADOS (EMT) EN SERVICIO - NOM-010-SCFI-1994",
+        bar_h=sec_bar_h,
+        after_gap=sec_bar_after,
+    )
+    c.setFillColor(FONT_NOTE_SMALL[2])
+    c.setFont(FONT_NOTE_SMALL[0], FONT_NOTE_SMALL[1])
     c.drawString(
-        margin + 1 * mm,
-        y - 2.8 * mm,
+        margin + 3.0,
+        y - 7.5,
         f"En servicio se aplica el doble de verificación inicial (Tabla 4, NOM-010-SCFI-1994) para Clase {nom_info['clase_etiqueta']}: ±1 e, ±2 e y ±3 e.",
     )
-    y -= 4.6 * mm
+    y -= 12.0
 
     emt_cols = [0.44 * usable_w, 0.24 * usable_w, 0.32 * usable_w]
     emt_headers = ["Rango de Carga", "EMT (± e)", "EMT Equivalente"]
     emt_rows_tbl = [
         [
-            (_clean_pdf_txt(tr.get("rango_carga")), TEXT_DARK, "Helvetica"),
-            (_clean_pdf_txt(tr.get("emt_label")), TEXT_DARK, "Helvetica-Bold"),
-            (_clean_pdf_txt(tr.get("emt_texto")), TEXT_DARK, "Helvetica"),
+            (_clean_pdf_txt(tr.get("rango_carga")), FONT_TABLE_CELL[2], FONT_REGULAR),
+            (_clean_pdf_txt(tr.get("emt_label")), FONT_TABLE_CELL[2], FONT_REGULAR),
+            (_clean_pdf_txt(tr.get("emt_texto")), FONT_TABLE_CELL[2], FONT_REGULAR),
         ]
         for tr in tramos[:3]
     ]
-    y = _draw_table_block(c, margin, y, emt_cols, emt_headers, emt_rows_tbl, hdr_h=5.2 * mm, row_h=5.2 * mm)
-    y -= 3.0 * mm
+    y = _draw_table_block(
+        c, margin, y, emt_cols, emt_headers, emt_rows_tbl,
+        hdr_h=emt_hdr_h,
+        row_h=emt_row_h,
+        hdr_font_size=FONT_TABLE_HEADER[1],
+        cell_font_size=FONT_TABLE_CELL[1],
+    )
+    y -= sec_gap
 
     # Sección 4: Patrones de Referencia y Trazabilidad (multi-patrón con wrapping real y densidad adaptativa)
-    y = _draw_section_bar(c, margin, y, usable_w, "4. PATRONES DE REFERENCIA UTILIZADOS Y TRAZABILIDAD")
-    patrones = datos.get("patrones_utilizados") or datos.get("patrones_snapshot") or []
+    y = _draw_section_bar(
+        c, margin, y, usable_w,
+        "4. PATRONES DE REFERENCIA UTILIZADOS Y TRAZABILIDAD",
+        bar_h=sec_bar_h,
+        after_gap=sec_bar_after,
+    )
     pat_cols = [0.15 * usable_w, 0.16 * usable_w, 0.35 * usable_w, 0.09 * usable_w, 0.25 * usable_w]
     pat_headers = ["No. Certificado", "Identificador", "Descripción / Capacidad", "Piezas", "Clase / Material"]
-    pat_src = list(patrones) if patrones else [{
-        "numero_certificado": "Sin patrón asignado",
-        "identificador": "-",
-        "descripcion": "Seleccione al menos un juego de pesas patrón",
-        "piezas": "-",
-        "clase_exactitud": "M1 / F1",
-        "material": "",
-    }]
     trazabilidad = _clean_pdf_txt(
         datos.get("trazabilidad_nota")
         or "Trazabilidad metrológica garantizada mediante certificados de calibración vigentes con referencia al CENAM conforme a NOM-EM-020-SE-2020."
     )
 
-    # Perfiles: (font_size, leading, hdr_h_mm, v_pad_mm, traz_fs, traz_lead, sig_gap_above_mm, sig_img_h_mm, sig_sub_drop_mm, min_sig_top_mm)
+    if len(pat_src) <= 3:
+        sig_target_top = 146.0
+    elif len(pat_src) <= 6:
+        sig_target_top = 138.0
+    else:
+        sig_target_top = 124.0
+
+    # Perfiles: (p_fs, p_lead, hdr_fs, hdr_h_pt, v_pad_pt, tr_fs, tr_lead, s_gap_mm, s_img_mm, reserve_below_pt)
     pat_profiles = [
-        (6.8, 8.2, 5.2, 1.8, 6.9, 8.2, 20.0, 16.0, 7.5, 52.0),
-        (6.4, 7.6, 4.8, 1.3, 6.6, 7.8, 17.5, 14.0, 7.2, 49.0),
-        (5.9, 7.0, 4.4, 1.0, 6.3, 7.4, 15.0, 12.0, 6.8, 46.0),
-        (5.3, 6.3, 4.0, 0.7, 5.9, 6.9, 13.0, 10.5, 6.5, 43.5),
+        (FONT_TABLE_CELL[1], 9.6, FONT_TABLE_HEADER[1], 16.5, 5.8, FONT_NOTE_SMALL[1], 10.0, 19.5, 16.0, 260.0),
+        (FONT_TABLE_CELL[1], 9.2, FONT_TABLE_HEADER[1], 15.0, 4.0, FONT_NOTE_SMALL[1], 9.5, 17.5, 14.5, 224.0),
+        (7.0, 8.2, 7.0, 13.5, 3.0, 7.0, 8.5, 15.5, 13.0, 190.0),
+        (5.5, 6.5, 6.0, 11.5, 2.0, 6.2, 7.2, 13.0, 10.5, 162.0),
+        (4.9, 5.8, 5.5, 10.5, 1.5, 5.6, 6.5, 12.0, 9.5, 150.0),
     ]
 
     chosen_layout = None
     for prof in pat_profiles:
-        p_fs, p_lead, hdr_h_mm, v_pad_mm, tr_fs, tr_lead, s_gap_mm, s_img_mm, s_drop_mm, min_sig_mm = prof
-        hdr_h_p = hdr_h_mm * mm
-        v_pad = v_pad_mm * mm
+        p_fs, p_lead, p_hdr_fs, hdr_h_p, v_pad, tr_fs, tr_lead, s_gap_mm, s_img_mm, reserve_below_pt = prof
         measured_rows: List[Tuple[float, List[Paragraph]]] = []
         tot_rows_h = 0.0
         for pt in pat_src:
@@ -957,14 +1228,14 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             for col_i, (cw, vtxt) in enumerate(zip(pat_cols, vals)):
                 st_cell = ParagraphStyle(
                     name=f"_pat_c_{col_i}_{p_fs}",
-                    fontName="Helvetica-Bold" if col_i == 0 else "Helvetica",
+                    fontName=FONT_REGULAR,
                     fontSize=p_fs,
                     leading=p_lead,
-                    textColor=TEXT_DARK,
+                    textColor=FONT_TABLE_CELL[2],
                     alignment=TA_LEFT if col_i == 2 else TA_CENTER,
                 )
                 par = Paragraph(_xml_escape(vtxt).replace("\n", "<br/>"), st_cell)
-                _, ph = par.wrapOn(c, max(8.0, cw - 2.4 * mm), 100 * mm)
+                _, ph = par.wrapOn(c, max(8.0, cw - 6.8), 100 * mm)
                 if ph > max_ph:
                     max_ph = ph
                 row_pars.append(par)
@@ -974,45 +1245,43 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
         st_traz = ParagraphStyle(
             name=f"_traz_p_{tr_fs}",
-            fontName="Helvetica",
+            fontName=FONT_REGULAR,
             fontSize=tr_fs,
             leading=tr_lead,
-            textColor=TEXT_MUTED,
+            textColor=TEXT_SUMMARY_LBL,
             alignment=TA_LEFT,
         )
         par_traz = Paragraph(_xml_escape(trazabilidad).replace("\n", "<br/>"), st_traz)
-        _, traz_ph = par_traz.wrapOn(c, max(16.0, usable_w - 2.0 * mm), 40 * mm)
-        total_needed = hdr_h_p + tot_rows_h + 1.5 * mm + traz_ph + 2.5 * mm
+        _, traz_ph = par_traz.wrapOn(c, max(16.0, usable_w - 6.0), 40 * mm)
+        total_needed = hdr_h_p + tot_rows_h + 4.5 + traz_ph + 8.0
         chosen_layout = (
-            prof, hdr_h_p, measured_rows, par_traz, traz_ph,
-            s_gap_mm, s_img_mm, s_drop_mm, min_sig_mm,
+            prof, hdr_h_p, p_hdr_fs, measured_rows, par_traz, traz_ph,
+            s_gap_mm, s_img_mm,
         )
-        if y - total_needed >= min_sig_mm * mm:
+        if y - total_needed >= reserve_below_pt:
             break
 
     assert chosen_layout is not None
     (
-        (p_fs, _p_lead, hdr_h_mm, _v_pad_mm, _tr_fs, _tr_lead, s_gap_mm, s_img_mm, s_drop_mm, _min_sig_mm),
+        (p_fs, _p_lead, _p_hdr_fs, _hdr_h_pt, _v_pad_pt, _tr_fs, _tr_lead, s_gap_mm, s_img_mm, _res_b),
         hdr_h_p,
+        p_hdr_fs,
         measured_rows,
         par_traz,
         traz_ph,
         s_gap_mm,
         s_img_mm,
-        s_drop_mm,
-        _min_sig_mm,
     ) = chosen_layout
 
-    hdr_fs = max(5.6, min(6.9, p_fs + 0.1))
     cx = margin
     for cw, htxt in zip(pat_cols, pat_headers):
         c.setFillColor(BG_SUBTLE)
         c.setStrokeColor(BORDER_GRAY)
         c.setLineWidth(0.5)
         c.rect(cx, y - hdr_h_p, cw, hdr_h_p, stroke=1, fill=1)
-        c.setFillColor(TEXT_DARK)
-        c.setFont("Helvetica-Bold", hdr_fs)
-        c.drawCentredString(cx + cw / 2.0, y - hdr_h_p + (hdr_h_p - hdr_fs) * 0.42, htxt)
+        c.setFillColor(FONT_TABLE_HEADER[2])
+        c.setFont(FONT_TABLE_HEADER[0], p_hdr_fs)
+        c.drawCentredString(cx + cw / 2.0, y - hdr_h_p + (hdr_h_p - p_hdr_fs) * 0.42 + 0.3, htxt)
         cx += cw
     y -= hdr_h_p
 
@@ -1024,23 +1293,35 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             c.setStrokeColor(BORDER_GRAY)
             c.setLineWidth(0.45)
             c.rect(cx, y - row_h, cw, row_h, stroke=1, fill=1)
-            _, ph = par.wrapOn(c, max(8.0, cw - 2.4 * mm), 100 * mm)
+            _, ph = par.wrapOn(c, max(8.0, cw - 6.8), 100 * mm)
             dy = (y - row_h) + max(0.0, (row_h - ph) / 2.0)
-            par.drawOn(c, cx + 1.2 * mm, dy)
+            par.drawOn(c, cx + 3.4, dy)
             cx += cw
         y -= row_h
 
-    y -= 1.5 * mm
-    par_traz.drawOn(c, margin + 1.0 * mm, y - traz_ph)
-    y -= (traz_ph + 2.5 * mm)
+    y -= 4.5
+    par_traz.drawOn(c, margin + 3.0, y - traz_ph)
+    y -= (traz_ph + (6.5 if compact_p1 else 9.0))
+
+    # Bloque técnico de equilibrio visual en Hoja 1 (entre Patrones y Firmas)
+    avail_alcance = max(32.0, y - sig_target_top - 10.0)
+    y_after_alc = _draw_alcance_servicio_block(c, margin, y, usable_w, avail_alcance, compact=compact_p1)
 
     # Sección 5: Firmas abiertas minimalistas (SIN contornos ni textos duplicados)
-    sig_top = min(y - 1.0 * mm, 55.0 * mm)
-    sig_bar_bottom = _draw_section_bar(c, margin, sig_top, usable_w, "5. FIRMAS DE RESPONSABILIDAD")
+    if y_after_alc - sig_target_top > 28.0:
+        sig_top = min(y_after_alc - 12.0, min(sig_target_top + 26.0, y_after_alc - 20.0))
+    else:
+        sig_top = min(y_after_alc - 8.0, sig_target_top)
+    sig_bar_bottom = _draw_section_bar(
+        c, margin, sig_top, usable_w,
+        "5. FIRMAS DE RESPONSABILIDAD",
+        bar_h=sec_bar_h,
+        after_gap=sec_bar_after,
+    )
     col_gap = 16 * mm
     col_w = (usable_w - col_gap) / 2.0
     line_len = min(65 * mm, col_w - 10 * mm)
-    min_line_y = 24.5 * mm
+    min_line_y = 24.0 * mm
     eff_sig_gap = max(8.5 * mm, min(s_gap_mm * mm, sig_bar_bottom - min_line_y))
     line_y = sig_bar_bottom - eff_sig_gap
     sig_img_h = min(s_img_mm * mm, max(6.5 * mm, eff_sig_gap - 2.2 * mm))
@@ -1057,31 +1338,31 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         if pending_text:
             st = ParagraphStyle(
                 name="_sig_pending_cap",
-                fontName="Helvetica-Oblique",
-                fontSize=8.0,
-                leading=9.8,
-                textColor=TEXT_MUTED,
+                fontName=FONT_OBLIQUE,
+                fontSize=FONT_FIELD_VALUE[1],
+                leading=10.5,
+                textColor=TEXT_LABEL,
                 alignment=TA_CENTER,
             )
             par = Paragraph(_xml_escape(pending_text), st)
         else:
             markup = f"<b>{_xml_escape(nombre)}</b> - {_xml_escape(puesto)}"
             st = ParagraphStyle(
-                name="_sig_cap_80",
-                fontName="Helvetica",
-                fontSize=8.0,
-                leading=9.8,
+                name="_sig_cap_85",
+                fontName=FONT_REGULAR,
+                fontSize=FONT_FIELD_VALUE[1],
+                leading=10.5,
                 textColor=TEXT_DARK,
                 alignment=TA_CENTER,
             )
             par = Paragraph(markup, st)
             _, ph_test = par.wrapOn(c, max_w, 18 * mm)
-            if ph_test > 12.0 * mm:
+            if ph_test > 12.5 * mm:
                 st = ParagraphStyle(
-                    name="_sig_cap_72",
-                    fontName="Helvetica",
-                    fontSize=7.2,
-                    leading=8.6,
+                    name="_sig_cap_75",
+                    fontName=FONT_REGULAR,
+                    fontSize=7.5,
+                    leading=9.0,
                     textColor=TEXT_DARK,
                     alignment=TA_CENTER,
                 )
@@ -1177,7 +1458,10 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             ("Instrumento / Serie", inst_full, 0.34),
             ("Clase NOM-010 / División e", f"{nom_info['clase_etiqueta']}  |  e = {_fmt_num(div_e, unidad_med)}", 0.28),
         ]],
-        min_row_h=6.8 * mm,
+        min_row_h=24.5,
+        v_pad_pt=3.4,
+        after_gap_pt=7.0,
+        val_leading=10.2,
     )
 
     # Preparar datos de Repetibilidad, Excentricidad y Linealidad
@@ -1198,27 +1482,59 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     )
     usa_sust = bool(datos.get("aplica_cargas_sustitucion")) or any(bool(p.get("es_sustitucion")) for p in puntos)
 
-    # Ajuste dinámico de altura de filas para garantizar estrictamente 2 páginas
+    # Precalcular altura real de Observaciones y calcular altura de filas conservando 7.5/7.8 pt
+    footer_top_limit = 18.5 * mm
+    obs_txt = _clean_pdf_txt(
+        datos.get("observaciones")
+        or "Se realiza ajuste de peso dejando el instrumento operando dentro de los Errores Máximos Tolerados (EMT) en servicio conforme a la NOM-010-SCFI-1994."
+    )
+    obs_st_measure = ParagraphStyle(
+        name="_obs_m",
+        fontName=FONT_FIELD_VALUE[0],
+        fontSize=FONT_FIELD_VALUE[1],
+        leading=FONT_FIELD_VALUE[3],
+        textColor=FONT_FIELD_VALUE[2],
+        alignment=TA_LEFT,
+    )
+    obs_par_measure = Paragraph(_xml_escape(obs_txt).replace("\n", "<br/>"), obs_st_measure)
+    _, obs_ph_measure = obs_par_measure.wrapOn(c, max(20.0, usable_w - 14.0), 140.0)
+    est_obs_box = max(42.0, min(92.0, obs_ph_measure + 18.0))
+
     n_rep_rows = max(1, min(6, len(rep_pts)))
     n_exc_rows = max(1, min(8, len(exc_pts))) if aplica_exc else 0
     n_lin_rows = max(1, min(18, len(puntos)))
     tot_tbl_rows = n_rep_rows + n_exc_rows + n_lin_rows
-    fixed_mm = 112.0 if not aplica_exc else 102.0
-    avail_tbl_mm = max(36.0, 218.0 - fixed_mm)
-    dyn_rh = max(3.65 * mm, min(4.95 * mm, (avail_tbl_mm * mm) / max(1, tot_tbl_rows)))
-    hdr_rh = 4.6 * mm
-    cell_fs = 6.5 if dyn_rh < 4.2 * mm else 6.9
+    cargas_rep = sorted({float(r["carga_conocida"]) for r in rep_pts if r.get("carga_conocida") is not None})
+    has_rep_subtitle = len(cargas_rep) == 1
+
+    # Descontar bloques fijos desde y actual hasta footer_top_limit
+    sec2_bar_h = 15.5
+    sec2_bar_after = 3.5
+    hdr_rh = 14.5
+    fixed_p2 = (
+        (sec2_bar_h + sec2_bar_after) * 4.0  # Secciones 6, 7, 8, 9
+        + hdr_rh * (3.0 if aplica_exc else 2.0)  # Encabezados de tablas
+        + (11.5 if has_rep_subtitle else 0.0)  # Subtitulo carga uniforme Repetibilidad
+        + (90.5 if aplica_exc else 128.0)  # 3 barras resumen + gaps (o tarjeta No Aplica)
+        + est_obs_box
+    )
+    avail_tbl_pt = max(120.0, (y - footer_top_limit) - fixed_p2)
+    dyn_rh = max(10.2, min(16.0, avail_tbl_pt / max(1, tot_tbl_rows)))
+    hdr_fs = FONT_TABLE_HEADER[1]
+    cell_fs = FONT_TABLE_CELL[1]
 
     # ------------------------------------------------------------------
     # SECCIÓN 6: PRUEBA DE REPETIBILIDAD
     # ------------------------------------------------------------------
-    y = _draw_section_bar(c, margin, y, usable_w, "6. PRUEBA DE REPETIBILIDAD")
-    cargas_rep = sorted({float(r["carga_conocida"]) for r in rep_pts if r.get("carga_conocida") is not None})
-    if len(cargas_rep) == 1:
-        c.setFillColor(TEXT_MUTED)
-        c.setFont("Helvetica", 7.1)
-        c.drawString(margin + 1 * mm, y - 2.2 * mm, f"Carga de prueba uniforme: {_fmt_num(cargas_rep[0], unidad_med)}")
-        y -= 3.6 * mm
+    y = _draw_section_bar(
+        c, margin, y, usable_w, "6. PRUEBA DE REPETIBILIDAD",
+        bar_h=sec2_bar_h, after_gap=sec2_bar_after,
+    )
+    if has_rep_subtitle:
+        c.setFillColor(FONT_NOTE_SMALL[2])
+        c.setFont(FONT_NOTE_SMALL[0], FONT_NOTE_SMALL[1])
+        c.drawString(margin + 3.0, y - 6.8, f"Carga de prueba uniforme: {_fmt_num(cargas_rep[0], unidad_med)}")
+        y -= 11.2
 
     rep_cols = [
         0.10 * usable_w, 0.14 * usable_w, 0.16 * usable_w, 0.14 * usable_w,
@@ -1230,51 +1546,57 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         for idx_r, pt in enumerate(rep_pts[:6], start=1):
             emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             rep_tbl_rows.append([
-                (str(pt.get("punto") or idx_r), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("carga_conocida"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
-                (emt_t, TEXT_DARK, "Helvetica"),
+                (str(pt.get("punto") or idx_r), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_num(pt.get("carga_conocida"), sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
             ])
-        y = _draw_table_block(c, margin, y, rep_cols, rep_headers, rep_tbl_rows, hdr_h=hdr_rh, row_h=dyn_rh, cell_font_size=cell_fs)
+        y = _draw_table_block(
+            c, margin, y, rep_cols, rep_headers, rep_tbl_rows,
+            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+        )
     else:
         y = _draw_table_block(
             c, margin, y, [usable_w], ["Lectura / Mediciones de Repetibilidad"],
-            [[("Sin lecturas de repetibilidad registradas en la orden.", TEXT_MUTED, "Helvetica-Oblique")]],
-            hdr_h=hdr_rh, row_h=dyn_rh, cell_font_size=cell_fs,
+            [[("Sin lecturas de repetibilidad registradas en la orden.", TEXT_LABEL, FONT_OBLIQUE)]],
+            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
         )
 
-    # Resumen compacto repetibilidad
-    sum_bar_h = 4.6 * mm
-    c.setFillColor(BG_CARD)
-    c.setStrokeColor(BORDER_GRAY)
-    c.setLineWidth(0.45)
-    c.rect(margin, y - sum_bar_h, usable_w, sum_bar_h, stroke=1, fill=1)
-    rep_res_str = (
-        f"Error máx. inicial: {_fmt_d(rep_stats['max_err_inicial'], div_e, unidad_med)}  |  "
-        f"Error máx. final: {_fmt_d(rep_stats['max_err_final'], div_e, unidad_med)}  |  "
-        f"Diferencia máx. entre lecturas (repetibilidad): {_fmt_d(rep_stats['max_diff'], div_e, unidad_med)}"
+    y -= 2.5
+    y = _draw_summary_bar(
+        c,
+        margin,
+        y,
+        usable_w,
+        [
+            ("Error máx. inicial", _fmt_d(rep_stats["max_err_inicial"], div_e, unidad_med)),
+            ("Error máx. final", _fmt_d(rep_stats["max_err_final"], div_e, unidad_med)),
+            ("Diferencia máx. entre lecturas (repetibilidad)", _fmt_d(rep_stats["max_diff"], div_e, unidad_med)),
+        ],
+        pad_v=5.0,
+        pad_h=8.0,
+        after_gap=6.5,
     )
-    c.setFillColor(TEXT_DARK)
-    c.setFont("Helvetica-Bold", 6.6)
-    c.drawString(margin + 2.0 * mm, y - sum_bar_h + 1.4 * mm, rep_res_str)
-    y -= (sum_bar_h + 2.2 * mm)
 
     # ------------------------------------------------------------------
     # SECCIÓN 7: PRUEBA DE EXCENTRICIDAD (Dinámica Aplica / No Aplica)
     # ------------------------------------------------------------------
-    y = _draw_section_bar(c, margin, y, usable_w, "7. PRUEBA DE EXCENTRICIDAD")
+    y = _draw_section_bar(
+        c, margin, y, usable_w, "7. PRUEBA DE EXCENTRICIDAD",
+        bar_h=sec2_bar_h, after_gap=sec2_bar_after,
+    )
     if aplica_exc:
-        gap_exc = 3.5 * mm
-        left_w = usable_w * 0.68 - gap_exc / 2.0
+        gap_exc = 3.2 * mm
+        left_w = usable_w * 0.71 - gap_exc / 2.0
         right_w = usable_w - left_w - gap_exc
         right_x = margin + left_w + gap_exc
 
         exc_cols = [
-            0.16 * left_w, 0.13 * left_w, 0.15 * left_w, 0.13 * left_w,
-            0.15 * left_w, 0.13 * left_w, 0.15 * left_w,
+            0.185 * left_w, 0.115 * left_w, 0.145 * left_w, 0.125 * left_w,
+            0.145 * left_w, 0.125 * left_w, 0.160 * left_w,
         ]
         exc_headers = ["Posición", "Carga", "Ind. Inicial", "Err. Inicial", "Ind. Final", "Err. Final", "EMT Servicio"]
         if exc_pts:
@@ -1282,41 +1604,41 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             for idx_e, pt in enumerate(exc_pts[:8], start=1):
                 emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e)}" if pt.get("emt_valor") is not None else "-"
                 exc_tbl_rows.append([
-                    (_clean_pdf_txt(pt.get("posicion") or pt.get("punto") or idx_e), TEXT_DARK, "Helvetica"),
-                    (_fmt_num(pt.get("carga_conocida"), sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
-                    (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), TEXT_DARK, "Helvetica"),
-                    (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
-                    (emt_t, TEXT_DARK, "Helvetica"),
+                    (_clean_pdf_txt(pt.get("posicion") or pt.get("punto") or idx_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_num(pt.get("carga_conocida"), sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
                 ])
             end_left_y = _draw_table_block(
                 c, margin, y, exc_cols, exc_headers, exc_tbl_rows,
-                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=6.1, cell_font_size=max(6.2, cell_fs - 0.3),
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
             )
         else:
             end_left_y = _draw_table_block(
                 c, margin, y, [left_w], ["Posiciones de Excentricidad"],
-                [[("Sin lecturas de excentricidad registradas.", TEXT_MUTED, "Helvetica-Oblique")]],
-                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=6.2, cell_font_size=cell_fs,
+                [[("Sin lecturas de excentricidad registradas.", TEXT_LABEL, FONT_OBLIQUE)]],
+                hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
             )
 
-        # Pie compacto excentricidad izquierda
-        c.setFillColor(BG_CARD)
-        c.setStrokeColor(BORDER_GRAY)
-        c.setLineWidth(0.45)
-        c.rect(margin, end_left_y - sum_bar_h, left_w, sum_bar_h, stroke=1, fill=1)
-        c.setFillColor(TEXT_DARK)
-        c.setFont("Helvetica-Bold", 6.4)
-        c.drawString(
-            margin + 1.8 * mm,
-            end_left_y - sum_bar_h + 1.4 * mm,
-            f"Error máx. inicial: {_fmt_d(exc_stats['max_err_inicial'], div_e, unidad_med)}  |  "
-            f"Error máx. final: {_fmt_d(exc_stats['max_err_final'], div_e, unidad_med)}",
+        end_left_y -= 2.5
+        end_left_y = _draw_summary_bar(
+            c,
+            margin,
+            end_left_y,
+            left_w,
+            [
+                ("Error máx. inicial", _fmt_d(exc_stats["max_err_inicial"], div_e, unidad_med)),
+                ("Error máx. final", _fmt_d(exc_stats["max_err_final"], div_e, unidad_med)),
+            ],
+            pad_v=5.0,
+            pad_h=8.0,
+            after_gap=0.0,
         )
-        end_left_y -= sum_bar_h
 
-        block_h = max(28 * mm, y - end_left_y)
+        block_h = max(25 * mm, y - end_left_y)
         forma_key, forma_etiq = _inferir_forma_excentricidad(datos, exc_pts)
         _draw_receptor_diagram(
             c,
@@ -1328,12 +1650,12 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             forma_etiq,
             num_pos=len(exc_pts) or 5,
         )
-        y = min(end_left_y, y - block_h) - 2.2 * mm
+        y = min(end_left_y, y - block_h) - 6.5
     else:
         tipo_key, tipo_etiq, tipo_desc = _inferir_tipo_no_aplica_informe(datos)
         card_h = 20.5 * mm
-        c.setFillColor(BG_CARD)
-        c.setStrokeColor(BORDER_GRAY)
+        c.setFillColor(SUMMARY_BG)
+        c.setStrokeColor(SUMMARY_BORDER)
         c.setLineWidth(0.6)
         c.roundRect(margin, y - card_h, usable_w, card_h, 1.8 * mm, stroke=1, fill=1)
         # Barra de acento lateral sutil
@@ -1351,7 +1673,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         txt_x = margin + icon_zone_w + 6 * mm
         txt_w = usable_w - icon_zone_w - 10 * mm
         c.setFillColor(PESA_RED)
-        c.setFont("Helvetica-Bold", 8.6)
+        c.setFont(FONT_SECTION_TITLE[0], FONT_SECTION_TITLE[1])
         c.drawString(txt_x, y - 7.5 * mm, "NO APLICA PRUEBA DE EXCENTRICIDAD")
         _draw_paragraph_box(
             c,
@@ -1360,19 +1682,22 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             y - card_h + 2.5 * mm,
             txt_w,
             9.5 * mm,
-            font_name="Helvetica",
-            font_size=7.6,
-            leading=9.2,
-            color=TEXT_DARK,
+            font_name=FONT_FIELD_VALUE[0],
+            font_size=FONT_FIELD_VALUE[1],
+            leading=FONT_FIELD_VALUE[3],
+            color=FONT_FIELD_VALUE[2],
             valign="top",
         )
-        y -= (card_h + 2.4 * mm)
+        y -= (card_h + 6.5)
 
     # ------------------------------------------------------------------
     # SECCIÓN 8: LINEALIDAD (Estándar o Cargas de Sustitución)
     # ------------------------------------------------------------------
     if usa_sust:
-        y = _draw_section_bar(c, margin, y, usable_w, "8. LINEALIDAD - CARGAS DE SUSTITUCIÓN")
+        y = _draw_section_bar(
+            c, margin, y, usable_w, "8. LINEALIDAD - CARGAS DE SUSTITUCIÓN",
+            bar_h=sec2_bar_h, after_gap=sec2_bar_after,
+        )
         sust_cols = [
             0.07 * usable_w, 0.12 * usable_w, 0.12 * usable_w, 0.14 * usable_w,
             0.14 * usable_w, 0.13 * usable_w, 0.12 * usable_w, 0.16 * usable_w,
@@ -1383,18 +1708,24 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         for idx_s, pt in enumerate(lin_src, start=1):
             emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             sust_rows.append([
-                (str(pt.get("punto") or idx_s), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("agua")), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("indicacion_final"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("regreso"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
-                (emt_t, TEXT_DARK, "Helvetica"),
+                (str(pt.get("punto") or idx_s), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_num(pt.get("agua")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("regreso"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
             ])
-        y = _draw_table_block(c, margin, y, sust_cols, sust_headers, sust_rows, hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=6.1, cell_font_size=max(6.2, cell_fs - 0.2))
+        y = _draw_table_block(
+            c, margin, y, sust_cols, sust_headers, sust_rows,
+            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+        )
     else:
-        y = _draw_section_bar(c, margin, y, usable_w, "8. LINEALIDAD (ANTES VS. DESPUÉS)")
+        y = _draw_section_bar(
+            c, margin, y, usable_w, "8. LINEALIDAD (ANTES VS. DESPUÉS)",
+            bar_h=sec2_bar_h, after_gap=sec2_bar_after,
+        )
         lin_cols = [
             0.08 * usable_w, 0.14 * usable_w, 0.16 * usable_w, 0.14 * usable_w,
             0.16 * usable_w, 0.14 * usable_w, 0.18 * usable_w,
@@ -1408,57 +1739,79 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         for idx_pt, pt in enumerate(lin_src, start=1):
             emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             lin_rows.append([
-                (str(pt.get("punto") or idx_pt), TEXT_DARK, "Helvetica"),
-                (_fmt_num(pt.get("carga_conocida")), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("indicacion_inicial"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("error_inicial"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("indicacion_final"), div_e), TEXT_DARK, "Helvetica"),
-                (_fmt_d(pt.get("error_final"), div_e), TEXT_DARK, "Helvetica-Bold"),
-                (emt_t, TEXT_DARK, "Helvetica"),
+                (str(pt.get("punto") or idx_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_num(pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
             ])
-        y = _draw_table_block(c, margin, y, lin_cols, lin_headers, lin_rows, hdr_h=hdr_rh, row_h=dyn_rh, cell_font_size=cell_fs)
+        y = _draw_table_block(
+            c, margin, y, lin_cols, lin_headers, lin_rows,
+            hdr_h=hdr_rh, row_h=dyn_rh, hdr_font_size=hdr_fs, cell_font_size=cell_fs,
+        )
 
-    # Barra resumen global (referencia normativa sin dictamen ni truncamientos)
-    y -= 1.8 * mm
-    y = _draw_kv_grid_wrapped(
+    # Barra resumen global homogénea con Secciones 6 y 7
+    y -= 2.5
+    y = _draw_summary_bar(
         c,
         margin,
         y,
         usable_w,
-        [[
-            ("Error Máx. Inicial (Antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med), 0.24),
-            ("Error Máx. Final (Después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med), 0.24),
-            ("Referencia Normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", 0.52),
-        ]],
-        min_row_h=7.4 * mm,
+        [
+            ("Error máx. inicial (antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med)),
+            ("Error máx. final (después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med)),
+            ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
+        ],
+        pad_v=5.0,
+        pad_h=8.0,
+        after_gap=6.5,
     )
 
     # ------------------------------------------------------------------
     # SECCIÓN 9: OBSERVACIONES TÉCNICAS (ajusta proporcionalmente en Hoja 2)
     # ------------------------------------------------------------------
-    footer_top_limit = 18.5 * mm
-    if y - 6 * mm > footer_top_limit:
-        y = _draw_section_bar(c, margin, y, usable_w, "9. OBSERVACIONES TÉCNICAS Y CONCLUSIONES")
-        obs_h = max(11 * mm, min(26 * mm, y - footer_top_limit))
+    if y - 22.0 > footer_top_limit:
+        y = _draw_section_bar(
+            c, margin, y, usable_w, "9. OBSERVACIONES TÉCNICAS Y CONCLUSIONES",
+            bar_h=sec2_bar_h, after_gap=sec2_bar_after,
+        )
+        max_avail_obs = max(24.0, y - footer_top_limit)
+        obs_fs = FONT_FIELD_VALUE[1]
+        obs_lead = FONT_FIELD_VALUE[3]
+        for try_fs, try_lead in ((FONT_FIELD_VALUE[1], FONT_FIELD_VALUE[3]), (7.8, 9.5), (7.0, 8.4)):
+            st_try = ParagraphStyle(
+                name=f"_obs_fit_{try_fs}",
+                fontName=FONT_REGULAR,
+                fontSize=try_fs,
+                leading=try_lead,
+                textColor=FONT_FIELD_VALUE[2],
+                alignment=TA_LEFT,
+            )
+            p_try = Paragraph(_xml_escape(obs_txt).replace("\n", "<br/>"), st_try)
+            _, ph_try = p_try.wrapOn(c, max(20.0, usable_w - 14.0), 160.0)
+            obs_fs, obs_lead = try_fs, try_lead
+            if ph_try + 10.0 <= max_avail_obs:
+                break
+
+        obs_h = max(30.0, min(max_avail_obs, max(obs_ph_measure + 18.0, 62.0)))
+        obs_h = min(obs_h, max_avail_obs)
         c.setStrokeColor(BORDER_GRAY)
         c.setFillColor(colors.white)
         c.setLineWidth(0.5)
         c.rect(margin, y - obs_h, usable_w, obs_h, stroke=1, fill=1)
-        obs_txt = _clean_pdf_txt(
-            datos.get("observaciones")
-            or "Se realiza ajuste de peso dejando el instrumento operando dentro de los Errores Máximos Tolerados (EMT) en servicio conforme a la NOM-010-SCFI-1994."
-        )
         _draw_paragraph_box(
             c,
             obs_txt,
-            margin + 2.5 * mm,
-            y - obs_h + 1.5 * mm,
-            usable_w - 5 * mm,
-            obs_h - 3 * mm,
-            font_name="Helvetica",
-            font_size=7.6,
-            leading=9.2,
-            color=TEXT_DARK,
+            margin + 7.0,
+            y - obs_h + 5.0,
+            usable_w - 14.0,
+            obs_h - 10.0,
+            font_name=FONT_REGULAR,
+            font_size=obs_fs,
+            leading=obs_lead,
+            color=FONT_FIELD_VALUE[2],
             valign="top",
         )
 

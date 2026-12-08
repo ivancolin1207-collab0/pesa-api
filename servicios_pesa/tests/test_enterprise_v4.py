@@ -11794,5 +11794,308 @@ class TestV458NomenclaturaDescargasYFixOnConflictOrdenes(unittest.TestCase):
             app.processEvents()
 
 
+class TestV459InformePdfTipografiaYBalanceHoja1(unittest.TestCase):
+    """Valida escala tipográfica uniforme, barras resumen homogéneas y equilibrio de Hoja 1 con PyMuPDF."""
+
+    @staticmethod
+    def _dummy_sig_b64() -> str:
+        import base64
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGBA", (150, 44), (15, 23, 42, 255)).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    @staticmethod
+    def _extract_spans(page) -> list[dict]:
+        spans: list[dict] = []
+        for blk in page.get_text("dict").get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                for sp in ln.get("spans", []):
+                    txt = str(sp.get("text") or "")
+                    if txt.strip():
+                        spans.append({
+                            "text": txt,
+                            "font": str(sp.get("font") or ""),
+                            "size": float(sp.get("size") or 0.0),
+                            "bbox": tuple(float(v) for v in sp.get("bbox", (0, 0, 0, 0))),
+                        })
+        return spans
+
+    def _base_p2964(self) -> dict:
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+        sig = self._dummy_sig_b64()
+        return {
+            "numero_informe": "P2964",
+            "folio_os": "OS-26-903",
+            "fecha_servicio": "2026-12-07",
+            "fecha_proximo_servicio": "2027-04-07",
+            "cliente_nombre": "Industrias Sintoquim S.A. de C.V.",
+            "cliente_direccion": "Conjunto Industrial PKCo, El colorado 76246, El Marqués, Querétaro",
+            "marca": "Optima Scale Manufacturing",
+            "modelo": "LP7510A",
+            "numero_serie": "AE0200708189",
+            "id_instrumento": "Sin ID",
+            "ubicacion": "Area de pesaje",
+            "tipo_instrumento": "Báscula de plataforma",
+            "capacidad_maxima": 2000,
+            "division_e": 0.5,
+            "unidad_medida": "kg",
+            "clase_exactitud": "III",
+            "estado": "APROBADO",
+            "aplica_excentricidad": True,
+            "forma_excentricidad": "rectangular",
+            "patrones_utilizados": [dict(SEED_PATRONES_OFICIALES[2])],
+            "repetibilidad": [
+                {"punto": 1, "carga_conocida": 600, "indicacion_inicial": 598.5, "indicacion_final": 600.0},
+                {"punto": 2, "carga_conocida": 600, "indicacion_inicial": 598.5, "indicacion_final": 600.0},
+                {"punto": 3, "carga_conocida": 600, "indicacion_inicial": 598.5, "indicacion_final": 600.0},
+            ],
+            "excentricidad": [
+                {"posicion": "Centro", "carga_conocida": 400, "indicacion_inicial": 399.0, "indicacion_final": 400.0},
+                {"posicion": "Esquina 1", "carga_conocida": 400, "indicacion_inicial": 398.0, "indicacion_final": 399.5},
+                {"posicion": "Esquina 2", "carga_conocida": 400, "indicacion_inicial": 398.5, "indicacion_final": 400.0},
+                {"posicion": "Esquina 3", "carga_conocida": 400, "indicacion_inicial": 398.5, "indicacion_final": 400.0},
+                {"posicion": "Esquina 4", "carga_conocida": 400, "indicacion_inicial": 398.5, "indicacion_final": 400.0},
+            ],
+            "mediciones": [
+                {"punto": 1, "carga_conocida": 100, "indicacion_inicial": 99.5, "indicacion_final": 100.0},
+                {"punto": 2, "carga_conocida": 200, "indicacion_inicial": 199.5, "indicacion_final": 200.0},
+                {"punto": 3, "carga_conocida": 300, "indicacion_inicial": 299.0, "indicacion_final": 300.0},
+                {"punto": 4, "carga_conocida": 400, "indicacion_inicial": 399.0, "indicacion_final": 400.0},
+                {"punto": 5, "carga_conocida": 500, "indicacion_inicial": 498.5, "indicacion_final": 500.0},
+                {"punto": 6, "carga_conocida": 600, "indicacion_inicial": 598.0, "indicacion_final": 600.0},
+            ],
+            "observaciones": (
+                "Servicio de ajuste y CCA a báscula de plataforma.\n"
+                "Se realiza prueba de Repetibilidad con Max' = 600 kg, Excentricidad con Max' = 400 kg "
+                "y Linealidad con Max' = 600 kg en común acuerdo con el cliente."
+            ),
+            "tecnico_nombre": "Alessandro Segovia",
+            "tecnico_puesto": "Técnico calibración",
+            "firma_tecnico_b64": sig,
+            "reviso_nombre": "Iván Colín",
+            "reviso_puesto": "Gerente de operaciones",
+            "reviso_firma_b64": sig,
+        }
+
+    def test_01_escala_tipografica_homogenea_y_balance_hoja1_p2964(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+
+        pdf_bytes = generar_pdf_informe_ajuste(self._base_p2964())
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            self.assertEqual(len(doc), 2)
+            sp_p1 = self._extract_spans(doc[0])
+            sp_p2 = self._extract_spans(doc[1])
+            all_txt = doc[0].get_text("text") + "\n" + doc[1].get_text("text")
+            for bad in ("\u2014", "\u2022", "\u25a0", "..."):
+                self.assertNotIn(bad, all_txt)
+
+            # 1. Títulos de sección 1..9 en Helvetica-Bold 9.0 pt
+            sec_titles = [
+                sp for sp in (sp_p1 + sp_p2)
+                if any(sp["text"].startswith(f"{n}. ") for n in range(1, 10))
+            ]
+            self.assertEqual(len(sec_titles), 9)
+            for sp in sec_titles:
+                self.assertEqual(sp["font"], "Helvetica-Bold", msg=sp["text"])
+                self.assertAlmostEqual(sp["size"], 9.0, delta=0.1, msg=sp["text"])
+
+            # 2. Encabezados y celdas de tabla uniformes (7.5 pt bold / 7.8 pt regular)
+            for hdr_txt in ("Rango de Carga", "No. Certificado", "Lectura", "Posición", "Punto", "EMT Servicio"):
+                matches = [sp for sp in (sp_p1 + sp_p2) if sp["text"].strip() == hdr_txt]
+                self.assertTrue(matches, msg=f"Header no encontrado: {hdr_txt}")
+                for m in matches:
+                    self.assertEqual(m["font"], "Helvetica-Bold", msg=hdr_txt)
+                    self.assertAlmostEqual(m["size"], 7.5, delta=0.1, msg=hdr_txt)
+
+            # Validar que TODAS las celdas numéricas de Sec. 6, 7 y 8 (incluyendo Err. Final: 0.0, -0.5)
+            # sean Helvetica normal 7.8 pt uniforme
+            num_cells = [
+                sp for sp in sp_p2
+                if sp["text"].strip() in ("0.0", "-0.5", "598.5", "399.5", "-1.5", "-2.0", "±1.0 kg", "±0.5 kg")
+            ]
+            self.assertGreaterEqual(len(num_cells), 15)
+            for sp in num_cells:
+                self.assertEqual(sp["font"], "Helvetica", msg=f"Celda no uniforme: {sp}")
+                self.assertAlmostEqual(sp["size"], 7.8, delta=0.1, msg=f"Tamaño celda inesperado: {sp}")
+
+            # 3. Barras resumen homogéneas en Secciones 6, 7 y 8 (labels 7.5 Helvetica, valores 7.8 Helvetica-Bold)
+            sum_lbls = [
+                sp for sp in sp_p2
+                if any(k in sp["text"] for k in (
+                    "Error máx. inicial",
+                    "Error máx. final",
+                    "Diferencia máx. entre lecturas",
+                    "Referencia normativa",
+                ))
+            ]
+            self.assertGreaterEqual(len(sum_lbls), 7)
+            for sp in sum_lbls:
+                self.assertEqual(sp["font"], "Helvetica", msg=f"Label resumen inconsistente: {sp}")
+                self.assertAlmostEqual(sp["size"], 7.5, delta=0.1, msg=f"Tamaño label resumen: {sp}")
+
+            sum_vals = [
+                sp for sp in sp_p2
+                if sp["text"].strip() in (
+                    "1.5 kg",
+                    "0.0 kg",
+                    "2.0 kg",
+                    "0.5 kg",
+                    "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994",
+                )
+                and 220.0 <= sp["bbox"][1] <= 690.0
+            ]
+            self.assertGreaterEqual(len(sum_vals), 7)
+            for sp in sum_vals:
+                self.assertEqual(sp["font"], "Helvetica-Bold", msg=f"Valor resumen inconsistente: {sp}")
+                self.assertAlmostEqual(sp["size"], 7.8, delta=0.1, msg=f"Tamaño valor resumen: {sp}")
+
+            # 4. Observaciones Técnicas en Helvetica 8.5 pt
+            obs_spans = [sp for sp in sp_p2 if "Servicio de ajuste y CCA" in sp["text"]]
+            self.assertTrue(obs_spans)
+            self.assertEqual(obs_spans[0]["font"], "Helvetica")
+            self.assertAlmostEqual(obs_spans[0]["size"], 8.5, delta=0.1)
+
+            # 5. Footer 7.5 pt uniforme en ambas hojas
+            for idx_p, sp_list in enumerate((sp_p1, sp_p2), start=1):
+                pag_sp = [sp for sp in sp_list if sp["text"].strip() == f"Pág. {idx_p} de 2"]
+                self.assertEqual(len(pag_sp), 1)
+                self.assertEqual(pag_sp[0]["font"], "Helvetica-Bold")
+                self.assertAlmostEqual(pag_sp[0]["size"], 7.5, delta=0.1)
+
+            # 6. Equilibrio visual de Hoja 1: bloque Alcance presente justo encima de Firmas sin hueco vacío
+            alc_title = [sp for sp in sp_p1 if sp["text"].strip() == "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS"]
+            alc_last = [sp for sp in sp_p1 if "Recomendación de seguimiento:" in sp["text"]]
+            sec5_sp = [sp for sp in sp_p1 if sp["text"].startswith("5. FIRMAS DE RESPONSABILIDAD")]
+            self.assertEqual(len(alc_title), 1)
+            self.assertEqual(len(alc_last), 1)
+            self.assertEqual(len(sec5_sp), 1)
+            alc_bottom_approx = alc_last[0]["bbox"][3] + 12.0  # +1 línea + pad inferior
+            sec5_top = sec5_sp[0]["bbox"][1]
+            self.assertGreater(sec5_top, alc_last[0]["bbox"][3], msg="Alcance no debe solapar con Sección 5")
+            self.assertLess(sec5_top - alc_bottom_approx, 55.0, msg="Debe eliminar el hueco vacío entre Sec. 4 y Sec. 5")
+        finally:
+            doc.close()
+
+    def test_02_estres_multipatron_y_multiples_lecturas_siempre_2_paginas(self) -> None:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        from informe_ajuste_pdf import generar_pdf_informe_ajuste
+        from services.informe_ajuste_service import SEED_PATRONES_OFICIALES
+
+        base = self._base_p2964()
+        pats_5 = [dict(p) for p in SEED_PATRONES_OFICIALES[:5]]
+        stress = dict(
+            base,
+            patrones_utilizados=pats_5,
+            repetibilidad=[
+                {"punto": i, "carga_conocida": 600, "indicacion_inicial": 598.5, "indicacion_final": 600.0}
+                for i in range(1, 6)
+            ],
+            excentricidad=[
+                {"posicion": f"Punto {i}", "carga_conocida": 400, "indicacion_inicial": 398.5, "indicacion_final": 400.0}
+                for i in range(1, 9)
+            ],
+            mediciones=[
+                {"punto": i, "carga_conocida": i * 200, "indicacion_inicial": i * 200 - 1.5, "indicacion_final": i * 200}
+                for i in range(1, 11)
+            ],
+            observaciones=(
+                "Observación línea 1 de prueba extensa para validar holgura en Hoja 2.\n"
+                "Se realiza prueba de Repetibilidad con Max' = 600 kg, Excentricidad con Max' = 400 kg "
+                "y Linealidad con Max' = 2000 kg en común acuerdo con el cliente.\n"
+                "Se recomienda programa de verificación semestral preventiva y limpieza de celdas de carga.\n"
+                "Instrumento operando estable dentro de EMT NOM-010-SCFI-1994 tras el servicio completo."
+            ),
+        )
+
+        stress_sust = dict(
+            stress,
+            tipo_instrumento="Tolva",
+            aplica_excentricidad=False,
+            motivo_no_excentricidad="tolva",
+            aplica_cargas_sustitucion=True,
+            mediciones=[
+                {
+                    "punto": i,
+                    "pesas": 200,
+                    "agua": (i - 1) * 200,
+                    "agua_pesas": i * 200,
+                    "indicacion_final": i * 200,
+                    "regreso": (i - 1) * 200,
+                    "es_sustitucion": True,
+                }
+                for i in range(1, 11)
+            ],
+        )
+
+        for label, payload in (("estandar_5pat_8exc_10lin", stress), ("sustitucion_5pat_10lin", stress_sust)):
+            pdf_bytes = generar_pdf_informe_ajuste(payload)
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                self.assertEqual(len(doc), 2, msg=f"{label} debe tener exactamente 2 páginas")
+                sp_p1 = self._extract_spans(doc[0])
+                sp_p2 = self._extract_spans(doc[1])
+                txt_p1 = doc[0].get_text("text")
+                txt_p2 = doc[1].get_text("text")
+
+                for pt in pats_5:
+                    self.assertIn(pt["numero_certificado"], txt_p1, msg=label)
+                self.assertIn("ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS", txt_p1)
+                self.assertIn("5. FIRMAS DE RESPONSABILIDAD", txt_p1)
+                self.assertIn("Alessandro Segovia - Técnico calibración", " ".join(txt_p1.split()))
+                self.assertIn("Iván Colín - Gerente de operaciones", " ".join(txt_p1.split()))
+
+                # Orden vertical estricto sin traslapes en Hoja 1
+                self.assertIn("componentes de pesaje.", " ".join(txt_p1.split()), msg=label)
+                last_cert_y = max(sp["bbox"][3] for sp in sp_p1 if pats_5[-1]["numero_certificado"] in sp["text"])
+                alc_y = min(sp["bbox"][1] for sp in sp_p1 if "ALCANCE DEL SERVICIO Y NOTAS TÉCNICAS" in sp["text"])
+                alc_bot = max(
+                    sp["bbox"][3]
+                    for sp in sp_p1
+                    if sp["bbox"][1] >= alc_y and ("pesaje." in sp["text"] or "alcance acordado." in sp["text"])
+                )
+                sec5_y = min(sp["bbox"][1] for sp in sp_p1 if "5. FIRMAS DE RESPONSABILIDAD" in sp["text"])
+                sig_bot = max(sp["bbox"][3] for sp in sp_p1 if "Alessandro Segovia" in sp["text"])
+                foot_y1 = min(sp["bbox"][1] for sp in sp_p1 if "Pág. 1 de 2" in sp["text"])
+                self.assertLess(last_cert_y, alc_y, msg=label)
+                self.assertLess(alc_bot, sec5_y, msg=label)
+                self.assertLess(sig_bot, foot_y1, msg=label)
+
+                # Orden vertical y presencia completa en Hoja 2 (incluye las 4 líneas de observaciones)
+                self.assertIn("6. PRUEBA DE REPETIBILIDAD", txt_p2)
+                self.assertIn("9. OBSERVACIONES TÉCNICAS Y CONCLUSIONES", txt_p2)
+                self.assertIn("Instrumento operando estable dentro de EMT", txt_p2)
+                self.assertIn("Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994", " ".join(txt_p2.split()))
+                if label == "sustitucion_5pat_10lin":
+                    self.assertIn("NO APLICA PRUEBA DE EXCENTRICIDAD", txt_p2)
+                    self.assertIn("8. LINEALIDAD - CARGAS DE SUSTITUCIÓN", txt_p2)
+                else:
+                    self.assertIn("Punto 8", txt_p2)
+                    self.assertIn("2 000", txt_p2)
+
+                obs_last_y = max(sp["bbox"][3] for sp in sp_p2 if "Instrumento operando estable" in sp["text"])
+                foot_y2 = min(sp["bbox"][1] for sp in sp_p2 if "Pág. 2 de 2" in sp["text"])
+                self.assertLess(obs_last_y, foot_y2, msg=label)
+
+                # Celdas de tabla en Hoja 2 siguen siendo uniformes Helvetica 7.8 pt
+                for sp in sp_p2:
+                    if sp["text"].strip() in ("600.0", "0.0", "-1.5"):
+                        self.assertEqual(sp["font"], "Helvetica", msg=f"{label}: {sp}")
+                        self.assertAlmostEqual(sp["size"], 7.8, delta=0.1, msg=f"{label}: {sp}")
+            finally:
+                doc.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
