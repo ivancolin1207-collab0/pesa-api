@@ -524,17 +524,26 @@ async def put_consecutivos_desktop(
     for tipo, val in (("OS", int(body.OS)), ("RE", int(body.RE)), ("RMA", int(body.RMA))):
         if val < 0:
             raise HTTPException(status_code=400, detail=f"El consecutivo {tipo} no puede ser negativo.")
-        await db.execute(
+        upd = await db.execute(
             """
-            INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
-            VALUES ($1, $2, $3, NOW())
-            ON CONFLICT (tipo_folio, anio) DO UPDATE
-            SET ultimo_consecutivo = EXCLUDED.ultimo_consecutivo, updated_at = NOW()
+            UPDATE control_folios
+            SET tipo_folio = $1, ultimo_consecutivo = $3, updated_at = NOW()
+            WHERE UPPER(TRIM(tipo_folio)) = $1 AND anio = $2
             """,
             tipo,
             anio,
             val,
         )
+        if str(upd or "").strip().endswith(" 0"):
+            await db.execute(
+                """
+                INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                """,
+                tipo,
+                anio,
+                val,
+            )
     return {"ok": True, "anio": anio, "OS": int(body.OS), "RE": int(body.RE), "RMA": int(body.RMA)}
 
 

@@ -7636,10 +7636,12 @@ class DashboardWidget(QWidget):
             return
 
         # 2. Extraer datos con redundancia máxima:
-        # A) De la fila de la tabla o row_data (cliente, servicio)
+        # A) De la fila de la tabla o row_data (cliente, servicio, modelo, id_equipo, numero_cca)
         cliente_val = ""
         servicio_val = ""
         id_equipo_val = ""
+        modelo_val = ""
+        cca_val = ""
 
         if row_data and len(row_data) > 5:
             c_cand = str(row_data[2] or "").strip()
@@ -7648,6 +7650,14 @@ class DashboardWidget(QWidget):
                 cliente_val = c_cand
             if s_cand and s_cand not in ("--", "None", "null"):
                 servicio_val = s_cand
+            if len(row_data) > 21 and row_data[21]:
+                modelo_val = str(row_data[21] or "").strip()
+            if len(row_data) > 26 and row_data[26]:
+                id_cand = str(row_data[26] or "").strip()
+                if id_cand not in ("--", "None", "null", "N/A"):
+                    id_equipo_val = id_cand
+            if len(row_data) > 28 and row_data[28]:
+                cca_val = str(row_data[28] or "").strip()
 
         # Inspección directa en los items de la tabla QTreeWidget
         try:
@@ -7666,9 +7676,9 @@ class DashboardWidget(QWidget):
         except Exception:
             pass
 
-        # B) Respaldo directo en BD PostgreSQL con tablas reales (cat_clientes, cat_tipo_servicio)
+        # B) Respaldo directo en BD PostgreSQL (solo cuando NO corre en modo API Render)
         try:
-            if _DEPS_OK and _db_pool:
+            if (not use_api_only) and _DEPS_OK and _db_pool:
                 conn = _db_pool.get_connection()
                 with conn.cursor() as cur:
                     cur.execute("""
@@ -7676,7 +7686,9 @@ class DashboardWidget(QWidget):
                             cl.razon_social,
                             COALESCE(ts.nombre, os.tipo_servicio),
                             COALESCE(os.id_equipo, os.indicador_id, ''),
-                            os.datos_tecnicos_json
+                            os.datos_tecnicos_json,
+                            COALESCE(os.numero_cca, ''),
+                            COALESCE(os.modelo, '')
                         FROM ordenes_servicio os
                         LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
                         LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
@@ -7690,29 +7702,38 @@ class DashboardWidget(QWidget):
                         if row_db[1] and not servicio_val:
                             servicio_val = str(row_db[1]).strip()
                         col_id = row_db[2]
-                        if col_id and str(col_id).strip() not in ("", "None", "NULL", "N/A", "--"):
+                        if col_id and str(col_id).strip() not in ("", "None", "NULL", "N/A", "--") and not id_equipo_val:
                             id_equipo_val = str(col_id).strip()
+                        if row_db[4] and not cca_val:
+                            cca_val = str(row_db[4]).strip()
+                        if row_db[5] and not modelo_val:
+                            modelo_val = str(row_db[5]).strip()
 
                         dt_json = row_db[3]
-                        if dt_json and not id_equipo_val:
+                        if dt_json:
                             dj = json.loads(dt_json) if isinstance(dt_json, str) else dt_json
                             if isinstance(dj, dict):
-                                id_equipo_val = str(dj.get('id_indicador') or dj.get('id_equipo') or dj.get('numero_economico') or '').strip()
-                                if not id_equipo_val and isinstance(dj.get('datos_instrumento'), dict):
-                                    id_equipo_val = str(dj['datos_instrumento'].get('id_indicador') or dj['datos_instrumento'].get('id_equipo') or '').strip()
-                                if not id_equipo_val and isinstance(dj.get('datos_metrologicos'), dict):
-                                    id_equipo_val = str(dj['datos_metrologicos'].get('id_indicador') or dj['datos_metrologicos'].get('id_equipo') or '').strip()
+                                if not id_equipo_val:
+                                    id_equipo_val = str(dj.get('id_indicador') or dj.get('id_equipo') or dj.get('numero_economico') or '').strip()
+                                    if not id_equipo_val and isinstance(dj.get('datos_instrumento'), dict):
+                                        id_equipo_val = str(dj['datos_instrumento'].get('id_indicador') or dj['datos_instrumento'].get('id_equipo') or '').strip()
+                                    if not id_equipo_val and isinstance(dj.get('datos_metrologicos'), dict):
+                                        id_equipo_val = str(dj['datos_metrologicos'].get('id_indicador') or dj['datos_metrologicos'].get('id_equipo') or '').strip()
+                                if not cca_val:
+                                    cca_val = str(dj.get('numero_cca') or dj.get('folio_cca') or dj.get('cca') or '').strip()
                 _db_pool.release_connection(conn)
         except Exception as exc_db:
             logger.warning("Error consultando BD para nomenclatura de PDF %s: %s", clean_folio, exc_db)
 
-        # C) Generar nombre estricto centralizado: {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}.pdf
+        # C) Generar nombre estricto centralizado: {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}[-{CCA}].pdf
         suggested_name = construir_nombre_pdf_estricto(
             folio=clean_folio,
             cliente=cliente_val,
             id_equipo=id_equipo_val,
             servicio=servicio_val,
-            ruta_pdf_disco=pdf_src
+            ruta_pdf_disco=pdf_src,
+            cca=cca_val,
+            modelo=modelo_val,
         )
 
         # Diálogo de guardado sugiriendo el nombre de archivo predeterminado
@@ -8234,7 +8255,34 @@ class DashboardWidget(QWidget):
             return
 
         today_str = date.today().isoformat()
-        default_name = f"Ordenes_PESA_{today_str}.zip"
+        rows_by_folio = {
+            str(r[0] or "").strip().upper(): r
+            for r in (getattr(self, "_all_loaded_rows", None) or [])
+            if r and len(r) > 5
+        }
+        clientes_sel: set[str] = set()
+        servicios_sel: list[str] = []
+        ccas_sel: list[str] = []
+        for s in valid_items:
+            row_r = rows_by_folio.get(str(s.get("folio") or "").strip().upper())
+            if row_r:
+                cli_r = str(row_r[2] or "").strip()
+                if cli_r:
+                    clientes_sel.add(cli_r)
+                srv_r = str(row_r[5] or "").strip()
+                if srv_r:
+                    servicios_sel.append(srv_r)
+                ccas_sel.append(str(row_r[28] or "").strip() if len(row_r) > 28 else "")
+        if len(clientes_sel) == 1:
+            from services.file_naming import construir_nombre_archivo_lote_zip
+            default_name = construir_nombre_archivo_lote_zip(
+                [str(s.get("folio") or "").strip() for s in valid_items],
+                next(iter(clientes_sel)),
+                servicios_sel[0] if servicios_sel else "",
+                ccas=ccas_sel,
+            )
+        else:
+            default_name = f"Ordenes_PESA_{today_str}.zip"
 
         from PyQt6.QtCore import QStandardPaths
         downloads_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
@@ -8280,8 +8328,10 @@ class DashboardWidget(QWidget):
         temp_dir = tempfile.mkdtemp(prefix="pesa_lote_zip_")
         downloaded = []
         failed = []
+        usados_zip: dict[str, int] = {}
 
         try:
+            from services.file_naming import desambiguar_nombre_en_zip
             for idx, item in enumerate(valid_items):
                 if progress.wasCanceled():
                     break
@@ -8293,15 +8343,28 @@ class DashboardWidget(QWidget):
 
                 pdf_bytes = self._fetch_pdf_bytes_for_os(os_id, folio)
                 if pdf_bytes:
-                    id_ind = self._get_id_indicador_for_os(os_id, folio)
+                    row_r = rows_by_folio.get(folio.upper())
+                    cli_r = str(row_r[2] or "").strip() if row_r and len(row_r) > 2 else ""
+                    srv_r = str(row_r[5] or "").strip() if row_r and len(row_r) > 5 else ""
+                    mod_r = str(row_r[21] or "").strip() if row_r and len(row_r) > 21 else ""
+                    id_row_r = str(row_r[26] or "").strip() if row_r and len(row_r) > 26 else ""
+                    cca_r = str(row_r[28] or "").strip() if row_r and len(row_r) > 28 else ""
+                    id_ind = id_row_r or self._get_id_indicador_for_os(os_id, folio)
                     raw_tmp = _os.path.join(temp_dir, f"_raw_{idx}_{folio}.pdf")
                     with open(raw_tmp, "wb") as f_out:
                         f_out.write(pdf_bytes)
 
-                    arc_name = construir_nombre_pdf_estricto(
-                        folio=folio,
-                        id_equipo=id_ind,
-                        ruta_pdf_disco=raw_tmp
+                    arc_name = desambiguar_nombre_en_zip(
+                        construir_nombre_pdf_estricto(
+                            folio=folio,
+                            cliente=cli_r,
+                            id_equipo=id_ind,
+                            servicio=srv_r,
+                            ruta_pdf_disco=raw_tmp,
+                            cca=cca_r,
+                            modelo=mod_r,
+                        ),
+                        usados_zip,
                     )
                     tmp_file = _os.path.join(temp_dir, arc_name)
                     if raw_tmp != tmp_file:

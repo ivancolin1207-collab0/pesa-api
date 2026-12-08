@@ -179,25 +179,39 @@ class ScannerService:
         """Registra el adjunto en la BD y actualiza el estado de la OS."""
         with db_pool.transaction() as conn:
             with conn.cursor() as cur:
-                # Insertar o reemplazar adjunto existente
+                # Insertar o actualizar adjunto existente sin depender de UNIQUE(id_os)
                 cur.execute(
-                    """
-                    INSERT INTO adjuntos_os (
-                        id_os, nombre_archivo, ruta_completa, hash_md5,
-                        tipo_archivo, tamano_bytes, id_tecnico_cargador, fecha_adjunto
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (id_os) DO UPDATE SET
-                        nombre_archivo        = EXCLUDED.nombre_archivo,
-                        ruta_completa         = EXCLUDED.ruta_completa,
-                        hash_md5              = EXCLUDED.hash_md5,
-                        tipo_archivo          = EXCLUDED.tipo_archivo,
-                        tamano_bytes          = EXCLUDED.tamano_bytes,
-                        id_tecnico_cargador   = EXCLUDED.id_tecnico_cargador,
-                        fecha_adjunto         = NOW()
-                    """,
-                    (os_id, nombre_archivo, ruta_completa, hash_md5,
-                     tipo_archivo, tamano_bytes, tecnico_id),
+                    "SELECT id FROM adjuntos_os WHERE id_os = %s ORDER BY id DESC LIMIT 1",
+                    (os_id,),
                 )
+                adj_row = cur.fetchone()
+                if adj_row:
+                    cur.execute(
+                        """
+                        UPDATE adjuntos_os
+                        SET nombre_archivo        = %s,
+                            ruta_completa         = %s,
+                            hash_md5              = %s,
+                            tipo_archivo          = %s,
+                            tamano_bytes          = %s,
+                            id_tecnico_cargador   = %s,
+                            fecha_adjunto         = NOW()
+                        WHERE id = %s
+                        """,
+                        (nombre_archivo, ruta_completa, hash_md5,
+                         tipo_archivo, tamano_bytes, tecnico_id, adj_row[0]),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO adjuntos_os (
+                            id_os, nombre_archivo, ruta_completa, hash_md5,
+                            tipo_archivo, tamano_bytes, id_tecnico_cargador, fecha_adjunto
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                        """,
+                        (os_id, nombre_archivo, ruta_completa, hash_md5,
+                         tipo_archivo, tamano_bytes, tecnico_id),
+                    )
 
                 # Actualizar estado de OS a ESCANEADA + firmado_at/fecha sin alterar creado_formato_at
                 from services.control_recepcion_service import now_mexico_naive

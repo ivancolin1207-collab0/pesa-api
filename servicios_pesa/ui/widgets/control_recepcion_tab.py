@@ -202,11 +202,92 @@ def _set_last_download_dir(file_path: str) -> None:
         pass
 
 
+def _recompute_fila_filenames(fila: dict[str, Any]) -> None:
+    """Recalcula cca_anotado, nombre_archivo_sugerido y nombre_zip_sugerido tras editar Cert. B&S."""
+    from services.file_naming import (
+        construir_nombre_archivo_lote_zip,
+        construir_nombre_archivo_pdf,
+        extraer_cca_anotado,
+        extraer_id_instrumento,
+    )
+
+    empresa = str(fila.get("empresa") or "").strip()
+    srv_grp = str(fila.get("tipo_servicio") or fila.get("tipo_servicio_raw") or "").strip()
+    es_lote = bool(fila.get("es_lote")) or len(fila.get("folios_lista") or []) > 1
+    rec_meta = {"certificado_bs": fila.get("certificado_bs") or ""}
+
+    folios_det = fila.get("folios_detalle")
+    folios_lista: list[str] = []
+    ccas: list[Optional[str]] = []
+    if isinstance(folios_det, list) and folios_det:
+        for det in folios_det:
+            if not isinstance(det, dict):
+                continue
+            fol = str(det.get("folio") or "").strip()
+            if not fol:
+                continue
+            folios_lista.append(fol)
+            id_inst = str(det.get("id_instrumento") or "").strip() or extraer_id_instrumento(det)
+            srv_x = str(det.get("tipo_servicio") or srv_grp).strip()
+            ord_stub = {
+                "folio_os": fol,
+                "empresa": empresa,
+                "id_instrumento": id_inst,
+                "tipo_servicio": srv_x,
+                "numero_cca": det.get("cca_anotado") or "",
+            }
+            cca_x = extraer_cca_anotado(ord_stub, rec_meta, es_lote=es_lote)
+            det["id_instrumento"] = id_inst
+            det["tipo_servicio"] = srv_x
+            det["cca_anotado"] = cca_x
+            det["nombre_archivo_sugerido"] = construir_nombre_archivo_pdf(
+                ord_stub, rec_meta, es_lote=es_lote
+            )
+            ccas.append(cca_x)
+        fila["nombre_zip_sugerido"] = construir_nombre_archivo_lote_zip(
+            folios_lista, empresa, srv_grp, ccas=ccas
+        )
+
+
 def _normalize_folios_detalle(fila: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """Normaliza folios_detalle y retorna (detalle, pdfs_disponibles)."""
+    """Normaliza folios_detalle asegurando metadatos de nombrado y retorna (detalle, pdfs_disponibles)."""
+    from services.file_naming import (
+        construir_nombre_archivo_pdf,
+        extraer_cca_anotado,
+        extraer_id_instrumento,
+    )
+
+    empresa = str(fila.get("empresa") or "").strip()
+    srv_grp = str(fila.get("tipo_servicio") or fila.get("tipo_servicio_raw") or "").strip()
+    es_lote = bool(fila.get("es_lote")) or len(fila.get("folios_lista") or []) > 1
+    rec_meta = {"certificado_bs": fila.get("certificado_bs") or ""}
+
     raw_det = fila.get("folios_detalle")
     if isinstance(raw_det, list) and raw_det:
-        out = [dict(d) for d in raw_det if isinstance(d, dict) and d.get("folio")]
+        out: list[dict[str, Any]] = []
+        for raw_d in raw_det:
+            if not isinstance(raw_d, dict) or not raw_d.get("folio"):
+                continue
+            d = dict(raw_d)
+            fol = str(d.get("folio") or "").strip()
+            id_inst = str(d.get("id_instrumento") or "").strip() or extraer_id_instrumento(d)
+            srv_x = str(d.get("tipo_servicio") or srv_grp).strip()
+            ord_stub = {
+                "folio_os": fol,
+                "empresa": empresa,
+                "id_instrumento": id_inst,
+                "tipo_servicio": srv_x,
+                "numero_cca": d.get("cca_anotado") or "",
+            }
+            if "cca_anotado" not in d:
+                d["cca_anotado"] = extraer_cca_anotado(ord_stub, rec_meta, es_lote=es_lote)
+            if not str(d.get("nombre_archivo_sugerido") or "").strip():
+                d["nombre_archivo_sugerido"] = construir_nombre_archivo_pdf(
+                    ord_stub, rec_meta, es_lote=es_lote
+                )
+            d["id_instrumento"] = id_inst
+            d["tipo_servicio"] = srv_x
+            out.append(d)
         disp = fila.get("pdfs_disponibles")
         if disp is None:
             disp = sum(1 for d in out if d.get("tiene_pdf"))
@@ -218,9 +299,20 @@ def _normalize_folios_detalle(fila: dict[str, Any]) -> tuple[list[dict[str, Any]
         esc_cnt = len(folios_lista) or 1
     out_fb: list[dict[str, Any]] = []
     for idx, fl in enumerate(folios_lista):
+        ord_stub = {
+            "folio_os": fl,
+            "empresa": empresa,
+            "id_instrumento": "",
+            "tipo_servicio": srv_grp,
+        }
+        cca_x = extraer_cca_anotado(ord_stub, rec_meta, es_lote=es_lote)
         out_fb.append({
             "folio": fl,
             "tiene_pdf": idx < esc_cnt,
+            "id_instrumento": "",
+            "tipo_servicio": srv_grp,
+            "cca_anotado": cca_x,
+            "nombre_archivo_sugerido": construir_nombre_archivo_pdf(ord_stub, rec_meta, es_lote=es_lote),
             "creado_at": fila.get("creado_at"),
             "firmado_at": fila.get("firmado_at"),
             "ultimo_descargado_at": fila.get("ultimo_descargado_at"),
@@ -314,12 +406,14 @@ class _DownloadZipTask(QRunnable):
         empresa: str,
         updated_by: str,
         user_role: str,
+        servicio: str = "",
     ):
         super().__init__()
         self.signals = _WorkerSignals()
         self._folios = list(folios or [])
         self._grupo_key = grupo_key
         self._empresa = empresa
+        self._servicio = servicio
         self._updated_by = updated_by
         self._user_role = user_role
 
@@ -329,6 +423,7 @@ class _DownloadZipTask(QRunnable):
                 self._folios,
                 grupo_key=self._grupo_key,
                 empresa=self._empresa,
+                servicio=self._servicio,
                 updated_by=self._updated_by,
                 user_role=self._user_role,
             )
@@ -1405,8 +1500,30 @@ class DescargarLoteDialog(QDialog):
                 f" padding: 2px 7px; font-size: 10.5px; font-weight: 600;"
             )
             top_l.addWidget(lbl_pdf_badge)
+
+            cca_fol = str(item.get("cca_anotado") or "").strip()
+            if cca_fol:
+                lbl_cca_chip = QLabel(cca_fol, row_card)
+                lbl_cca_chip.setStyleSheet(
+                    f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']};"
+                    f" border: none; border-radius: 5px; padding: 2px 7px;"
+                    f" font-size: 10.5px; font-weight: 600;"
+                )
+                top_l.addWidget(lbl_cca_chip)
+
             top_l.addStretch()
             left_col.addLayout(top_l)
+
+            id_inst_fol = str(item.get("id_instrumento") or "").strip()
+            srv_fol = str(item.get("tipo_servicio") or self._fila.get("tipo_servicio") or "").strip()
+            id_txt = f"ID: {id_inst_fol}" if id_inst_fol else "ID: Sin ID"
+            meta_txt = f"{id_txt}  ·  {srv_fol}" if srv_fol else id_txt
+            lbl_meta_inst = QLabel(meta_txt, row_card)
+            lbl_meta_inst.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {_P['text_primary'] if id_inst_fol else _P['text_tertiary']};"
+                f" border: none; background: transparent;"
+            )
+            left_col.addWidget(lbl_meta_inst)
 
             lbl_fechas = QLabel(f"Creado: {creado_c}  ·  Firmado: {firmado_c}", row_card)
             lbl_fechas.setStyleSheet(f"font-size: 11px; color: {_P['text_secondary']}; border: none; background: transparent;")
@@ -1475,12 +1592,21 @@ class DescargarLoteDialog(QDialog):
             )
 
     def _on_download_zip(self) -> None:
-        folios_ok = [str(d["folio"]) for d in self._folios_det if d.get("tiene_pdf")]
+        from services.file_naming import construir_nombre_archivo_lote_zip
+
+        ok_items = [d for d in self._folios_det if d.get("tiene_pdf")]
+        folios_ok = [str(d["folio"]) for d in ok_items]
         if not folios_ok:
             return
-        emp_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(self._fila.get("empresa") or "Lote")).strip("_")[:32] or "Lote"
-        gkey_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(self._fila.get("grupo_key") or "LOTE")).strip("_")
-        default_path = str(_get_last_download_dir() / f"{emp_slug}_{gkey_slug}.zip")
+        zip_sugerido = str(self._fila.get("nombre_zip_sugerido") or "").strip()
+        if not zip_sugerido:
+            zip_sugerido = construir_nombre_archivo_lote_zip(
+                folios_ok,
+                self._fila.get("empresa") or "Cliente",
+                self._fila.get("tipo_servicio") or self._fila.get("tipo_servicio_raw") or "",
+                ccas=[d.get("cca_anotado") for d in ok_items],
+            )
+        default_path = str(_get_last_download_dir() / zip_sugerido)
         dest_path, _ = QFileDialog.getSaveFileName(
             self,
             "Guardar lote comprimido (.zip)",
@@ -1499,6 +1625,7 @@ class DescargarLoteDialog(QDialog):
             folios_ok,
             grupo_key=str(self._fila.get("grupo_key") or "").strip() or None,
             empresa=str(self._fila.get("empresa") or "").strip(),
+            servicio=str(self._fila.get("tipo_servicio") or "").strip(),
             updated_by=self._updated_by,
             user_role=self._user_role,
         )
@@ -1521,12 +1648,30 @@ class DescargarLoteDialog(QDialog):
                 w["item"]["total_descargas"] = int(w["item"].get("total_descargas") or 0) + 1
                 w["lbl_dl"].setText(f"Última descarga: {ts_now}")
                 self._style_folio_btn(w["btn"], downloaded=True, enabled=True)
-        self._lbl_status_dlg.setText(f"ZIP guardado ({len(incluidos)} PDF(s)) · {ts_now}")
+        saved_name = Path(dest_path).name
+        self._lbl_status_dlg.setText(f"✓ Guardado {saved_name} · {ts_now}")
         if callable(self._on_trace_updated):
-            self._on_trace_updated(self._fila, ts_now, None)
+            self._on_trace_updated(self._fila, ts_now, None, saved_name)
 
     def _on_download_one(self, folio: str) -> None:
-        default_path = str(_get_last_download_dir() / f"{folio}.pdf")
+        from services.file_naming import construir_nombre_archivo_pdf
+
+        w_info = self._folio_widgets.get(folio) or {}
+        det_item = w_info.get("item") if isinstance(w_info.get("item"), dict) else {}
+        sugerido = str(det_item.get("nombre_archivo_sugerido") or "").strip()
+        if not sugerido:
+            sugerido = construir_nombre_archivo_pdf(
+                {
+                    "folio_os": folio,
+                    "empresa": self._fila.get("empresa") or "",
+                    "id_instrumento": det_item.get("id_instrumento") or "",
+                    "tipo_servicio": det_item.get("tipo_servicio") or self._fila.get("tipo_servicio") or "",
+                    "numero_cca": det_item.get("cca_anotado") or "",
+                },
+                {"certificado_bs": self._fila.get("certificado_bs") or ""},
+                es_lote=True,
+            )
+        default_path = str(_get_last_download_dir() / sugerido)
         dest_path, _ = QFileDialog.getSaveFileName(
             self,
             f"Guardar PDF — {folio}",
@@ -1566,9 +1711,10 @@ class DescargarLoteDialog(QDialog):
             w["lbl_dl"].setText(f"Última descarga: {ts_now}")
             w["btn"].setEnabled(True)
             self._style_folio_btn(w["btn"], downloaded=True, enabled=True)
-        self._lbl_status_dlg.setText(f"PDF {folio} guardado · {ts_now}")
+        saved_name = Path(dest_path).name
+        self._lbl_status_dlg.setText(f"✓ Guardado {saved_name} · {ts_now}")
         if callable(self._on_trace_updated):
-            self._on_trace_updated(self._fila, ts_now, folio)
+            self._on_trace_updated(self._fila, ts_now, folio, saved_name)
 
     def _on_one_err(self, err: str, folio: str) -> None:
         w = self._folio_widgets.get(folio)
@@ -2422,10 +2568,10 @@ class ControlRecepcionTab(QWidget):
 
         elif col == _COL_CERT_BS:
             dlg = _EditarCampoRecepcionDialog(
-                titulo=f"Certificado de B&S — {fila.get('folios_asignados')}",
+                titulo=f"Certificado de B&S / Folio CCA — {fila.get('folios_asignados')}",
                 subtitulo=f"Servicio: {fila.get('tipo_servicio')} · Cliente: {fila.get('empresa')}",
                 valor_actual=str(fila.get("certificado_bs") or "N/A"),
-                placeholder="Folio de certificado o Entregado",
+                placeholder="Ej: CCA.26.01960 o Entregado",
                 opciones_rapidas=[
                     ("Entregado", "ENTREGADO"),
                     ("Pendiente", "PENDIENTE"),
@@ -2498,7 +2644,27 @@ class ControlRecepcionTab(QWidget):
         self._descargar_folio_individual(fila, folio_unico)
 
     def _descargar_folio_individual(self, fila: dict[str, Any], folio: str) -> None:
-        default_path = str(_get_last_download_dir() / f"{folio}.pdf")
+        from services.file_naming import construir_nombre_archivo_pdf
+
+        folios_det, _ = _normalize_folios_detalle(fila)
+        det_item = next(
+            (d for d in folios_det if str(d.get("folio") or "").strip().upper() == folio.strip().upper()),
+            {},
+        )
+        sugerido = str(det_item.get("nombre_archivo_sugerido") or "").strip()
+        if not sugerido:
+            sugerido = construir_nombre_archivo_pdf(
+                {
+                    "folio_os": folio,
+                    "empresa": fila.get("empresa") or "",
+                    "id_instrumento": det_item.get("id_instrumento") or "",
+                    "tipo_servicio": det_item.get("tipo_servicio") or fila.get("tipo_servicio") or "",
+                    "numero_cca": det_item.get("cca_anotado") or "",
+                },
+                {"certificado_bs": fila.get("certificado_bs") or ""},
+                es_lote=bool(fila.get("es_lote")),
+            )
+        default_path = str(_get_last_download_dir() / sugerido)
         dest_path, _ = QFileDialog.getSaveFileName(
             self,
             f"Guardar PDF — {folio}",
@@ -2529,8 +2695,8 @@ class ControlRecepcionTab(QWidget):
         Path(dest_path).write_bytes(raw)
         meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
         ts_now = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
-        self._on_descarga_trace_updated(fila, ts_now, folio)
-        self._lbl_status.setText(f"PDF guardado: {Path(dest_path).name}")
+        saved_name = Path(dest_path).name
+        self._on_descarga_trace_updated(fila, ts_now, folio, saved_name)
 
     def _on_download_err(self, err: str) -> None:
         raw_err = str(err or "Error desconocido").strip()
@@ -2538,11 +2704,17 @@ class ControlRecepcionTab(QWidget):
         self._lbl_status.setToolTip(raw_err)
         QMessageBox.warning(self, "Error de descarga", f"No se pudo descargar el documento:\n{raw_err}")
 
+    def invalidate_swr_cache(self) -> None:
+        """Limpia la caché SWR en memoria para forzar recarga limpia desde Render."""
+        self._swr_cache.clear()
+        self._last_cache_key = None
+
     def _on_descarga_trace_updated(
         self,
         fila: dict[str, Any],
         ts_now: str,
         folio_single: Optional[str],
+        saved_filename: Optional[str] = None,
     ) -> None:
         usr = self._current_user_name()
         fila["ultimo_descargado_at"] = ts_now
@@ -2557,21 +2729,26 @@ class ControlRecepcionTab(QWidget):
         if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
             self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
+        if saved_filename:
+            self._lbl_status.setText(f"✓ Guardado {saved_filename}")
         self._render_current_page()
 
     def _apply_optimistic_and_save(self, fila: dict[str, Any], updates: dict[str, Any]) -> None:
         gkey = str(fila.get("grupo_key") or "").strip()
         user_name = self._current_user_name()
+        cert_changed = "certificado_bs" in updates
 
         # Actualización optimista inmediata en memoria (respuesta instantánea en UI)
         if "factura_estatus" in updates:
             val = str(updates["factura_estatus"]).strip() or "PENDIENTE"
             fila["factura"] = val
             fila["factura_pendiente"] = val.upper() == "PENDIENTE"
-        if "certificado_bs" in updates:
+        if cert_changed:
             val = str(updates["certificado_bs"]).strip() or ("PENDIENTE" if fila.get("certificado_bs_aplica") else "N/A")
             fila["certificado_bs"] = val
             fila["certificado_bs_pendiente"] = val.upper() == "PENDIENTE"
+            _recompute_fila_filenames(fila)
+            self._swr_cache.clear()
         if "confirmacion_os" in updates:
             fila["confirmacion_os"] = bool(updates["confirmacion_os"])
             fila["confirmacion_os_por"] = user_name if fila["confirmacion_os"] else ""
@@ -2582,7 +2759,7 @@ class ControlRecepcionTab(QWidget):
             fila["notas_recepcion"] = str(updates["notas_recepcion"] or "")
 
         kpis_act = calcular_kpis_control_recepcion(self._all_filas)
-        if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
+        if not cert_changed and self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
             self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["kpis"] = dict(kpis_act)
@@ -2591,7 +2768,13 @@ class ControlRecepcionTab(QWidget):
         self._lbl_status.setText(f"Guardando {gkey}...")
 
         task = _PatchControlTask(gkey, updates, user_name)
-        task.signals.finished.connect(lambda _res, k=gkey: self._lbl_status.setText(f"Guardado ({k})"))
+
+        def _on_patch_done(_res, k=gkey, inv_swr=cert_changed):
+            if inv_swr:
+                self._swr_cache.clear()
+            self._lbl_status.setText(f"Guardado ({k})")
+
+        task.signals.finished.connect(_on_patch_done)
         task.signals.error.connect(self._on_patch_err)
         self._pool.start(task)
 

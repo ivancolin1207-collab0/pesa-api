@@ -1365,44 +1365,72 @@ class EquipoSucursalRepository(BaseRepository):
             if row and row.get("equipo_id"):
                 return self.get_by_id(row["equipo_id"]) or {}
         except Exception as exc:
-            logger.warning("upsert_from_os: función SQL no disponible (%s), usando INSERT directo.", exc)
-            # Fallback: INSERT directo
+            logger.warning("upsert_from_os: función SQL no disponible (%s), usando SELECT/INSERT seguro.", exc)
             try:
-                row = self._write(
-                    """
-                    INSERT INTO cliente_equipos (
-                        sucursal_id, marca, modelo, numero_serie,
-                        id_indicador_equipo, ubicacion_interna,
-                        capacidad_maxima, division_minima, tipo_instrumento
-                    ) VALUES (
-                        %(sucursal_id)s, %(marca)s, %(modelo)s, %(numero_serie)s,
-                        %(id_indicador_equipo)s, %(ubicacion_interna)s,
-                        %(capacidad_maxima)s, %(division_minima)s, %(tipo_instrumento)s
+                raw_ns = str(data.get("numero_serie") or data.get("ns") or "").strip()
+                raw_ind = str(data.get("id_indicador_equipo") or data.get("id_equipo") or "").strip()
+                invalid = {"", "s/n", "sn", "n/a", "na", "sin serie", "-", "--", "none", "null"}
+                ns_real = None if raw_ns.lower() in invalid else raw_ns
+                ind_real = None if raw_ind.lower() in invalid else raw_ind
+                existing = None
+                if ns_real:
+                    existing = self._fetch_one(
+                        "SELECT id FROM cliente_equipos WHERE sucursal_id = %s AND UPPER(TRIM(COALESCE(numero_serie, ''))) = UPPER(TRIM(%s)) ORDER BY id DESC LIMIT 1",
+                        (sucursal_id, ns_real),
                     )
-                    ON CONFLICT (sucursal_id, numero_serie) DO UPDATE SET
-                        marca               = COALESCE(EXCLUDED.marca,               cliente_equipos.marca),
-                        modelo              = COALESCE(EXCLUDED.modelo,              cliente_equipos.modelo),
-                        id_indicador_equipo = COALESCE(EXCLUDED.id_indicador_equipo, cliente_equipos.id_indicador_equipo),
-                        ubicacion_interna   = COALESCE(EXCLUDED.ubicacion_interna,   cliente_equipos.ubicacion_interna),
-                        capacidad_maxima    = COALESCE(EXCLUDED.capacidad_maxima,    cliente_equipos.capacidad_maxima),
-                        division_minima     = COALESCE(EXCLUDED.division_minima,     cliente_equipos.division_minima),
-                        tipo_instrumento    = COALESCE(EXCLUDED.tipo_instrumento,    cliente_equipos.tipo_instrumento),
-                        updated_at          = NOW()
-                    RETURNING *
-                    """,
-                    {
-                        "sucursal_id":         sucursal_id,
-                        "marca":               data.get("marca"),
-                        "modelo":              data.get("modelo"),
-                        "numero_serie":        data.get("numero_serie") or data.get("ns", ""),
-                        "id_indicador_equipo": data.get("id_indicador_equipo") or data.get("id_equipo"),
-                        "ubicacion_interna":   data.get("ubicacion_interna") or data.get("ubicacion"),
-                        "capacidad_maxima":    str(data.get("capacidad_maxima") or data.get("alcance_max") or ""),
-                        "division_minima":     str(data.get("division_minima") or data.get("div_minima") or ""),
-                        "tipo_instrumento":    data.get("tipo_instrumento"),
-                    },
-                    returning=True,
-                )
+                if not existing and ind_real:
+                    existing = self._fetch_one(
+                        "SELECT id FROM cliente_equipos WHERE sucursal_id = %s AND UPPER(TRIM(COALESCE(id_indicador_equipo, ''))) = UPPER(TRIM(%s)) ORDER BY id DESC LIMIT 1",
+                        (sucursal_id, ind_real),
+                    )
+                params_ce = {
+                    "sucursal_id": sucursal_id,
+                    "marca": data.get("marca"),
+                    "modelo": data.get("modelo"),
+                    "numero_serie": ns_real,
+                    "id_indicador_equipo": ind_real or data.get("id_indicador_equipo") or data.get("id_equipo"),
+                    "ubicacion_interna": data.get("ubicacion_interna") or data.get("ubicacion"),
+                    "capacidad_maxima": str(data.get("capacidad_maxima") or data.get("alcance_max") or ""),
+                    "division_minima": str(data.get("division_minima") or data.get("div_minima") or ""),
+                    "tipo_instrumento": data.get("tipo_instrumento"),
+                }
+                if existing and existing.get("id"):
+                    params_ce["id"] = existing["id"]
+                    row = self._write(
+                        """
+                        UPDATE cliente_equipos SET
+                            marca               = COALESCE(NULLIF(%(marca)s, ''), cliente_equipos.marca),
+                            modelo              = COALESCE(NULLIF(%(modelo)s, ''), cliente_equipos.modelo),
+                            numero_serie        = COALESCE(%(numero_serie)s, cliente_equipos.numero_serie),
+                            id_indicador_equipo = COALESCE(NULLIF(%(id_indicador_equipo)s, ''), cliente_equipos.id_indicador_equipo),
+                            ubicacion_interna   = COALESCE(NULLIF(%(ubicacion_interna)s, ''), cliente_equipos.ubicacion_interna),
+                            capacidad_maxima    = COALESCE(NULLIF(%(capacidad_maxima)s, ''), cliente_equipos.capacidad_maxima),
+                            division_minima     = COALESCE(NULLIF(%(division_minima)s, ''), cliente_equipos.division_minima),
+                            tipo_instrumento    = COALESCE(NULLIF(%(tipo_instrumento)s, ''), cliente_equipos.tipo_instrumento),
+                            updated_at          = NOW()
+                        WHERE id = %(id)s
+                        RETURNING *
+                        """,
+                        params_ce,
+                        returning=True,
+                    )
+                else:
+                    row = self._write(
+                        """
+                        INSERT INTO cliente_equipos (
+                            sucursal_id, marca, modelo, numero_serie,
+                            id_indicador_equipo, ubicacion_interna,
+                            capacidad_maxima, division_minima, tipo_instrumento
+                        ) VALUES (
+                            %(sucursal_id)s, %(marca)s, %(modelo)s, %(numero_serie)s,
+                            %(id_indicador_equipo)s, %(ubicacion_interna)s,
+                            %(capacidad_maxima)s, %(division_minima)s, %(tipo_instrumento)s
+                        )
+                        RETURNING *
+                        """,
+                        params_ce,
+                        returning=True,
+                    )
                 return dict(row) if row else {}
             except Exception as exc2:
                 logger.error("upsert_from_os fallback también falló: %s", exc2)

@@ -10720,17 +10720,22 @@ class TestV457RecepcionDescargasYFechasTrazabilidad(unittest.TestCase):
                 self.assertTrue(r_pdf.content.startswith(b"%PDF-"))
                 self.assertIn("X-Descargado-At", r_pdf.headers)
 
-            # 3) Lote .zip devuelve archivo ZIP válido con ambos PDFs + traza ZIP
+            # 3) Lote .zip devuelve archivo ZIP válido con PDFs nombrados con estándar completo + traza ZIP
             r_zip = client.post(
                 "/api/recepcion/descargar/lote-zip",
                 json={"folios": ["OS-26-960", "OS-26-961"], "grupo_key": "LOTE-960", "empresa": "Thor Químicos"},
             )
             self.assertEqual(r_zip.status_code, 200)
             self.assertTrue(r_zip.content.startswith(b"PK\x03\x04"))
+            self.assertIn("X-Suggested-Filename", r_zip.headers)
+            self.assertTrue(r_zip.headers["X-Suggested-Filename"].startswith("OS-26-960_a_OS-26-961-Thor Quimicos"))
             zf = zipfile.ZipFile(io.BytesIO(r_zip.content))
             names = set(zf.namelist())
-            self.assertIn("OS-26-960.pdf", names)
-            self.assertIn("OS-26-961.pdf", names)
+            self.assertEqual(len(names), 2)
+            self.assertNotIn("OS-26-960.pdf", names)
+            self.assertNotIn("OS-26-961.pdf", names)
+            self.assertTrue(any(n.startswith("OS-26-960-Thor Quimicos-") and n.endswith(".pdf") for n in names))
+            self.assertTrue(any(n.startswith("OS-26-961-Thor Quimicos-") and "CCA-961" in n and n.endswith(".pdf") for n in names))
             self.assertTrue(any(d["tipo_descarga"] == "ZIP" for d in descargas_log))
 
             # 4) GET /api/recepcion/control devuelve folios_detalle y trazabilidad de descarga
@@ -11152,6 +11157,641 @@ class TestV457RecepcionDescargasYFechasTrazabilidad(unittest.TestCase):
                 QThreadPool.globalInstance().waitForDone(3000)
                 theme_manager.apply(prev, persist=False)
                 app.processEvents()
+
+
+class TestV458NomenclaturaDescargasYFixOnConflictOrdenes(unittest.TestCase):
+    """Pruebas v4.5.8: Nomenclatura PDF/ZIP estandarizada y fix raíz ON CONFLICT / 409 / consecutivos."""
+
+    def test_01_file_naming_unit_pdf_y_lote_zip(self) -> None:
+        from services.file_naming import (
+            MAX_FILENAME_LEN,
+            construir_nombre_archivo_lote_zip,
+            construir_nombre_archivo_pdf,
+            desambiguar_nombre_en_zip,
+            extraer_cca_anotado,
+            extraer_id_instrumento,
+        )
+
+        # 1. Sin CCA
+        n1 = construir_nombre_archivo_pdf({
+            "folio_os": "OS-26-900",
+            "empresa": "Cordaflex S.A. de C.V.",
+            "id_equipo": "BP-02",
+            "tipo_servicio": "Ajuste",
+        })
+        self.assertIn("OS-26-900", n1)
+        self.assertIn("Cordaflex", n1)
+        self.assertIn("BP-02", n1)
+        self.assertIn("Ajuste", n1)
+        self.assertTrue(n1.endswith(".pdf"))
+        self.assertNotIn("--", n1)
+        self.assertLessEqual(len(n1), MAX_FILENAME_LEN)
+
+        # 2. Con CCA anotado (conservando puntos internos del folio CCA)
+        n2 = construir_nombre_archivo_pdf({
+            "folio_os": "OS-26-893",
+            "empresa": "Thor Químicos de México S.A. De C.V.",
+            "id_equipo": "B-01",
+            "tipo_servicio": "Ajuste y CCA",
+            "numero_cca": "CCA.26.01960",
+        })
+        self.assertEqual(
+            n2,
+            "OS-26-893-Thor Quimicos de Mexico S.A. De C.V-B-01-Ajuste y CCA-CCA.26.01960.pdf",
+        )
+        self.assertTrue(n2.endswith("-CCA.26.01960.pdf"))
+
+        # 3. Con CCA desde Control de Recepción (Cert. B&S) vs Pendiente / N/A / Entregado
+        n_bs = construir_nombre_archivo_pdf(
+            {"folio_os": "OS-26-895", "empresa": "Aditivos Mexicanos", "id_equipo": "BP2", "tipo_servicio": "Ajuste y CCA"},
+            recepcion_meta={"certificado_bs": "CCA.26.01999"},
+        )
+        self.assertTrue(n_bs.endswith("-CCA.26.01999.pdf"))
+
+        for bad_cca in ("", None, "Pendiente", "N/A", "No aplica", "Sin asignar", "Entregado", "Listo"):
+            n_bad = construir_nombre_archivo_pdf(
+                {"folio_os": "OS-26-896", "empresa": "Sika Mexicana", "id_equipo": "EQ-9", "tipo_servicio": "Ajuste y CCA", "numero_cca": bad_cca},
+                recepcion_meta={"certificado_bs": bad_cca},
+            )
+            self.assertNotIn("Pendiente", n_bad)
+            self.assertNotIn("N/A", n_bad)
+            self.assertNotIn("Entregado", n_bad)
+            self.assertNotIn("--", n_bad)
+
+        # 4. Sin ID de instrumento -> omite segmento sin dejar '--'
+        for empty_id in ("", None, "Sin id", "S/N", "-"):
+            ord_no_id = {"folio_os": "OS-26-901", "empresa": "Kerry de Mexico", "id_equipo": empty_id, "tipo_servicio": "Ajuste"}
+            self.assertEqual(extraer_id_instrumento(ord_no_id), "")
+            n_no_id = construir_nombre_archivo_pdf(ord_no_id)
+            self.assertEqual(n_no_id, "OS-26-901-Kerry de Mexico-Ajuste.pdf")
+            self.assertNotIn("--", n_no_id)
+
+        # 5. Lote ZIP (sin CCA único + con CCA único + desambiguación)
+        z1 = construir_nombre_archivo_lote_zip(
+            ["OS-26-892", "OS-26-893"],
+            "Thor Químicos de México S.A. De C.V.",
+            "Ajuste y CCA",
+            ccas=["CCA.26.02295", "CCA.26.02294"],
+        )
+        self.assertEqual(z1, "OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip")
+        z2 = construir_nombre_archivo_lote_zip(
+            ["OS-26-892", "OS-26-893"],
+            "Thor Químicos de México S.A. De C.V.",
+            "Ajuste y CCA",
+            ccas=["CCA.26.01960", "CCA.26.01960"],
+        )
+        self.assertEqual(z2, "OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA-CCA.26.01960.zip")
+
+        used: dict[str, int] = {}
+        self.assertEqual(desambiguar_nombre_en_zip("OS-26-892-Emp-Ajuste.pdf", used), "OS-26-892-Emp-Ajuste.pdf")
+        self.assertEqual(desambiguar_nombre_en_zip("OS-26-892-Emp-Ajuste.pdf", used), "OS-26-892-Emp-Ajuste_2.pdf")
+
+        # 6. Respeta MAX_FILENAME_LEN con nombres de empresa muy largos y quita caracteres ilegales
+        long_emp = 'Industria Agropecuaria / Mexicana "La Esperanza": Especializada S.A. de C.V.'
+        n_long = construir_nombre_archivo_pdf({
+            "folio_os": "OS-26-910",
+            "empresa": long_emp,
+            "id_equipo": "B/C:1?",
+            "tipo_servicio": "Ajuste y CCA",
+            "numero_cca": "CCA.26.02500",
+        })
+        self.assertLessEqual(len(n_long), MAX_FILENAME_LEN)
+        for bad_ch in '\\/:*?"<>|':
+            self.assertNotIn(bad_ch, n_long)
+        self.assertTrue(n_long.endswith("-CCA.26.02500.pdf"))
+
+    def test_02_backend_recepcion_headers_y_zip_namelist(self) -> None:
+        import base64
+        import io
+        import zipfile
+        from unittest import mock
+
+        sample_pdf = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+        b64_pdf = base64.b64encode(sample_pdf).decode("ascii")
+
+        rows_all = [
+            {
+                "id": 892,
+                "folio_os": "OS-26-892",
+                "fecha": "2026-12-02",
+                "creado_formato_at": "2026-12-02 09:00:00",
+                "creado_por": "Alejandra",
+                "firmado_at": "2026-12-02 12:15:00",
+                "id_lote": "LOTE-892",
+                "modalidad": "DIGITAL",
+                "estado": "FIRMADA",
+                "estatus": "Cerrado",
+                "pendiente_firma": False,
+                "es_entrenamiento": False,
+                "id_tecnico": 7,
+                "responsable": "Alan Terrazas",
+                "empresa": "Thor Químicos de México S.A. De C.V.",
+                "tipo_servicio": "Ajuste y CCA",
+                "id_equipo": "T-2908",
+                "modelo": "882IS Plus",
+                "datos_tecnicos_json": None,
+                "numero_cca": "CCA.26.02295",
+                "numero_dve": "",
+                "tiene_pdf": True,
+                "tiene_adjunto": False,
+                "pdf_b64": b64_pdf,
+                "pdf_base64": None,
+                "pdf_path": None,
+                "pdf_url": None,
+            },
+            {
+                "id": 893,
+                "folio_os": "OS-26-893",
+                "fecha": "2026-12-02",
+                "creado_formato_at": "2026-12-02 09:00:00",
+                "creado_por": "Alejandra",
+                "firmado_at": "2026-12-02 12:25:00",
+                "id_lote": "LOTE-892",
+                "modalidad": "DIGITAL",
+                "estado": "FIRMADA",
+                "estatus": "Cerrado",
+                "pendiente_firma": False,
+                "es_entrenamiento": False,
+                "id_tecnico": 7,
+                "responsable": "Alan Terrazas",
+                "empresa": "Thor Químicos de México S.A. De C.V.",
+                "tipo_servicio": "Ajuste y CCA",
+                "id_equipo": "T-2902",
+                "modelo": "9000XL MIS",
+                "datos_tecnicos_json": None,
+                "numero_cca": "CCA.26.02294",
+                "numero_dve": "",
+                "tiene_pdf": True,
+                "tiene_adjunto": False,
+                "pdf_b64": b64_pdf,
+                "pdf_base64": None,
+                "pdf_path": None,
+                "pdf_url": None,
+            },
+        ]
+
+        class _MockDB:
+            async def execute(self, sql, *args):
+                return "OK"
+
+            async def fetch(self, sql, *args):
+                low = " ".join(sql.lower().split())
+                if "from ordenes_servicio" in low:
+                    if "upper(trim(folio_os)) = upper(trim($1))" in low and args:
+                        t = str(args[0]).strip().upper()
+                        return [r for r in rows_all if r["folio_os"].upper() == t]
+                    return rows_all
+                return []
+
+            async def fetchrow(self, sql, *args):
+                rows = await self.fetch(sql, *args)
+                return rows[0] if rows else None
+
+        stubs = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from pesa_api.core.database import get_db
+            from pesa_api.core.security import get_current_user
+            from pesa_api.routers import control_recepcion as cr_router
+
+            app = FastAPI()
+            app.include_router(cr_router.router, prefix="/api/recepcion")
+            app.dependency_overrides[get_db] = lambda: _MockDB()
+            app.dependency_overrides[get_current_user] = lambda: {
+                "id": 1, "username": "adm", "nombre_completo": "Admin", "role": "ADMIN"
+            }
+            cli = TestClient(app)
+
+            r_ctrl = cli.get("/api/recepcion/control?desde=2026-12-01&hasta=2026-12-07")
+            self.assertEqual(r_ctrl.status_code, 200)
+            row0 = r_ctrl.json()["filas"][0]
+            self.assertEqual(
+                row0["nombre_zip_sugerido"],
+                "OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip",
+            )
+            det0, det1 = row0["folios_detalle"]
+            self.assertEqual(det0["id_instrumento"], "T-2908")
+            self.assertEqual(det0["cca_anotado"], "CCA.26.02295")
+            self.assertEqual(
+                det0["nombre_archivo_sugerido"],
+                "OS-26-892-Thor Quimicos de Mexico S.A. De C.V-T-2908-Ajuste y CCA-CCA.26.02295.pdf",
+            )
+            self.assertEqual(det1["id_instrumento"], "T-2902")
+            self.assertEqual(det1["cca_anotado"], "CCA.26.02294")
+
+            r_one = cli.get("/api/recepcion/descargar/pdf/OS-26-893?grupo_key=LOTE-892")
+            self.assertEqual(r_one.status_code, 200)
+            self.assertEqual(
+                r_one.headers.get("X-Suggested-Filename"),
+                "OS-26-893-Thor Quimicos de Mexico S.A. De C.V-T-2902-Ajuste y CCA-CCA.26.02294.pdf",
+            )
+            self.assertIn("OS-26-893-Thor Quimicos", r_one.headers.get("Content-Disposition", ""))
+
+            r_zip = cli.post(
+                "/api/recepcion/descargar/lote-zip",
+                json={
+                    "folios": ["OS-26-892", "OS-26-893"],
+                    "grupo_key": "LOTE-892",
+                    "empresa": "Thor Químicos de México S.A. De C.V.",
+                },
+            )
+            self.assertEqual(r_zip.status_code, 200)
+            self.assertEqual(
+                r_zip.headers.get("X-Suggested-Filename"),
+                "OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip",
+            )
+            zf = zipfile.ZipFile(io.BytesIO(r_zip.content))
+            z_names = set(zf.namelist())
+            self.assertEqual(
+                z_names,
+                {
+                    "OS-26-892-Thor Quimicos de Mexico S.A. De C.V-T-2908-Ajuste y CCA-CCA.26.02295.pdf",
+                    "OS-26-893-Thor Quimicos de Mexico S.A. De C.V-T-2902-Ajuste y CCA-CCA.26.02294.pdf",
+                },
+            )
+
+    def test_03_backend_crear_orden_sin_on_conflict_y_409_y_consecutivo(self) -> None:
+        import asyncio
+        from fastapi import HTTPException
+        from unittest import mock
+
+        class _PgSimDB:
+            def __init__(self) -> None:
+                self.ordenes = [
+                    {
+                        "id": 904,
+                        "folio_os": "OS-26-904",
+                        "consecutivo": 904,
+                        "tipo_documento": "OS",
+                        "fecha": "2026-12-07",
+                        "es_entrenamiento": False,
+                        "marca": "Doran",
+                        "modelo": "9000",
+                        "ns": "OLD1",
+                        "id_equipo": "B-OLD",
+                        "sucursal_id": 10,
+                    }
+                ]
+                self.control_folios = {("OS", 2026): 904}
+                self.cliente_equipos: list[dict] = []
+                self.sql_log: list[str] = []
+
+            async def fetch(self, sql, *args):
+                s = " ".join(sql.lower().split())
+                self.sql_log.append(s)
+                if "from ordenes_servicio where upper(trim(folio_os)) = any" in s and args:
+                    cands = {str(x).strip().upper() for x in args[0]}
+                    return [{"folio_os": o["folio_os"]} for o in self.ordenes if o["folio_os"].upper() in cands]
+                return []
+
+            async def fetchrow(self, sql, *args):
+                s = " ".join(sql.lower().split())
+                self.sql_log.append(s)
+                if "from control_folios" in s:
+                    return {"mc": self.control_folios.get((args[0], args[1]), 0)}
+                if "max(consecutivo)" in s and "ordenes_servicio" in s:
+                    nums = [int(o["consecutivo"]) for o in self.ordenes if not o.get("es_entrenamiento")]
+                    return {"mo": max(nums) if nums else 0}
+                if "max(cast(split_part(trim(folio_os), '-', 3)" in s:
+                    nums = [
+                        int(o["folio_os"].split("-")[2])
+                        for o in self.ordenes
+                        if not o.get("es_entrenamiento") and len(o["folio_os"].split("-")) >= 3 and o["folio_os"].split("-")[2].isdigit()
+                    ]
+                    return {"mp": max(nums) if nums else 0}
+                if "from cat_clientes" in s:
+                    return {"razon_social": "Molinera de México", "direccion": "Celaya"}
+                if "from cat_tecnicos" in s:
+                    return {"nombre_completo": "Alan Terrazas"}
+                if "from cat_tipo_servicio" in s:
+                    return {"nombre": "Ajuste y CCA"}
+                if "from ordenes_servicio" in s and "where" in s and not "max(" in s:
+                    fol_arg = str(args[0]).strip().upper()
+                    return next((o for o in self.ordenes if o["folio_os"].upper() == fol_arg), None)
+                if "from cliente_equipos" in s and "numero_serie" in s:
+                    suc_id, ns_v = args[0], str(args[1]).strip().upper()
+                    return next((e for e in self.cliente_equipos if e["sucursal_id"] == suc_id and str(e.get("numero_serie") or "").upper() == ns_v), None)
+                if "from cliente_equipos" in s and "id_indicador_equipo" in s:
+                    suc_id, ind_v = args[0], str(args[1]).strip().upper()
+                    return next((e for e in self.cliente_equipos if e["sucursal_id"] == suc_id and str(e.get("id_indicador_equipo") or "").upper() == ind_v), None)
+                return None
+
+            async def execute(self, sql, *args):
+                s = " ".join(sql.lower().split())
+                self.sql_log.append(s)
+                if "insert into ordenes_servicio" in s:
+                    self.assert_no_on_conflict(s)
+                    fol = str(args[0]).strip()
+                    if any(o["folio_os"].upper() == fol.upper() for o in self.ordenes):
+                        raise RuntimeError(f"duplicate key value violates unique constraint uq_ordenes_servicio_folio_os ({fol})")
+                    self.ordenes.append({
+                        "id": len(self.ordenes) + 1000,
+                        "folio_os": fol,
+                        "consecutivo": int(args[1]),
+                        "tipo_documento": str(args[2]),
+                        "tipo_servicio": str(args[3]),
+                        "estado": "PROCESO",
+                        "estatus": "Asignada",
+                        "id_tecnico": args[9],
+                        "ubicacion": args[16],
+                        "datos_tecnicos_json": args[38] or "{}",
+                        "es_entrenamiento": bool(args[42]) if len(args) > 42 else False,
+                        "marca": args[12],
+                        "modelo": args[13],
+                        "ns": args[14],
+                        "id_equipo": args[15],
+                        "numero_cca": args[21],
+                        "numero_dve": args[22],
+                        "sucursal_id": args[8],
+                    })
+                    return "INSERT 0 1"
+                if s.startswith("insert into cliente_equipos"):
+                    self.assert_no_on_conflict(s)
+                    self.cliente_equipos.append({
+                        "id": len(self.cliente_equipos) + 1,
+                        "sucursal_id": args[0],
+                        "marca": args[1],
+                        "modelo": args[2],
+                        "numero_serie": args[3],
+                        "id_indicador_equipo": args[4],
+                    })
+                    return "INSERT 0 1"
+                if s.startswith("update control_folios"):
+                    self.control_folios[(args[1], args[2])] = max(self.control_folios.get((args[1], args[2]), 0), int(args[0]))
+                    return "UPDATE 1"
+                return "OK"
+
+            @staticmethod
+            def assert_no_on_conflict(sql_low: str) -> None:
+                if "on conflict" in sql_low:
+                    raise AssertionError(f"SQL no debe contener ON CONFLICT: {sql_low[:120]}")
+
+        stubs = TestV451InformesPreviewFirmasYEnvioCorreoAdmin._stub_pesa_api_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from pesa_api.routers.catalogos import (
+                ActualizarInstrumentoBody,
+                CrearOrdenBody,
+                _calcular_siguiente_folio,
+                actualizar_instrumento_parcial,
+                crear_orden,
+            )
+
+            async def _run():
+                db = _PgSimDB()
+                adm = {"id": 1, "username": "admin", "nombre_completo": "Admin", "role": "ADMIN"}
+
+                # 1. Siguiente consecutivo > OS-26-904
+                nxt = await _calcular_siguiente_folio(db, tipo="OS", anio=2026, entrenamiento=False)
+                self.assertEqual(nxt["folio_inicial"], "OS-26-905")
+
+                # 2. Crear orden con Rice Lake / 920i-2A / 1954700140 / B-CV / Camionera 4 secciones + CCA
+                res1 = await crear_orden(
+                    CrearOrdenBody(
+                        tipo="Individual",
+                        modalidad="Digital",
+                        tipo_documento="OS",
+                        id_cliente=1,
+                        sucursal_id=10,
+                        id_tecnico=7,
+                        id_tipo_servicio=1,
+                        tipo_instrumento="Báscula Electrónica Camionera",
+                        marca="Rice Lake",
+                        modelo="920i-2A",
+                        serie="1954700140",
+                        id_indicador="B-CV",
+                        num_secciones=4,
+                        numero_cca="CCA.26.01960",
+                        fecha="2026-12-07",
+                    ),
+                    db=db,
+                    current_user=adm,
+                )
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["folios"], ["OS-26-905"])
+                self.assertEqual(res1["ordenes"][0]["numero_cca"], "CCA.26.01960")
+                self.assertFalse(any("on conflict (folio_os)" in s for s in db.sql_log))
+
+                # 3. Intentar crear con folio ya existente OS-26-904 -> HTTP 409 con sugerencia libre (no 500)
+                with self.assertRaises(HTTPException) as ctx409:
+                    await crear_orden(
+                        CrearOrdenBody(
+                            tipo="Individual",
+                            modalidad="Digital",
+                            tipo_documento="OS",
+                            folio_inicial="OS-26-904",
+                            id_cliente=1,
+                            sucursal_id=10,
+                            id_tecnico=7,
+                            id_tipo_servicio=1,
+                            marca="Rice Lake",
+                            modelo="920i-2A",
+                            serie="1954700140",
+                            id_indicador="B-CV",
+                            num_secciones=4,
+                            fecha="2026-12-07",
+                        ),
+                        db=db,
+                        current_user=adm,
+                    )
+                self.assertEqual(ctx409.exception.status_code, 409)
+                self.assertIn("OS-26-904", str(ctx409.exception.detail))
+                self.assertIn("OS-26-906", str(ctx409.exception.detail))
+
+                # 4. Crear con misma serie o serie 'S/N' / vacía -> éxito sin tronar cliente_equipos
+                res2 = await crear_orden(
+                    CrearOrdenBody(
+                        tipo="Individual",
+                        modalidad="Digital",
+                        tipo_documento="OS",
+                        id_cliente=1,
+                        sucursal_id=10,
+                        id_tecnico=7,
+                        id_tipo_servicio=1,
+                        marca="Rice Lake",
+                        modelo="920i-2A",
+                        serie="S/N",
+                        id_indicador="B-CV-2",
+                        fecha="2026-12-07",
+                    ),
+                    db=db,
+                    current_user=adm,
+                )
+                self.assertEqual(res2["folios"], ["OS-26-906"])
+
+                # Actualizar instrumento parcialmente con misma serie y luego con 'S/N' sin ON CONFLICT
+                p1 = await actualizar_instrumento_parcial(
+                    "OS-26-905",
+                    ActualizarInstrumentoBody(marca="Rice Lake", modelo="920i-2A", serie="1954700140", id_indicador="B-CV"),
+                    db=db,
+                    current_user=adm,
+                )
+                self.assertTrue(p1["ok"])
+                p2 = await actualizar_instrumento_parcial(
+                    "OS-26-906",
+                    ActualizarInstrumentoBody(marca="Rice Lake", modelo="920i-2A", serie="S/N", id_indicador="B-CV-2"),
+                    db=db,
+                    current_user=adm,
+                )
+                self.assertTrue(p2["ok"])
+                self.assertFalse(any("on conflict (sucursal_id, numero_serie)" in s for s in db.sql_log))
+
+            asyncio.run(_run())
+
+    def test_04_ui_offscreen_recepcion_modal_id_cca_y_swr_invalidation(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+        from PyQt6.QtCore import QThreadPool
+        from PyQt6.QtWidgets import QApplication, QFileDialog, QLabel
+        from services.control_recepcion_service import (
+            ControlRecepcionDesktopRepo,
+            agrupar_ordenes_control_recepcion,
+        )
+        from ui.theme import theme_manager
+        from ui.widgets.control_recepcion_tab import (
+            ControlRecepcionTab,
+            DescargarLoteDialog,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        prev = getattr(theme_manager, "_preference", "light")
+
+        grouped = agrupar_ordenes_control_recepcion(
+            [
+                {
+                    "id": 892,
+                    "folio_os": "OS-26-892",
+                    "id_lote": "LOTE-892",
+                    "fecha": "2026-12-02",
+                    "creado_formato_at": "2026-12-02 09:00:00",
+                    "firmado_at": "2026-12-02 12:15:00",
+                    "empresa": "Thor Químicos de México S.A. De C.V.",
+                    "responsable": "Alan Terrazas",
+                    "tipo_servicio": "Ajuste y CCA",
+                    "id_equipo": "T-2908",
+                    "numero_cca": "CCA.26.02295",
+                    "modalidad": "DIGITAL",
+                    "estado": "FIRMADA",
+                    "tiene_pdf": True,
+                },
+                {
+                    "id": 893,
+                    "folio_os": "OS-26-893",
+                    "id_lote": "LOTE-892",
+                    "fecha": "2026-12-02",
+                    "creado_formato_at": "2026-12-02 09:00:00",
+                    "firmado_at": "2026-12-02 12:25:00",
+                    "empresa": "Thor Químicos de México S.A. De C.V.",
+                    "responsable": "Alan Terrazas",
+                    "tipo_servicio": "Ajuste y CCA",
+                    "id_equipo": "T-2902",
+                    "numero_cca": "CCA.26.02294",
+                    "modalidad": "DIGITAL",
+                    "estado": "FIRMADA",
+                    "tiene_pdf": True,
+                },
+            ],
+            {},
+        )
+        fila_lote = grouped[0]
+        self.assertEqual(
+            fila_lote["nombre_zip_sugerido"],
+            "OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip",
+        )
+        self.assertEqual(
+            fila_lote["folios_detalle"][0]["nombre_archivo_sugerido"],
+            "OS-26-892-Thor Quimicos de Mexico S.A. De C.V-T-2908-Ajuste y CCA-CCA.26.02295.pdf",
+        )
+
+        # Orden individual sin CCA anotado (certificado en PENDIENTE)
+        grouped_one = agrupar_ordenes_control_recepcion(
+            [
+                {
+                    "id": 900,
+                    "folio_os": "OS-26-900",
+                    "fecha": "2026-12-04",
+                    "creado_formato_at": "2026-12-04 08:30:00",
+                    "firmado_at": "2026-12-04 11:00:00",
+                    "empresa": "Cordaflex S.A. de C.V.",
+                    "responsable": "Alan Terrazas",
+                    "tipo_servicio": "Ajuste y CCA",
+                    "id_equipo": "BP-02",
+                    "numero_cca": "",
+                    "modalidad": "DIGITAL",
+                    "estado": "FIRMADA",
+                    "tiene_pdf": True,
+                }
+            ],
+            {},
+        )
+        fila_one = grouped_one[0]
+
+        try:
+            for tema in ("light", "dark"):
+                theme_manager.apply(tema, persist=False)
+                tab = ControlRecepcionTab(auto_load=False)
+                tab.set_filas_for_test([fila_lote, fila_one])
+                tab.resize(1366, 768)
+                tab.show()
+                app.processEvents()
+
+                dlg = DescargarLoteDialog(fila_lote, parent=tab)
+                dlg.show()
+                app.processEvents()
+                all_lbl_txt = "\n".join(lbl.text() for lbl in dlg.findChildren(QLabel))
+                self.assertIn("ID: T-2908", all_lbl_txt)
+                self.assertIn("ID: T-2902", all_lbl_txt)
+                self.assertIn("CCA.26.02295", all_lbl_txt)
+                self.assertIn("CCA.26.02294", all_lbl_txt)
+                self.assertFalse(dlg.grab().isNull())
+
+                seen_defaults: list[str] = []
+                with tempfile.TemporaryDirectory() as td:
+                    def _fake_save(_parent, _title, default_p, _filt):
+                        seen_defaults.append(default_p)
+                        return os.path.join(td, os.path.basename(default_p)), "ALL"
+
+                    with mock.patch.object(QFileDialog, "getSaveFileName", side_effect=_fake_save), \
+                         mock.patch.object(ControlRecepcionDesktopRepo, "descargar_pdf_folio", return_value=(b"%PDF-1.4\n%%EOF", {"descargado_at": "2026-12-07 18:10"})), \
+                         mock.patch.object(ControlRecepcionDesktopRepo, "descargar_lote_zip", return_value=(b"PK\x03\x04ZIP", {"descargado_at": "2026-12-07 18:10", "folios_incluidos": ["OS-26-892", "OS-26-893"]})):
+                        dlg._on_download_one("OS-26-893")
+                        QThreadPool.globalInstance().waitForDone(3000)
+                        app.processEvents()
+                        dlg._on_download_zip()
+                        QThreadPool.globalInstance().waitForDone(3000)
+                        app.processEvents()
+
+                self.assertTrue(
+                    seen_defaults[0].endswith("OS-26-893-Thor Quimicos de Mexico S.A. De C.V-T-2902-Ajuste y CCA-CCA.26.02294.pdf")
+                )
+                self.assertTrue(
+                    seen_defaults[1].endswith("OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip")
+                )
+                self.assertIn("✓ Guardado OS-26-892_a_OS-26-893-Thor Quimicos de Mexico S.A. De C.V-Ajuste y CCA.zip", dlg._lbl_status_dlg.text())
+
+                dlg.close()
+                dlg.deleteLater()
+                app.processEvents()
+
+                # Verificar captura de Cert. B&S en fila individual invalida SWR y actualiza nombre sugerido
+                tab._swr_cache[("dummy", None, None, "creacion")] = {"filas": []}
+                with mock.patch.object(ControlRecepcionDesktopRepo, "patch_grupo", return_value={"ok": True}):
+                    tab._apply_optimistic_and_save(fila_one, {"certificado_bs": "CCA.26.01960"})
+                    QThreadPool.globalInstance().waitForDone(3000)
+                    app.processEvents()
+                self.assertEqual(tab._swr_cache, {})
+                self.assertTrue(
+                    fila_one["folios_detalle"][0]["nombre_archivo_sugerido"].endswith("-BP-02-Ajuste y CCA-CCA.26.01960.pdf")
+                )
+
+                tab.close()
+                tab.deleteLater()
+                app.processEvents()
+        finally:
+            QThreadPool.globalInstance().waitForDone(3000)
+            theme_manager.apply(prev, persist=False)
+            app.processEvents()
 
 
 if __name__ == "__main__":

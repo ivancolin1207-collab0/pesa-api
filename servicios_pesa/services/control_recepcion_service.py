@@ -712,6 +712,23 @@ def agrupar_ordenes_control_recepcion(
         cca_ref = next((str(x.get("numero_cca") or "").strip() for x in items_sorted if str(x.get("numero_cca") or "").strip()), "")
         dve_ref = next((str(x.get("numero_dve") or "").strip() for x in items_sorted if str(x.get("numero_dve") or "").strip()), "")
 
+        ov = overrides.get(gkey) or (overrides.get(folios_lista[0]) if folios_lista else None) or {}
+
+        factura_val = normalizar_factura_estatus(ov.get("factura_estatus"))
+        cert_bs_guardado = ov.get("certificado_bs")
+        if cert_bs_guardado is not None and str(cert_bs_guardado).strip():
+            cert_bs_val = calcular_certificado_bs(cert_bs_guardado, tipo_raw_ref, folios_lista[0] if folios_lista else "", cca_ref, dve_ref)
+        else:
+            cert_bs_val = "PENDIENTE" if alguno_requiere_bs else "N/A"
+        rec_meta_grp = {"certificado_bs": cert_bs_val if cert_bs_val not in ("PENDIENTE", "N/A") else (ov.get("certificado_bs") or "")}
+
+        from services.file_naming import (
+            construir_nombre_archivo_lote_zip,
+            construir_nombre_archivo_pdf,
+            extraer_cca_anotado,
+            extraer_id_instrumento,
+        )
+
         cantidad_asignadas = len(items_sorted)
         realizadas = 0
         canceladas = 0
@@ -746,11 +763,31 @@ def agrupar_ordenes_control_recepcion(
             u_desc_por = str(d_rec.get("ultimo_descargado_por") or "").strip()
             tot_desc_x = int(d_rec.get("total_descargas") or 0)
 
+            id_inst_x = extraer_id_instrumento(x)
+            srv_x_raw = str(x.get("tipo_servicio") or "").strip() or tipo_raw_ref
+            srv_x_lbl = formatear_tipo_servicio_recepcion(srv_x_raw, fol_x)
+            cca_x = extraer_cca_anotado(x, rec_meta_grp, es_lote=es_lote)
+            nombre_pdf_x = construir_nombre_archivo_pdf(
+                {
+                    **x,
+                    "folio_os": fol_x,
+                    "empresa": empresa,
+                    "tipo_servicio": srv_x_lbl or srv_x_raw,
+                    "id_instrumento": id_inst_x or x.get("id_instrumento") or x.get("id_equipo") or "",
+                },
+                rec_meta_grp,
+                es_lote=es_lote,
+            )
+
             est_x = str(x.get("estatus") or x.get("estado") or "").strip() or ("Cerrado" if _es_orden_cerrada(x) else "Asignada")
             folios_detalle.append({
                 "folio": fol_x,
                 "tiene_pdf": tiene_pdf_x,
                 "estado": est_x,
+                "id_instrumento": id_inst_x,
+                "tipo_servicio": srv_x_lbl or srv_x_raw,
+                "cca_anotado": cca_x,
+                "nombre_archivo_sugerido": nombre_pdf_x,
                 "creado_at": res_x["creado_at"],
                 "creado_por": c_por_x,
                 "firmado_at": res_x["firmado_at"],
@@ -870,15 +907,6 @@ def agrupar_ordenes_control_recepcion(
             fecha_corta = formatear_fecha_corta_es(fecha_iso)
             es_pendiente_firma_grupo = False
 
-        ov = overrides.get(gkey) or (overrides.get(folios_lista[0]) if folios_lista else None) or {}
-
-        factura_val = normalizar_factura_estatus(ov.get("factura_estatus"))
-        cert_bs_guardado = ov.get("certificado_bs")
-        if cert_bs_guardado is not None and str(cert_bs_guardado).strip():
-            cert_bs_val = calcular_certificado_bs(cert_bs_guardado, tipo_raw_ref, folios_lista[0] if folios_lista else "", cca_ref, dve_ref)
-        else:
-            cert_bs_val = "PENDIENTE" if alguno_requiere_bs else "N/A"
-
         confirmacion_os = bool(ov.get("confirmacion_os"))
         confirmacion_por = str(ov.get("confirmacion_os_por") or "").strip()
         confirmacion_fecha = str(ov.get("confirmacion_os_fecha") or "").strip()
@@ -894,10 +922,17 @@ def agrupar_ordenes_control_recepcion(
         tiene_pdf_any = pdfs_disponibles > 0 or escaneadas > 0
         os_ids = [int(x["id"]) for x in items_sorted if x.get("id") is not None]
         max_cons = max((_extraer_consecutivo_num(f) for f in folios_lista), default=0)
+        nombre_zip_sugerido = construir_nombre_archivo_lote_zip(
+            folios_lista,
+            empresa,
+            tipo_servicio_label,
+            ccas=[d.get("cca_anotado") for d in folios_detalle] if folios_detalle else None,
+        )
 
         filas.append({
             "grupo_key": gkey,
             "es_lote": es_lote,
+            "nombre_zip_sugerido": nombre_zip_sugerido,
             "fecha": fecha_iso,
             "fecha_corta": fecha_corta,
             "es_pendiente_firma_grupo": es_pendiente_firma_grupo,
@@ -1294,6 +1329,9 @@ SELECT sub.id,
        sub.responsable,
        sub.empresa,
        sub.tipo_servicio,
+       sub.id_equipo,
+       sub.modelo,
+       sub.datos_tecnicos_json,
        sub.numero_cca,
        sub.numero_dve,
        sub.tiene_pdf,
@@ -1321,6 +1359,9 @@ FROM (
         COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
         COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
         COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+        COALESCE(os.id_equipo, '') AS id_equipo,
+        COALESCE(os.modelo, '') AS modelo,
+        os.datos_tecnicos_json,
         COALESCE(os.numero_cca, '') AS numero_cca,
         COALESCE(os.numero_dve, '') AS numero_dve,
         (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
@@ -1620,11 +1661,13 @@ class ControlRecepcionDesktopRepo:
             meta = {
                 "descargado_at": str(hdrs.get("X-Descargado-At") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")),
                 "descargado_por": str(hdrs.get("X-Descargado-Por") or updated_by or "Recepción"),
+                "suggested_filename": str(hdrs.get("X-Suggested-Filename") or "").strip(),
             }
             return raw, meta
 
         import base64
         from database.connection import db_pool
+        from services.file_naming import construir_nombre_archivo_pdf
 
         conn = db_pool.get_connection()
         try:
@@ -1632,10 +1675,19 @@ class ControlRecepcionDesktopRepo:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, folio_os, pdf_b64, pdf_base64, pdf_path
-                    FROM ordenes_servicio
-                    WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM(%s))
-                    ORDER BY id DESC LIMIT 1
+                    SELECT os.id, os.folio_os, os.pdf_b64, os.pdf_base64, os.pdf_path,
+                           COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+                           COALESCE(os.id_equipo, '') AS id_equipo,
+                           COALESCE(os.modelo, '') AS modelo,
+                           COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                           COALESCE(os.numero_cca, '') AS numero_cca,
+                           os.datos_tecnicos_json,
+                           os.id_lote
+                    FROM ordenes_servicio os
+                    LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+                    LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+                    WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(%s))
+                    ORDER BY os.id DESC LIMIT 1
                     """,
                     (fol,),
                 )
@@ -1656,6 +1708,34 @@ class ControlRecepcionDesktopRepo:
                     raw_bytes = Path(str(row[4])).read_bytes()
                 if not raw_bytes:
                     raise RuntimeError(f"PDF no disponible para '{actual_fol}'")
+                cert_bs_rec = None
+                try:
+                    cur.execute(
+                        """
+                        SELECT certificado_bs FROM control_recepcion
+                        WHERE grupo_key = ANY(%s)
+                        ORDER BY updated_at DESC NULLS LAST LIMIT 1
+                        """,
+                        ([k for k in (grupo_key, row[11], actual_fol) if k],),
+                    )
+                    r_cr = cur.fetchone()
+                    if r_cr:
+                        cert_bs_rec = r_cr[0]
+                except Exception:
+                    pass
+                suggested_fn = construir_nombre_archivo_pdf(
+                    {
+                        "folio_os": actual_fol,
+                        "empresa": row[5],
+                        "id_equipo": row[6],
+                        "modelo": row[7],
+                        "tipo_servicio": formatear_tipo_servicio_recepcion(row[8], actual_fol),
+                        "numero_cca": row[9],
+                        "datos_tecnicos_json": row[10],
+                    },
+                    {"certificado_bs": cert_bs_rec},
+                    es_lote=bool(row[11]),
+                )
                 now_mx = now_mexico_naive()
                 por_nom = str(updated_by or "Recepción").strip() or "Recepción"
                 cur.execute(
@@ -1670,6 +1750,7 @@ class ControlRecepcionDesktopRepo:
             return raw_bytes, {
                 "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
                 "descargado_por": por_nom,
+                "suggested_filename": suggested_fn,
             }
         finally:
             db_pool.release_connection(conn)
@@ -1680,6 +1761,7 @@ class ControlRecepcionDesktopRepo:
         folios: list[str],
         grupo_key: Optional[str] = None,
         empresa: str = "",
+        servicio: str = "",
         updated_by: str = "",
         user_role: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
@@ -1716,6 +1798,7 @@ class ControlRecepcionDesktopRepo:
                 "descargado_at": str(hdrs.get("X-Descargado-At") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")),
                 "descargado_por": str(hdrs.get("X-Descargado-Por") or updated_by or "Recepción"),
                 "folios_incluidos": incluidos,
+                "suggested_filename": str(hdrs.get("X-Suggested-Filename") or "").strip(),
             }
             return raw, meta
 
@@ -1723,23 +1806,59 @@ class ControlRecepcionDesktopRepo:
         import io
         import zipfile
         from database.connection import db_pool
+        from services.file_naming import (
+            construir_nombre_archivo_lote_zip,
+            construir_nombre_archivo_pdf,
+            desambiguar_nombre_en_zip,
+            extraer_cca_anotado,
+        )
 
         conn = db_pool.get_connection()
         try:
             cls.asegurar_tabla(conn)
             buf = io.BytesIO()
             incluidos: list[str] = []
+            ccas_zip: list[Optional[str]] = []
+            emp_eff = str(empresa or "").strip()
+            srv_eff = str(servicio or "").strip()
+            usados_zip: dict[str, int] = {}
             now_mx = now_mexico_naive()
             por_nom = str(updated_by or "Recepción").strip() or "Recepción"
             with conn.cursor() as cur:
+                cert_bs_rec = None
+                try:
+                    cur.execute(
+                        """
+                        SELECT certificado_bs FROM control_recepcion
+                        WHERE grupo_key = ANY(%s)
+                        ORDER BY updated_at DESC NULLS LAST LIMIT 1
+                        """,
+                        ([k for k in (grupo_key, clean_folios[0]) if k],),
+                    )
+                    r_cr = cur.fetchone()
+                    if r_cr:
+                        cert_bs_rec = r_cr[0]
+                except Exception:
+                    pass
+                rec_meta = {"certificado_bs": cert_bs_rec}
+                es_lote_f = len(clean_folios) > 1 or bool(grupo_key)
+
                 with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for fol in clean_folios:
                         cur.execute(
                             """
-                            SELECT folio_os, pdf_b64, pdf_base64, pdf_path
-                            FROM ordenes_servicio
-                            WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM(%s))
-                            ORDER BY id DESC LIMIT 1
+                            SELECT os.folio_os, os.pdf_b64, os.pdf_base64, os.pdf_path,
+                                   COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+                                   COALESCE(os.id_equipo, '') AS id_equipo,
+                                   COALESCE(os.modelo, '') AS modelo,
+                                   COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                                   COALESCE(os.numero_cca, '') AS numero_cca,
+                                   os.datos_tecnicos_json
+                            FROM ordenes_servicio os
+                            LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+                            LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+                            WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(%s))
+                            ORDER BY os.id DESC LIMIT 1
                             """,
                             (fol,),
                         )
@@ -1759,8 +1878,27 @@ class ControlRecepcionDesktopRepo:
                         if not raw_bytes and row[3] and Path(str(row[3])).is_file():
                             raw_bytes = Path(str(row[3])).read_bytes()
                         if raw_bytes:
-                            zf.writestr(f"{actual_fol}.pdf", raw_bytes)
+                            if not emp_eff:
+                                emp_eff = str(row[4] or "").strip()
+                            srv_fol = formatear_tipo_servicio_recepcion(row[7], actual_fol)
+                            if not srv_eff:
+                                srv_eff = srv_fol
+                            ord_meta = {
+                                "folio_os": actual_fol,
+                                "empresa": emp_eff or row[4],
+                                "id_equipo": row[5],
+                                "modelo": row[6],
+                                "tipo_servicio": srv_fol,
+                                "numero_cca": row[8],
+                                "datos_tecnicos_json": row[9],
+                            }
+                            inner_name = desambiguar_nombre_en_zip(
+                                construir_nombre_archivo_pdf(ord_meta, rec_meta, es_lote=es_lote_f),
+                                usados_zip,
+                            )
+                            zf.writestr(inner_name, raw_bytes)
                             incluidos.append(actual_fol)
+                            ccas_zip.append(extraer_cca_anotado(ord_meta, rec_meta, es_lote=es_lote_f))
                 if not incluidos:
                     raise RuntimeError("Ninguno de los folios del lote tiene PDF disponible.")
                 for fol_ok in incluidos:
@@ -1773,10 +1911,12 @@ class ControlRecepcionDesktopRepo:
                         (fol_ok, grupo_key or clean_folios[0], por_nom, user_role or None, now_mx),
                     )
             conn.commit()
+            zip_sug = construir_nombre_archivo_lote_zip(incluidos, emp_eff, srv_eff, ccas=ccas_zip)
             return buf.getvalue(), {
                 "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
                 "descargado_por": por_nom,
                 "folios_incluidos": incluidos,
+                "suggested_filename": zip_sug,
             }
         finally:
             db_pool.release_connection(conn)

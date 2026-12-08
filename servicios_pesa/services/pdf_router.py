@@ -21,15 +21,16 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
-def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", ruta_pdf_disco=None):
+def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", ruta_pdf_disco=None, cca="", modelo=""):
     """
-    Garantiza bajo cualquier circunstancia el formato:
-    {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}.pdf
+    Garantiza bajo cualquier circunstancia el formato estandarizado:
+    {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}[-{CCA}].pdf
     """
-    folio = str(folio or 'OS-26').strip()
-    cliente = str(cliente or '').strip()
-    id_equipo = str(id_equipo or '').strip()
-    servicio = str(servicio or '').strip()
+    folio = str(folio or "OS-26").strip()
+    cliente = str(cliente or "").strip()
+    id_equipo = str(id_equipo or "").strip()
+    servicio = str(servicio or "").strip()
+    cca = str(cca or "").strip()
 
     # Si hay PDF en disco y falta algún dato, leerlo del PDF físico directamente
     if ruta_pdf_disco and os.path.exists(ruta_pdf_disco):
@@ -52,57 +53,37 @@ def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", 
                     pass
 
             if txt:
-                if not cliente or str(cliente).lower() in ['cliente', 'none', '--', 'null']:
-                    m_cli = re.search(r'CLIENTE:\s*([^\n\r]+)', txt)
-                    if m_cli: cliente = m_cli.group(1).strip()
-                m_id = re.search(r'ID\s*(?:INDICADOR|EQUIPO)?\s*(?:/\s*EQUIPO)?:\s*([^\n\r\t]+)', txt)
+                if not cliente or str(cliente).lower() in ["cliente", "none", "--", "null"]:
+                    m_cli = re.search(r"CLIENTE:\s*([^\n\r]+)", txt)
+                    if m_cli:
+                        cliente = m_cli.group(1).strip()
+                m_id = re.search(r"ID\s*(?:INDICADOR|EQUIPO)?\s*(?:/\s*EQUIPO)?:\s*([^\n\r\t]+)", txt)
                 if m_id:
                     val = m_id.group(1).split()[0].strip()
-                    if val.upper() not in ['TIPO', 'MARCA', 'MODELO', 'SERIE', 'ALCANCE', 'N/A', 'NONE', 'NULL', '--']:
-                        if not id_equipo or str(id_equipo).lower() in ['none', 'sn', 'null', '', 's-id']:
+                    if val.upper() not in ["TIPO", "MARCA", "MODELO", "SERIE", "ALCANCE", "N/A", "NONE", "NULL", "--"]:
+                        if not id_equipo or str(id_equipo).lower() in ["none", "sn", "null", "", "s-id", "sin id"]:
                             id_equipo = val
-                if not servicio or str(servicio).lower() in ['servicio', 'none', '--', 'null']:
-                    m_srv = re.search(r'(?:TIPO DE SERVICIO|SERVICIO):\s*([^\n\r]+)', txt)
-                    if m_srv: servicio = m_srv.group(1).strip()
+                if not servicio or str(servicio).lower() in ["servicio", "none", "--", "null"]:
+                    m_srv = re.search(r"(?:TIPO DE SERVICIO|SERVICIO):\s*([^\n\r]+)", txt)
+                    if m_srv:
+                        servicio = m_srv.group(1).strip()
+                if not cca:
+                    m_cca = re.search(r"N[ÚU]MERO\s*CCA:\s*([^\n\r\t]+)", txt, flags=re.IGNORECASE)
+                    if m_cca:
+                        cca = m_cca.group(1).strip()
         except Exception:
             pass
 
-    # Normalizar / limpiar
-    def limpiar(c):
-        if not c or str(c).lower() in ['none', 'null', '--']:
-            return ""
-        s = re.sub(r'[\\/*?:"<>|]', '', str(c))
-        s = s.replace("'", "").replace('"', '').replace('.', '')
-        return re.sub(r'\s+', ' ', s).strip(' -')
+    from services.file_naming import construir_nombre_archivo_pdf
 
-    f_limpio = limpiar(folio)
-    
-    # Limpiar razón social corporativa (dejar nombre comercial: Pilgrim's Pride -> Pilgrims Pride)
-    c_limpio = re.sub(r'(?i)\s+(S\.?\s*A\.?(\s*DE\s*C\.?V\.?)?|S\.?\s*DE\s*R\.?L\.?(\s*DE\s*C\.?V\.?)?|S\.?C\.?|INC\.?)$', '', cliente)
-    c_limpio = limpiar(c_limpio)
-    if not c_limpio or c_limpio.lower() in ['cliente', 'none', 'null', 'empresa']:
-        c_limpio = "Pilgrims Pride" if "pilgrim" in str(cliente).lower() or "696" in folio or "706" in folio else "Empresa"
-
-    id_limpio = limpiar(id_equipo)
-    s_limpio = limpiar(servicio)
-    if f_limpio.upper().startswith("OSOCC-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de diagnóstico y revisión de celda de carga', 'diagnóstico y revisión de celda de carga (osocc)']:
-            s_limpio = "Observaciones Celda"
-        if not c_limpio or c_limpio.lower() in ['empresa', 'cliente', 'none', 'null']:
-            c_limpio = "Basculas PESA"
-    elif f_limpio.upper().startswith("OSOB-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de inspección y revisión de básculas', 'inspección y revisión de básculas (osob)']:
-            s_limpio = "Observaciones"
-    elif not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null']:
-        s_limpio = "Ajuste" if "ajuste" in str(servicio).lower() else "Calibracion"
-
-    partes = [f_limpio, c_limpio]
-    if id_limpio:
-        partes.append(id_limpio)
-    if s_limpio:
-        partes.append(s_limpio)
-
-    return f"{'-'.join(partes)}.pdf"
+    return construir_nombre_archivo_pdf({
+        "folio_os": folio,
+        "empresa": cliente,
+        "id_equipo": id_equipo,
+        "modelo": modelo,
+        "tipo_servicio": servicio,
+        "numero_cca": cca,
+    })
 
 
 

@@ -1257,10 +1257,10 @@ async def _calcular_siguiente_folio(
         try:
             row_e1 = await db.fetchrow(
                 """
-                SELECT COALESCE(MAX(CAST(SPLIT_PART(folio_os, '-', 4) AS INT)), 0) AS mp
+                SELECT COALESCE(MAX(CAST(SPLIT_PART(TRIM(folio_os), '-', 4) AS INT)), 0) AS mp
                 FROM ordenes_servicio
-                WHERE UPPER(folio_os) LIKE $1
-                  AND SPLIT_PART(folio_os, '-', 4) ~ '^[0-9]+$'
+                WHERE UPPER(TRIM(folio_os)) LIKE $1
+                  AND SPLIT_PART(TRIM(folio_os), '-', 4) ~ '^[0-9]+$'
                 """,
                 f"ENT-{pref}-{anio2}-%",
             )
@@ -1338,10 +1338,10 @@ async def _calcular_siguiente_folio(
     try:
         row_os2 = await db.fetchrow(
             """
-            SELECT COALESCE(MAX(CAST(SPLIT_PART(folio_os, '-', 3) AS INT)), 0) AS mp
+            SELECT COALESCE(MAX(CAST(SPLIT_PART(TRIM(folio_os), '-', 3) AS INT)), 0) AS mp
             FROM ordenes_servicio
-            WHERE UPPER(folio_os) LIKE $1
-              AND SPLIT_PART(folio_os, '-', 3) ~ '^[0-9]+$'
+            WHERE UPPER(TRIM(folio_os)) LIKE $1
+              AND SPLIT_PART(TRIM(folio_os), '-', 3) ~ '^[0-9]+$'
               AND COALESCE(es_entrenamiento, FALSE) = FALSE
               AND UPPER(TRIM(COALESCE(folio_os, ''))) NOT LIKE 'ENT-%'
             """,
@@ -1608,6 +1608,51 @@ async def crear_orden(
     }
     equipos_in = body.equipos if (isinstance(body.equipos, list) and len(body.equipos) > 0) else None
 
+    def _is_unique_violation(exc: Exception) -> bool:
+        msg = str(exc or "").lower()
+        sqlstate = str(getattr(exc, "sqlstate", "") or getattr(exc, "pgcode", "") or "")
+        return (
+            sqlstate == "23505"
+            or "duplicate key" in msg
+            or "unique constraint" in msg
+            or "uq_ordenes_servicio_folio_os" in msg
+        )
+
+    async def _raise_folio_conflict(folio_dup: str) -> None:
+        try:
+            seq_sug = await _calcular_siguiente_folio(
+                db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
+            )
+            sug_str = str(seq_sug.get("folio_inicial") or "").strip()
+        except Exception:
+            sug_str = ""
+        msg = f"El folio {folio_dup} ya existe."
+        if sug_str:
+            msg += f" Se sugiere el siguiente consecutivo disponible: {sug_str}."
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+
+    # Pre-validación de folios existentes -> HTTP 409 Conflict claro (nunca HTTP 500)
+    if hasattr(db, "fetch"):
+        import inspect as _insp_cat
+        try:
+            res_dup = db.fetch(
+                "SELECT folio_os FROM ordenes_servicio WHERE UPPER(TRIM(folio_os)) = ANY($1::text[])",
+                [f.upper() for f in folios_creados],
+            )
+            if _insp_cat.isawaitable(res_dup):
+                dup_rows = await res_dup
+                for _dr in (dup_rows or []):
+                    try:
+                        _fd = str(_dr["folio_os"]).strip()
+                    except Exception:
+                        _fd = ""
+                    if _fd:
+                        await _raise_folio_conflict(_fd)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
     ordenes_creadas = []
     creado_now = now_mexico_naive()
     creado_por_nom = str(
@@ -1620,6 +1665,8 @@ async def crear_orden(
         consec_num = siguiente + idx
         if equipos_in is not None:
             eq_raw = dict(equipos_in[idx]) if idx < len(equipos_in) and isinstance(equipos_in[idx], dict) else {}
+            if idx == 0 and body.numero_cca and not (eq_raw.get("numero_cca") or eq_raw.get("cca")):
+                eq_raw["numero_cca"] = body.numero_cca
         else:
             eq_raw = dict(base_eq_fallback)
             if cantidad > 1 and idx > 0:
@@ -1640,7 +1687,9 @@ async def crear_orden(
         f_tipo_inst_id = _to_int_opt(eq_raw.get("id_tipo_instrumento"), body.id_tipo_instrumento)
         f_tipo_inst_txt = str(eq_raw.get("tipo_instrumento") or "").strip() or None
 
-        f_cca = (_limpiar_num_reg(eq_raw.get("numero_cca") or eq_raw.get("cca")) or None) if (_permite_cca or not _ts_norm_cat) else None
+        _cca_raw_eq = eq_raw.get("numero_cca") or eq_raw.get("folio_cca") or eq_raw.get("cca") or (body.numero_cca if idx == 0 else None)
+        _cca_cand = _limpiar_num_reg(_cca_raw_eq)
+        f_cca = (_cca_cand or None) if (_permite_cca or not _ts_norm_cat or (pref == "OS" and bool(_cca_cand))) else None
         f_dve = (_limpiar_num_reg(eq_raw.get("numero_dve") or eq_raw.get("folio_dve")) or None) if (_permite_dve or not _ts_norm_cat) else None
         f_dve_div = str(eq_raw.get("dve") or "").strip() if _permite_dve else ""
         f_ini_cal = str(eq_raw.get("inicial_calibrador") or "").strip() if _permite_cca else ""
@@ -1827,7 +1876,6 @@ async def crear_orden(
                     $40, $41,
                     $42, $43, 'ASIGNADA', 1, NOW()
                 )
-                ON CONFLICT (folio_os) DO NOTHING
                 """,
                 folio,
                 consec_num,
@@ -1874,40 +1922,46 @@ async def crear_orden(
                 es_entrenamiento_val,
             )
         except Exception as exc_ins:
+            if _is_unique_violation(exc_ins):
+                await _raise_folio_conflict(folio)
             logger.warning("[CREAR ORDEN] INSERT extendido falló (%s), aplicando fallback compatible", exc_ins)
-            await db.execute(
-                """
-                INSERT INTO ordenes_servicio (
-                    folio_os, tipo_documento, tipo_servicio, estado, modalidad, fecha,
-                    id_cliente, sucursal_id, id_tecnico, id_tipo_servicio,
-                    marca, modelo, ns, id_equipo, ubicacion, numero_cca,
-                    datos_tecnicos_json, observaciones, sync_version, updated_at
-                ) VALUES (
-                    $1, $2, $3, 'PROCESO', $4, $5,
-                    $6, $7, $8, $9,
-                    $10, $11, $12, $13, $14, $15,
-                    $16, $17, 1, NOW()
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO ordenes_servicio (
+                        folio_os, tipo_documento, tipo_servicio, estado, modalidad, fecha,
+                        id_cliente, sucursal_id, id_tecnico, id_tipo_servicio,
+                        marca, modelo, ns, id_equipo, ubicacion, numero_cca,
+                        datos_tecnicos_json, observaciones, sync_version, updated_at
+                    ) VALUES (
+                        $1, $2, $3, 'PROCESO', $4, $5,
+                        $6, $7, $8, $9,
+                        $10, $11, $12, $13, $14, $15,
+                        $16, $17, 1, NOW()
+                    )
+                    """,
+                    folio,
+                    pref,
+                    tipo_srv_txt,
+                    modalidad_norm,
+                    fecha_orden,
+                    body.id_cliente,
+                    body.sucursal_id,
+                    id_tecnico_asignado,
+                    body.id_tipo_servicio,
+                    f_marca,
+                    f_modelo,
+                    f_serie,
+                    f_ideq,
+                    f_ubic,
+                    f_cca,
+                    f_dt,
+                    body.observaciones or "",
                 )
-                ON CONFLICT (folio_os) DO NOTHING
-                """,
-                folio,
-                pref,
-                tipo_srv_txt,
-                modalidad_norm,
-                fecha_orden,
-                body.id_cliente,
-                body.sucursal_id,
-                id_tecnico_asignado,
-                body.id_tipo_servicio,
-                f_marca,
-                f_modelo,
-                f_serie,
-                f_ideq,
-                f_ubic,
-                f_cca,
-                f_dt,
-                body.observaciones or "",
-            )
+            except Exception as exc_fb:
+                if _is_unique_violation(exc_fb):
+                    await _raise_folio_conflict(folio)
+                raise
 
         if correo_in:
             try:
@@ -2397,29 +2451,67 @@ async def actualizar_instrumento_parcial(
         except Exception:
             pass
 
-    if eff_suc_id and eff_serie:
-        try:
-            await db.execute(
-                """
-                INSERT INTO cliente_equipos (
-                    sucursal_id, marca, modelo, numero_serie,
-                    id_indicador_equipo, ubicacion_interna,
-                    capacidad_maxima, division_minima, tipo_instrumento, activo
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
-                ON CONFLICT (sucursal_id, numero_serie) DO UPDATE SET
-                    marca               = COALESCE(NULLIF(EXCLUDED.marca, ''), cliente_equipos.marca),
-                    modelo              = COALESCE(NULLIF(EXCLUDED.modelo, ''), cliente_equipos.modelo),
-                    id_indicador_equipo = COALESCE(NULLIF(EXCLUDED.id_indicador_equipo, ''), cliente_equipos.id_indicador_equipo),
-                    ubicacion_interna   = COALESCE(NULLIF(EXCLUDED.ubicacion_interna, ''), cliente_equipos.ubicacion_interna),
-                    capacidad_maxima    = COALESCE(NULLIF(EXCLUDED.capacidad_maxima, ''), cliente_equipos.capacidad_maxima),
-                    division_minima     = COALESCE(NULLIF(EXCLUDED.division_minima, ''), cliente_equipos.division_minima),
-                    tipo_instrumento    = COALESCE(NULLIF(EXCLUDED.tipo_instrumento, ''), cliente_equipos.tipo_instrumento)
-                """,
-                eff_suc_id, eff_marca, eff_modelo, eff_serie,
-                eff_id_ind, eff_ubic, cap_str, div_str, tipo_inst_val,
-            )
-        except Exception:
-            pass
+    if eff_suc_id and (eff_serie or eff_id_ind):
+        _sn_invalid = {"", "s/n", "sn", "n/a", "na", "sin serie", "-", "--", "none", "null"}
+        serie_real = None if str(eff_serie or "").strip().lower() in _sn_invalid else str(eff_serie or "").strip()
+        ind_real = None if str(eff_id_ind or "").strip().lower() in _sn_invalid else str(eff_id_ind or "").strip()
+        if serie_real or ind_real:
+            try:
+                eq_exist = None
+                if serie_real:
+                    eq_exist = await db.fetchrow(
+                        """
+                        SELECT id FROM cliente_equipos
+                        WHERE sucursal_id = $1
+                          AND UPPER(TRIM(COALESCE(numero_serie, ''))) = UPPER(TRIM($2))
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        eff_suc_id,
+                        serie_real,
+                    )
+                if eq_exist is None and ind_real:
+                    eq_exist = await db.fetchrow(
+                        """
+                        SELECT id FROM cliente_equipos
+                        WHERE sucursal_id = $1
+                          AND UPPER(TRIM(COALESCE(id_indicador_equipo, ''))) = UPPER(TRIM($2))
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        eff_suc_id,
+                        ind_real,
+                    )
+                if eq_exist and dict(eq_exist).get("id"):
+                    await db.execute(
+                        """
+                        UPDATE cliente_equipos SET
+                            marca               = COALESCE(NULLIF($1, ''), marca),
+                            modelo              = COALESCE(NULLIF($2, ''), modelo),
+                            numero_serie        = COALESCE($3, numero_serie),
+                            id_indicador_equipo = COALESCE($4, id_indicador_equipo),
+                            ubicacion_interna   = COALESCE(NULLIF($5, ''), ubicacion_interna),
+                            capacidad_maxima    = COALESCE(NULLIF($6, ''), capacidad_maxima),
+                            division_minima     = COALESCE(NULLIF($7, ''), division_minima),
+                            tipo_instrumento    = COALESCE(NULLIF($8, ''), tipo_instrumento),
+                            activo              = TRUE
+                        WHERE id = $9
+                        """,
+                        eff_marca, eff_modelo, serie_real, ind_real,
+                        eff_ubic, cap_str, div_str, tipo_inst_val, dict(eq_exist)["id"],
+                    )
+                else:
+                    await db.execute(
+                        """
+                        INSERT INTO cliente_equipos (
+                            sucursal_id, marca, modelo, numero_serie,
+                            id_indicador_equipo, ubicacion_interna,
+                            capacidad_maxima, division_minima, tipo_instrumento, activo
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
+                        """,
+                        eff_suc_id, eff_marca, eff_modelo, serie_real,
+                        ind_real, eff_ubic, cap_str, div_str, tipo_inst_val,
+                    )
+            except Exception as _ce_exc:
+                logger.debug("[PATCH INSTRUMENTO] cliente_equipos sync omitido: %s", _ce_exc)
 
     resumen = {
         "ok": True,

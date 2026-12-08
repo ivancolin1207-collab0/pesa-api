@@ -50,9 +50,17 @@ from services.control_recepcion_service import (  # noqa: E402
     calcular_kpis_control_recepcion,
     exportar_control_recepcion_xlsx_bytes,
     filtrar_filas_control_recepcion,
+    formatear_tipo_servicio_recepcion,
     normalizar_criterio_fecha,
     normalizar_factura_estatus,
     now_mexico_naive,
+)
+from services.file_naming import (  # noqa: E402
+    construir_content_disposition,
+    construir_nombre_archivo_lote_zip,
+    construir_nombre_archivo_pdf,
+    desambiguar_nombre_en_zip,
+    extraer_cca_anotado,
 )
 
 logger = logging.getLogger("pesa_api.control_recepcion")
@@ -235,6 +243,9 @@ async def ejecutar_get_control_recepcion(
                sub.responsable,
                sub.empresa,
                sub.tipo_servicio,
+               sub.id_equipo,
+               sub.modelo,
+               sub.datos_tecnicos_json,
                sub.numero_cca,
                sub.numero_dve,
                sub.tiene_pdf,
@@ -268,6 +279,9 @@ async def ejecutar_get_control_recepcion(
                          ELSE 'Sin cliente' END
                 ) AS empresa,
                 COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                COALESCE(os.id_equipo, '') AS id_equipo,
+                COALESCE(os.modelo, '') AS modelo,
+                os.datos_tecnicos_json,
                 COALESCE(os.numero_cca, '') AS numero_cca,
                 COALESCE(os.numero_dve, '') AS numero_dve,
                 (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
@@ -516,14 +530,20 @@ def _imagen_a_pdf_bytes(img_bytes: bytes) -> Optional[bytes]:
         return None
 
 
-async def _resolver_pdf_bytes_folio(db, folio: str) -> tuple[Optional[str], Optional[bytes]]:
-    """Resuelve los bytes del PDF oficial vigente para un folio (OS, OSOCC, RE, RMA, OSOB o escaneo)."""
+async def _resolver_pdf_y_meta_folio(
+    db,
+    folio: str,
+    grupo_key: Optional[str] = None,
+) -> tuple[Optional[str], Optional[bytes], dict[str, Any], dict[str, Any]]:
+    """Resuelve PDF bytes y metadatos reales de la orden + Control de Recepción para nombrado."""
     clean_folio = str(folio or "").strip()
     if not clean_folio:
-        return None, None
+        return None, None, {}, {}
     row = await db.fetchrow(
         """
-        SELECT id, folio_os, estado, estatus, pdf_b64, pdf_base64, pdf_path, pdf_url
+        SELECT id, folio_os, estado, estatus, pdf_b64, pdf_base64, pdf_path, pdf_url,
+               id_lote, id_cliente, id_tipo_servicio, ubicacion,
+               id_equipo, modelo, tipo_servicio, numero_cca, datos_tecnicos_json
         FROM ordenes_servicio
         WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1)) OR id::text = $1
         ORDER BY id DESC LIMIT 1
@@ -531,46 +551,99 @@ async def _resolver_pdf_bytes_folio(db, folio: str) -> tuple[Optional[str], Opti
         clean_folio,
     )
     if row is None:
-        return None, None
+        return None, None, {}, {}
     r = dict(row)
     actual_folio = str(r.get("folio_os") or clean_folio).strip()
     est_up = f"{r.get('estado') or ''} {r.get('estatus') or ''}".upper()
     if "CANCEL" in est_up or "NO_UTILIZADA" in est_up or "ELIMINAD" in est_up:
-        return actual_folio, None
+        return actual_folio, None, r, {}
 
+    # Enriquecer empresa / tipo_servicio desde catálogos si no vienen ya en el row
+    if not str(r.get("empresa") or "").strip():
+        emp_val = ""
+        if r.get("id_cliente"):
+            try:
+                cr = await db.fetchrow("SELECT razon_social FROM cat_clientes WHERE id = $1", r["id_cliente"])
+                if cr:
+                    emp_val = str(dict(cr).get("razon_social") or "").strip()
+            except Exception:
+                pass
+        if not emp_val and actual_folio.upper().startswith("OSOCC-"):
+            emp_val = str(r.get("ubicacion") or "Stock / Taller Básculas PESA").strip()
+        r["empresa"] = emp_val or str(r.get("cliente") or "").strip()
+
+    if r.get("id_tipo_servicio") and not str(r.get("tipo_servicio") or "").strip():
+        try:
+            tr = await db.fetchrow("SELECT nombre FROM cat_tipo_servicio WHERE id = $1", r["id_tipo_servicio"])
+            if tr:
+                r["tipo_servicio"] = str(dict(tr).get("nombre") or "").strip()
+        except Exception:
+            pass
+    elif r.get("id_tipo_servicio"):
+        try:
+            tr = await db.fetchrow("SELECT nombre FROM cat_tipo_servicio WHERE id = $1", r["id_tipo_servicio"])
+            if tr and dict(tr).get("nombre"):
+                r["tipo_servicio"] = str(dict(tr)["nombre"]).strip()
+        except Exception:
+            pass
+    r["tipo_servicio"] = formatear_tipo_servicio_recepcion(r.get("tipo_servicio"), actual_folio)
+
+    recep_meta: dict[str, Any] = {}
+    cand_keys = [k for k in (str(grupo_key or "").strip(), str(r.get("id_lote") or "").strip(), actual_folio) if k]
+    if cand_keys:
+        try:
+            cr_rec = await db.fetchrow(
+                """
+                SELECT certificado_bs, factura_estatus
+                FROM control_recepcion
+                WHERE grupo_key = ANY($1::text[])
+                ORDER BY updated_at DESC NULLS LAST LIMIT 1
+                """,
+                cand_keys,
+            )
+            if cr_rec:
+                recep_meta = dict(cr_rec)
+        except Exception:
+            pass
+
+    pdf_bytes: Optional[bytes] = None
     for b64_key in ("pdf_b64", "pdf_base64"):
         raw_b64 = r.get(b64_key)
         if raw_b64:
             try:
                 decoded = base64.b64decode(str(raw_b64).strip())
                 if decoded:
-                    return actual_folio, decoded
+                    pdf_bytes = decoded
+                    break
             except Exception:
                 pass
 
     upload_dir = Path(os.environ.get("UPLOAD_DIR", "uploads"))
-    cands: list[Path] = []
-    if r.get("pdf_path"):
-        cands.append(Path(str(r["pdf_path"])))
-    pdf_url = str(r.get("pdf_url") or "").strip()
-    if pdf_url.startswith("/uploads/"):
-        cands.append(upload_dir / Path(pdf_url).name)
-    cands.append(upload_dir / f"{actual_folio}.pdf")
+    if pdf_bytes is None:
+        cands: list[Path] = []
+        if r.get("pdf_path"):
+            cands.append(Path(str(r["pdf_path"])))
+        pdf_url = str(r.get("pdf_url") or "").strip()
+        if pdf_url.startswith("/uploads/"):
+            cands.append(upload_dir / Path(pdf_url).name)
+        cands.append(upload_dir / f"{actual_folio}.pdf")
 
-    for p_cand in cands:
-        try:
-            if p_cand.is_file():
-                data_b = p_cand.read_bytes()
-                if data_b[:4] == b"%PDF":
-                    return actual_folio, data_b
-                if p_cand.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
-                    conv = _imagen_a_pdf_bytes(data_b)
-                    if conv:
-                        return actual_folio, conv
-        except Exception:
-            pass
+        for p_cand in cands:
+            try:
+                if p_cand.is_file():
+                    data_b = p_cand.read_bytes()
+                    if data_b[:4] == b"%PDF":
+                        pdf_bytes = data_b
+                        break
+                    if p_cand.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
+                        conv = _imagen_a_pdf_bytes(data_b)
+                        if conv:
+                            pdf_bytes = conv
+                            break
+            except Exception:
+                pass
 
-    if r.get("id") is not None:
+    if pdf_bytes is None and r.get("id") is not None:
         try:
             adj = await db.fetchrow(
                 """
@@ -591,15 +664,23 @@ async def _resolver_pdf_bytes_folio(db, folio: str) -> tuple[Optional[str], Opti
                     if ap.is_file():
                         data_a = ap.read_bytes()
                         if data_a[:4] == b"%PDF":
-                            return actual_folio, data_a
+                            pdf_bytes = data_a
+                            break
                         if ap.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
                             conv = _imagen_a_pdf_bytes(data_a)
                             if conv:
-                                return actual_folio, conv
+                                pdf_bytes = conv
+                                break
         except Exception:
             pass
 
-    return actual_folio, None
+    return actual_folio, pdf_bytes, r, recep_meta
+
+
+async def _resolver_pdf_bytes_folio(db, folio: str) -> tuple[Optional[str], Optional[bytes]]:
+    """Compatibilidad: retorna únicamente (actual_folio, pdf_bytes)."""
+    actual_folio, pdf_bytes, _, _ = await _resolver_pdf_y_meta_folio(db, folio)
+    return actual_folio, pdf_bytes
 
 
 async def ejecutar_descargar_pdf_recepcion(
@@ -615,7 +696,7 @@ async def ejecutar_descargar_pdf_recepcion(
         )
 
     await _asegurar_tabla_control_recepcion(db)
-    actual_folio, pdf_bytes = await _resolver_pdf_bytes_folio(db, folio)
+    actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(db, folio, grupo_key=grupo_key)
     if actual_folio is None:
         raise HTTPException(status_code=404, detail=f"Orden '{folio}' no encontrada.")
     if not pdf_bytes:
@@ -634,6 +715,11 @@ async def ejecutar_descargar_pdf_recepcion(
     por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
     gkey_eff = str(grupo_key or "").strip() or actual_folio
 
+    es_lote_flag = bool(str(ord_meta.get("id_lote") or "").strip()) or (
+        bool(grupo_key) and str(grupo_key).strip().upper() != actual_folio.upper()
+    )
+    suggested_name = construir_nombre_archivo_pdf(ord_meta, recep_meta, es_lote=es_lote_flag)
+
     await db.execute(
         """
         INSERT INTO recepcion_descargas (
@@ -651,7 +737,8 @@ async def ejecutar_descargar_pdf_recepcion(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="{actual_folio}.pdf"',
+            "Content-Disposition": construir_content_disposition(suggested_name),
+            "X-Suggested-Filename": suggested_name,
             "Cache-Control": "no-store",
             "X-Descargado-At": ts_str,
             "X-Descargado-Por": por_nom,
@@ -678,12 +765,31 @@ async def ejecutar_descargar_lote_zip_recepcion(
 
     buf = io.BytesIO()
     incluidos: list[str] = []
+    ccas_lote: list[Optional[str]] = []
+    empresa_eff = str(body.empresa or "").strip()
+    servicio_eff = ""
+    usados_zip: dict[str, int] = {}
+    es_lote_flag = len(clean_folios) > 1 or bool(str(body.grupo_key or "").strip())
+
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fol in clean_folios:
-            actual_folio, pdf_bytes = await _resolver_pdf_bytes_folio(db, fol)
+            actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(
+                db, fol, grupo_key=body.grupo_key
+            )
             if actual_folio and pdf_bytes:
-                zf.writestr(f"{actual_folio}.pdf", pdf_bytes)
+                if not empresa_eff:
+                    empresa_eff = str(ord_meta.get("empresa") or "").strip()
+                if not servicio_eff:
+                    servicio_eff = str(ord_meta.get("tipo_servicio") or "").strip()
+                if not str(ord_meta.get("empresa") or "").strip() and empresa_eff:
+                    ord_meta["empresa"] = empresa_eff
+                inner_name = desambiguar_nombre_en_zip(
+                    construir_nombre_archivo_pdf(ord_meta, recep_meta, es_lote=es_lote_flag),
+                    usados_zip,
+                )
+                zf.writestr(inner_name, pdf_bytes)
                 incluidos.append(actual_folio)
+                ccas_lote.append(extraer_cca_anotado(ord_meta, recep_meta, es_lote=es_lote_flag))
 
     if not incluidos:
         raise HTTPException(
@@ -716,14 +822,18 @@ async def ejecutar_descargar_lote_zip_recepcion(
         )
 
     ts_str = now_mx.strftime("%Y-%m-%d %H:%M")
-    folio_ini = incluidos[0]
-    folio_fin = incluidos[-1]
-    zip_name = f"Lote_{folio_ini}_{folio_fin}.zip" if folio_ini != folio_fin else f"Lote_{folio_ini}.zip"
+    zip_name = construir_nombre_archivo_lote_zip(
+        incluidos,
+        empresa_eff,
+        servicio_eff,
+        ccas=ccas_lote,
+    )
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{zip_name}"',
+            "Content-Disposition": construir_content_disposition(zip_name),
+            "X-Suggested-Filename": zip_name,
             "Cache-Control": "no-store",
             "X-Folios-Incluidos": ",".join(incluidos),
             "X-Descargado-At": ts_str,

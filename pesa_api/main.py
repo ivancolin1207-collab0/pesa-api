@@ -169,6 +169,108 @@ async def lifespan(app: FastAPI):
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
             ]:
                 await conn.execute(ddl)
+
+            # v4.5.8: Garantizar restricciones UNIQUE reales para todos los ON CONFLICT
+            # sin perder datos históricos y consolidando espacios en control_folios.
+            for uq_label, uq_stmts in [
+                (
+                    "ordenes_servicio(folio_os)",
+                    [
+                        """WITH dups AS (
+                            SELECT id, folio_os,
+                                   ROW_NUMBER() OVER (PARTITION BY folio_os ORDER BY id DESC) AS rn
+                            FROM ordenes_servicio
+                            WHERE folio_os IS NOT NULL
+                        )
+                        UPDATE ordenes_servicio o
+                        SET folio_os = o.folio_os || '-DUP-' || o.id
+                        FROM dups
+                        WHERE o.id = dups.id AND dups.rn > 1""",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_ordenes_servicio_folio_os ON ordenes_servicio (folio_os)",
+                    ],
+                ),
+                (
+                    "control_folios(tipo_folio, anio)",
+                    [
+                        """UPDATE control_folios cf
+                        SET tipo_folio = UPPER(TRIM(cf.tipo_folio)),
+                            ultimo_consecutivo = agg.mx_c,
+                            updated_at = COALESCE(agg.mx_u, NOW())
+                        FROM (
+                            SELECT MIN(ctid) AS keep_ctid,
+                                   UPPER(TRIM(tipo_folio)) AS tf,
+                                   anio,
+                                   MAX(ultimo_consecutivo) AS mx_c,
+                                   MAX(updated_at) AS mx_u
+                            FROM control_folios
+                            GROUP BY UPPER(TRIM(tipo_folio)), anio
+                        ) agg
+                        WHERE cf.ctid = agg.keep_ctid
+                          AND (
+                              cf.tipo_folio <> agg.tf
+                              OR COALESCE(cf.ultimo_consecutivo, 0) <> COALESCE(agg.mx_c, 0)
+                          )""",
+                        """DELETE FROM control_folios cf
+                        USING (
+                            SELECT MIN(ctid) AS keep_ctid,
+                                   UPPER(TRIM(tipo_folio)) AS tf,
+                                   anio
+                            FROM control_folios
+                            GROUP BY UPPER(TRIM(tipo_folio)), anio
+                            HAVING COUNT(*) > 1
+                        ) agg
+                        WHERE UPPER(TRIM(cf.tipo_folio)) = agg.tf
+                          AND cf.anio = agg.anio
+                          AND cf.ctid <> agg.keep_ctid""",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_control_folios_tipo_anio ON control_folios (tipo_folio, anio)",
+                    ],
+                ),
+                (
+                    "det_excentricidad(id_os, posicion_id)",
+                    [
+                        """DELETE FROM det_excentricidad d
+                        USING (
+                            SELECT id,
+                                   ROW_NUMBER() OVER (PARTITION BY id_os, posicion_id ORDER BY id DESC) AS rn
+                            FROM det_excentricidad
+                        ) x
+                        WHERE d.id = x.id AND x.rn > 1""",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_det_excentricidad_os_pos ON det_excentricidad (id_os, posicion_id)",
+                    ],
+                ),
+                (
+                    "det_repetibilidad(id_os, posicion_id)",
+                    [
+                        """DELETE FROM det_repetibilidad d
+                        USING (
+                            SELECT id,
+                                   ROW_NUMBER() OVER (PARTITION BY id_os, posicion_id ORDER BY id DESC) AS rn
+                            FROM det_repetibilidad
+                        ) x
+                        WHERE d.id = x.id AND x.rn > 1""",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_det_repetibilidad_os_pos ON det_repetibilidad (id_os, posicion_id)",
+                    ],
+                ),
+                (
+                    "det_exactitud(id_os, punto_id)",
+                    [
+                        """DELETE FROM det_exactitud d
+                        USING (
+                            SELECT id,
+                                   ROW_NUMBER() OVER (PARTITION BY id_os, punto_id ORDER BY id DESC) AS rn
+                            FROM det_exactitud
+                        ) x
+                        WHERE d.id = x.id AND x.rn > 1""",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_det_exactitud_os_pto ON det_exactitud (id_os, punto_id)",
+                    ],
+                ),
+            ]:
+                try:
+                    async with conn.transaction():
+                        for stmt in uq_stmts:
+                            await conn.execute(stmt)
+                except Exception as _uq_err:
+                    logger.warning("⚠️  UNIQUE INDEX %s omitido en lifespan: %s", uq_label, _uq_err)
             try:
                 from pathlib import Path as _Path_bf
                 import sys as _sys_bf

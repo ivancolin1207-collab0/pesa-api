@@ -2994,6 +2994,26 @@ class BatchGeneratorWidget(QWidget):
     def on_tab_activated(self) -> None:
         if self._swr.is_stale():
             self._launch_catalog_loader()
+        self.actualizar_consecutivo()
+
+    def _invalidate_sibling_swr_caches(self) -> None:
+        """Invalida las cachés SWR del Dashboard y Control de Recepción tras crear formatos."""
+        try:
+            win = self.window()
+            pages = getattr(win, "_pages", None)
+            if isinstance(pages, dict):
+                for key_p in ("dashboard", "control_recepcion", "buscar_os"):
+                    pg = pages.get(key_p)
+                    if pg is None:
+                        continue
+                    if hasattr(pg, "invalidate_swr_cache"):
+                        pg.invalidate_swr_cache()
+                    elif hasattr(pg, "_swr") and hasattr(pg._swr, "invalidate"):
+                        pg._swr.invalidate(drop_data=True)
+                        if hasattr(pg, "_cache_valid"):
+                            pg._cache_valid = False
+        except Exception:
+            pass
 
     def clear_cache(self) -> None:
         self._swr.invalidate(drop_data=True)
@@ -4112,6 +4132,8 @@ class BatchGeneratorWidget(QWidget):
             self._set_loading(False)
 
             if registros:
+                self._avanzar_folio_ui(registros)
+                self._invalidate_sibling_swr_caches()
                 tec = datos.get("tecnico_nombre", "el técnico asignado")
                 info = "\n".join(f"  • {r}" for r in registros[:10])
                 QMessageBox.information(
@@ -4353,6 +4375,12 @@ class BatchGeneratorWidget(QWidget):
     # ══════════════════════════════════════════════════════════════════════════
     def _save_cliente_instrumentos(self, datos: dict) -> None:
         """Guarda o actualiza los instrumentos del cliente en la BD."""
+        try:
+            from services.api_client import api_client
+            if api_client.should_use_api():
+                return
+        except Exception:
+            pass
         cliente_id = datos.get("id_cliente")
         if not cliente_id:
             return
@@ -4767,6 +4795,12 @@ class BatchGeneratorWidget(QWidget):
             fecha_val = datos["fecha"].isoformat() if hasattr(datos["fecha"], "isoformat") else str(datos["fecha"])
             folio_b = str(datos.get("folio_base") or "").strip() or None
             correo_pre = str(datos.get("correo_destino") or datos.get("correo_cliente") or "").strip() or None
+            eq0 = dict(_equipos_pre[0]) if _equipos_pre and isinstance(_equipos_pre[0], dict) else {}
+            global_cca = str(datos.get("numero_cca") or "").strip()
+            equipos_payload = copy.deepcopy(_equipos_pre) if _equipos_pre else None
+            if equipos_payload and global_cca and not (equipos_payload[0].get("numero_cca") or equipos_payload[0].get("cca")):
+                equipos_payload[0]["numero_cca"] = global_cca
+
             payload_api: dict = {
                 "tipo": "Lote" if cant > 1 else "Individual",
                 "modalidad": datos.get("modalidad", "FISICO"),
@@ -4777,8 +4811,18 @@ class BatchGeneratorWidget(QWidget):
                 "sucursal_id": datos.get("sucursal_id"),
                 "id_tecnico": datos.get("id_tecnico"),
                 "id_tipo_servicio": datos.get("id_tipo_servicio"),
-                "id_tipo_instrumento": datos.get("id_tipo_instrumento"),
-                "tipo_instrumento": datos.get("tipo_instrumento"),
+                "id_tipo_instrumento": eq0.get("id_tipo_instrumento") or datos.get("id_tipo_instrumento"),
+                "tipo_instrumento": eq0.get("tipo_instrumento") or datos.get("tipo_instrumento"),
+                "marca": eq0.get("marca") or eq0.get("equipo_marca") or datos.get("indicador_marca"),
+                "modelo": eq0.get("modelo") or eq0.get("equipo_modelo") or datos.get("indicador_modelo"),
+                "serie": eq0.get("serie") or eq0.get("ns") or eq0.get("equipo_ns") or datos.get("indicador_serie"),
+                "id_indicador": eq0.get("id_indicador") or eq0.get("id_equipo") or eq0.get("equipo_id") or datos.get("indicador_id"),
+                "ubicacion": eq0.get("ubicacion") or eq0.get("equipo_ubicacion"),
+                "capacidad_maxima": eq0.get("capacidad_maxima") or eq0.get("alcance_max") or datos.get("capacidad_maxima"),
+                "division_minima": eq0.get("division_minima") or eq0.get("div_minima") or datos.get("division_minima"),
+                "num_secciones": eq0.get("num_secciones") or datos.get("secciones_camionera"),
+                "numero_cca": eq0.get("numero_cca") or global_cca or None,
+                "inicial_calibrador": eq0.get("inicial_calibrador") or datos.get("inicial_calibrador") or None,
                 "fecha": fecha_val,
                 "observaciones": datos.get("observaciones_tecnico") or datos.get("observaciones"),
                 "cantidad": int(cant),
@@ -4786,7 +4830,7 @@ class BatchGeneratorWidget(QWidget):
                 "correo_cliente": correo_pre,
                 "entrenamiento": bool(es_ent_res),
                 "es_entrenamiento": bool(es_ent_res),
-                "equipos": copy.deepcopy(_equipos_pre) if _equipos_pre else None,
+                "equipos": equipos_payload,
             }
             if str(tipo).upper() == "OSOCC":
                 for _ok in (
@@ -4802,10 +4846,27 @@ class BatchGeneratorWidget(QWidget):
                     if _ok in datos:
                         payload_api[_ok] = datos.get(_ok)
             resp = api_client.post("/api/v1/ordenes", json_body=payload_api, timeout=(10.0, 45.0))
-            if getattr(resp, "status_code", 0) not in (200, 201):
+            code_resp = int(getattr(resp, "status_code", 0) or 0)
+            if code_resp == 409:
+                detail_409 = ""
+                try:
+                    detail_409 = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail_409 = str(getattr(resp, "text", "") or "")[:240]
+                try:
+                    self.actualizar_consecutivo()
+                except Exception:
+                    pass
+                raise RuntimeError(detail_409 or "El folio solicitado ya existe. Se actualizó el consecutivo sugerido.")
+            if code_resp not in (200, 201):
+                detail_err = ""
+                try:
+                    detail_err = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail_err = ""
                 raise RuntimeError(
-                    f"Error API Render creando orden (HTTP {getattr(resp, 'status_code', '?')}): "
-                    f"{str(getattr(resp, 'text', ''))[:240]}"
+                    f"Error API Render creando orden (HTTP {code_resp or '?'}): "
+                    f"{detail_err or str(getattr(resp, 'text', ''))[:240]}"
                 )
             body = resp.json() if hasattr(resp, "json") else {}
             self.id_lote_actual = body.get("id_lote")
@@ -4827,6 +4888,7 @@ class BatchGeneratorWidget(QWidget):
                     catalog_cache.invalidate_equipos(datos.get("id_cliente"), datos.get("sucursal_id"))
                 except Exception:
                     pass
+                self._invalidate_sibling_swr_caches()
             return folios
 
         if not (_HAS_DB and _db_pool):
