@@ -190,6 +190,12 @@ async def lifespan(app: FastAPI):
             ]:
                 await conn.execute(ddl)
 
+            try:
+                from pesa_api.core.data_safety import ensure_ordenes_respaldo_firmas
+                await ensure_ordenes_respaldo_firmas(conn)
+            except Exception as exc_boveda:
+                logger.warning("[STARTUP] No se pudo inicializar ordenes_respaldo_firmas: %s", exc_boveda)
+
             # v4.5.8: Garantizar restricciones UNIQUE reales para todos los ON CONFLICT
             # sin perder datos históricos y consolidando espacios en control_folios.
             for uq_label, uq_stmts in [

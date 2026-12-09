@@ -63,6 +63,12 @@ def decimals_from_d(d: float) -> int:
         d = 0.001   → 3 decimales  (ej. 5.001)
         d = 0.0001  → 4 decimales  (ej. 5.0001)
     """
+    if d is None:
+        return 2
+    try:
+        d = float(d)
+    except (TypeError, ValueError):
+        return 2
     if d <= 0:
         return 4  # fallback seguro
     if d >= 1:

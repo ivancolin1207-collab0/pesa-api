@@ -264,6 +264,29 @@ COLOR_TIPO_SERVICIO = {
 # =============================================================================
 # Delegate para FOLIO OS compuesto + Badges CCA / DVE (con soporte QWidget 2 niveles)
 # =============================================================================
+def _is_row_descargada(index) -> bool:
+    """Detecta si la fila (padre o hijo) ya fue descargada consultando la col 10 (DESCARGA)."""
+    try:
+        desc_idx = index.siblingAtColumn(10)
+        if not desc_idx.isValid():
+            return False
+        meta = desc_idx.data(Qt.ItemDataRole.UserRole + 32)
+        return isinstance(meta, dict) and bool(meta.get("fue_descargado") or meta.get("descargado"))
+    except Exception:
+        return False
+
+
+def _paint_dash_row_bg(painter: QPainter, option: QStyleOptionViewItem, index, palette: dict[str, str]) -> None:
+    """Pinta el fondo de celda con tinte verde sutil cuando la orden ya fue descargada."""
+    desc = _is_row_descargada(index)
+    if option.state & QStyle.StateFlag.State_Selected:
+        painter.fillRect(option.rect, option.palette.highlight())
+    elif option.state & QStyle.StateFlag.State_MouseOver:
+        painter.fillRect(option.rect, QColor(palette["dash_dl_row_hover"] if desc else palette["surface_hover"]))
+    else:
+        painter.fillRect(option.rect, QColor(palette["dash_dl_row_bg"] if desc else palette["surface"]))
+
+
 class FolioInstrumentoDelegate(QStyledItemDelegate):
     """
     Pinta directamente con QPainter (cero QWidgets anidados por fila) la celda FOLIO OS
@@ -293,10 +316,7 @@ class FolioInstrumentoDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.fillRect(option.rect, QColor(_P["surface_hover"]))
-        else:
-            painter.fillRect(option.rect, QColor(_P["surface"]))
+        _paint_dash_row_bg(painter, option, index, _P)
 
         if has_widget:
             painter.restore()
@@ -443,10 +463,7 @@ class WordWrapTextDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.fillRect(option.rect, QColor(_P["surface_hover"]))
-        else:
-            painter.fillRect(option.rect, QColor(_P["surface"]))
+        _paint_dash_row_bg(painter, option, index, _P)
 
         if text:
             rect = option.rect.adjusted(10, 5, -8, -5)
@@ -570,10 +587,7 @@ class StatusBadgeDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.fillRect(option.rect, QColor(_P["surface_hover"]))
-        else:
-            painter.fillRect(option.rect, QColor(_P["surface"]))
+        _paint_dash_row_bg(painter, option, index, _P)
 
         padding_h = 8
         padding_v = 4
@@ -704,10 +718,7 @@ class SyncCheckDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.fillRect(option.rect, QColor(_P["surface_hover"]))
-        else:
-            painter.fillRect(option.rect, QColor(_P["surface"]))
+        _paint_dash_row_bg(painter, option, index, _P)
 
         text = cfg["text"]
         _dot_raw = str(cfg["dot"]).upper()
@@ -892,10 +903,7 @@ class FechasTrazabilidadDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = option.rect
-        if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, option.palette.highlight())
-        elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(rect, QColor(_P["surface_hover"]))
+        _paint_dash_row_bg(painter, option, index, _P)
 
         meta = index.data(self.ROLE_FECHAS_META)
         disp_fb = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
@@ -994,12 +1002,7 @@ class DescargaBadgeDelegate(QStyledItemDelegate):
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             rect = option.rect
-            if option.state & QStyle.StateFlag.State_Selected:
-                painter.fillRect(rect, option.palette.highlight())
-            elif option.state & QStyle.StateFlag.State_MouseOver:
-                painter.fillRect(rect, QColor(_P["surface_hover"]))
-            else:
-                painter.fillRect(rect, QColor(_P["surface"]))
+            _paint_dash_row_bg(painter, option, index, _P)
 
             meta = index.data(self.ROLE_DESCARGA_META)
             if not isinstance(meta, dict):
@@ -1013,21 +1016,21 @@ class DescargaBadgeDelegate(QStyledItemDelegate):
             if fue_desc:
                 if is_batch and pdfs_cnt > 1 and 0 < desc_cnt < pdfs_cnt:
                     lbl = f"✓ Desc. {desc_cnt}/{pdfs_cnt}"
-                    bg_c, fg_c = _P["sem_amber_bg"], _P["sem_amber_fg"]
+                    bg_c, fg_c, brd_c = _P["sem_green_bg"], _P["sem_green_fg"], _P["dl_bar_accent"]
                 else:
                     lbl = "✓ Descargado"
-                    bg_c, fg_c = _P["sem_green_bg"], _P["sem_green_fg"]
+                    bg_c, fg_c, brd_c = _P["dl_btn_bg"], _P["dl_btn_fg"], _P["dl_btn_border"]
 
                 f_p = QFont(option.font)
                 f_p.setPixelSize(11)
-                f_p.setWeight(QFont.Weight.DemiBold)
+                f_p.setWeight(QFont.Weight.Bold)
                 fm = QFontMetrics(f_p)
-                pw = min(max(86.0, float(fm.horizontalAdvance(lbl) + 16)), float(max(40, rect.width() - 8)))
-                ph = 22.0
+                pw = min(max(92.0, float(fm.horizontalAdvance(lbl) + 18)), float(max(44, rect.width() - 8)))
+                ph = 23.0
                 px = float(rect.left()) + max(4.0, (float(rect.width()) - pw) / 2.0)
                 py = float(rect.top()) + (float(rect.height()) - ph) / 2.0
                 pill_r = _QRectF(px, py, pw, ph)
-                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setPen(QPen(QColor(brd_c), 1.1))
                 painter.setBrush(QColor(bg_c))
                 painter.drawRoundedRect(pill_r, 8.0, 8.0)
                 painter.setFont(f_p)
@@ -2945,6 +2948,7 @@ class DashboardWidget(QWidget):
 
     def apply_theme(self, _is_dark: bool = False) -> None:
         self._style_entrenamiento_seg()
+        self._refrescar_badges_descarga_en_tabla()
 
     def _style_entrenamiento_seg(self) -> None:
         if not hasattr(self, "_btn_seg_operacion"):
@@ -3623,6 +3627,8 @@ class DashboardWidget(QWidget):
         *,
         is_batch: bool = False,
     ) -> None:
+        from ui.theme import PALETTE as _P
+
         meta_clean = dict(meta_f) if isinstance(meta_f, dict) else {}
         fue_desc = bool(meta_clean.get("fue_descargado") or meta_clean.get("descargado"))
         item.setText(self._COL_DESCARGA, "✓ Descargado" if fue_desc else ("Sin descargar" if has_pdf else "—"))
@@ -3632,6 +3638,12 @@ class DashboardWidget(QWidget):
             self._COL_DESCARGA,
             self._build_descarga_tooltip(meta_clean, bool(has_pdf), is_batch=is_batch),
         )
+        row_bg_brush = QBrush(QColor(_P["dash_dl_row_bg"])) if fue_desc else QBrush()
+        for col_plain in (self._COL_SEL, self._COL_ACCIONES):
+            try:
+                item.setBackground(col_plain, row_bg_brush)
+            except Exception:
+                pass
 
     def _refrescar_badges_descarga_en_tabla(self) -> None:
         if not hasattr(self, "_table") or self._table is None:

@@ -85,6 +85,18 @@ LIGHT_PALETTE: dict[str, str] = {
     "checkbox_border":      "#94A3B8",  # Borde visible checkbox en reposo
     "sem_green_btn_border": "#86EFAC",  # Borde botón Descargar otra vez
     "sem_green_btn_bg":     "#F0FDF4",  # Fondo botón Descargar otra vez
+    "dl_row_bg":            "#ECFDF5",  # Fondo verde suave evidente fila descargada
+    "dl_row_hover":         "#D1FAE5",  # Hover verde fila descargada
+    "dl_row_partial_bg":    "#F0FDF4",  # Fondo verde muy tenue lote parcialmente descargado
+    "dl_bar_accent":        "#16A34A",  # Barra lateral verde fila descargada
+    "dl_btn_bg":            "#16A34A",  # Fondo botón verde relleno Descargar otra vez
+    "dl_btn_hover":         "#15803D",  # Hover botón verde relleno
+    "dl_btn_fg":            "#FFFFFF",  # Texto blanco contraste alto sobre botón verde
+    "dl_btn_border":        "#15803D",  # Borde botón verde relleno
+    "dl_meta_fg":           "#15803D",  # Leyenda fecha/hora verde oscuro legible
+    "dl_hist_link":         "#166534",  # Link Hist. (N) sobre fila verde
+    "dash_dl_row_bg":       "#F0FDF4",  # Tinte verde fila descargada en Dashboard/Historial
+    "dash_dl_row_hover":    "#DCFCE7",  # Hover verde fila descargada en Dashboard/Historial
 }
 
 DARK_PALETTE: dict[str, str] = {
@@ -132,6 +144,18 @@ DARK_PALETTE: dict[str, str] = {
     "checkbox_border":      "#64748B",  # Borde visible checkbox en reposo
     "sem_green_btn_border": "#22C55E",  # Borde botón Descargar otra vez oscuro
     "sem_green_btn_bg":     "#14291E",  # Fondo botón Descargar otra vez oscuro
+    "dl_row_bg":            "#102A1E",  # Fondo verde oscuro evidente fila descargada
+    "dl_row_hover":         "#143627",  # Hover verde oscuro fila descargada
+    "dl_row_partial_bg":    "#0D2118",  # Fondo verde muy tenue lote parcialmente descargado oscuro
+    "dl_bar_accent":        "#22C55E",  # Barra lateral verde fila descargada oscuro
+    "dl_btn_bg":            "#15803D",  # Fondo botón verde relleno Descargar otra vez oscuro
+    "dl_btn_hover":         "#16A34A",  # Hover botón verde relleno oscuro
+    "dl_btn_fg":            "#FFFFFF",  # Texto blanco contraste alto sobre botón verde
+    "dl_btn_border":        "#22C55E",  # Borde botón verde relleno oscuro
+    "dl_meta_fg":           "#86EFAC",  # Leyenda fecha/hora verde claro legible oscuro
+    "dl_hist_link":         "#4ADE80",  # Link Hist. (N) sobre fila verde oscuro
+    "dash_dl_row_bg":       "#0F261C",  # Tinte verde fila descargada en Dashboard/Historial oscuro
+    "dash_dl_row_hover":    "#143627",  # Hover verde fila descargada en Dashboard/Historial oscuro
 }
 
 # Diccionario mutable en vivo — leído por StatusBadge, delegates y vistas

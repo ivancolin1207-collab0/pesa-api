@@ -70,6 +70,13 @@ from services.file_naming import (  # noqa: E402
     extraer_id_instrumento,
 )
 
+from pesa_api.core.data_safety import (
+    clean_non_empty_b64,
+    es_estado_cerrado_o_firmado,
+    recuperar_respaldo_desde_boveda,
+    regenerar_pdf_en_memoria_solo_lectura,
+)
+
 logger = logging.getLogger("pesa_api.control_recepcion")
 router = APIRouter()
 
@@ -712,6 +719,42 @@ async def _resolver_pdf_y_meta_folio(
                                 break
         except Exception:
             pass
+
+    if pdf_bytes is None and r.get("id") is not None:
+        try:
+            vault_backup = await recuperar_respaldo_desde_boveda(db, actual_folio, r.get("id"))
+            if vault_backup and clean_non_empty_b64(vault_backup.get("pdf_b64")):
+                dec_v = base64.b64decode(str(vault_backup["pdf_b64"]).strip())
+                if dec_v[:4] == b"%PDF":
+                    pdf_bytes = dec_v
+            if pdf_bytes is None and (
+                es_estado_cerrado_o_firmado(r.get("estado"), r.get("estatus"))
+                or vault_backup is not None
+            ):
+                full_row = await db.fetchrow(
+                    """
+                    SELECT o.*, t.nombre_completo AS tecnico_nombre,
+                           c.razon_social AS cliente_razon, cs.direccion AS sucursal_direccion
+                    FROM ordenes_servicio o
+                    LEFT JOIN cat_tecnicos t ON o.id_tecnico = t.id
+                    LEFT JOIN cat_clientes c ON o.id_cliente = c.id
+                    LEFT JOIN cliente_sucursales cs ON o.sucursal_id = cs.id
+                    WHERE o.id = $1
+                    """,
+                    r["id"],
+                )
+                rep_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_repetibilidad WHERE id_os = $1 ORDER BY posicion_id", r["id"])]
+                exc_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id", r["id"])]
+                exac_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_exactitud WHERE id_os = $1 ORDER BY punto_id", r["id"])]
+                pdf_bytes = regenerar_pdf_en_memoria_solo_lectura(
+                    dict(full_row or r),
+                    rep=rep_ro,
+                    exc=exc_ro,
+                    exac=exac_ro,
+                    vault_backup=vault_backup,
+                )
+        except Exception as exc_rec_ro:
+            logger.debug("[RECEPCION PDF READONLY] No se pudo regenerar en memoria %s: %s", actual_folio, exc_rec_ro)
 
     return actual_folio, pdf_bytes, r, recep_meta
 

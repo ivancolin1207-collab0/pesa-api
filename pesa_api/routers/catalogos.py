@@ -35,6 +35,13 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadF
 from pydantic import BaseModel, ConfigDict
 
 from pesa_api.core.config import settings
+from pesa_api.core.data_safety import (
+    clean_non_empty_b64,
+    clean_non_empty_str,
+    guardar_respaldo_firma_inmutable,
+    merge_datos_json_never_wipe,
+    proteger_estado_no_downgrade,
+)
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
     es_admin,
@@ -1500,9 +1507,28 @@ async def get_siguiente_folio(
 
 # ── Crear Orden de Servicio ────────────────────────────────────────────────────
 
+class _NoopAsyncCtx:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+def _db_tx(db: Any):
+    tx_fn = getattr(db, "transaction", None)
+    return tx_fn() if callable(tx_fn) else _NoopAsyncCtx()
+
+
 @router.post(
     "/ordenes",
     summary="Crear nueva Orden de Servicio desde la tablet (Admin / Técnico)",
+    tags=["Catálogos"],
+    status_code=status.HTTP_201_CREATED,
+)
+@router.post(
+    "/ordenes/lote",
+    summary="Crear lote atómico de Órdenes de Servicio en una transacción única",
     tags=["Catálogos"],
     status_code=status.HTTP_201_CREATED,
 )
@@ -1510,6 +1536,19 @@ async def crear_orden(
     body: CrearOrdenBody,
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
+):
+    """
+    Crea una nueva OS (o lote atómico de N OS) en una sola transacción DB.
+    Si cualquier folio del lote falla, se revierte todo el lote (ROLLBACK completo).
+    """
+    async with _db_tx(db):
+        return await _crear_orden_en_transaccion(body=body, db=db, current_user=current_user)
+
+
+async def _crear_orden_en_transaccion(
+    body: CrearOrdenBody,
+    db: Any,
+    current_user: dict,
 ):
     """
     Crea una nueva OS (o lote de OS) directamente desde la tablet con paridad 1:1
@@ -1566,6 +1605,17 @@ async def crear_orden(
                 siguiente = int(parts[-1])
                 prefix_eff = cand_prefix
 
+    # Lock transaccional por tipo/año para serializar reserva atómica de lotes
+    if hasattr(db, "execute"):
+        try:
+            async with _db_tx(db):
+                await db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"folio:{pref}:{year_full}:{int(es_entrenamiento_val)}",
+                )
+        except Exception:
+            pass
+
     if siguiente is None:
         seq_info = await _calcular_siguiente_folio(
             db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
@@ -1599,10 +1649,11 @@ async def crear_orden(
     sucursal_nom = (body.sucursal or "").strip()
     if body.id_cliente:
         try:
-            crow = await db.fetchrow(
-                "SELECT razon_social, COALESCE(direccion, '') AS direccion FROM cat_clientes WHERE id = $1",
-                body.id_cliente,
-            )
+            async with _db_tx(db):
+                crow = await db.fetchrow(
+                    "SELECT razon_social, COALESCE(direccion, '') AS direccion FROM cat_clientes WHERE id = $1",
+                    body.id_cliente,
+                )
             if crow:
                 cliente_nom = str(crow["razon_social"] or "")
                 if not cliente_dir:
@@ -1611,10 +1662,11 @@ async def crear_orden(
             pass
     if body.sucursal_id:
         try:
-            srow = await db.fetchrow(
-                "SELECT COALESCE(nombre_sucursal, '') AS nombre_sucursal, COALESCE(direccion, '') AS direccion FROM cliente_sucursales WHERE id = $1",
-                body.sucursal_id,
-            )
+            async with _db_tx(db):
+                srow = await db.fetchrow(
+                    "SELECT COALESCE(nombre_sucursal, '') AS nombre_sucursal, COALESCE(direccion, '') AS direccion FROM cliente_sucursales WHERE id = $1",
+                    body.sucursal_id,
+                )
             if srow:
                 if not sucursal_nom:
                     sucursal_nom = str(srow["nombre_sucursal"] or "")
@@ -1626,7 +1678,8 @@ async def crear_orden(
     tecnico_nom = ""
     if id_tecnico_asignado:
         try:
-            trow = await db.fetchrow("SELECT nombre_completo FROM cat_tecnicos WHERE id = $1", id_tecnico_asignado)
+            async with _db_tx(db):
+                trow = await db.fetchrow("SELECT nombre_completo FROM cat_tecnicos WHERE id = $1", id_tecnico_asignado)
             if trow:
                 tecnico_nom = str(trow["nombre_completo"] or "")
         except Exception:
@@ -1647,7 +1700,8 @@ async def crear_orden(
         tipo_srv_txt = "Levantamiento Metrológico"
     elif body.id_tipo_servicio:
         try:
-            ts_row = await db.fetchrow("SELECT nombre FROM cat_tipo_servicio WHERE id = $1", body.id_tipo_servicio)
+            async with _db_tx(db):
+                ts_row = await db.fetchrow("SELECT nombre FROM cat_tipo_servicio WHERE id = $1", body.id_tipo_servicio)
             if ts_row:
                 tipo_srv_txt = str(ts_row["nombre"] or "")
         except Exception:
@@ -1746,19 +1800,20 @@ async def crear_orden(
     if hasattr(db, "fetch"):
         import inspect as _insp_cat
         try:
-            res_dup = db.fetch(
-                "SELECT folio_os FROM ordenes_servicio WHERE UPPER(TRIM(folio_os)) = ANY($1::text[])",
-                [f.upper() for f in folios_creados],
-            )
-            if _insp_cat.isawaitable(res_dup):
-                dup_rows = await res_dup
-                for _dr in (dup_rows or []):
-                    try:
-                        _fd = str(_dr["folio_os"]).strip()
-                    except Exception:
-                        _fd = ""
-                    if _fd:
-                        await _raise_folio_conflict(_fd)
+            async with _db_tx(db):
+                res_dup = db.fetch(
+                    "SELECT folio_os FROM ordenes_servicio WHERE UPPER(TRIM(folio_os)) = ANY($1::text[])",
+                    [f.upper() for f in folios_creados],
+                )
+                if _insp_cat.isawaitable(res_dup):
+                    dup_rows = await res_dup
+                    for _dr in (dup_rows or []):
+                        try:
+                            _fd = str(_dr["folio_os"]).strip()
+                        except Exception:
+                            _fd = ""
+                        if _fd:
+                            await _raise_folio_conflict(_fd)
         except HTTPException:
             raise
         except Exception:
@@ -1808,21 +1863,22 @@ async def crear_orden(
         f_tipo_inst_txt = _raw_ti_txt or None
         if f_tipo_inst_txt:
             try:
-                if f_tipo_inst_id is not None:
-                    _ti_chk = await db.fetchrow(
-                        "SELECT id FROM cat_tipo_instrumento WHERE id = $1 AND LOWER(TRIM(nombre)) = LOWER(TRIM($2)) LIMIT 1",
-                        int(f_tipo_inst_id),
-                        f_tipo_inst_txt,
-                    )
-                    if not _ti_chk:
-                        f_tipo_inst_id = None
-                if f_tipo_inst_id is None:
-                    _ti_chk2 = await db.fetchrow(
-                        "SELECT id FROM cat_tipo_instrumento WHERE LOWER(TRIM(nombre)) = LOWER(TRIM($1)) LIMIT 1",
-                        f_tipo_inst_txt,
-                    )
-                    if _ti_chk2:
-                        f_tipo_inst_id = int(_ti_chk2["id"])
+                async with _db_tx(db):
+                    if f_tipo_inst_id is not None:
+                        _ti_chk = await db.fetchrow(
+                            "SELECT id FROM cat_tipo_instrumento WHERE id = $1 AND LOWER(TRIM(nombre)) = LOWER(TRIM($2)) LIMIT 1",
+                            int(f_tipo_inst_id),
+                            f_tipo_inst_txt,
+                        )
+                        if not _ti_chk:
+                            f_tipo_inst_id = None
+                    if f_tipo_inst_id is None:
+                        _ti_chk2 = await db.fetchrow(
+                            "SELECT id FROM cat_tipo_instrumento WHERE LOWER(TRIM(nombre)) = LOWER(TRIM($1)) LIMIT 1",
+                            f_tipo_inst_txt,
+                        )
+                        if _ti_chk2:
+                            f_tipo_inst_id = int(_ti_chk2["id"])
             except Exception:
                 pass
 
@@ -2005,86 +2061,87 @@ async def crear_orden(
         f_dt = json.dumps(f_dt_dict, ensure_ascii=False)
 
         try:
-            await db.execute(
-                """
-                INSERT INTO ordenes_servicio (
-                    folio_os, consecutivo, tipo_documento, tipo_servicio,
-                    estado, estatus, modalidad, fecha,
-                    id_cliente, cliente, sucursal_id, id_tecnico,
-                    id_tipo_servicio, id_tipo_instrumento,
-                    marca, modelo, ns, id_equipo, ubicacion,
-                    alcance_max, div_minima, instrumento_capacidad, instrumento_division,
-                    numero_cca, numero_dve, hologramas,
-                    holograma_anterior, holograma_actualizado,
-                    aplica_excentricidad, motivo_no_excentricidad,
-                    filas_excentricidad, puntos_excentricidad, puntos_exactitud,
-                    geometria_puntos, num_secciones,
-                    usa_sustitucion, aplica_enlaces_sustitucion, cantidad_enlaces,
-                    id_lote, rango_lote, datos_tecnicos_json,
-                    correo_destino, correo_cliente,
-                    observaciones, es_entrenamiento, sync_check_status, sync_version, updated_at
-                ) VALUES (
-                    $1, $2, $3, $4,
-                    'PROCESO', 'Asignada', $5, $6,
-                    $7, $8, $9, $10,
-                    $11, $12,
-                    $13, $14, $15, $16, $17,
-                    $18, $19, $20, $21,
-                    $22, $23, $24,
-                    $25, $26,
-                    $27, $28,
-                    $29, $30, $31,
-                    $32, $33,
-                    $34, $35, $36,
-                    $37, $38, $39,
-                    $40, $41,
-                    $42, $43, 'ASIGNADA', 1, NOW()
+            async with _db_tx(db):
+                await db.execute(
+                    """
+                    INSERT INTO ordenes_servicio (
+                        folio_os, consecutivo, tipo_documento, tipo_servicio,
+                        estado, estatus, modalidad, fecha,
+                        id_cliente, cliente, sucursal_id, id_tecnico,
+                        id_tipo_servicio, id_tipo_instrumento,
+                        marca, modelo, ns, id_equipo, ubicacion,
+                        alcance_max, div_minima, instrumento_capacidad, instrumento_division,
+                        numero_cca, numero_dve, hologramas,
+                        holograma_anterior, holograma_actualizado,
+                        aplica_excentricidad, motivo_no_excentricidad,
+                        filas_excentricidad, puntos_excentricidad, puntos_exactitud,
+                        geometria_puntos, num_secciones,
+                        usa_sustitucion, aplica_enlaces_sustitucion, cantidad_enlaces,
+                        id_lote, rango_lote, datos_tecnicos_json,
+                        correo_destino, correo_cliente,
+                        observaciones, es_entrenamiento, sync_check_status, sync_version, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4,
+                        'PROCESO', 'Asignada', $5, $6,
+                        $7, $8, $9, $10,
+                        $11, $12,
+                        $13, $14, $15, $16, $17,
+                        $18, $19, $20, $21,
+                        $22, $23, $24,
+                        $25, $26,
+                        $27, $28,
+                        $29, $30, $31,
+                        $32, $33,
+                        $34, $35, $36,
+                        $37, $38, $39,
+                        $40, $41,
+                        $42, $43, 'ASIGNADA', 1, NOW()
+                    )
+                    """,
+                    folio,
+                    consec_num,
+                    pref,
+                    tipo_srv_txt,
+                    modalidad_norm,
+                    fecha_orden,
+                    body.id_cliente,
+                    cliente_nom or None,
+                    body.sucursal_id,
+                    id_tecnico_asignado,
+                    body.id_tipo_servicio,
+                    f_tipo_inst_id,
+                    f_marca,
+                    f_modelo,
+                    f_serie,
+                    f_ideq,
+                    f_ubic,
+                    f_cap_num,
+                    f_div_num,
+                    f_cap_str,
+                    f_div_str,
+                    f_cca,
+                    f_dve,
+                    (" / ".join(x for x in (f_holo_ant, f_holo_act) if x) or None),
+                    f_holo_ant or None,
+                    f_holo_act or None,
+                    f_aplica_exc,
+                    f_motivo_no,
+                    f_pts_exc,
+                    f_pts_exc,
+                    f_pts_exact,
+                    f_geo or None,
+                    f_secciones,
+                    f_aplica_enl,
+                    f_aplica_enl,
+                    f_cant_enl,
+                    id_lote_val,
+                    rango_lote_val,
+                    f_dt,
+                    correo_in,
+                    correo_in,
+                    body.observaciones or "",
+                    es_entrenamiento_val,
                 )
-                """,
-                folio,
-                consec_num,
-                pref,
-                tipo_srv_txt,
-                modalidad_norm,
-                fecha_orden,
-                body.id_cliente,
-                cliente_nom or None,
-                body.sucursal_id,
-                id_tecnico_asignado,
-                body.id_tipo_servicio,
-                f_tipo_inst_id,
-                f_marca,
-                f_modelo,
-                f_serie,
-                f_ideq,
-                f_ubic,
-                f_cap_num,
-                f_div_num,
-                f_cap_str,
-                f_div_str,
-                f_cca,
-                f_dve,
-                (" / ".join(x for x in (f_holo_ant, f_holo_act) if x) or None),
-                f_holo_ant or None,
-                f_holo_act or None,
-                f_aplica_exc,
-                f_motivo_no,
-                f_pts_exc,
-                f_pts_exc,
-                f_pts_exact,
-                f_geo or None,
-                f_secciones,
-                f_aplica_enl,
-                f_aplica_enl,
-                f_cant_enl,
-                id_lote_val,
-                rango_lote_val,
-                f_dt,
-                correo_in,
-                correo_in,
-                body.observaciones or "",
-                es_entrenamiento_val,
-            )
         except Exception as exc_ins:
             if _is_unique_violation(exc_ins):
                 await _raise_folio_conflict(folio)
@@ -2129,74 +2186,80 @@ async def crear_orden(
 
         if correo_in:
             try:
-                await db.execute(
-                    "UPDATE ordenes_servicio SET correo_destino = $1, correo_cliente = $1 WHERE folio_os = $2",
-                    correo_in,
-                    folio,
-                )
+                async with _db_tx(db):
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET correo_destino = $1, correo_cliente = $1 WHERE folio_os = $2",
+                        correo_in,
+                        folio,
+                    )
             except Exception:
                 pass
 
         try:
-            await db.execute(
-                """
-                UPDATE ordenes_servicio
-                SET creado_formato_at = COALESCE(creado_formato_at, $1),
-                    creado_por        = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
-                    firmado_at        = NULL
-                WHERE folio_os = $3
-                """,
-                creado_now,
-                creado_por_nom or None,
-                folio,
-            )
+            async with _db_tx(db):
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio
+                    SET creado_formato_at = COALESCE(creado_formato_at, $1),
+                        creado_por        = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
+                        firmado_at        = NULL
+                    WHERE folio_os = $3
+                    """,
+                    creado_now,
+                    creado_por_nom or None,
+                    folio,
+                )
         except Exception:
             pass
 
         if f_tipo_inst_txt or f_exc_icono or f_exc_otro:
             try:
-                await db.execute(
-                    """
-                    UPDATE ordenes_servicio
-                    SET tipo_instrumento = COALESCE($1, tipo_instrumento),
-                        excentricidad_icono = COALESCE($2, excentricidad_icono),
-                        excentricidad_otro_especificacion = COALESCE($3, excentricidad_otro_especificacion)
-                    WHERE folio_os = $4
-                    """,
-                    f_tipo_inst_txt,
-                    f_exc_icono or None,
-                    f_exc_otro or None,
-                    folio,
-                )
+                async with _db_tx(db):
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET tipo_instrumento = COALESCE($1, tipo_instrumento),
+                            excentricidad_icono = COALESCE($2, excentricidad_icono),
+                            excentricidad_otro_especificacion = COALESCE($3, excentricidad_otro_especificacion)
+                        WHERE folio_os = $4
+                        """,
+                        f_tipo_inst_txt,
+                        f_exc_icono or None,
+                        f_exc_otro or None,
+                        folio,
+                    )
             except Exception:
                 if f_tipo_inst_txt:
                     try:
-                        await db.execute(
-                            "UPDATE ordenes_servicio SET tipo_instrumento = $1 WHERE folio_os = $2",
-                            f_tipo_inst_txt,
-                            folio,
-                        )
+                        async with _db_tx(db):
+                            await db.execute(
+                                "UPDATE ordenes_servicio SET tipo_instrumento = $1 WHERE folio_os = $2",
+                                f_tipo_inst_txt,
+                                folio,
+                            )
                     except Exception:
                         pass
 
         if pref == "OSOCC":
             try:
-                await db.execute(
-                    "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
-                    f_osocc_n_celdas,
-                    f_osocc_celdas_json,
-                    folio,
-                )
-            except Exception:
-                try:
-                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1")
-                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT")
+                async with _db_tx(db):
                     await db.execute(
                         "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
                         f_osocc_n_celdas,
                         f_osocc_celdas_json,
                         folio,
                     )
+            except Exception:
+                try:
+                    async with _db_tx(db):
+                        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1")
+                        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT")
+                        await db.execute(
+                            "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
+                            f_osocc_n_celdas,
+                            f_osocc_celdas_json,
+                            folio,
+                        )
                 except Exception:
                     pass
 
@@ -2269,52 +2332,64 @@ async def crear_orden(
 
         if f_marca and f_modelo and not es_entrenamiento_val:
             try:
-                await db.execute(
-                    "INSERT INTO catalogo_marcas_modelos (marca, modelo) VALUES ($1, $2) ON CONFLICT (marca, modelo) DO NOTHING",
-                    f_marca,
-                    f_modelo,
-                )
+                async with _db_tx(db):
+                    await db.execute(
+                        "INSERT INTO catalogo_marcas_modelos (marca, modelo) VALUES ($1, $2) ON CONFLICT (marca, modelo) DO NOTHING",
+                        f_marca,
+                        f_modelo,
+                    )
             except Exception:
                 pass
+
+    if len(folios_creados) != cantidad or len(ordenes_creadas) != cantidad:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                f"Integridad de lote violada: se solicitaron {cantidad} orden(es) "
+                f"pero se prepararon {len(ordenes_creadas)}."
+            ),
+        )
 
     # Actualizar control_folios atómicamente ÚNICAMENTE para producción (jamás en Modo Entrenamiento)
     if not es_entrenamiento_val:
         try:
-            import sys as _sys
-            from pathlib import Path as _Path
-            _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
-            if _srv_dir not in _sys.path:
-                _sys.path.insert(0, _srv_dir)
-            from services.equipo_service import sincronizar_equipo_por_folio_async
-            for _fl_sync in folios_creados:
-                await sincronizar_equipo_por_folio_async(db, _fl_sync)
+            async with _db_tx(db):
+                import sys as _sys
+                from pathlib import Path as _Path
+                _srv_dir = str(_Path(__file__).resolve().parents[2] / "servicios_pesa")
+                if _srv_dir not in _sys.path:
+                    _sys.path.insert(0, _srv_dir)
+                from services.equipo_service import sincronizar_equipo_por_folio_async
+                for _fl_sync in folios_creados:
+                    await sincronizar_equipo_por_folio_async(db, _fl_sync)
         except Exception as _exc_eq_crea:
             logger.warning("[CREAR ORDEN] Auto-sync equipo omitido: %s", _exc_eq_crea)
 
     if not es_entrenamiento_val:
         ultimo_usado = siguiente + len(folios_creados) - 1
         try:
-            updated_cf = await db.execute(
-                """
-                UPDATE control_folios
-                SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, $1),
-                    updated_at = NOW()
-                WHERE UPPER(TRIM(tipo_folio)) = $2 AND anio = $3
-                """,
-                ultimo_usado,
-                pref,
-                year_full,
-            )
-            if str(updated_cf or "").strip().endswith(" 0"):
-                await db.execute(
+            async with _db_tx(db):
+                updated_cf = await db.execute(
                     """
-                    INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
-                    VALUES ($1, $2, $3, NOW())
+                    UPDATE control_folios
+                    SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, $1),
+                        updated_at = NOW()
+                    WHERE UPPER(TRIM(tipo_folio)) = $2 AND anio = $3
                     """,
+                    ultimo_usado,
                     pref,
                     year_full,
-                    ultimo_usado,
                 )
+                if str(updated_cf or "").strip().endswith(" 0"):
+                    await db.execute(
+                        """
+                        INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+                        VALUES ($1, $2, $3, NOW())
+                        """,
+                        pref,
+                        year_full,
+                        ultimo_usado,
+                    )
         except Exception as e_cf_up:
             logger.debug("[CREAR ORDEN] No se pudo actualizar control_folios: %s", e_cf_up)
 
@@ -2323,13 +2398,15 @@ async def crear_orden(
     )
     return {
         "ok": True,
+        "solicitadas": cantidad,
+        "creadas": len(ordenes_creadas),
         "es_entrenamiento": es_entrenamiento_val,
         "folio": folio_resumen,
         "folio_os": folio_resumen,
         "folios": folios_creados,
         "id_lote": id_lote_val,
         "rango_lote": rango_lote_val,
-        "cantidad": len(folios_creados),
+        "cantidad": len(ordenes_creadas),
         "tipo": body.tipo,
         "modalidad": modalidad_norm,
         "ordenes": ordenes_creadas,
@@ -2364,7 +2441,8 @@ async def actualizar_instrumento_parcial(
         SELECT id, folio_os, id_tecnico, sucursal_id, estado, estatus,
                COALESCE(datos_tecnicos_json, '{}') AS datos_tecnicos_json,
                marca, modelo, ns, id_equipo, ubicacion,
-               numero_cca, numero_dve
+               numero_cca, numero_dve,
+               firma_cliente, firma_cliente_b64, firmado_at
         FROM ordenes_servicio
         WHERE folio_os = $1 OR id::text = $1
         """,
@@ -2377,36 +2455,33 @@ async def actualizar_instrumento_parcial(
 
     actual_id = row["id"]
     actual_folio = row["folio_os"]
-    estado_actual = str(row["estado"] or "").strip().upper()
-    estatus_actual = str(row["estatus"] or "").strip().upper()
-
-    _ESTADOS_FINALES = {
-        "CERRADO", "CERRADA", "COMPLETADA", "COMPLETADO",
-        "COMPLETADA_DIGITAL", "COMPLETADA_FISICA", "ESCANEADA", "FIRMADA", "CANCELADA",
-    }
-    ya_cerrada = estado_actual in _ESTADOS_FINALES or estatus_actual in _ESTADOS_FINALES
-
-    if ya_cerrada:
-        nuevo_estado = row["estado"]
-        nuevo_estatus = row["estatus"]
+    req_est = str(body.estatus or "").strip().upper()
+    if req_est == "ASIGNADA":
+        cand_estado = "ASIGNADA"
+        cand_estatus = "Asignada"
     else:
-        req_est = str(body.estatus or "").strip().upper()
-        if req_est == "ASIGNADA":
-            nuevo_estado = "ASIGNADA"
-            nuevo_estatus = "Asignada"
-        else:
-            nuevo_estado = "EN_PROCESO"
-            nuevo_estatus = "En Proceso"
+        cand_estado = "EN_PROCESO"
+        cand_estatus = "En Proceso"
 
-    # Resolver valores proporcionados (permitiendo limpiar CCA o DVE si se envía cadena vacía explícita)
-    marca_val = body.marca.strip() if body.marca is not None else None
-    modelo_val = body.modelo.strip() if body.modelo is not None else None
+    # NEVER-WIPE: si la orden ya está firmada o cerrada, JAMÁS retroceder a estado abierto
+    nuevo_estado, nuevo_estatus = proteger_estado_no_downgrade(
+        row.get("estado"),
+        row.get("estatus"),
+        cand_estado,
+        cand_estatus,
+        actual_firma=row.get("firma_cliente") or row.get("firma_cliente_b64"),
+        actual_firmado_at=row.get("firmado_at"),
+    )
+
+    # Resolver valores proporcionados (NEVER-WIPE en texto de equipo; permitir limpiar CCA/DVE explícitos)
+    marca_val = clean_non_empty_str(body.marca)
+    modelo_val = clean_non_empty_str(body.modelo)
     serie_raw = body.serie if body.serie is not None else body.ns
-    serie_val = serie_raw.strip() if serie_raw is not None else None
+    serie_val = clean_non_empty_str(serie_raw)
     id_ind_raw = body.id_indicador if body.id_indicador is not None else body.id_equipo
-    id_ind_val = id_ind_raw.strip() if id_ind_raw is not None else None
-    ubic_val = body.ubicacion.strip() if body.ubicacion is not None else None
-    tipo_inst_val = body.tipo_instrumento.strip() if body.tipo_instrumento is not None else None
+    id_ind_val = clean_non_empty_str(id_ind_raw)
+    ubic_val = clean_non_empty_str(body.ubicacion)
+    tipo_inst_val = clean_non_empty_str(body.tipo_instrumento)
     if tipo_inst_val is not None and tipo_inst_val.lower() in ("otro", "otro (especificar)"):
         _otro_ti = str(body.tipo_instrumento_otro or body.excentricidad_otro_especificacion or "").strip()
         if _otro_ti and _otro_ti.lower() not in ("otro", "otro (especificar)"):
@@ -2522,7 +2597,7 @@ async def actualizar_instrumento_parcial(
         dt_existing["numero_dve"] = dve_val or ""
         dt_existing["folio_dve"] = dve_val or ""
 
-    dt_json_final = json.dumps(dt_existing, ensure_ascii=False)
+    dt_json_final = merge_datos_json_never_wipe(row["datos_tecnicos_json"], dt_existing) or "{}"
 
     # Resolver id_tipo_instrumento si se proporcionó nombre (limpiar a NULL si es tipo personalizado "Otro")
     id_tipo_inst = None
@@ -2837,7 +2912,7 @@ async def adjuntar_escaneo(
         f.write(content)
 
     es_pdf     = ext.lower() == ".pdf" or content[:4] == b"%PDF"
-    pdf_b64    = base64.b64encode(content).decode("ascii") if es_pdf else None
+    pdf_b64    = clean_non_empty_b64(base64.b64encode(content).decode("ascii")) if es_pdf else None
     modalidad_n = _normalizar_modalidad(modalidad) or "FISICO"
     estatus_n  = (estatus or "").strip() or "Cerrado"
     estado_n   = "Cerrado" if es_pdf else "ESCANEADA"
@@ -2850,8 +2925,10 @@ async def adjuntar_escaneo(
             estatus      = $2,
             modalidad    = $3,
             pdf_url      = $4,
-            pdf_b64      = COALESCE($5, pdf_b64),
-            pdf_generado = CASE WHEN $5::text IS NULL THEN pdf_generado ELSE TRUE END,
+            pdf_b64      = COALESCE(NULLIF(TRIM($5), ''), pdf_b64),
+            pdf_base64   = COALESCE(NULLIF(TRIM($5), ''), pdf_base64),
+            pdf_generado = CASE WHEN $5::text IS NULL OR TRIM($5::text) = '' THEN pdf_generado ELSE TRUE END,
+            has_pdf      = CASE WHEN $5::text IS NULL OR TRIM($5::text) = '' THEN has_pdf ELSE TRUE END,
             updated_at   = NOW()
         WHERE id = $6
         """,
@@ -2862,6 +2939,16 @@ async def adjuntar_escaneo(
         pdf_b64,
         actual_id,
     )
+    if pdf_b64:
+        await guardar_respaldo_firma_inmutable(
+            db,
+            id_os=actual_id,
+            folio_os=folio,
+            estado=estado_n,
+            pdf_b64=pdf_b64,
+            origen="adjuntar_escaneo",
+            creado_por=str(current_user.get("nombre_completo") or current_user.get("username") or "").strip(),
+        )
     try:
         await db.execute(
             """
@@ -3008,8 +3095,10 @@ async def upload_pdf_tablet(
     clean_folio = str(folio_os or folio).strip()
     row = await db.fetchrow(
         """
-        SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
-               NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+        SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
+               datos_tecnicos_json, firmado_at,
+               NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
+               NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
         FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
         """,
         clean_folio,
@@ -3017,8 +3106,10 @@ async def upload_pdf_tablet(
     if row is None and os_id:
         row = await db.fetchrow(
             """
-            SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
-                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+            SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
+                   datos_tecnicos_json, firmado_at,
+                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
+                   NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
             FROM ordenes_servicio WHERE id = $1
             """,
             os_id,
@@ -3148,6 +3239,12 @@ async def upload_pdf_tablet(
         except Exception as e_mod:
             logger.warning("[UPLOAD-PDF] No se pudo aplicar modalidad: %s", e_mod)
 
+    f_cli_vault = clean_non_empty_b64(row.get("firma_cliente_actual"))
+    f_tec_vault = clean_non_empty_b64(row.get("firma_tecnico_actual"))
+    nom_ing_vault = None
+    pto_ing_vault = None
+    dt_vault = row.get("datos_tecnicos_json")
+
     if data:
         try:
             p = json.loads(data)
@@ -3163,14 +3260,14 @@ async def upload_pdf_tablet(
                 except Exception:
                     pass
 
-            marca_up = str(p.get("marca") or dt_map.get("marca") or "").strip() or None
-            modelo_up = str(p.get("modelo") or dt_map.get("modelo") or "").strip() or None
-            id_eq_up = str(
+            marca_up = clean_non_empty_str(p.get("marca") or dt_map.get("marca"))
+            modelo_up = clean_non_empty_str(p.get("modelo") or dt_map.get("modelo"))
+            id_eq_up = clean_non_empty_str(
                 p.get("id_indicador") or p.get("id_equipo") or p.get("indicador_id")
-                or dt_map.get("id_indicador") or dt_map.get("id_equipo") or ""
-            ).strip() or None
-            ns_up = str(p.get("ns") or p.get("serie") or dt_map.get("ns") or dt_map.get("serie") or "").strip() or None
-            ubic_up = str(p.get("ubicacion") or dt_map.get("ubicacion") or "").strip() or None
+                or dt_map.get("id_indicador") or dt_map.get("id_equipo")
+            )
+            ns_up = clean_non_empty_str(p.get("ns") or p.get("serie") or dt_map.get("ns") or dt_map.get("serie"))
+            ubic_up = clean_non_empty_str(p.get("ubicacion") or dt_map.get("ubicacion"))
             cca_up = _limpiar_num_reg(
                 p.get("numero_cca") or p.get("cca") or dt_map.get("numero_cca") or dt_map.get("cca")
             ) or None
@@ -3178,46 +3275,66 @@ async def upload_pdf_tablet(
                 p.get("numero_dve") or p.get("folio_dve") or dt_map.get("numero_dve") or dt_map.get("folio_dve")
             ) or None
 
-            firma_tec_p = p.get("firma_tecnico")
+            firma_tec_p = clean_non_empty_b64(p.get("firma_tecnico") or dt_map.get("firma_tecnico") or dt_map.get("firma_tecnico_b64"))
             if es_recabador_up and row.get("firma_tecnico_actual"):
                 firma_tec_p = None
-            recab_por_p = (str(p.get("firma_recabada_por") or "").strip() or recabada_por_up or None)
+            firma_cli_p = clean_non_empty_b64(p.get("firma_cliente") or p.get("firma_cliente_b64") or dt_map.get("firma_cliente_b64") or dt_map.get("firma_cliente"))
+            obs_up = clean_non_empty_str(p.get("observaciones"))
+            dic_up = clean_non_empty_str(p.get("dictamen"))
+            nom_ing_p = clean_non_empty_str(p.get("nombre_ing") or p.get("firma_cliente_nombre"))
+            pto_ing_p = clean_non_empty_str(p.get("puesto_ing"))
+            uni_up = clean_non_empty_str(p.get("unidad_medida"))
+            recab_por_p = clean_non_empty_str(p.get("firma_recabada_por") or recabada_por_up)
+
+            if firma_cli_p:
+                f_cli_vault = firma_cli_p
+            if firma_tec_p:
+                f_tec_vault = firma_tec_p
+            if nom_ing_p:
+                nom_ing_vault = nom_ing_p
+            if pto_ing_p:
+                pto_ing_vault = pto_ing_p
+
             await db.execute(
                 """
                 UPDATE ordenes_servicio SET
-                    observaciones        = COALESCE($1, observaciones),
-                    dictamen             = COALESCE($2, dictamen),
-                    firma_tecnico        = COALESCE($3, firma_tecnico),
-                    firma_tecnico_b64    = COALESCE($3, firma_tecnico_b64),
-                    firma_cliente        = COALESCE($4, firma_cliente),
-                    firma_cliente_b64    = COALESCE($4, firma_cliente_b64),
-                    nombre_ing           = COALESCE($5, nombre_ing),
-                    puesto_ing           = COALESCE($6, puesto_ing),
-                    firma_cliente_nombre = COALESCE($5, firma_cliente_nombre),
-                    unidad_medida        = COALESCE($7, unidad_medida),
-                    marca                = COALESCE($9, marca),
-                    modelo               = COALESCE($10, modelo),
-                    id_equipo            = COALESCE($11, id_equipo),
-                    indicador_id         = COALESCE($11, indicador_id),
-                    ns                   = COALESCE($12, ns),
-                    ubicacion            = COALESCE($13, ubicacion),
-                    numero_cca           = COALESCE($14, numero_cca),
-                    numero_dve           = COALESCE($15, numero_dve),
+                    observaciones        = COALESCE(NULLIF(TRIM($1), ''), observaciones),
+                    dictamen             = COALESCE(NULLIF(TRIM($2), ''), dictamen),
+                    firma_tecnico        = COALESCE(NULLIF(TRIM($3), ''), firma_tecnico),
+                    firma_tecnico_b64    = COALESCE(NULLIF(TRIM($3), ''), firma_tecnico_b64),
+                    firma_cliente        = COALESCE(NULLIF(TRIM($4), ''), firma_cliente),
+                    firma_cliente_b64    = COALESCE(NULLIF(TRIM($4), ''), firma_cliente_b64),
+                    nombre_ing           = COALESCE(NULLIF(TRIM($5), ''), nombre_ing),
+                    puesto_ing           = COALESCE(NULLIF(TRIM($6), ''), puesto_ing),
+                    firma_cliente_nombre = COALESCE(NULLIF(TRIM($5), ''), firma_cliente_nombre),
+                    unidad_medida        = COALESCE(NULLIF(TRIM($7), ''), unidad_medida),
+                    marca                = COALESCE(NULLIF(TRIM($9), ''), marca),
+                    modelo               = COALESCE(NULLIF(TRIM($10), ''), modelo),
+                    id_equipo            = COALESCE(NULLIF(TRIM($11), ''), id_equipo),
+                    indicador_id         = COALESCE(NULLIF(TRIM($11), ''), indicador_id),
+                    ns                   = COALESCE(NULLIF(TRIM($12), ''), ns),
+                    ubicacion            = COALESCE(NULLIF(TRIM($13), ''), ubicacion),
+                    numero_cca           = COALESCE(NULLIF(TRIM($14), ''), numero_cca),
+                    numero_dve           = COALESCE(NULLIF(TRIM($15), ''), numero_dve),
                     pendiente_firma      = FALSE,
-                    firma_recabada_por   = COALESCE($16, firma_recabada_por)
+                    firma_recabada_por   = COALESCE(NULLIF(TRIM($16), ''), firma_recabada_por)
                 WHERE id = $8
                 """,
-                p.get("observaciones"), p.get("dictamen"),
-                firma_tec_p, p.get("firma_cliente"),
-                p.get("nombre_ing") or p.get("firma_cliente_nombre"), p.get("puesto_ing"),
-                p.get("unidad_medida"), actual_id,
+                obs_up, dic_up,
+                firma_tec_p, firma_cli_p,
+                nom_ing_p, pto_ing_p,
+                uni_up, actual_id,
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
                 recab_por_p,
             )
-            if p.get("datos_tecnicos_json"):
+            dt_merged_up = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), p.get("datos_tecnicos_json"))
+            if dt_merged_up:
+                dt_vault = dt_merged_up
                 try:
-                    dt_str = json.dumps(p["datos_tecnicos_json"], ensure_ascii=False) if isinstance(p["datos_tecnicos_json"], dict) else str(p["datos_tecnicos_json"])
-                    await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET datos_tecnicos_json = COALESCE(NULLIF(TRIM($1), ''), datos_tecnicos_json) WHERE id = $2",
+                        dt_merged_up, actual_id,
+                    )
                 except Exception as e_dt:
                     logger.warning("[UPLOAD-PDF] No se pudo guardar datos_tecnicos_json: %s", e_dt)
             try:
@@ -3310,6 +3427,21 @@ async def upload_pdf_tablet(
         except Exception as e_cc:
             logger.warning("[UPLOAD-PDF] No se pudo guardar correo_cliente: %s", e_cc)
 
+    await guardar_respaldo_firma_inmutable(
+        db,
+        id_os=actual_id,
+        folio_os=actual_folio,
+        estado="Cerrado",
+        firma_cliente_b64=f_cli_vault,
+        firma_tecnico_b64=f_tec_vault,
+        nombre_cliente_firma=nom_ing_vault,
+        puesto_cliente_firma=pto_ing_vault,
+        datos_tecnicos_json=dt_vault,
+        pdf_b64=pdf_b64,
+        origen="upload_pdf",
+        creado_por=str(current_user.get("nombre_completo") or current_user.get("username") or "").strip(),
+    )
+
     # Disparar envío de correo vía Gmail SMTP (asíncrono tolerante a fallos)
     try:
         from pesa_api.core.email_service import enviar_email_orden
@@ -3325,6 +3457,7 @@ async def upload_pdf_tablet(
         "id": actual_id,
         "size_bytes": len(content),
         "sync_status": "SINCRONIZADO",
+        "firma_guardada": bool(f_cli_vault),
     }
 
 

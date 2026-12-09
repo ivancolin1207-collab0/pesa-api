@@ -4261,6 +4261,13 @@ class BatchGeneratorWidget(QWidget):
             registros = self._reservar_folios(datos, estado="Proceso")
             self._set_loading(False)
 
+            cant_sol = int(datos.get("cantidad") or len(registros) or 1)
+            if len(registros) != cant_sol:
+                raise RuntimeError(
+                    f"Se solicitaron {cant_sol} formato(s) pero solo se confirmaron {len(registros)}. "
+                    "Operación abortada para evitar lotes incompletos."
+                )
+
             if registros:
                 self._avanzar_folio_ui(registros)
                 self._invalidate_sibling_swr_caches()
@@ -4268,7 +4275,7 @@ class BatchGeneratorWidget(QWidget):
                 info = "\n".join(f"  • {r}" for r in registros[:10])
                 QMessageBox.information(
                     self, "Asignado a Tablet",
-                    f"Se crearon {len(registros)} formato(s) digitales:\n\n"
+                    f"Se crearon exactamente {len(registros)} de {cant_sol} formato(s) digitales:\n\n"
                     f"{info}\n\n"
                     f"Aparecerán de inmediato en el dashboard de {tec}\n"
                     f"y se descargarán en la siguiente sincronización de la tablet."
@@ -4983,7 +4990,10 @@ class BatchGeneratorWidget(QWidget):
                 ):
                     if _ok in datos:
                         payload_api[_ok] = datos.get(_ok)
-            resp = api_client.post("/api/v1/ordenes", json_body=payload_api, timeout=(10.0, 45.0))
+            endpoint_crea = "/api/v1/ordenes/lote" if cant > 1 else "/api/v1/ordenes"
+            resp = api_client.post(endpoint_crea, json_body=payload_api, timeout=(10.0, 45.0))
+            if int(getattr(resp, "status_code", 0) or 0) == 404 and endpoint_crea == "/api/v1/ordenes/lote":
+                resp = api_client.post("/api/v1/ordenes", json_body=payload_api, timeout=(10.0, 45.0))
             code_resp = int(getattr(resp, "status_code", 0) or 0)
             if code_resp == 409:
                 detail_409 = ""
@@ -5007,6 +5017,8 @@ class BatchGeneratorWidget(QWidget):
                     f"{detail_err or str(getattr(resp, 'text', ''))[:240]}"
                 )
             body = resp.json() if hasattr(resp, "json") else {}
+            if isinstance(body, dict) and body.get("ok") is False:
+                raise RuntimeError(str(body.get("detail") or body.get("mensaje") or "El servidor rechazó el lote."))
             self.id_lote_actual = body.get("id_lote")
             folios = [
                 str(f)
@@ -5020,6 +5032,17 @@ class BatchGeneratorWidget(QWidget):
                 )
                 if f
             ]
+            creadas_api = body.get("creadas")
+            if creadas_api is not None and int(creadas_api) != cant:
+                raise RuntimeError(
+                    f"Error de integridad: se solicitaron {cant} formatos pero el servidor solo confirmó {creadas_api}. "
+                    "Operación cancelada."
+                )
+            if len(folios) != cant:
+                raise RuntimeError(
+                    f"Error de integridad: se solicitaron {cant} formatos pero el servidor devolvió {len(folios)} folios. "
+                    "Actualice el historial y reintente."
+                )
             if not es_ent_res and folios:
                 try:
                     from services.catalog_cache import catalog_cache
@@ -5262,75 +5285,19 @@ class BatchGeneratorWidget(QWidget):
                                 _dt_dict["cliente_destino"] = datos.get("cliente_destino")
                         _dt_json_str = json.dumps(_dt_dict, ensure_ascii=False, default=str)
 
-                        # Upsert seguro sin ON CONFLICT: verificar si el folio ya existe
+                        # Bloquear colisión: JAMÁS sobrescribir una orden existente (puede tener firmas/lecturas)
                         cur.execute(
-                            "SELECT id FROM ordenes_servicio WHERE folio_os = %s",
+                            "SELECT id, estado FROM ordenes_servicio WHERE folio_os = %s",
                             (folio,)
                         )
                         os_existente = cur.fetchone()
                         if os_existente:
-                            cur.execute(
-                                """
-                                UPDATE ordenes_servicio
-                                SET datos_tecnicos_json   = %s,
-                                    tipo_documento        = %s,
-                                    modalidad             = %s,
-                                    fecha                 = %s,
-                                    id_tipo_servicio      = %s,
-                                    tipo_servicio         = %s,
-                                    id_cliente            = %s,
-                                    id_tecnico            = %s,
-                                    sucursal_id           = %s,
-                                    observaciones         = %s,
-                                    estado                = %s,
-                                    id_lote               = %s,
-                                    rango_lote            = %s,
-                                    id_tipo_instrumento   = %s,
-                                    aplica_excentricidad  = %s,
-                                    filas_excentricidad   = %s,
-                                    marca                 = %s,
-                                    modelo                = %s,
-                                    ns                    = %s,
-                                    id_equipo             = %s,
-                                    ubicacion             = %s,
-                                    alcance_max           = %s,
-                                    div_minima            = %s,
-                                    instrumento_capacidad = %s,
-                                    instrumento_division  = %s,
-                                    numero_cca            = %s,
-                                    numero_dve            = %s,
-                                    num_secciones         = %s,
-                                    sync_status           = 'PENDIENTE',
-                                    sync_check_status     = 'ASIGNADA',
-                                    updated_at            = NOW()
-                                WHERE id = %s
-                                """,
-                                (
-                                    _dt_json_str,
-                                    tipo,
-                                    datos.get("modalidad", "FISICO"),
-                                    datos["fecha"],
-                                    datos.get("id_tipo_servicio"),
-                                    datos.get("tipo_servicio_mapped"),
-                                    datos.get("id_cliente"),
-                                    datos.get("id_tecnico"),
-                                    datos.get("sucursal_id"),
-                                    datos.get("observaciones_tecnico"),
-                                    estado,
-                                    _id_lote_db,
-                                    _rango_lote,
-                                    _id_tipo_inst,
-                                    _aplica_exc,
-                                    _filas_exc,
-                                    _marca, _modelo, _ns, _id_eq, _ubicacion,
-                                    _cap_num, _div_num,
-                                    _cap_str, _div_str,
-                                    _num_cca_eq, _num_dve_eq,
-                                    _secciones,
-                                    os_existente[0],
-                                ),
+                            conn.rollback()
+                            raise RuntimeError(
+                                f"El folio {folio} ya existe en la base de datos (estado: {os_existente[1] or 'desconocido'}). "
+                                "Actualice el consecutivo; no se sobrescribió ningún registro."
                             )
-                        else:
+                        if True:
                             cur.execute(
                                 """
                                 INSERT INTO ordenes_servicio (
@@ -5553,6 +5520,12 @@ class BatchGeneratorWidget(QWidget):
                             )
                         logger.info("[RESERVAR] control_folios actualizado: tipo=%s, anio=%s, ultimo_consecutivo=%d",
                                     tipo, anio, ultimo_consec_usado)
+
+                    if len(folios) != cant:
+                        conn.rollback()
+                        raise RuntimeError(
+                            f"Integridad de lote violada: se solicitaron {cant} folios pero solo se insertaron {len(folios)}."
+                        )
 
                 conn.commit()
             finally:

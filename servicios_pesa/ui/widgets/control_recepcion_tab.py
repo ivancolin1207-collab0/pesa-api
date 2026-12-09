@@ -252,6 +252,44 @@ def _recompute_fila_filenames(fila: dict[str, Any]) -> None:
         )
 
 
+def _estado_descarga_fila(fila: dict[str, Any]) -> tuple[str, int, int]:
+    """Determina estado de descarga de una fila/grupo: ('none'|'partial'|'full', descargados, disponibles)."""
+    if not isinstance(fila, dict):
+        return ("none", 0, 0)
+    folios_det, pdfs_disp = _normalize_folios_detalle(fila)
+    con_pdf = [d for d in folios_det if isinstance(d, dict) and d.get("tiene_pdf")]
+    tot_con_pdf = len(con_pdf) if con_pdf else max(0, int(pdfs_disp or 0))
+    if tot_con_pdf <= 0:
+        return ("none", 0, 0)
+
+    row_dl = (
+        int(fila.get("total_descargas") or 0) > 0
+        or bool(str(fila.get("ultimo_descargado_at") or "").strip())
+        or bool(fila.get("fue_descargado"))
+    )
+    ultimo_tipo = str(fila.get("ultimo_tipo_descarga") or "").strip().upper()
+    if ultimo_tipo == "ZIP" and row_dl:
+        return ("full", tot_con_pdf, tot_con_pdf)
+
+    if con_pdf:
+        desc_cnt = sum(
+            1
+            for d in con_pdf
+            if int(d.get("total_descargas") or 0) > 0
+            or bool(str(d.get("ultimo_descargado_at") or "").strip())
+            or bool(d.get("fue_descargado"))
+        )
+        if desc_cnt >= len(con_pdf):
+            return ("full", desc_cnt, len(con_pdf))
+        if desc_cnt > 0:
+            return ("partial", desc_cnt, len(con_pdf))
+        if row_dl:
+            return ("full", len(con_pdf), len(con_pdf))
+        return ("none", 0, len(con_pdf))
+
+    return ("full", tot_con_pdf, tot_con_pdf) if row_dl else ("none", 0, tot_con_pdf)
+
+
 def _normalize_folios_detalle(fila: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     """Normaliza folios_detalle asegurando metadatos de nombrado y retorna (detalle, pdfs_disponibles)."""
     from services.file_naming import (
@@ -741,9 +779,22 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             return
 
         row_state = str(index.data(_ROLE_ROW_STATE) or "amber")
+        fila_meta_row = index.data(_ROLE_ROW_DATA)
+        if not isinstance(fila_meta_row, dict):
+            fila_meta_row = {}
+        dl_state, _dl_cnt, _dl_tot = _estado_descarga_fila(fila_meta_row)
+        is_downloaded_row = dl_state in ("full", "partial")
+
         is_sel_hover = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
         if is_sel_hover:
-            bg_row = QColor(_P["surface_hover"])
+            if dl_state in ("full", "partial"):
+                bg_row = QColor(_P["dl_row_hover"])
+            else:
+                bg_row = QColor(_P["surface_hover"])
+        elif dl_state == "full":
+            bg_row = QColor(_P["dl_row_bg"])
+        elif dl_state == "partial":
+            bg_row = QColor(_P["dl_row_partial_bg"])
         elif row_state == "green":
             bg_row = QColor(74, 222, 128, 15) if is_dark else QColor(22, 163, 74, 13)
         else:
@@ -757,9 +808,10 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 "amber": _P["sem_amber_accent"],
                 "red": _P["sem_red_accent"],
             }
+            bar_hex_row = _P["dl_bar_accent"] if is_downloaded_row else bar_map.get(row_state, _P["sem_amber_accent"])
             painter.fillRect(
                 QRectF(rect.left(), rect.top() + 1.0, 4.0, max(1.0, rect.height() - 2.0)),
-                QColor(bar_map.get(row_state, _P["sem_amber_accent"])),
+                QColor(bar_hex_row),
             )
 
         # Borde inferior sutil
@@ -1072,6 +1124,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             folios_det, pdfs_disp = _normalize_folios_detalle(fila_d)
             tot_fol = len(folios_det) or len(fila_d.get("folios_lista") or [])
             ult_at = str(fila_d.get("ultimo_descargado_at") or "").strip()
+            dl_col_state, dl_col_cnt, _ = _estado_descarga_fila(fila_d)
 
             if pdfs_disp <= 0:
                 font = QFont(option.font)
@@ -1080,7 +1133,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 painter.setFont(font)
                 painter.setPen(QColor(_P["sem_neutral_fg"]))
                 painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, "Sin PDF")
-            elif not ult_at:
+            elif dl_col_state == "none":
                 lbl_btn = f"Descargar ({pdfs_disp})" if tot_fol > 1 else "Descargar"
                 f_btn = QFont(option.font)
                 f_btn.setPixelSize(11)
@@ -1098,31 +1151,38 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
             else:
                 f_btn = QFont(option.font)
                 f_btn.setPixelSize(10)
-                f_btn.setWeight(QFont.Weight.DemiBold)
-                bw = min(max(134.0, rect.width() - 10.0), 166.0)
+                f_btn.setWeight(QFont.Weight.Bold)
+                bw = min(max(138.0, rect.width() - 10.0), 170.0)
                 bh = 23.0
                 bx = rect.center().x() - bw / 2.0
                 by = rect.top() + 5.0
                 b_rect = QRectF(bx, by, bw, bh)
-                painter.setBrush(QColor(_P["sem_green_btn_bg"]))
-                painter.setPen(QPen(QColor(_P["sem_green_btn_border"]), 1.0))
+                if dl_col_state == "partial":
+                    painter.setBrush(QColor(_P["sem_green_bg"]))
+                    painter.setPen(QPen(QColor(_P["dl_bar_accent"]), 1.3))
+                    btn_txt_hex = _P["sem_green_fg"]
+                    lbl_again = f"✓ {dl_col_cnt}/{pdfs_disp} descargado"
+                else:
+                    painter.setBrush(QColor(_P["dl_btn_hover"] if is_sel_hover else _P["dl_btn_bg"]))
+                    painter.setPen(QPen(QColor(_P["dl_btn_border"]), 1.2))
+                    btn_txt_hex = _P["dl_btn_fg"]
+                    lbl_again = "✓ Descargar otra vez"
                 painter.drawRoundedRect(b_rect, 6.5, 6.5)
                 painter.setFont(f_btn)
-                painter.setPen(QColor(_P["sem_green_fg"]))
-                lbl_again = "✓ Descargar otra vez"
+                painter.setPen(QColor(btn_txt_hex))
                 el_ag = QFontMetrics(f_btn).elidedText(lbl_again, Qt.TextElideMode.ElideRight, int(bw - 10))
                 painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, el_ag)
 
                 tot_d = max(1, int(fila_d.get("total_descargas") or 1))
-                ts_exact = ult_at[:16] if len(ult_at) >= 16 else ult_at
+                ts_exact = (ult_at[:16] if len(ult_at) >= 16 else ult_at) or "Descargado"
                 hist_lbl = f"Hist. ({tot_d})"
 
                 f_ts = QFont(option.font)
                 f_ts.setPixelSize(9)
-                f_ts.setWeight(QFont.Weight.Normal)
+                f_ts.setWeight(QFont.Weight.DemiBold)
                 f_hist = QFont(option.font)
                 f_hist.setPixelSize(9)
-                f_hist.setWeight(QFont.Weight.DemiBold)
+                f_hist.setWeight(QFont.Weight.Bold)
                 f_hist.setUnderline(True)
 
                 ts_prefix = f"{ts_exact} · "
@@ -1132,14 +1192,14 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 start_x = max(rect.left() + 4.0, rect.center().x() - tot_w / 2.0)
 
                 painter.setFont(f_ts)
-                painter.setPen(txt_secondary)
+                painter.setPen(QColor(_P["dl_meta_fg"]))
                 painter.drawText(
                     QRectF(start_x, rect.top() + 33.0, w_ts + 2.0, 17.0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     ts_prefix,
                 )
                 painter.setFont(f_hist)
-                painter.setPen(QColor(_P["brand_accent"]))
+                painter.setPen(QColor(_P["dl_hist_link"]))
                 painter.drawText(
                     QRectF(start_x + w_ts, rect.top() + 33.0, w_h + 4.0, 17.0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -1706,11 +1766,12 @@ class DescargarLoteDialog(QDialog):
                 f" border: 1px solid {_P['border']}; border-radius: 7px; font-size: 11px; padding: 0 10px; }}"
             )
         elif downloaded:
-            btn.setText("↻ Descargar otra vez")
+            btn.setText("✓ Descargar otra vez")
             btn.setStyleSheet(
-                f"QPushButton {{ background-color: {_P['sem_green_btn_bg']}; color: {_P['sem_green_fg']};"
-                f" border: 1px solid {_P['sem_green_btn_border']}; border-radius: 7px;"
-                f" font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+                f"QPushButton {{ background-color: {_P['dl_btn_bg']}; color: {_P['dl_btn_fg']};"
+                f" border: 1px solid {_P['dl_btn_border']}; border-radius: 7px;"
+                f" font-size: 11px; font-weight: 700; padding: 0 10px; }}"
+                f"QPushButton:hover {{ background-color: {_P['dl_btn_hover']}; }}"
             )
         else:
             btn.setText("Descargar")
@@ -2895,6 +2956,8 @@ class ControlRecepcionTab(QWidget):
         if hasattr(self, "_lbl_legend"):
             self._lbl_legend.setText(
                 f"<span style='font-size:11px; color:{_P['text_secondary']};'>"
+                f"<span style='color:{_P['dl_bar_accent']}; font-weight:700;'>●</span> Descargado"
+                f"&nbsp;&nbsp;·&nbsp;&nbsp;"
                 f"<span style='color:{_P['sem_green_accent']}; font-weight:700;'>●</span> Completo"
                 f"&nbsp;&nbsp;·&nbsp;&nbsp;"
                 f"<span style='color:{_P['sem_amber_accent']}; font-weight:700;'>●</span> Pendiente admin"

@@ -42,6 +42,14 @@ from services.control_recepcion_service import (  # noqa: E402
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from pesa_api.core.data_safety import (
+    clean_non_empty_b64,
+    clean_non_empty_str,
+    es_estado_cerrado_o_firmado,
+    guardar_respaldo_firma_inmutable,
+    merge_datos_json_never_wipe,
+    proteger_estado_no_downgrade,
+)
 from pesa_api.core.database import get_db
 from pesa_api.core.security import get_current_user, require_roles
 from pesa_api.core.config   import settings
@@ -332,10 +340,12 @@ class PushPayload(BaseModel):
 
 
 class PushResponse(BaseModel):
+    ok:             bool = True
     folio_os:       str
     sync_version:   int
     estado:         str
     conflicto:      bool = False
+    firma_guardada: bool = False
     mensaje:        str  = "Sincronización exitosa"
 
 
@@ -1099,7 +1109,7 @@ async def sync_push(
         # Obtener OS actual del servidor (incluyendo asignación para recabar firma)
         row = await db.fetchrow(
             """
-            SELECT id, estado,
+            SELECT id, estado, estatus,
                    COALESCE(sync_version, 0) AS sync_version,
                    id_tecnico, id_tipo_servicio, id_clase_exactitud,
                    tecnico_recaba_firma_id,
@@ -1107,7 +1117,10 @@ async def sync_push(
                    tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
                    alcance_max, capacidad_maxima, div_minima, division_minima,
                    celda_a_marca, celda_a_modelo, celda_a_capacidad, datos_tecnicos_json,
-                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual
+                   firmado_at,
+                   NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
+                   NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual,
+                   NULLIF(TRIM(COALESCE(pdf_b64, pdf_base64, '')), '') AS pdf_actual
             FROM ordenes_servicio
             WHERE folio_os = $1
             """,
@@ -1143,8 +1156,13 @@ async def sync_push(
         server_version = row["sync_version"]
         conflicto     = server_version > payload.sync_version_base
 
-        # Determinar estado final
-        estado_protegido = row["estado"] in ("CANCELADA", "COMPLETADA")
+        # Determinar estado final con protección estricta NEVER-WIPE / anti-downgrade
+        estado_protegido = es_estado_cerrado_o_firmado(
+            row.get("estado"),
+            row.get("estatus"),
+            row.get("firma_cliente_actual"),
+            row.get("firmado_at"),
+        ) or str(row.get("estado") or "").strip().upper() == "CANCELADA"
         nuevo_estado = row["estado"]
 
         if not estado_protegido and payload.nuevo_estado:
@@ -1184,7 +1202,7 @@ async def sync_push(
         elif (not estado_protegido
               and (payload.parcial_instrumento
                    or _nest_req_up in ("EN_PROCESO", "PROCESO", "ASIGNADA"))
-              and str(row["estado"] or "").strip().upper() not in ("COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "ESCANEADA", "FIRMADA")):
+              and not estado_protegido):
             nuevo_estado = "EN_PROCESO" if _nest_req_up != "ASIGNADA" else "ASIGNADA"
 
         _CERRADOS = {"COMPLETADA", "COMPLETADA_DIGITAL", "CERRADO", "CERRADA", "ESCANEADA", "FIRMADA"}
@@ -1200,6 +1218,16 @@ async def sync_push(
             nuevo_estatus = "En Proceso"
         else:
             nuevo_estatus = None
+
+        # Garantía final anti-downgrade: ninguna orden firmada/cerrada retrocede de estado
+        nuevo_estado, nuevo_estatus = proteger_estado_no_downgrade(
+            row.get("estado"),
+            row.get("estatus"),
+            nuevo_estado,
+            nuevo_estatus,
+            actual_firma=row.get("firma_cliente_actual"),
+            actual_firmado_at=row.get("firmado_at"),
+        )
 
         from pesa_api.routers.equipos import parse_opt_float_re, validar_y_sincronizar_re_payload
 
@@ -1304,6 +1332,23 @@ async def sync_push(
                     except Exception:
                         pass
 
+        # Sanitización estricta NEVER-WIPE: "" / "{}" / "null" jamás sobrescriben valores guardados
+        obs_eff = clean_non_empty_str(payload.observaciones)
+        dic_eff = clean_non_empty_str(payload.dictamen)
+        f_tec_eff = clean_non_empty_b64(firma_tec_eff)
+        f_cli_eff = clean_non_empty_b64(payload.firma_cliente)
+        pdf_b64_eff = clean_non_empty_b64(payload.pdf_b64)
+        nom_ing_eff = clean_non_empty_str(payload.nombre_ing or payload.firma_cliente_nombre)
+        pto_ing_eff = clean_non_empty_str(payload.puesto_ing)
+        corr_cli_eff = clean_non_empty_str(payload.correo_cliente)
+        mod_eff = clean_non_empty_str(payload.modalidad)
+        marca_eff = clean_non_empty_str(payload.marca)
+        modelo_eff = clean_non_empty_str(payload.modelo)
+        ns_eff = clean_non_empty_str(payload.ns)
+        ubic_eff = clean_non_empty_str(payload.ubicacion)
+        id_eq_eff = clean_non_empty_str(effective_id_equipo)
+        uni_eff = clean_non_empty_str(payload.unidad_medida)
+
         # Actualizar OS en el servidor
         # [FIX] Primer intento con sync_version, sync_at, device_id, pdf_b64, unidad_medida.
         # Si alguna columna no existe (BD sin migrar), reintenta sin ellas.
@@ -1312,66 +1357,66 @@ async def sync_push(
                 """
                 UPDATE ordenes_servicio SET
                     estado                = $1,
-                    estatus               = COALESCE($21, estatus),
-                    modalidad             = COALESCE($22, modalidad),
-                    observaciones         = COALESCE($2, observaciones),
+                    estatus               = COALESCE(NULLIF(TRIM($21), ''), estatus),
+                    modalidad             = COALESCE(NULLIF(TRIM($22), ''), modalidad),
+                    observaciones         = COALESCE(NULLIF(TRIM($2), ''), observaciones),
                     valor_repetibilidad   = COALESCE($3, valor_repetibilidad),
                     valor_excentricidad   = COALESCE($4, valor_excentricidad),
                     id_clase_exactitud    = COALESCE($5, id_clase_exactitud),
-                    marca                 = COALESCE($6, marca),
-                    modelo                = COALESCE($7, modelo),
-                    ns                    = COALESCE($8, ns),
-                    ubicacion             = COALESCE($9, ubicacion),
-                    id_equipo             = COALESCE($10, id_equipo),
-                    pdf_b64               = COALESCE($11, pdf_b64),
-                    pdf_base64            = COALESCE($11, pdf_base64),
+                    marca                 = COALESCE(NULLIF(TRIM($6), ''), marca),
+                    modelo                = COALESCE(NULLIF(TRIM($7), ''), modelo),
+                    ns                    = COALESCE(NULLIF(TRIM($8), ''), ns),
+                    ubicacion             = COALESCE(NULLIF(TRIM($9), ''), ubicacion),
+                    id_equipo             = COALESCE(NULLIF(TRIM($10), ''), id_equipo),
+                    pdf_b64               = COALESCE(NULLIF(TRIM($11), ''), pdf_b64),
+                    pdf_base64            = COALESCE(NULLIF(TRIM($11), ''), pdf_base64),
                     has_pdf               = CASE WHEN $11 IS NOT NULL AND $11 <> '' THEN TRUE ELSE has_pdf END,
-                    unidad_medida         = COALESCE($12, unidad_medida),
-                    firma_tecnico         = COALESCE($13, firma_tecnico),
-                    firma_tecnico_b64     = COALESCE($13, firma_tecnico_b64),
-                    firma_cliente         = COALESCE($14, firma_cliente),
-                    firma_cliente_b64     = COALESCE($14, firma_cliente_b64),
-                    nombre_ing            = COALESCE($15, nombre_ing),
-                    puesto_ing            = COALESCE($16, puesto_ing),
-                    firma_cliente_nombre  = COALESCE($17, firma_cliente_nombre),
-                    dictamen              = COALESCE($18, dictamen),
-                    correo_cliente        = COALESCE($23, correo_cliente),
+                    unidad_medida         = COALESCE(NULLIF(TRIM($12), ''), unidad_medida),
+                    firma_tecnico         = COALESCE(NULLIF(TRIM($13), ''), firma_tecnico),
+                    firma_tecnico_b64     = COALESCE(NULLIF(TRIM($13), ''), firma_tecnico_b64),
+                    firma_cliente         = COALESCE(NULLIF(TRIM($14), ''), firma_cliente),
+                    firma_cliente_b64     = COALESCE(NULLIF(TRIM($14), ''), firma_cliente_b64),
+                    nombre_ing            = COALESCE(NULLIF(TRIM($15), ''), nombre_ing),
+                    puesto_ing            = COALESCE(NULLIF(TRIM($16), ''), puesto_ing),
+                    firma_cliente_nombre  = COALESCE(NULLIF(TRIM($17), ''), firma_cliente_nombre),
+                    dictamen              = COALESCE(NULLIF(TRIM($18), ''), dictamen),
+                    correo_cliente        = COALESCE(NULLIF(TRIM($23), ''), correo_cliente),
                     sync_status           = 'SINCRONIZADO',
                     sync_version          = COALESCE(sync_version, 0) + 1,
                     sync_at               = NOW(),
                     device_id             = $19,
                     sync_check_status     = CASE
-                        WHEN $11 IS NOT NULL OR $1 IN ('COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'SUBIDA_SERVIDOR'
+                        WHEN ($11 IS NOT NULL AND $11 <> '') OR $1 IN ('COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'SUBIDA_SERVIDOR'
                         WHEN sync_check_status = 'AUDITADA_ADMIN' THEN 'AUDITADA_ADMIN'
                         ELSE COALESCE(sync_check_status, 'RECIBIDA_TABLET')
                     END,
                     fecha_subida_servidor = CASE
-                        WHEN $11 IS NOT NULL OR $1 IN ('COMPLETADA', 'COMPLETADA_DIGITAL') THEN COALESCE(fecha_subida_servidor, NOW())
+                        WHEN ($11 IS NOT NULL AND $11 <> '') OR $1 IN ('COMPLETADA', 'COMPLETADA_DIGITAL') THEN COALESCE(fecha_subida_servidor, NOW())
                         ELSE fecha_subida_servidor
                     END,
                     updated_at            = NOW()
                 WHERE id = $20
                 """,
                 nuevo_estado,
-                payload.observaciones,
+                obs_eff,
                 effective_valor_rep,
                 effective_valor_exc,
                 id_clase,
-                payload.marca, payload.modelo, payload.ns, payload.ubicacion,
-                effective_id_equipo,
-                payload.pdf_b64,        # $11
-                payload.unidad_medida,  # $12
-                firma_tec_eff,          # $13 (protegida: jamás sobrescribe responsable original)
-                payload.firma_cliente,  # $14
-                payload.nombre_ing or payload.firma_cliente_nombre,  # $15
-                payload.puesto_ing,     # $16
-                payload.firma_cliente_nombre or payload.nombre_ing,  # $17
-                payload.dictamen,       # $18
+                marca_eff, modelo_eff, ns_eff, ubic_eff,
+                id_eq_eff,
+                pdf_b64_eff,            # $11
+                uni_eff,                # $12
+                f_tec_eff,              # $13 (protegida: jamás sobrescribe responsable original ni con vacío)
+                f_cli_eff,              # $14
+                nom_ing_eff,            # $15
+                pto_ing_eff,            # $16
+                nom_ing_eff,            # $17
+                dic_eff,                # $18
                 payload.device_id,      # $19
                 os_id,                  # $20
                 nuevo_estatus,          # $21
-                payload.modalidad,      # $22
-                payload.correo_cliente, # $23
+                mod_eff,                # $22
+                corr_cli_eff,           # $23
             )
         except Exception as e_full:
             logger.warning("UPDATE con sync_version falló (%s) — reintentando sin columnas opcionales", e_full)
@@ -1380,41 +1425,41 @@ async def sync_push(
                 """
                 UPDATE ordenes_servicio SET
                     estado               = $1,
-                    observaciones        = COALESCE($2, observaciones),
+                    observaciones        = COALESCE(NULLIF(TRIM($2), ''), observaciones),
                     valor_repetibilidad  = COALESCE($3, valor_repetibilidad),
                     valor_excentricidad  = COALESCE($4, valor_excentricidad),
                     id_clase_exactitud   = COALESCE($5, id_clase_exactitud),
-                    marca                = COALESCE($6, marca),
-                    modelo               = COALESCE($7, modelo),
-                    ns                   = COALESCE($8, ns),
-                    ubicacion            = COALESCE($9, ubicacion),
-                    id_equipo            = COALESCE($10, id_equipo),
-                    firma_tecnico        = COALESCE($11, firma_tecnico),
-                    firma_tecnico_b64    = COALESCE($11, firma_tecnico_b64),
-                    firma_cliente        = COALESCE($12, firma_cliente),
-                    firma_cliente_b64    = COALESCE($12, firma_cliente_b64),
-                    nombre_ing           = COALESCE($13, nombre_ing),
-                    puesto_ing           = COALESCE($14, puesto_ing),
-                    firma_cliente_nombre = COALESCE($15, firma_cliente_nombre),
-                    dictamen             = COALESCE($16, dictamen),
-                    estatus              = COALESCE($18, estatus),
+                    marca                = COALESCE(NULLIF(TRIM($6), ''), marca),
+                    modelo               = COALESCE(NULLIF(TRIM($7), ''), modelo),
+                    ns                   = COALESCE(NULLIF(TRIM($8), ''), ns),
+                    ubicacion            = COALESCE(NULLIF(TRIM($9), ''), ubicacion),
+                    id_equipo            = COALESCE(NULLIF(TRIM($10), ''), id_equipo),
+                    firma_tecnico        = COALESCE(NULLIF(TRIM($11), ''), firma_tecnico),
+                    firma_tecnico_b64    = COALESCE(NULLIF(TRIM($11), ''), firma_tecnico_b64),
+                    firma_cliente        = COALESCE(NULLIF(TRIM($12), ''), firma_cliente),
+                    firma_cliente_b64    = COALESCE(NULLIF(TRIM($12), ''), firma_cliente_b64),
+                    nombre_ing           = COALESCE(NULLIF(TRIM($13), ''), nombre_ing),
+                    puesto_ing           = COALESCE(NULLIF(TRIM($14), ''), puesto_ing),
+                    firma_cliente_nombre = COALESCE(NULLIF(TRIM($15), ''), firma_cliente_nombre),
+                    dictamen             = COALESCE(NULLIF(TRIM($16), ''), dictamen),
+                    estatus              = COALESCE(NULLIF(TRIM($18), ''), estatus),
                     sync_status          = 'SINCRONIZADO',
                     updated_at           = NOW()
                 WHERE id = $17
                 """,
                 nuevo_estado,
-                payload.observaciones,
+                obs_eff,
                 effective_valor_rep,
                 effective_valor_exc,
                 id_clase,
-                payload.marca, payload.modelo, payload.ns, payload.ubicacion,
-                effective_id_equipo,
-                firma_tec_eff,
-                payload.firma_cliente,
-                payload.nombre_ing or payload.firma_cliente_nombre,
-                payload.puesto_ing,
-                payload.firma_cliente_nombre or payload.nombre_ing,
-                payload.dictamen,
+                marca_eff, modelo_eff, ns_eff, ubic_eff,
+                id_eq_eff,
+                f_tec_eff,
+                f_cli_eff,
+                nom_ing_eff,
+                pto_ing_eff,
+                nom_ing_eff,
+                dic_eff,
                 os_id,
                 nuevo_estatus,
             )
@@ -1480,17 +1525,16 @@ async def sync_push(
             except Exception as e_mc:
                 logger.warning("[SYNC PUSH] Error guardando correo/cancelación para %s: %s", payload.folio_os, e_mc)
 
-        # Actualizar fecha real de realización enviada por la tablet al finalizar servicio
-        if payload.datos_tecnicos_json or payload.datos_captura:
+        # Actualizar datos_tecnicos_json con regla estricta NEVER-WIPE ("{}" o "[]" jamás borra mediciones)
+        dt_merged_str = merge_datos_json_never_wipe(
+            row.get("datos_tecnicos_json"),
+            payload.datos_tecnicos_json or payload.datos_captura,
+        )
+        if dt_merged_str:
             try:
-                raw_json_str = (
-                    json.dumps(payload.datos_tecnicos_json, ensure_ascii=False)
-                    if isinstance(payload.datos_tecnicos_json, dict)
-                    else str(payload.datos_tecnicos_json or payload.datos_captura)
-                )
                 await db.execute(
-                    "UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2",
-                    raw_json_str, os_id,
+                    "UPDATE ordenes_servicio SET datos_tecnicos_json = COALESCE(NULLIF(TRIM($1), ''), datos_tecnicos_json) WHERE id = $2",
+                    dt_merged_str, os_id,
                 )
             except Exception as e_dtj:
                 logger.warning("[SYNC PUSH] Error guardando datos_tecnicos_json para %s: %s", payload.folio_os, e_dtj)
@@ -1723,9 +1767,8 @@ async def sync_push(
         # Upsert de pruebas metrológicas
         await _upsert_pruebas(db, os_id, payload)
 
-        # Si viene el PDF en Base64, sobrescribir atómicamente en disco y PostgreSQL
-        # (actualizando tanto pdf_b64 como pdf_base64 y subiendo pdf_version para invalidar caché).
-        if payload.pdf_b64:
+        # Si viene el PDF en Base64 válido, sobrescribir atómicamente en disco y PostgreSQL
+        if pdf_b64_eff:
             try:
                 import os
                 import base64
@@ -1734,7 +1777,7 @@ async def sync_push(
                 p_filename = f"{payload.folio_os}.pdf"
                 p_filepath = os.path.join(upload_dir, p_filename)
                 p_tmp = p_filepath + ".tmp"
-                p_bytes = base64.b64decode(payload.pdf_b64)
+                p_bytes = base64.b64decode(pdf_b64_eff)
                 with open(p_tmp, "wb") as pf:
                     pf.write(p_bytes)
                 os.replace(p_tmp, p_filepath)
@@ -1755,7 +1798,7 @@ async def sync_push(
                             updated_at = NOW()
                         WHERE id = $3
                         """,
-                        f"/uploads/{p_filename}", p_filepath, os_id, payload.pdf_b64,
+                        f"/uploads/{p_filename}", p_filepath, os_id, pdf_b64_eff,
                     )
                 except Exception:
                     await db.execute(
@@ -1772,7 +1815,7 @@ async def sync_push(
                             updated_at = NOW()
                         WHERE id = $3
                         """,
-                        f"/uploads/{p_filename}", p_filepath, os_id, payload.pdf_b64,
+                        f"/uploads/{p_filename}", p_filepath, os_id, pdf_b64_eff,
                     )
                 logger.info("[SYNC PUSH] PDF sobrescrito atómicamente en disco y PostgreSQL para %s (%d bytes)", payload.folio_os, len(p_bytes))
                 # Disparar envío automático de correo vía Gmail SMTP
@@ -1785,6 +1828,24 @@ async def sync_push(
                     logger.warning("[SYNC PUSH] Error programando correo: %s", e_em)
             except Exception as e_pdf_disk:
                 logger.warning("[SYNC PUSH] Error guardando PDF en disco: %s", e_pdf_disk)
+
+        # Respaldo inmutable INSERT-ONLY en bóveda (jamás se borra)
+        await guardar_respaldo_firma_inmutable(
+            db,
+            id_os=os_id,
+            folio_os=payload.folio_os,
+            estado=nuevo_estado,
+            firma_cliente_b64=f_cli_eff,
+            firma_tecnico_b64=f_tec_eff,
+            nombre_cliente_firma=nom_ing_eff,
+            puesto_cliente_firma=pto_ing_eff,
+            datos_tecnicos_json=dt_merged_str,
+            pdf_b64=pdf_b64_eff,
+            origen="sync_push",
+            device_id=payload.device_id,
+            creado_por=str(current_user.get("nombre_completo") or current_user.get("username") or "").strip(),
+        )
+        firma_guardada_flag = bool(f_cli_eff or row.get("firma_cliente_actual"))
 
         # ── Auto-registro de báscula (Modalidad DIGITAL) ──────────────────────────────
         # Si la tablet envía sucursal_id + número de serie, registramos el equipo
@@ -1856,11 +1917,13 @@ async def sync_push(
         )
 
         return PushResponse(
-            folio_os     = payload.folio_os,
-            sync_version = new_version,
-            estado       = nuevo_estado,
-            conflicto    = conflicto,
-            mensaje      = (
+            ok             = True,
+            folio_os       = payload.folio_os,
+            sync_version   = new_version,
+            estado         = nuevo_estado,
+            conflicto      = conflicto,
+            firma_guardada = firma_guardada_flag,
+            mensaje        = (
                 "Sincronización exitosa (conflicto resuelto: datos de tablet aplicados)"
                 if conflicto else "Sincronización exitosa"
             ),
@@ -1964,24 +2027,24 @@ async def upload_firmas(
         if row["estado"] in ("CANCELADA", "COMPLETADA"):
             raise HTTPException(status_code=400, detail=f"OS en estado {row['estado']!r}, no se pueden añadir firmas")
 
-        f_tec = payload.firma_tecnico or payload.firma_tecnico_png
+        f_tec = clean_non_empty_b64(payload.firma_tecnico or payload.firma_tecnico_png)
         # REGLA INQUEBRANTABLE: quien recaba firma jamás sobrescribe la firma del técnico responsable original
         if es_recabador and row.get("firma_tecnico_actual"):
             f_tec = None
-        f_cli = payload.firma_cliente or payload.firma_cliente_png
-        nom_ing = payload.nombre_ing or payload.firma_cliente_nombre
-        puesto_ing = payload.puesto_ing
-        correo_cli = payload.correo_cliente
-        recabada_por = (
+        f_cli = clean_non_empty_b64(payload.firma_cliente or payload.firma_cliente_png)
+        nom_ing = clean_non_empty_str(payload.nombre_ing or payload.firma_cliente_nombre)
+        puesto_ing = clean_non_empty_str(payload.puesto_ing)
+        correo_cli = clean_non_empty_str(payload.correo_cliente)
+        recabada_por = clean_non_empty_str(
             str(current_user.get("nombre_completo") or current_user.get("nombre") or current_user.get("username") or "").strip()
             if es_recabador else None
         )
 
-        if correo_cli and str(correo_cli).strip():
+        if correo_cli:
             try:
                 await db.execute(
-                    "UPDATE ordenes_servicio SET correo_cliente = $1 WHERE id = $2",
-                    str(correo_cli).strip(), row["id"],
+                    "UPDATE ordenes_servicio SET correo_cliente = COALESCE(NULLIF(TRIM($1), ''), correo_cliente) WHERE id = $2",
+                    correo_cli, row["id"],
                 )
             except Exception:
                 pass
@@ -1991,16 +2054,16 @@ async def upload_firmas(
             await db.execute(
                 """
                 UPDATE ordenes_servicio SET
-                    firma_tecnico        = COALESCE($1, firma_tecnico),
-                    firma_tecnico_b64    = COALESCE($1, firma_tecnico_b64),
-                    firma_cliente        = COALESCE($2, firma_cliente),
-                    firma_cliente_b64    = COALESCE($2, firma_cliente_b64),
-                    nombre_ing           = COALESCE($3, nombre_ing),
-                    puesto_ing           = COALESCE($4, puesto_ing),
-                    firma_cliente_nombre = COALESCE($3, firma_cliente_nombre),
+                    firma_tecnico        = COALESCE(NULLIF(TRIM($1), ''), firma_tecnico),
+                    firma_tecnico_b64    = COALESCE(NULLIF(TRIM($1), ''), firma_tecnico_b64),
+                    firma_cliente        = COALESCE(NULLIF(TRIM($2), ''), firma_cliente),
+                    firma_cliente_b64    = COALESCE(NULLIF(TRIM($2), ''), firma_cliente_b64),
+                    nombre_ing           = COALESCE(NULLIF(TRIM($3), ''), nombre_ing),
+                    puesto_ing           = COALESCE(NULLIF(TRIM($4), ''), puesto_ing),
+                    firma_cliente_nombre = COALESCE(NULLIF(TRIM($3), ''), firma_cliente_nombre),
                     pendiente_firma      = CASE WHEN $2 IS NOT NULL AND $2 <> '' THEN FALSE ELSE pendiente_firma END,
-                    firma_recabada_por   = COALESCE($6, firma_recabada_por),
-                    estado               = 'FIRMADA',
+                    firma_recabada_por   = COALESCE(NULLIF(TRIM($6), ''), firma_recabada_por),
+                    estado               = CASE WHEN UPPER(COALESCE(estado, '')) LIKE '%COMPLET%' OR UPPER(COALESCE(estado, '')) LIKE '%CERRAD%' THEN estado ELSE 'FIRMADA' END,
                     sync_version         = COALESCE(sync_version, 0) + 1,
                     sync_at              = NOW(),
                     updated_at           = NOW()
@@ -2018,14 +2081,14 @@ async def upload_firmas(
             await db.execute(
                 """
                 UPDATE ordenes_servicio SET
-                    firma_tecnico        = COALESCE($1, firma_tecnico),
-                    firma_tecnico_b64    = COALESCE($1, firma_tecnico_b64),
-                    firma_cliente        = COALESCE($2, firma_cliente),
-                    firma_cliente_b64    = COALESCE($2, firma_cliente_b64),
-                    nombre_ing           = COALESCE($3, nombre_ing),
-                    puesto_ing           = COALESCE($4, puesto_ing),
-                    firma_cliente_nombre = COALESCE($3, firma_cliente_nombre),
-                    estado               = 'FIRMADA',
+                    firma_tecnico        = COALESCE(NULLIF(TRIM($1), ''), firma_tecnico),
+                    firma_tecnico_b64    = COALESCE(NULLIF(TRIM($1), ''), firma_tecnico_b64),
+                    firma_cliente        = COALESCE(NULLIF(TRIM($2), ''), firma_cliente),
+                    firma_cliente_b64    = COALESCE(NULLIF(TRIM($2), ''), firma_cliente_b64),
+                    nombre_ing           = COALESCE(NULLIF(TRIM($3), ''), nombre_ing),
+                    puesto_ing           = COALESCE(NULLIF(TRIM($4), ''), puesto_ing),
+                    firma_cliente_nombre = COALESCE(NULLIF(TRIM($3), ''), firma_cliente_nombre),
+                    estado               = CASE WHEN UPPER(COALESCE(estado, '')) LIKE '%COMPLET%' OR UPPER(COALESCE(estado, '')) LIKE '%CERRAD%' THEN estado ELSE 'FIRMADA' END,
                     updated_at           = NOW()
                 WHERE id = $5
                 """,
@@ -2035,6 +2098,19 @@ async def upload_firmas(
                 puesto_ing,
                 row["id"],
             )
+
+        await guardar_respaldo_firma_inmutable(
+            db,
+            id_os=row["id"],
+            folio_os=folio_os,
+            estado="FIRMADA",
+            firma_cliente_b64=f_cli,
+            firma_tecnico_b64=f_tec,
+            nombre_cliente_firma=nom_ing,
+            puesto_cliente_firma=puesto_ing,
+            origen="upload_firmas",
+            creado_por=str(current_user.get("nombre_completo") or current_user.get("username") or "").strip(),
+        )
 
         if f_cli and str(f_cli).strip():
             _fir_dt_uf = parsear_timestamp_mexico_naive(getattr(payload, "firmado_at", None)) or now_mexico_naive()

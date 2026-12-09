@@ -32,6 +32,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, File, Form, Upload
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from pesa_api.core.data_safety import (
+    clean_non_empty_b64,
+    es_downgrade_estado_prohibido,
+    es_estado_cerrado_o_firmado,
+    recuperar_respaldo_desde_boveda,
+    regenerar_pdf_en_memoria_solo_lectura,
+)
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
     get_current_user,
@@ -317,6 +324,18 @@ async def update_estado(
     if body.nuevo_estado not in _ESTADOS_VALIDOS:
         raise HTTPException(status_code=400, detail=f"Estado inválido: {body.nuevo_estado!r}")
 
+    row_cur = await db.fetchrow(
+        "SELECT id, estado, estatus, firma_cliente, firma_cliente_b64, firmado_at FROM ordenes_servicio WHERE folio_os = $1",
+        folio_os,
+    )
+    if row_cur is None:
+        raise HTTPException(status_code=404, detail="OS no encontrada")
+    if es_downgrade_estado_prohibido(dict(row_cur), body.nuevo_estado):
+        raise HTTPException(
+            status_code=409,
+            detail="No se puede regresar una orden firmada o cerrada a un estado abierto. Use el flujo explícito de Rehacer.",
+        )
+
     result = await db.execute(
         """
         UPDATE ordenes_servicio SET
@@ -349,28 +368,35 @@ async def download_pdf(
     current_user: Optional[dict] = Depends(get_optional_user),
 ):
     """
-    Busca el PDF de la OS en el directorio UPLOAD_DIR o lo reconstruye desde pdf_b64 en PostgreSQL.
-    Si force_regenerate=True o force=True, invalida la caché en disco y reconstruye desde la BD.
+    Endpoint 100% de SOLO LECTURA (jamás escribe ni altera estados en PostgreSQL):
+      1. Devuelve `pdf_b64`/`pdf_base64` guardado en `ordenes_servicio`.
+      2. Si falta en la tabla principal, recupera desde bóveda inmutable `ordenes_respaldo_firmas`.
+      3. Si existe archivo fresco en disco (`uploads/`), lo devuelve.
+      4. Si el disco efímero perdió el archivo, regenera los bytes del PDF en memoria
+         desde datos + firmas + bóveda sin mutar PostgreSQL.
     """
-    # TODO(security): el ERP de escritorio (Windows) descarga sin token; cuando envíe
-    # Bearer, cambiar get_optional_user por get_current_user para cerrar el acceso anónimo.
     if not isinstance(current_user, dict):
         current_user = None
     clean_folio = folio_os.strip()
+    row = None
     try:
         row = await db.fetchrow(
             """
-            SELECT id, folio_os, pdf_path, pdf_url, pdf_b64, pdf_base64,
-                   id_tecnico, tecnico_recaba_firma_id, estado, estatus,
-                   COALESCE(pdf_version, 1) AS pdf_version, updated_at
-            FROM ordenes_servicio
-            WHERE folio_os = $1 OR id::text = $1
+            SELECT o.*,
+                   t.nombre_completo AS tecnico_nombre,
+                   c.razon_social AS cliente_razon,
+                   cs.direccion AS sucursal_direccion
+            FROM ordenes_servicio o
+            LEFT JOIN cat_tecnicos t ON o.id_tecnico = t.id
+            LEFT JOIN cat_clientes c ON o.id_cliente = c.id
+            LEFT JOIN cliente_sucursales cs ON o.sucursal_id = cs.id
+            WHERE o.folio_os = $1 OR o.id::text = $1
             """,
             clean_folio,
         )
     except Exception:
         row = await db.fetchrow(
-            "SELECT id, folio_os, pdf_path, pdf_url, pdf_b64, id_tecnico, estado, estatus, updated_at FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
+            "SELECT * FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
             clean_folio,
         )
     if row is None:
@@ -379,33 +405,16 @@ async def download_pdf(
             detail=f"OS '{folio_os}' no encontrada",
         )
 
+    row_dict = dict(row)
     # Privilegios mínimos: con token de técnico solo sus propias OS.
     es_tecnico = current_user is not None and not tiene_visibilidad_global(current_user)
     if es_tecnico:
-        verificar_acceso_os(current_user, row["id_tecnico"], row.get("tecnico_recaba_firma_id"))
+        verificar_acceso_os(current_user, row_dict.get("id_tecnico"), row_dict.get("tecnico_recaba_firma_id"))
 
-    # Marcar Estado 4: Doble palomita verde (Auditada / Abierta en Windows)
-    # Solo administración audita; la descarga del propio técnico no cuenta.
-    if not es_tecnico:
-        try:
-            await db.execute(
-                """
-                UPDATE ordenes_servicio
-                SET sync_check_status = 'AUDITADA_ADMIN',
-                    fecha_apertura_admin = COALESCE(fecha_apertura_admin, NOW()),
-                    pdf_descargado = TRUE,
-                    auditoria_digital = 'Recibido'
-                WHERE id = $1
-                """,
-                row["id"],
-            )
-        except Exception as e_audit:
-            logger.warning("[DOWNLOAD PDF] Error actualizando auditoria a AUDITADA_ADMIN: %s", e_audit)
-
-    actual_folio = row["folio_os"]
+    actual_folio = row_dict.get("folio_os") or clean_folio
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     candidate  = Path(upload_dir) / f"{actual_folio}.pdf"
-    pdf_ver    = str(row.get("pdf_version") or 1)
+    pdf_ver    = str(row_dict.get("pdf_version") or 1)
     _no_cache  = {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
@@ -414,42 +423,58 @@ async def download_pdf(
     }
 
     # Estrategia 1 (fuente de verdad): pdf_b64 / pdf_base64 en PostgreSQL.
-    pdf_b64 = row.get("pdf_b64") or row.get("pdf_base64")
+    pdf_b64 = clean_non_empty_b64(row_dict.get("pdf_b64")) or clean_non_empty_b64(row_dict.get("pdf_base64"))
     if pdf_b64:
         try:
             pdf_bytes = base64.b64decode(str(pdf_b64).strip())
-            try:
-                if (force_regenerate or force or not candidate.exists()
-                        or candidate.stat().st_size != len(pdf_bytes)
-                        or candidate.read_bytes() != pdf_bytes):
-                    os.makedirs(upload_dir, exist_ok=True)
-                    tmp = candidate.with_suffix(".pdf.tmp")
-                    tmp.write_bytes(pdf_bytes)
-                    os.replace(str(tmp), str(candidate))
-            except Exception as e_cache:
-                logger.warning("[DOWNLOAD PDF] No se pudo refrescar caché de %s: %s", actual_folio, e_cache)
-            return Response(
-                content=pdf_bytes,
-                media_type="application/pdf",
-                headers={
-                    "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
-                    **_no_cache,
-                },
-            )
+            if pdf_bytes[:4] == b"%PDF":
+                return Response(
+                    content=pdf_bytes,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                        "X-PDF-Source": "database",
+                        **_no_cache,
+                    },
+                )
         except Exception as e_b64:
             logger.warning("[DOWNLOAD PDF] pdf_b64 inválido para %s: %s", actual_folio, e_b64)
 
-    # Si la orden está reabierta (EN_PROCESO/PROCESO) y no tiene blob en BD,
-    # NUNCA servir un PDF viejo residual de disco.
-    estado_up = f"{row.get('estado') or ''} {row.get('estatus') or ''}".upper()
-    if "PROCESO" in estado_up and "CERRAD" not in estado_up and "COMPLET" not in estado_up:
+    # Consultar bóveda inmutable de respaldo (solo lectura)
+    vault_backup = await recuperar_respaldo_desde_boveda(db, actual_folio, row_dict.get("id"))
+    if vault_backup and clean_non_empty_b64(vault_backup.get("pdf_b64")):
+        try:
+            vault_bytes = base64.b64decode(str(vault_backup["pdf_b64"]).strip())
+            if vault_bytes[:4] == b"%PDF":
+                return Response(
+                    content=vault_bytes,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                        "X-PDF-Source": "vault",
+                        **_no_cache,
+                    },
+                )
+        except Exception:
+            pass
+
+    # Si la orden está explícitamente reabierta sin firma ni respaldo cerrado,
+    # nunca servir un PDF viejo residual de disco.
+    estado_up = f"{row_dict.get('estado') or ''} {row_dict.get('estatus') or ''}".upper()
+    es_cerrada_o_firmada = es_estado_cerrado_o_firmado(
+        row_dict.get("estado"),
+        row_dict.get("estatus"),
+        row_dict.get("firma_cliente") or row_dict.get("firma_cliente_b64") or (vault_backup or {}).get("firma_cliente_b64"),
+        row_dict.get("firmado_at"),
+    )
+    if "PROCESO" in estado_up and not es_cerrada_o_firmada:
         raise HTTPException(
             status_code=404,
             detail=f"La orden '{actual_folio}' está en proceso / reabierta para corrección y aún no tiene nuevo PDF definitivo.",
         )
 
     # Sin pdf_b64 en BD: verificar si existe copia fresca en disco cuyo mtime >= updated_at
-    updated_at_val = row.get("updated_at")
+    updated_at_val = row_dict.get("updated_at")
     updated_ts = None
     if updated_at_val is not None:
         try:
@@ -470,7 +495,7 @@ async def download_pdf(
                 pass
         return True
 
-    bd_path = row.get("pdf_path")
+    bd_path = row_dict.get("pdf_path")
     if bd_path and _disco_fresco(Path(bd_path)):
         return FileResponse(path=bd_path, media_type="application/pdf",
                             filename=f"{actual_folio}.pdf", headers=_no_cache)
@@ -479,12 +504,41 @@ async def download_pdf(
         return FileResponse(path=str(candidate), media_type="application/pdf",
                             filename=f"{actual_folio}.pdf", headers=_no_cache)
 
-    pdf_url = row.get("pdf_url") or ""
+    pdf_url = row_dict.get("pdf_url") or ""
     if pdf_url.startswith("/uploads/"):
         local_path = Path(upload_dir) / Path(pdf_url).name
         if _disco_fresco(local_path):
             return FileResponse(path=str(local_path), media_type="application/pdf",
                                 filename=f"{actual_folio}.pdf", headers=_no_cache)
+
+    # Estrategia 4 (solo lectura en memoria): si el archivo efímero desapareció del disco
+    # pero la orden ya estaba cerrada/firmada o tiene mediciones/bóveda, reconstruir sin mutar BD.
+    if es_cerrada_o_firmada or vault_backup is not None:
+        rep_ro, exc_ro, exac_ro = [], [], []
+        if row_dict.get("id") is not None:
+            try:
+                rep_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_repetibilidad WHERE id_os = $1 ORDER BY posicion_id", row_dict["id"])]
+                exc_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id", row_dict["id"])]
+                exac_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_exactitud WHERE id_os = $1 ORDER BY punto_id", row_dict["id"])]
+            except Exception:
+                pass
+        regen_bytes = regenerar_pdf_en_memoria_solo_lectura(
+            row_dict,
+            rep=rep_ro,
+            exc=exc_ro,
+            exac=exac_ro,
+            vault_backup=vault_backup,
+        )
+        if regen_bytes:
+            return Response(
+                content=regen_bytes,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                    "X-PDF-Source": "regenerated-readonly",
+                    **_no_cache,
+                },
+            )
 
     # PDF no disponible en servidor
     raise HTTPException(
