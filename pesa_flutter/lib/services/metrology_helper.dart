@@ -286,11 +286,41 @@ const List<String> kTiposNoAptosExcentricidad = [
   'Tanque',
   'Tolva',
   'Silo',
+  'Otro',
 ];
 
-/// Infiere o normaliza el motivo/tipo de instrumento no apto ('Grúa', 'Patín', 'Tanque', 'Tolva', 'Silo')
-/// a partir del motivo explícito o del tipo de instrumento seleccionado.
-String inferirMotivoNoExcentricidad(String? rawMotivo, [String? tipoInstrumento]) {
+const String kLeyendaExcentricidadOtro =
+    'Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica.';
+
+/// Indica si el motivo/ícono de no-excentricidad corresponde explícitamente a "Otro".
+bool esMotivoExcentricidadOtro(String? rawMotivo, {String? excentricidadIcono}) {
+  final ico = (excentricidadIcono ?? '').trim().toUpperCase();
+  if (ico == 'OTRO') return true;
+  final mot = (rawMotivo ?? '').trim().toLowerCase();
+  return mot == 'otro' || mot == 'otros' || mot == 'otro (especificar)';
+}
+
+/// Resuelve el texto real de tipo de instrumento, evitando que quede literal "Otro".
+String resolverTipoInstrumentoLimpio(String? rawTipo, {String? otroTexto}) {
+  final t = (rawTipo ?? '').trim();
+  final low = t.toLowerCase();
+  if (low == 'otro' || low == 'otro (especificar)' || low == '__otro__') {
+    final ext = (otroTexto ?? '').trim();
+    return ext;
+  }
+  return t;
+}
+
+/// Infiere o normaliza el motivo/tipo de instrumento no apto ('Grúa', 'Patín', 'Tanque', 'Tolva', 'Silo', 'Otro')
+/// a partir del motivo explícito, el código de ícono o el tipo de instrumento seleccionado.
+String inferirMotivoNoExcentricidad(
+  String? rawMotivo, [
+  String? tipoInstrumento,
+  String? excentricidadIcono,
+]) {
+  if (esMotivoExcentricidadOtro(rawMotivo, excentricidadIcono: excentricidadIcono)) {
+    return 'Otro';
+  }
   for (final src in [rawMotivo, tipoInstrumento]) {
     if (src == null || src.trim().isEmpty) continue;
     final s = src.toLowerCase().trim();

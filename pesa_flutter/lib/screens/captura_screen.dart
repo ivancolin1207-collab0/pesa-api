@@ -171,6 +171,8 @@ class _CapturaScreenState extends State<CapturaScreen>
   final _holoActCtrl    = TextEditingController();
   final _masaPatronCtrl = TextEditingController();
   final _factorSustCtrl = TextEditingController();
+  final _tipoInstOtroCtrl = TextEditingController();
+  final _excOtroCtrl      = TextEditingController();
 
   String? _tipoInstrumento;
   String  _funcionamiento = 'Electrónico'; // nuevo campo
@@ -182,7 +184,65 @@ class _CapturaScreenState extends State<CapturaScreen>
   bool    _usaSustitucion = false;
   int     _numEnlacesSustitucion = 5;
   bool?   _aplExcOverride;  // null = auto-determinar por instrumento
-  String  _motivoNoExcentricidad = 'Tolva'; // Grúa | Patín | Tanque | Tolva | Silo
+  String  _motivoNoExcentricidad = 'Tolva'; // Grúa | Patín | Tanque | Tolva | Silo | Otro
+
+  bool get _esTipoInstOtro => (_tipoInstrumento ?? '').trim().toLowerCase() == 'otro';
+
+  String get _tipoInstrumentoEfectivo => resolverTipoInstrumentoLimpio(
+        _tipoInstrumento,
+        otroTexto: _tipoInstOtroCtrl.text,
+      );
+
+  bool get _esMotivoExcOtro => esMotivoExcentricidadOtro(
+        _motivoNoExcentricidad,
+        excentricidadIcono: _os['excentricidad_icono']?.toString(),
+      );
+
+  String get _excentricidadIconoEfectivo =>
+      _aplExc ? '' : (_esMotivoExcOtro ? 'OTRO' : '');
+
+  String get _excentricidadOtroEfectivo =>
+      (!_aplExc && _esMotivoExcOtro) ? _excOtroCtrl.text.trim() : '';
+
+  void _syncMotivoNoExcToOs(String mot, {bool clear = false}) {
+    if (clear) {
+      _os['motivo_no_excentricidad'] = '';
+      _os['tipo_no_apto'] = '';
+      _os['motivo_no_aplica'] = '';
+      _os['tipo_no_aplica_exc'] = null;
+      _os['excentricidad_icono'] = '';
+      _os['excentricidad_otro_especificacion'] = '';
+      return;
+    }
+    final isOtro = esMotivoExcentricidadOtro(mot);
+    _motivoNoExcentricidad = isOtro ? 'Otro' : mot;
+    final motVal = isOtro ? 'otro' : _motivoNoExcentricidad;
+    _os['motivo_no_excentricidad'] = motVal;
+    _os['tipo_no_apto'] = motVal;
+    _os['motivo_no_aplica'] = motVal;
+    _os['tipo_no_aplica_exc'] = motVal.toLowerCase();
+    _os['excentricidad_icono'] = isOtro ? 'OTRO' : '';
+    _os['excentricidad_otro_especificacion'] = isOtro ? _excOtroCtrl.text.trim() : '';
+  }
+
+  void _asignarTipoInstrumentoDesdeRaw(String? tiRaw) {
+    final raw = (tiRaw ?? '').trim();
+    if (raw.isEmpty) {
+      _tipoInstrumento = null;
+      _tipoInstOtroCtrl.clear();
+      return;
+    }
+    final norm = _normalizarNombreTipoInstrumento(raw);
+    if (norm != null) {
+      _tipoInstrumento = norm;
+      if (norm.toLowerCase() != 'otro') {
+        _tipoInstOtroCtrl.clear();
+      }
+    } else {
+      _tipoInstrumento = 'Otro';
+      _tipoInstOtroCtrl.text = raw;
+    }
+  }
 
   // ── Lecturas de medición ─────────────────────────────────────────────────
   List<Map<String, dynamic>> _repRows  = [];
@@ -320,9 +380,9 @@ class _CapturaScreenState extends State<CapturaScreen>
         _ubicCtrl.text = ubic;
         _os['ubicacion'] = ubic;
       }
-      if (tInst != null && tInst.isNotEmpty) {
-        _tipoInstrumento = tInst;
-        _os['tipo_instrumento'] = tInst;
+      if (inst['tipo_instrumento'] != null && inst['tipo_instrumento'].toString().trim().isNotEmpty) {
+        _asignarTipoInstrumentoDesdeRaw(inst['tipo_instrumento'].toString());
+        _os['tipo_instrumento'] = _tipoInstrumentoEfectivo;
         _aplicarParametrosPostTipoInstrumento();
       }
       _actualizarCargasSugeridas(force: false);
@@ -351,11 +411,13 @@ class _CapturaScreenState extends State<CapturaScreen>
         'capacidad_maxima': _capMaxCtrl.text.trim(),
         'division_minima': divNorm,
         'ubicacion': _ubicCtrl.text.trim(),
-        'tipo_instrumento': _tipoInstrumento ?? '',
+        'tipo_instrumento': _tipoInstrumentoEfectivo,
         'numero_cca': _ccaEf,
         'numero_dve': _numeroDveEf,
         'aplica_excentricidad': _aplExc,
-        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'excentricidad_icono': _excentricidadIconoEfectivo,
+        'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
       };
 
       await _guardarBorrador(mostrarSnackbar: false);
@@ -509,7 +571,7 @@ class _CapturaScreenState extends State<CapturaScreen>
             ? _str('tipo_bascula')
             : (dj is Map ? (dj['tipo_instrumento'] ?? dj['tipo_bascula'])?.toString() : ''));
 
-    _tipoInstrumento = _normalizarNombreTipoInstrumento(tiRaw);
+    _asignarTipoInstrumentoDesdeRaw(tiRaw);
     _aplicarParametrosPostTipoInstrumento();
   }
 
@@ -518,6 +580,9 @@ class _CapturaScreenState extends State<CapturaScreen>
     final ti = tiRaw.trim();
     if (_tiposInstrumento.contains(ti)) return ti;
     final tiLower = ti.toLowerCase();
+    if (tiLower == 'otro' || tiLower == 'otro (especificar)' || tiLower == '__otro__') {
+      return 'Otro';
+    }
     for (final item in _tiposInstrumento) {
       if (item.toLowerCase() == tiLower) return item;
     }
@@ -648,12 +713,27 @@ class _CapturaScreenState extends State<CapturaScreen>
         _os['tipo_no_apto'] ??
         _os['motivo_no_aplica'] ??
         _os['tipo_no_aplica_exc'])?.toString();
-    _motivoNoExcentricidad = inferirMotivoNoExcentricidad(rawMotivoInit, _tipoInstrumento);
+    final rawIconoInit = (_os['excentricidad_icono'] ??
+        dtInit['excentricidad_icono'])?.toString();
+    final rawExcOtroInit = (_os['excentricidad_otro_especificacion'] ??
+        dtInit['excentricidad_otro_especificacion'])?.toString() ?? '';
+    if (rawExcOtroInit.trim().isNotEmpty) {
+      _excOtroCtrl.text = rawExcOtroInit.trim();
+    }
+    _motivoNoExcentricidad = inferirMotivoNoExcentricidad(
+      rawMotivoInit,
+      _tipoInstrumentoEfectivo.isNotEmpty ? _tipoInstrumentoEfectivo : _tipoInstrumento,
+      rawIconoInit,
+    );
 
-    if (isTanque || isSilo || isColg || isPatin || isTolva) {
+    if (esMotivoExcentricidadOtro(rawMotivoInit, excentricidadIcono: rawIconoInit)) {
       _aplExcOverride = false;
       _os['aplica_excentricidad'] = false;
-      _motivoNoExcentricidad = isTanque
+      _syncMotivoNoExcToOs('Otro');
+    } else if (isTanque || isSilo || isColg || isPatin || isTolva) {
+      _aplExcOverride = false;
+      _os['aplica_excentricidad'] = false;
+      final mot = isTanque
           ? 'Tanque'
           : isSilo
               ? 'Silo'
@@ -662,20 +742,14 @@ class _CapturaScreenState extends State<CapturaScreen>
                   : isPatin
                       ? 'Patín'
                       : 'Tolva';
-      _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-      _os['tipo_no_apto']            = _motivoNoExcentricidad;
-      _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-      _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
+      _syncMotivoNoExcToOs(mot);
     } else if (tLowInit.contains('plataforma') ||
                tLowInit.contains('camion') ||
                tLowInit.contains('puente') ||
                tLowInit.contains('ferro')) {
       _aplExcOverride = true;
       _os['aplica_excentricidad'] = true;
-      _os['motivo_no_excentricidad'] = '';
-      _os['tipo_no_apto'] = '';
-      _os['motivo_no_aplica'] = '';
-      _os['tipo_no_aplica_exc'] = null;
+      _syncMotivoNoExcToOs('', clear: true);
     }
 
     if (_os['sustitutos'] is List) {
@@ -733,7 +807,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       _marcaCtrl, _modeloCtrl, _nsCtrl, _idEquipoCtrl,
       _capMaxCtrl, _divMinCtrl, _divVerCtrl, _ubicCtrl,
       _ccaCtrl, _numeroDveCtrl, _holoAntCtrl, _holoActCtrl,
-      _masaPatronCtrl, _factorSustCtrl, _obsCtrl,
+      _masaPatronCtrl, _factorSustCtrl, _tipoInstOtroCtrl, _excOtroCtrl, _obsCtrl,
       _firmaClienteNombreCtrl,
     ]) { c.dispose(); }
     super.dispose();
@@ -827,8 +901,8 @@ class _CapturaScreenState extends State<CapturaScreen>
             _factorSustCtrl.text = draft['factor_sustitucion'].toString();
           }
           if (draft['tipo_instrumento'] != null && draft['tipo_instrumento'].toString().trim().isNotEmpty) {
-            _tipoInstrumento = _normalizarNombreTipoInstrumento(draft['tipo_instrumento'].toString());
-            _os['tipo_instrumento'] = _tipoInstrumento ?? '';
+            _asignarTipoInstrumentoDesdeRaw(draft['tipo_instrumento'].toString());
+            _os['tipo_instrumento'] = _tipoInstrumentoEfectivo;
           }
           if (draft['funcionamiento'] != null && draft['funcionamiento'].toString().isNotEmpty) {
             _funcionamiento = draft['funcionamiento'].toString();
@@ -842,7 +916,7 @@ class _CapturaScreenState extends State<CapturaScreen>
           if (draft['jia_i'] != null) _iChecked = draft['jia_i'] == true;
           if (draft['jia_a'] != null) _aChecked = draft['jia_a'] == true;
           if (draft['aplica_excentricidad'] != null) {
-            final tLowDraft = (_tipoInstrumento ?? '').toLowerCase();
+            final tLowDraft = _tipoInstrumentoEfectivo.toLowerCase();
             if (tLowDraft.contains('plataforma') || tLowDraft.contains('camion') ||
                 tLowDraft.contains('puente') || tLowDraft.contains('ferro')) {
               _aplExcOverride = true;
@@ -851,16 +925,23 @@ class _CapturaScreenState extends State<CapturaScreen>
               _aplExcOverride = draft['aplica_excentricidad'] == true;
             }
           }
+          final rawOtroExcDraft = draft['excentricidad_otro_especificacion']?.toString().trim() ?? '';
+          if (rawOtroExcDraft.isNotEmpty) {
+            _excOtroCtrl.text = rawOtroExcDraft;
+          }
           final rawMotDraft = (draft['motivo_no_excentricidad'] ??
               draft['tipo_no_apto'] ??
               draft['motivo_no_aplica'] ??
               draft['tipo_no_aplica_exc'])?.toString();
-          if (rawMotDraft != null && rawMotDraft.trim().isNotEmpty) {
-            _motivoNoExcentricidad = inferirMotivoNoExcentricidad(rawMotDraft, _tipoInstrumento);
-            _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-            _os['tipo_no_apto'] = _motivoNoExcentricidad;
-            _os['motivo_no_aplica'] = _motivoNoExcentricidad;
-            _os['tipo_no_aplica_exc'] = _motivoNoExcentricidad.toLowerCase();
+          final rawIconoDraft = draft['excentricidad_icono']?.toString();
+          if ((rawMotDraft != null && rawMotDraft.trim().isNotEmpty) ||
+              (rawIconoDraft != null && rawIconoDraft.trim().isNotEmpty)) {
+            _motivoNoExcentricidad = inferirMotivoNoExcentricidad(
+              rawMotDraft,
+              _tipoInstrumentoEfectivo,
+              rawIconoDraft,
+            );
+            _syncMotivoNoExcToOs(_motivoNoExcentricidad);
           }
           if (draft['aplica_cargas_sustitucion'] != null ||
               draft['aplica_enlaces_sustitucion'] != null ||
@@ -1578,12 +1659,19 @@ class _CapturaScreenState extends State<CapturaScreen>
               value: _tipoInstrumento,
               decoration: _kInputDeco(context, 'Tipo de Instrumento'),
               hint: const Text('Seleccionar...', style: TextStyle(fontSize: 13)),
-              items: _tiposInstrumento.map((t) =>
-                  DropdownMenuItem(value: t, child: Text(t, style: const TextStyle(fontSize: 13))))
-                  .toList(),
+              items: _tiposInstrumento.map((t) => DropdownMenuItem(
+                    value: t,
+                    child: Text(
+                      t == 'Otro' ? 'Otro (Especificar)' : t,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  )).toList(),
               onChanged: (v) => setState(() {
                 _tipoInstrumento = v;
-                _os['tipo_instrumento'] = v;
+                if ((v ?? '').trim().toLowerCase() != 'otro') {
+                  _tipoInstOtroCtrl.clear();
+                }
+                _os['tipo_instrumento'] = _tipoInstrumentoEfectivo;
                 final vLow = (v ?? '').toLowerCase();
                 final isSilo     = vLow.contains('silo') && !vLow.contains('tanque');
                 final isTanque   = vLow.contains('tanque');
@@ -1595,11 +1683,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                   _usaSustitucion = false;
                   _aplExcOverride = false;
                   _os['aplica_excentricidad'] = false;
-                  _motivoNoExcentricidad = isSilo ? 'Silo' : 'Tanque';
-                  _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-                  _os['tipo_no_apto']            = _motivoNoExcentricidad;
-                  _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-                  _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
+                  _syncMotivoNoExcToOs(isSilo ? 'Silo' : 'Tanque');
                   _os['aplica_cargas_sustitucion'] = false;
                   _os['aplica_enlaces_sustitucion'] = false;
                   _os['aplica_sustitucion'] = false;
@@ -1613,15 +1697,25 @@ class _CapturaScreenState extends State<CapturaScreen>
                   _usaSustitucion = false;
                   _aplExcOverride = false;
                   _os['aplica_excentricidad'] = false;
-                  _motivoNoExcentricidad = isColgante
-                      ? 'Grúa'
-                      : isPatin
-                          ? 'Patín'
-                          : 'Tolva';
-                  _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-                  _os['tipo_no_apto']            = _motivoNoExcentricidad;
-                  _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-                  _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
+                  _syncMotivoNoExcToOs(
+                    isColgante ? 'Grúa' : (isPatin ? 'Patín' : 'Tolva'),
+                  );
+                  _os['aplica_cargas_sustitucion'] = false;
+                  _os['aplica_enlaces_sustitucion'] = false;
+                  _os['usa_sustitucion'] = false;
+                  _os['aplica_sustitucion'] = false;
+                  _os['es_sustitucion'] = false;
+                  _os['es_enlace_sustitucion'] = false;
+                  _os['cantidad_enlaces'] = 0;
+                  _os['num_enlaces_sustitucion'] = 0;
+                  _os['num_enlaces'] = 0;
+                } else if (vLow == 'otro') {
+                  _usaSustitucion = false;
+                  _aplExcOverride ??= true;
+                  _os['aplica_excentricidad'] = _aplExcOverride;
+                  if (_aplExcOverride == true) {
+                    _syncMotivoNoExcToOs('', clear: true);
+                  }
                   _os['aplica_cargas_sustitucion'] = false;
                   _os['aplica_enlaces_sustitucion'] = false;
                   _os['usa_sustitucion'] = false;
@@ -1635,10 +1729,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                   _usaSustitucion = false;
                   _aplExcOverride = true;
                   _os['aplica_excentricidad'] = true;
-                  _os['motivo_no_excentricidad'] = '';
-                  _os['tipo_no_apto'] = '';
-                  _os['motivo_no_aplica'] = '';
-                  _os['tipo_no_aplica_exc'] = null;
+                  _syncMotivoNoExcToOs('', clear: true);
                   _os['aplica_cargas_sustitucion'] = false;
                   _os['aplica_enlaces_sustitucion'] = false;
                   _os['usa_sustitucion'] = false;
@@ -1681,6 +1772,20 @@ class _CapturaScreenState extends State<CapturaScreen>
                 _dataVersion++;
               }),
             ),
+            if (_esTipoInstOtro)
+              TextFormField(
+                key: const Key('captura_tipo_otro_input'),
+                controller: _tipoInstOtroCtrl,
+                decoration: _kInputDeco(
+                  context,
+                  'Especificar Tipo de Instrumento *',
+                  hint: 'Ej: Termobalanza, mezclador...',
+                ),
+                onChanged: (val) {
+                  _os['tipo_instrumento'] = val.trim();
+                  if (_mostrarErroresInstrumento) setState(() {});
+                },
+              ),
           ],
         ),
         const SizedBox(height: 16),
@@ -1796,10 +1901,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                       _aplExcOverride = nuevoVal;
                       _os['aplica_excentricidad'] = nuevoVal;
                       if (nuevoVal) {
-                        _os['motivo_no_excentricidad'] = '';
-                        _os['tipo_no_apto'] = '';
-                        _os['motivo_no_aplica'] = '';
-                        _os['tipo_no_aplica_exc'] = null;
+                        _syncMotivoNoExcToOs('', clear: true);
                         if (_puntosApoyo < 4) {
                           _puntosApoyo = getPuntosApoyoPorDefecto(_tipoInstrumento, fallback: 5);
                           if (_puntosApoyo < 4) _puntosApoyo = 5;
@@ -1826,11 +1928,12 @@ class _CapturaScreenState extends State<CapturaScreen>
                         }
                         _actualizarCargasSugeridas(force: false);
                       } else {
-                        _motivoNoExcentricidad = inferirMotivoNoExcentricidad(_motivoNoExcentricidad, _tipoInstrumento);
-                        _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-                        _os['tipo_no_apto']            = _motivoNoExcentricidad;
-                        _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-                        _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
+                        final motInf = inferirMotivoNoExcentricidad(
+                          _motivoNoExcentricidad,
+                          _tipoInstrumentoEfectivo.isNotEmpty ? _tipoInstrumentoEfectivo : _tipoInstrumento,
+                          _os['excentricidad_icono']?.toString(),
+                        );
+                        _syncMotivoNoExcToOs(motInf);
                       }
                       _dataVersion++;
                     });
@@ -1879,6 +1982,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                       {'key': 'Tanque', 'sub': 'Báscula tipo tanque',            'icon': Icons.propane_tank_outlined},
                       {'key': 'Tolva',  'sub': 'Báscula tipo tolva',             'icon': Icons.filter_alt_outlined},
                       {'key': 'Silo',   'sub': 'Báscula tipo silo',              'icon': Icons.factory_outlined},
+                      {'key': 'Otro',   'sub': 'Especificar (sin ícono PDF)',    'icon': Icons.edit_note_outlined},
                     ].map((opt) {
                       final String k = opt['key'] as String;
                       final String sub = opt['sub'] as String;
@@ -1887,11 +1991,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                       return InkWell(
                         borderRadius: BorderRadius.circular(8),
                         onTap: () => setState(() {
-                          _motivoNoExcentricidad = k;
-                          _os['motivo_no_excentricidad'] = k;
-                          _os['tipo_no_apto']            = k;
-                          _os['motivo_no_aplica']        = k;
-                          _os['tipo_no_aplica_exc']      = k.toLowerCase();
+                          _syncMotivoNoExcToOs(k);
                           _dataVersion++;
                         }),
                         child: AnimatedContainer(
@@ -1936,6 +2036,28 @@ class _CapturaScreenState extends State<CapturaScreen>
                       );
                     }).toList(),
                   ),
+                  if (_esMotivoExcOtro) ...[
+                    const SizedBox(height: 10),
+                    TextFormField(
+                      key: const Key('captura_exc_otro_input'),
+                      controller: _excOtroCtrl,
+                      decoration: _kInputDeco(
+                        context,
+                        'Especificar instrumento / figura geométrica *',
+                        hint: 'Ej: Termobalanza, mezclador, dinamómetro...',
+                      ),
+                      onChanged: (val) => setState(() {
+                        _os['motivo_no_excentricidad'] = 'otro';
+                        _os['excentricidad_icono'] = 'OTRO';
+                        _os['excentricidad_otro_especificacion'] = val.trim();
+                      }),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'En PDF se omitirá cualquier ícono y se imprimirá: "$kLeyendaExcentricidadOtro"',
+                      style: TextStyle(fontSize: 10.5, fontStyle: FontStyle.italic, color: c.textSecondary),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -2323,18 +2445,20 @@ class _CapturaScreenState extends State<CapturaScreen>
             rows: _excRows,
             divMin: _dValue,
             geometria: _geometriaExcentricidad,
-            tipoInstrumento: _tipoInstrumento,
+            tipoInstrumento: _tipoInstrumentoEfectivo.isNotEmpty ? _tipoInstrumentoEfectivo : _tipoInstrumento,
             aplicaExcentricidad: _aplExc,
             motivoNoExcentricidad: _motivoNoExcentricidad,
+            excentricidadOtroTexto: _excOtroCtrl.text,
             cargaSugeridaHint: _cargaSugeridaExcHint,
             onMotivoNoChanged: (mot) {
               setState(() {
-                _motivoNoExcentricidad = mot;
-                _os['motivo_no_excentricidad'] = mot;
-                _os['tipo_no_apto']            = mot;
-                _os['motivo_no_aplica']        = mot;
-                _os['tipo_no_aplica_exc']      = mot.toLowerCase();
+                _syncMotivoNoExcToOs(mot);
               });
+            },
+            onExcentricidadOtroChanged: (txt) {
+              _os['motivo_no_excentricidad'] = 'otro';
+              _os['excentricidad_icono'] = 'OTRO';
+              _os['excentricidad_otro_especificacion'] = txt.trim();
             },
             onGeometriaChanged: (geo) {
               setState(() {
@@ -2715,7 +2839,7 @@ class _CapturaScreenState extends State<CapturaScreen>
     _os['id_equipo']             = _idEquipoCtrl.text.trim();
     _os['id_indicador']          = _idEquipoCtrl.text.trim();
     _os['ubicacion']             = _ubicCtrl.text.trim();
-    _os['tipo_instrumento']      = _tipoInstrumento;
+    _os['tipo_instrumento']      = _tipoInstrumentoEfectivo;
     _os['jia_j']                 = _jEf;
     _os['jia_i']                 = _iEf;
     _os['jia_a']                 = _aEf;
@@ -2725,16 +2849,14 @@ class _CapturaScreenState extends State<CapturaScreen>
     }
     _os['aplica_excentricidad']  = _aplExc;
     if (_aplExc) {
-      _os['motivo_no_excentricidad'] = '';
-      _os['tipo_no_apto']            = '';
-      _os['motivo_no_aplica']        = '';
-      _os['tipo_no_aplica_exc']      = null;
+      _syncMotivoNoExcToOs('', clear: true);
     } else {
-      _motivoNoExcentricidad = inferirMotivoNoExcentricidad(_motivoNoExcentricidad, _tipoInstrumento);
-      _os['motivo_no_excentricidad'] = _motivoNoExcentricidad;
-      _os['tipo_no_apto']            = _motivoNoExcentricidad;
-      _os['motivo_no_aplica']        = _motivoNoExcentricidad;
-      _os['tipo_no_aplica_exc']      = _motivoNoExcentricidad.toLowerCase();
+      final motInf = inferirMotivoNoExcentricidad(
+        _motivoNoExcentricidad,
+        _tipoInstrumentoEfectivo.isNotEmpty ? _tipoInstrumentoEfectivo : _tipoInstrumento,
+        _os['excentricidad_icono']?.toString(),
+      );
+      _syncMotivoNoExcToOs(motInf);
     }
     _os['aplica_cargas_sustitucion']  = _usaSustitucion;
     _os['aplica_enlaces_sustitucion'] = _usaSustitucion;
@@ -2894,7 +3016,7 @@ class _CapturaScreenState extends State<CapturaScreen>
         'holograma_anterior':    _holoAntEf,
         'holograma_actualizado': _holoActEf,
         'holograma_nuevo':       _holoActEf,
-        'tipo_instrumento':      _tipoInstrumento,
+        'tipo_instrumento':      _tipoInstrumentoEfectivo,
         'funcionamiento':        _funcionamiento,
         'puntos_apoyo':          _puntosApoyo,
         'geometria_excentricidad': _geometriaExcentricidad,
@@ -2907,10 +3029,12 @@ class _CapturaScreenState extends State<CapturaScreen>
         'jia_a':                 _aEf,
         'aplica_excentricidad':  _aplExc,
         'apl_exc_override':      _aplExcOverride,
-        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
-        'tipo_no_apto':            _aplExc ? '' : _motivoNoExcentricidad,
-        'motivo_no_aplica':        _aplExc ? '' : _motivoNoExcentricidad,
-        'tipo_no_aplica_exc':      _aplExc ? null : _motivoNoExcentricidad.toLowerCase(),
+        'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'tipo_no_apto':            _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'motivo_no_aplica':        _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'tipo_no_aplica_exc':      _aplExc ? null : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad.toLowerCase()),
+        'excentricidad_icono':     _excentricidadIconoEfectivo,
+        'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
         'aplica_cargas_sustitucion':  _usaSustitucion,
         'aplica_enlaces_sustitucion': _usaSustitucion,
         'aplica_sustitucion':         _usaSustitucion,
@@ -3039,6 +3163,18 @@ class _CapturaScreenState extends State<CapturaScreen>
           }
         }
       }
+    }
+
+    // ── Validaciones obligatorias de "Otro (Especificar)" ───────────────────
+    if (_esTipoInstOtro && _tipoInstOtroCtrl.text.trim().isEmpty) {
+      _tabCtrl.animateTo(0);
+      _showError('Especifica cuál es el Tipo de Instrumento (ej. Termobalanza).');
+      return;
+    }
+    if (!_aplExc && _esMotivoExcOtro && _excOtroCtrl.text.trim().isEmpty) {
+      _tabCtrl.animateTo(0);
+      _showError('Especifica el tipo de instrumento o figura geométrica en Excentricidad ("Otro").');
+      return;
     }
 
     // ── Validaciones obligatorias de servicio (solo si la sección aplica) ──
@@ -3180,7 +3316,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       'sustitutos':                 _usaSustitucion ? _sustitutosRows : const <Map<String, dynamic>>[],
       'peso_sustituto':             _usaSustitucion ? _pesoSustituto : null,
       'factor_sustitucion':         _usaSustitucion ? _factorSustituto : null,
-      'tipo_instrumento':      _tipoInstrumento ?? '',
+      'tipo_instrumento':      _tipoInstrumentoEfectivo,
       'tipo_servicio':         _os['tipo_servicio'] ?? '',
       'funcionamiento':        _funcionamiento,
       'puntos_apoyo':          _puntosApoyo,
@@ -3189,10 +3325,12 @@ class _CapturaScreenState extends State<CapturaScreen>
       'num_secciones':           _numSeccionesExc,
       'secciones_camionera':     _numSeccionesExc,
       'aplica_excentricidad':  _aplExc,
-      'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
-      'tipo_no_apto':            _aplExc ? '' : _motivoNoExcentricidad,
-      'motivo_no_aplica':        _aplExc ? '' : _motivoNoExcentricidad,
-      'tipo_no_aplica_exc':      _aplExc ? null : _motivoNoExcentricidad.toLowerCase(),
+      'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+      'tipo_no_apto':            _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+      'motivo_no_aplica':        _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+      'tipo_no_aplica_exc':      _aplExc ? null : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad.toLowerCase()),
+      'excentricidad_icono':     _excentricidadIconoEfectivo,
+      'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
     };
     if (widget.osData['reabierta_rehacer'] == true || _os['reabierta_rehacer'] == true) {
       extraPayload['reabierta_rehacer'] = true;
@@ -3352,14 +3490,16 @@ class _CapturaScreenState extends State<CapturaScreen>
         'ns': _nsCtrl.text.trim(),
         'id_equipo': _idEquipoCtrl.text.trim(),
         'ubicacion': _ubicCtrl.text.trim(),
-        'tipo_instrumento': _tipoInstrumento ?? '',
+        'tipo_instrumento': _tipoInstrumentoEfectivo,
         'funcionamiento': _funcionamiento,
         'puntos_apoyo': _puntosApoyo,
         'unidad_medida': _unidadMedida,
         'capacidad_max': _capMaxCtrl.text.trim(),
         'division_minima': formatearDivisionMinima(_divMinCtrl.text.trim()),
         'aplica_excentricidad': _aplExc,
-        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'excentricidad_icono': _excentricidadIconoEfectivo,
+        'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
         if (cargaRepEff != null) 'valor_repetibilidad': cargaRepEff,
         if (cargaExcEff != null) ...{
           'valor_excentricidad': cargaExcEff,
@@ -3391,12 +3531,14 @@ class _CapturaScreenState extends State<CapturaScreen>
         'ns': _nsCtrl.text.trim(),
         'id_equipo': _idEquipoCtrl.text.trim(),
         'ubicacion': _ubicCtrl.text.trim(),
-        'tipo_instrumento': _tipoInstrumento ?? '',
+        'tipo_instrumento': _tipoInstrumentoEfectivo,
         'alcance_max': double.tryParse(_capMaxCtrl.text.replaceAll(',', '.')),
         'div_minima': double.tryParse(_divMinCtrl.text.replaceAll(',', '.')),
         'unidad_medida': _unidadMedida,
         'aplica_excentricidad': _aplExc,
-        'motivo_no_excentricidad': _aplExc ? '' : _motivoNoExcentricidad,
+        'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
+        'excentricidad_icono': _excentricidadIconoEfectivo,
+        'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
         if (cargaRepEff != null) 'valor_repetibilidad': cargaRepEff,
         if (cargaExcEff != null) 'valor_excentricidad': cargaExcEff,
         'aplica_cargas_sustitucion': _usaSustitucion,

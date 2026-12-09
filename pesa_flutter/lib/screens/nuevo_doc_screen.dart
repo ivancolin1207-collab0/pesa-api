@@ -28,6 +28,8 @@ class _InstrumentoDraft {
   final TextEditingController dveNumCtrl = TextEditingController();
   final TextEditingController holoAntCtrl = TextEditingController();
   final TextEditingController holoActCtrl = TextEditingController();
+  final TextEditingController tipoInstOtroCtrl = TextEditingController();
+  final TextEditingController excOtroCtrl = TextEditingController();
 
   final FocusNode marcaFocus = FocusNode();
   final FocusNode modeloFocus = FocusNode();
@@ -59,6 +61,8 @@ class _InstrumentoDraft {
     dveNumCtrl.dispose();
     holoAntCtrl.dispose();
     holoActCtrl.dispose();
+    tipoInstOtroCtrl.dispose();
+    excOtroCtrl.dispose();
     marcaFocus.dispose();
     modeloFocus.dispose();
     serieFocus.dispose();
@@ -100,7 +104,13 @@ class _InstrumentoDraft {
 
     final bool enlacesActivos = !aplicaExcentricidad && aplicaEnlacesSustitucion;
     final int? nEnlaces = enlacesActivos ? cantidadEnlaces : null;
-    final String motivo = aplicaExcentricidad ? '' : motivoNoExcentricidad;
+    final bool isTipoOtro = tipoInstNombre.trim().toLowerCase() == 'otro';
+    final String tipoLimpio = resolverTipoInstrumentoLimpio(
+      tipoInstNombre,
+      otroTexto: tipoInstOtroCtrl.text,
+    );
+    final bool isExcOtro = !aplicaExcentricidad && esMotivoExcentricidadOtro(motivoNoExcentricidad);
+    final String motivo = aplicaExcentricidad ? '' : (isExcOtro ? 'otro' : motivoNoExcentricidad);
     final String? geo = aplicaExcentricidad ? _geoCode() : null;
     final int filasExc = aplicaExcentricidad
         ? (geo == 'camionera'
@@ -109,8 +119,8 @@ class _InstrumentoDraft {
         : 1;
 
     return <String, dynamic>{
-      if (tipoInstId != null && tipoInstId! > 0) 'id_tipo_instrumento': tipoInstId,
-      if (tipoInstNombre.trim().isNotEmpty) 'tipo_instrumento': tipoInstNombre.trim(),
+      if (!isTipoOtro && tipoInstId != null && tipoInstId! > 0) 'id_tipo_instrumento': tipoInstId,
+      if (tipoLimpio.isNotEmpty) 'tipo_instrumento': tipoLimpio,
       if (marcaCtrl.text.trim().isNotEmpty) 'marca': marcaCtrl.text.trim(),
       if (modeloCtrl.text.trim().isNotEmpty) 'modelo': modeloCtrl.text.trim(),
       if (serieCtrl.text.trim().isNotEmpty) 'serie': serieCtrl.text.trim(),
@@ -126,6 +136,9 @@ class _InstrumentoDraft {
         'motivo_no_aplica': motivo,
         'tipo_no_apto': motivo,
         'tipo_no_aplica_exc': motivo.toLowerCase(),
+        'excentricidad_icono': isExcOtro ? 'OTRO' : '',
+        if (isExcOtro && excOtroCtrl.text.trim().isNotEmpty)
+          'excentricidad_otro_especificacion': excOtroCtrl.text.trim(),
       },
       'puntos_excentricidad': puntosExcentricidad,
       'filas_excentricidad': filasExc,
@@ -182,6 +195,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     'Silo',
     'Grúa',
     'Patín',
+    'Otro',
   ];
 
   static const _geometriasOpciones = <String>[
@@ -966,6 +980,9 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     }
     for (final def in _defaultTiposInst) {
       if (seen.add(def.toLowerCase())) list.add(def);
+    }
+    if (seen.add('otro')) {
+      list.add('Otro');
     }
     return list;
   }
@@ -2086,14 +2103,29 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     if (ub.isNotEmpty) eq.ubicacionCtrl.text = ub;
     if (tInst.isNotEmpty) {
       final opciones = _opcionesTipoInstrumento();
-      final hit = opciones.where((o) => o.toLowerCase().contains(tInst.toLowerCase()) || tInst.toLowerCase().contains(o.toLowerCase()));
-      if (hit.isNotEmpty) eq.tipoInstNombre = hit.first;
+      final hit = opciones.where((o) =>
+          o.toLowerCase() != 'otro' &&
+          (o.toLowerCase().contains(tInst.toLowerCase()) || tInst.toLowerCase().contains(o.toLowerCase())));
+      if (hit.isNotEmpty) {
+        eq.tipoInstNombre = hit.first;
+        eq.tipoInstOtroCtrl.clear();
+      } else {
+        eq.tipoInstNombre = 'Otro';
+        if (tInst.toLowerCase() != 'otro' && tInst.toLowerCase() != 'otro (especificar)') {
+          eq.tipoInstOtroCtrl.text = tInst;
+        }
+      }
     }
     if (data['aplica_excentricidad'] != null) {
       eq.aplicaExcentricidad = data['aplica_excentricidad'] == true || data['aplica_excentricidad'] == 1;
     }
     final mot = (data['motivo_no_excentricidad'] ?? '').toString().trim();
-    if (mot.isNotEmpty && _motivosNoAplica.contains(mot)) {
+    final excIcono = (data['excentricidad_icono'] ?? '').toString().trim();
+    final excOtroEsp = (data['excentricidad_otro_especificacion'] ?? '').toString().trim();
+    if (esMotivoExcentricidadOtro(mot, excentricidadIcono: excIcono)) {
+      eq.motivoNoExcentricidad = 'Otro';
+      if (excOtroEsp.isNotEmpty) eq.excOtroCtrl.text = excOtroEsp;
+    } else if (mot.isNotEmpty && _motivosNoAplica.contains(mot)) {
       eq.motivoNoExcentricidad = mot;
     }
     if (data['aplica_cargas_sustitucion'] != null) {
@@ -2297,11 +2329,19 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                   items: tiposList
                       .map((t) => DropdownMenuItem<String>(
                             value: t,
-                            child: Text(t, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5)),
+                            child: Text(
+                              t == 'Otro' ? 'Otro (Especificar)' : t,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13.5),
+                            ),
                           ))
                       .toList(),
                   onChanged: (v) {
                     if (v == null) return;
+                    if (v.trim().toLowerCase() != 'otro') {
+                      eq.tipoInstOtroCtrl.clear();
+                    }
                     int? tid;
                     for (final item in _tiposInst) {
                       if ((item['nombre'] ?? '').toString().trim() == v) {
@@ -2312,6 +2352,18 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                     _aplicarReglaTipoInstrumento(eq, v, tid);
                   },
                 ),
+                if (safeTipoInst.trim().toLowerCase() == 'otro') ...[
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    key: Key('nuevo_doc_tipo_otro_$index'),
+                    controller: eq.tipoInstOtroCtrl,
+                    decoration: _inputDeco(context, hint: 'Especificar tipo de instrumento (ej: Termobalanza) *'),
+                    validator: (v) =>
+                        (safeTipoInst.trim().toLowerCase() == 'otro' && (v == null || v.trim().isEmpty))
+                            ? 'Especifica el tipo de instrumento'
+                            : null,
+                  ),
+                ],
               ],
             ),
 
@@ -2472,6 +2524,24 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                   ),
                 ],
               ),
+              if (safeMotivo.toLowerCase() == 'otro') ...[
+                const SizedBox(height: 8),
+                TextFormField(
+                  key: Key('nuevo_doc_exc_otro_$index'),
+                  controller: eq.excOtroCtrl,
+                  decoration: _inputDeco(context, hint: 'Especificar figura geométrica / instrumento no apto *'),
+                  validator: (v) => (!eq.aplicaExcentricidad &&
+                          safeMotivo.toLowerCase() == 'otro' &&
+                          (v == null || v.trim().isEmpty))
+                      ? 'Especifica el tipo de instrumento'
+                      : null,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Sin ícono en PDF: "$kLeyendaExcentricidadOtro"',
+                  style: TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: c.textSecondary),
+                ),
+              ],
 
               const SizedBox(height: 10),
 

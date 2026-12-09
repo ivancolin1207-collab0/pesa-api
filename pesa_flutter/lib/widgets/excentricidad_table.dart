@@ -21,10 +21,14 @@ class ExcentricidadTable extends StatefulWidget {
   final String? tipoInstrumento;
   /// Si Logística definió que aplica o no excentricidad
   final bool aplicaExcentricidad;
-  /// Tipo de instrumento no apto seleccionado ('Grúa', 'Patín', 'Tanque', 'Tolva', 'Silo')
+  /// Tipo de instrumento no apto seleccionado ('Grúa', 'Patín', 'Tanque', 'Tolva', 'Silo', 'Otro')
   final String? motivoNoExcentricidad;
+  /// Especificación libre cuando motivoNoExcentricidad == 'Otro'
+  final String? excentricidadOtroTexto;
   /// Callback cuando el técnico selecciona el motivo/instrumento no apto
   final ValueChanged<String>? onMotivoNoChanged;
+  /// Callback cuando el técnico escribe la especificación libre para 'Otro'
+  final ValueChanged<String>? onExcentricidadOtroChanged;
   /// Callback cuando el técnico cambia la geometría
   final ValueChanged<String>? onGeometriaChanged;
   /// Callback cuando el técnico cambia el número de secciones (camionera)
@@ -43,7 +47,9 @@ class ExcentricidadTable extends StatefulWidget {
     this.tipoInstrumento,
     this.aplicaExcentricidad = true,
     this.motivoNoExcentricidad,
+    this.excentricidadOtroTexto,
     this.onMotivoNoChanged,
+    this.onExcentricidadOtroChanged,
     this.onGeometriaChanged,
     this.onNumSeccionesChanged,
     this.cargaSugeridaHint,
@@ -61,6 +67,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
   late TextEditingController _cargaCtrl;
   late List<TextEditingController> _inicialCtrls;
   late List<TextEditingController> _finalCtrls;
+  late TextEditingController _excOtroCtrl;
   bool _userEditedCarga = false;
 
   static String _normalizarGeometria(String? geo, String? tipo) {
@@ -94,6 +101,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
       }
     }
     _cargaCtrl = TextEditingController(text: cargaInicial);
+    _excOtroCtrl = TextEditingController(text: (widget.excentricidadOtroTexto ?? '').trim());
 
     // Lecturas iniciales y finales (una por posición)
     _inicialCtrls = List.generate(_numPos, (i) => TextEditingController(
@@ -110,6 +118,11 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
   @override
   void didUpdateWidget(ExcentricidadTable oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final extOtro = (widget.excentricidadOtroTexto ?? '').trim();
+    if (widget.excentricidadOtroTexto != oldWidget.excentricidadOtroTexto &&
+        _excOtroCtrl.text.trim() != extOtro) {
+      _excOtroCtrl.text = extOtro;
+    }
     // Si la geometría del padre cambió explícitamente y es distinta a la actual
     if (widget.geometria != null && widget.geometria != oldWidget.geometria) {
       final norm = _normalizarGeometria(widget.geometria, widget.tipoInstrumento);
@@ -222,6 +235,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
   @override
   void dispose() {
     _cargaCtrl.dispose();
+    _excOtroCtrl.dispose();
     for (final c in _inicialCtrls) {
       c.dispose();
     }
@@ -274,6 +288,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
       final selMotivo = inferirMotivoNoExcentricidad(
         widget.motivoNoExcentricidad,
         widget.tipoInstrumento,
+        esMotivoExcentricidadOtro(widget.motivoNoExcentricidad) ? 'OTRO' : null,
       );
       const opciones = <Map<String, dynamic>>[
         {'key': 'Grúa',   'sub': 'Báscula de grúa / colgante',     'icon': Icons.precision_manufacturing_outlined},
@@ -281,6 +296,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
         {'key': 'Tanque', 'sub': 'Báscula tipo tanque',            'icon': Icons.propane_tank_outlined},
         {'key': 'Tolva',  'sub': 'Báscula tipo tolva',             'icon': Icons.filter_alt_outlined},
         {'key': 'Silo',   'sub': 'Báscula tipo silo',              'icon': Icons.factory_outlined},
+        {'key': 'Otro',   'sub': 'Especificar (sin ícono PDF)',    'icon': Icons.edit_note_outlined},
       ];
       return Padding(
         padding: EdgeInsets.all(isCoverScreen(context) ? 12 : 16),
@@ -370,6 +386,28 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                     );
                   }).toList(),
                 ),
+                if (selMotivo.toLowerCase() == 'otro') ...[
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    key: const Key('exc_table_otro_input'),
+                    controller: _excOtroCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Especificar tipo de instrumento / figura geométrica *',
+                      hintText: 'Ej: Termobalanza, mezclador, dinamómetro suspendido...',
+                      isDense: true,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                      filled: true,
+                      fillColor: c.isDark ? c.surfaceElevated : Colors.white,
+                    ),
+                    onChanged: (val) => widget.onExcentricidadOtroChanged?.call(val),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'En el PDF se omitirá cualquier ícono y se imprimirá: "$kLeyendaExcentricidadOtro"',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: c.textSecondary),
+                  ),
+                ],
               ],
             ),
           ),

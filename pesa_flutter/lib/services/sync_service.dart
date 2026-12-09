@@ -1306,6 +1306,10 @@ class SyncService extends ChangeNotifier {
         },
         if ((os['motivo_no_excentricidad'] as String?)?.isNotEmpty == true)
           'motivo_no_excentricidad': os['motivo_no_excentricidad'],
+        if ((os['excentricidad_icono'] as String?)?.isNotEmpty == true)
+          'excentricidad_icono': os['excentricidad_icono'],
+        if ((os['excentricidad_otro_especificacion'] as String?)?.isNotEmpty == true)
+          'excentricidad_otro_especificacion': os['excentricidad_otro_especificacion'],
         if (os['aplica_excentricidad'] != null)
           'aplica_excentricidad': os['aplica_excentricidad'] == 1 || os['aplica_excentricidad'] == true,
         'unidad_medida': os['unidad_medida'] ?? 'kg',

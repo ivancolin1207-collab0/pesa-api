@@ -82,6 +82,8 @@ class LocalDbService {
       numero_cca             TEXT,
       numero_dve             TEXT,
       motivo_no_excentricidad TEXT,
+      excentricidad_icono    TEXT,
+      excentricidad_otro_especificacion TEXT,
       id_cliente             INTEGER,
       sucursal_id            INTEGER,
       holograma_anterior     TEXT,
@@ -273,7 +275,7 @@ class LocalDbService {
     final dbPath = p.join(await getDatabasesPath(), 'pesa_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 11,   // v11: trazabilidad independiente creado_formato_at / creado_por / firmado_at
+      version: 12,   // v12: excentricidad_icono y excentricidad_otro_especificacion
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -394,6 +396,17 @@ class LocalDbService {
             } catch (_) {}
           }
         }
+        // v12: soporte "Otro" para motivo/ícono de no-excentricidad
+        if (oldVersion < 12) {
+          for (final ddl in <String>[
+            'ALTER TABLE ordenes_servicio ADD COLUMN excentricidad_icono TEXT',
+            'ALTER TABLE ordenes_servicio ADD COLUMN excentricidad_otro_especificacion TEXT',
+          ]) {
+            try {
+              await db.execute(ddl);
+            } catch (_) {}
+          }
+        }
       },
       onOpen: (db) async {
         // Salvaguarda: tablets con BD existente crean la tabla de borradores al abrir
@@ -419,6 +432,8 @@ class LocalDbService {
             'numero_cca': 'TEXT',
             'numero_dve': 'TEXT',
             'motivo_no_excentricidad': 'TEXT',
+            'excentricidad_icono': 'TEXT',
+            'excentricidad_otro_especificacion': 'TEXT',
             'id_cliente': 'INTEGER',
             'sucursal_id': 'INTEGER',
             'holograma_anterior': 'TEXT',
@@ -1136,6 +1151,8 @@ class LocalDbService {
           'numero_cca':        (raw['numero_cca'] ?? raw['cca'])?.toString(),
           'numero_dve':        (raw['numero_dve'] ?? raw['folio_dve'])?.toString(),
           'motivo_no_excentricidad': raw['motivo_no_excentricidad']?.toString(),
+          'excentricidad_icono': raw['excentricidad_icono']?.toString(),
+          'excentricidad_otro_especificacion': raw['excentricidad_otro_especificacion']?.toString(),
           if (_toIntOrNull(raw['id_cliente'] ?? raw['cliente_id']) != null)
             'id_cliente': _toIntOrNull(raw['id_cliente'] ?? raw['cliente_id']),
           if (_toIntOrNull(raw['sucursal_id'] ?? raw['id_sucursal']) != null)
@@ -1290,7 +1307,7 @@ class LocalDbService {
               if (dt['aplica_excentricidad'] != null) {
                 mapped['aplica_excentricidad'] = _toBoolInt(dt['aplica_excentricidad']);
               }
-              for (final k in ['marca', 'modelo', 'ns', 'ubicacion', 'id_equipo', 'numero_cca', 'numero_dve', 'motivo_no_excentricidad']) {
+              for (final k in ['marca', 'modelo', 'ns', 'ubicacion', 'id_equipo', 'numero_cca', 'numero_dve', 'motivo_no_excentricidad', 'excentricidad_icono', 'excentricidad_otro_especificacion']) {
                 if ((mapped[k] == null || mapped[k].toString().trim().isEmpty) &&
                     dt[k] != null && dt[k].toString().trim().isNotEmpty) {
                   mapped[k] = dt[k].toString().trim();
@@ -1672,6 +1689,8 @@ class LocalDbService {
       'numero_cca':        (data['numero_cca'] ?? data['cca'])?.toString(),
       'numero_dve':        (data['numero_dve'] ?? data['folio_dve'])?.toString(),
       'motivo_no_excentricidad': data['motivo_no_excentricidad']?.toString(),
+      'excentricidad_icono': data['excentricidad_icono']?.toString(),
+      'excentricidad_otro_especificacion': data['excentricidad_otro_especificacion']?.toString(),
       if (_toIntOrNull(data['id_cliente'] ?? data['cliente_id']) != null)
         'id_cliente': _toIntOrNull(data['id_cliente'] ?? data['cliente_id']),
       if (_toIntOrNull(data['sucursal_id'] ?? data['id_sucursal']) != null)
@@ -2009,6 +2028,7 @@ class LocalDbService {
               'marca', 'modelo', 'ns', 'id_equipo', 'ubicacion',
               'alcance_max', 'div_minima', 'instrumento_capacidad', 'instrumento_division',
               'tipo_instrumento', 'aplica_excentricidad', 'motivo_no_excentricidad',
+              'excentricidad_icono', 'excentricidad_otro_especificacion',
               'numero_cca', 'numero_dve', 'datos_tecnicos_json', 'estado', 'estatus',
             ]) {
               if (ex[col] != null) row[col] = ex[col];
@@ -5040,6 +5060,8 @@ class LocalDbService {
     final numCca = (datos['numero_cca'] ?? datos['cca'] ?? '').toString().trim();
     final numDve = (datos['numero_dve'] ?? datos['folio_dve'] ?? '').toString().trim();
     final motivoNoExc = (datos['motivo_no_excentricidad'] ?? '').toString().trim();
+    final excIcono = (datos['excentricidad_icono'] ?? '').toString().trim();
+    final excOtroEsp = (datos['excentricidad_otro_especificacion'] ?? '').toString().trim();
     final bool? aplicaExc = datos['aplica_excentricidad'] is bool
         ? datos['aplica_excentricidad'] as bool
         : (datos['aplica_excentricidad'] != null ? _toBoolInt(datos['aplica_excentricidad']) == 1 : null);
@@ -5060,6 +5082,16 @@ class LocalDbService {
     dtMap['folio_dve'] = numDve;
     if (aplicaExc != null) dtMap['aplica_excentricidad'] = aplicaExc;
     if (motivoNoExc.isNotEmpty) dtMap['motivo_no_excentricidad'] = motivoNoExc;
+    if (excIcono.isNotEmpty) {
+      dtMap['excentricidad_icono'] = excIcono;
+    } else if (aplicaExc == true) {
+      dtMap.remove('excentricidad_icono');
+    }
+    if (excOtroEsp.isNotEmpty) {
+      dtMap['excentricidad_otro_especificacion'] = excOtroEsp;
+    } else if (aplicaExc == true || excIcono.toUpperCase() != 'OTRO') {
+      dtMap.remove('excentricidad_otro_especificacion');
+    }
     dtMap.remove('instrumento_limpio_manual');
 
     final double? capNum = double.tryParse(capStr.split(' ').first.replaceAll(',', '.'));
@@ -5083,6 +5115,8 @@ class LocalDbService {
       if (divNum != null) 'div_minima': divNum,
       if (aplicaExc != null) 'aplica_excentricidad': aplicaExc ? 1 : 0,
       if (motivoNoExc.isNotEmpty) 'motivo_no_excentricidad': motivoNoExc,
+      if (excIcono.isNotEmpty) 'excentricidad_icono': excIcono,
+      if (excOtroEsp.isNotEmpty) 'excentricidad_otro_especificacion': excOtroEsp,
       'datos_tecnicos_json': jsonEncode(dtMap),
       if (!yaCerrada) 'estado': 'PROCESO',
       if (!yaCerrada) 'estatus': 'En Proceso',
@@ -5115,6 +5149,8 @@ class LocalDbService {
         if (tipoInst.isNotEmpty) 'tipo_instrumento': tipoInst,
         if (aplicaExc != null) 'aplica_excentricidad': aplicaExc,
         if (motivoNoExc.isNotEmpty) 'motivo_no_excentricidad': motivoNoExc,
+        if (excIcono.isNotEmpty) 'excentricidad_icono': excIcono,
+        if (excOtroEsp.isNotEmpty) 'excentricidad_otro_especificacion': excOtroEsp,
       });
       await saveDraft(folioKey, draftActual);
     } catch (_) {}
@@ -5166,6 +5202,8 @@ class LocalDbService {
         'numero_dve': numDve,
         if (aplicaExc != null) 'aplica_excentricidad': aplicaExc,
         if (motivoNoExc.isNotEmpty) 'motivo_no_excentricidad': motivoNoExc,
+        if (excIcono.isNotEmpty) 'excentricidad_icono': excIcono,
+        if (excOtroEsp.isNotEmpty) 'excentricidad_otro_especificacion': excOtroEsp,
       };
       await db.insert(
         'cola_instrumento_parcial',
@@ -5556,7 +5594,8 @@ class LocalDbService {
     };
     for (final k in [
       'marca', 'modelo', 'ns', 'id_equipo', 'ubicacion', 'tipo_instrumento',
-      'numero_cca', 'numero_dve', 'motivo_no_excentricidad', 'observaciones',
+      'numero_cca', 'numero_dve', 'motivo_no_excentricidad', 'excentricidad_icono',
+      'excentricidad_otro_especificacion', 'observaciones',
       'unidad_medida', 'firma_tecnico', 'correo_cliente', 'correo_destino',
       'datos_tecnicos_json', 'rep_json', 'exc_json', 'exac_json', 'partidas',
     ]) {

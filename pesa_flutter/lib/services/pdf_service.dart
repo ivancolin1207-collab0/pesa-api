@@ -286,11 +286,16 @@ class PdfService {
         _s(osData, 'tipo_no_apto',
             _s(osData, 'motivo_no_aplica',
                 _s(osData, 'tipo_no_aplica_exc', ''))));
-    final motivoNo = motivoNoRaw.isNotEmpty
-        ? motivoNoRaw
-        : _s(osData, 'tipo_instrumento', '');
-    final leyenda  = _s(osData, 'leyenda_excentricidad',
-        'No aplica prueba de excentricidad.');
+    final excIconoRaw = _s(osData, 'excentricidad_icono', '');
+    final esOtroNoExc = esMotivoExcentricidadOtro(motivoNoRaw, excentricidadIcono: excIconoRaw);
+    final motivoNo = esOtroNoExc
+        ? 'otro'
+        : (motivoNoRaw.isNotEmpty
+            ? motivoNoRaw
+            : _s(osData, 'tipo_instrumento', ''));
+    final leyenda  = esOtroNoExc
+        ? kLeyendaExcentricidadOtro
+        : _s(osData, 'leyenda_excentricidad', 'No aplica prueba de excentricidad.');
     final divMin   = _parseDivMin(osData);
     final rawGeo   = (_s(osData, 'geometria_excentricidad', '').isNotEmpty)
         ? _s(osData, 'geometria_excentricidad', '')
@@ -323,7 +328,7 @@ class PdfService {
         // 7. Tablas 2-columnas
         _buildPruebas2Col(
           osData: osData, repRows: repRows, excRows: excRows, exacRows: exacRows,
-          aplExc: aplExc, motivoNo: motivoNo, leyenda: leyenda,
+          aplExc: aplExc, motivoNo: motivoNo, esOtroNoExc: esOtroNoExc, leyenda: leyenda,
           divMin: divMin, geo: geo,
         ),
         pw.SizedBox(height: 4),
@@ -483,7 +488,11 @@ class PdfService {
     final modelo = _s(os, 'modelo', _s(os, 'equipo_modelo', ''));
     final ns     = _s(os, 'ns', _s(os, 'serie', _s(os, 'equipo_ns', '')));
     final idEq   = _s(os, 'id_equipo', _s(os, 'id_indicador', ''));
-    final tipo   = _s(os, 'tipo_instrumento', _s(os, 'tipo_receptor', ''));
+    final tipoRaw = _s(os, 'tipo_instrumento', _s(os, 'tipo_receptor', ''));
+    final tipo = resolverTipoInstrumentoLimpio(
+      tipoRaw,
+      otroTexto: _s(os, 'tipo_instrumento_otro', ''),
+    );
     final func   = _s(os, 'funcionamiento', 'Electrónico');
     final ubic   = _s(os, 'ubicacion', _s(os, 'area', _s(os, 'ubicacion_equipo', '')));
     final cap    = _s(os, 'alcance_max', _s(os, 'capacidad_max', _s(os, 'cap_max', _s(os, 'capacidad_maxima', ''))));
@@ -632,6 +641,7 @@ class PdfService {
     required List<Map<String, dynamic>> exacRows,
     required bool aplExc,
     required String motivoNo,
+    bool esOtroNoExc = false,
     required String leyenda,
     required int divMin,
     required String geo,
@@ -698,7 +708,11 @@ class PdfService {
               children: [
                 _buildRepetibilidadTable(repRows, osData, divMin),
                 pw.SizedBox(height: 5),
-                _buildNoAplicaBox(motivoNo.isNotEmpty ? motivoNo : 'Tanque', leyenda),
+                _buildNoAplicaBox(
+                  esOtroNoExc ? 'otro' : (motivoNo.isNotEmpty ? motivoNo : 'Tanque'),
+                  leyenda,
+                  esOtro: esOtroNoExc,
+                ),
                 if (tieneSustitutos) ...[
                   pw.SizedBox(height: 5),
                   _buildSustitutoTable(validSustitutos, osData, divMin,
@@ -734,7 +748,7 @@ class PdfService {
               pw.SizedBox(height: 5),
               aplExc
                   ? _buildExcentricidadTable(excRows, osData, divMin)
-                  : _buildNoAplicaBox(motivoNo, leyenda),
+                  : _buildNoAplicaBox(motivoNo, leyenda, esOtro: esOtroNoExc),
             ],
           ),
         ),
@@ -1038,10 +1052,52 @@ class PdfService {
 
 
   // ══════════════════════════════════════════════════════════════════════════
-  // NO APLICA EXCENTRICIDAD (CON ICONO VECTORIAL Y DESCRIPCIÓN)
+  // NO APLICA EXCENTRICIDAD (CON ICONO VECTORIAL O SIN ÍCONO CUANDO ES "OTRO")
   // ══════════════════════════════════════════════════════════════════════════
-  pw.Widget _buildNoAplicaBox(String motivoNo, String leyenda) {
+  pw.Widget _buildNoAplicaBox(String motivoNo, String leyenda, {bool esOtro = false}) {
     final t = motivoNo.trim().toLowerCase();
+    final bool renderOtro = esOtro || t == 'otro' || t == 'otros' || t == 'otro (especificar)';
+    if (renderOtro) {
+      return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
+        _tblHeader('EXCENTRICIDAD'),
+        pw.Container(
+          height: 65,
+          padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: pw.BoxDecoration(
+            border: pw.Border.all(color: _red, width: 0.7),
+            color: _redBg,
+          ),
+          child: pw.Center(
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.center,
+              children: [
+                pw.Text(
+                  'NO APLICA PRUEBA DE EXCENTRICIDAD',
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(
+                    fontSize: 6.8,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _redBright,
+                  ),
+                ),
+                pw.SizedBox(height: 4),
+                pw.Text(
+                  kLeyendaExcentricidadOtro,
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(
+                    fontSize: 6.2,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _black,
+                    lineSpacing: 1.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ]);
+    }
+
     void Function(PdfGraphics, PdfPoint) painter;
     String descTipo;
 
