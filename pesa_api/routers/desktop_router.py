@@ -737,22 +737,41 @@ def _hash_sha256(plain: str) -> str:
     return hashlib.sha256(plain.encode("utf-8")).hexdigest()
 
 
-@router.post("/catalogos/tecnicos", status_code=201, summary="Crear técnico/usuario (Solo Admin)")
-async def post_tecnico_desktop(
-    body: TecnicoUpsertBody,
-    db=Depends(get_db),
-    current_user: dict = _ADMIN_ONLY,
-):
-    nom = str(body.nombre_completo or "").strip()
-    usr = str(body.usuario or "").strip()
-    if not nom or not usr:
-        raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
-    puesto_f = (body.puesto_firma or "").strip() or None
+def _limpiar_usuario_login(raw: Any) -> str:
+    return re.sub(r"\s+", "", str(raw or "")).strip()
+
+
+async def _asegurar_seq_y_cols_tecnicos(db) -> None:
+    for ddl in (
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS roles TEXT",
+        "ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE",
+    ):
+        try:
+            await db.execute(ddl)
+        except Exception:
+            pass
     try:
-        await db.execute("ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT")
+        await db.execute(
+            "SELECT setval(pg_get_serial_sequence('cat_tecnicos', 'id'), (SELECT COALESCE(MAX(id), 1) FROM cat_tecnicos))"
+        )
     except Exception:
         pass
-    pwd_hash = _hash_sha256(body.password) if body.password else None
+
+
+async def crear_usuario_tecnico_async(db, body: TecnicoUpsertBody) -> dict[str, Any]:
+    """Crea un usuario/técnico en cat_tecnicos con contraseña hasheada, activo=TRUE y sync a KPI Global."""
+    nom = str(body.nombre_completo or "").strip()
+    usr = _limpiar_usuario_login(body.usuario)
+    if not nom or not usr:
+        raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    rol_val = str(body.rol or "").strip() or "Técnico"
+    puesto_f = (body.puesto_firma or "").strip() or None
+    tel_val = (body.telefono or "").strip() or None
+    email_val = (body.email or "").strip() or None
+    pwd_clean = str(body.password or "").strip()
+    await _asegurar_seq_y_cols_tecnicos(db)
+    pwd_hash = _hash_sha256(pwd_clean) if pwd_clean else None
     try:
         next_id = int(await db.fetchval("SELECT COALESCE(MAX(id), 0) + 1 FROM cat_tecnicos") or 1)
         if pwd_hash:
@@ -760,19 +779,25 @@ async def post_tecnico_desktop(
                 """
                 INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, puesto_firma, password_hash, telefono, email, activo)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
-                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
+                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, COALESCE(activo, TRUE) AS activo
                 """,
-                next_id, nom, usr, body.rol or "Técnico", body.roles, puesto_f, pwd_hash, body.telefono, body.email,
+                next_id, nom, usr, rol_val, body.roles, puesto_f, pwd_hash, tel_val, email_val,
             )
         else:
             row = await db.fetchrow(
                 """
                 INSERT INTO cat_tecnicos (id, nombre_completo, usuario, rol, roles, puesto_firma, telefono, email, activo)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
-                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
+                RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, COALESCE(activo, TRUE) AS activo
                 """,
-                next_id, nom, usr, body.rol or "Técnico", body.roles, puesto_f, body.telefono, body.email,
+                next_id, nom, usr, rol_val, body.roles, puesto_f, tel_val, email_val,
             )
+        try:
+            await db.execute(
+                "SELECT setval(pg_get_serial_sequence('cat_tecnicos', 'id'), (SELECT COALESCE(MAX(id), 1) FROM cat_tecnicos))"
+            )
+        except Exception:
+            pass
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"No se pudo crear usuario: {exc}")
 
@@ -781,7 +806,36 @@ async def post_tecnico_desktop(
         await sincronizar_tecnicos_default_kpi_global_async(db)
     except Exception:
         pass
-    return _row_to_dict(row) if row else {}
+    out = _row_to_dict(row) if row else {}
+    out.setdefault("activo", True)
+    return out
+
+
+async def eliminar_usuario_tecnico_async(db, tid: int, *, hard: bool = False) -> dict[str, Any]:
+    """Desactiva o elimina permanentemente un usuario/técnico (con limpieza en kpi_global_personal)."""
+    tid_i = int(tid)
+    if hard:
+        try:
+            await db.execute("DELETE FROM kpi_global_personal WHERE usuario_id = $1", tid_i)
+        except Exception:
+            pass
+        res = await db.execute("DELETE FROM cat_tecnicos WHERE id = $1", tid_i)
+        if res == "DELETE 0":
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+        return {"ok": True, "deleted": True, "id": tid_i}
+    row = await db.fetchrow("UPDATE cat_tecnicos SET activo = FALSE WHERE id = $1 RETURNING id", tid_i)
+    if not row:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    return {"ok": True, "deleted": False, "id": tid_i}
+
+
+@router.post("/catalogos/tecnicos", status_code=201, summary="Crear técnico/usuario (Solo Admin)")
+async def post_tecnico_desktop(
+    body: TecnicoUpsertBody,
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    return await crear_usuario_tecnico_async(db, body)
 
 
 @router.put("/catalogos/tecnicos/{tid}", summary="Actualizar técnico/usuario (Solo Admin)")
@@ -792,25 +846,26 @@ async def put_tecnico_desktop(
     current_user: dict = _ADMIN_ONLY,
 ):
     nom = str(body.nombre_completo or "").strip()
-    usr = str(body.usuario or "").strip()
+    usr = _limpiar_usuario_login(body.usuario)
     if not nom or not usr:
         raise HTTPException(status_code=400, detail="Nombre completo y usuario son obligatorios.")
+    rol_val = str(body.rol or "").strip() or "Técnico"
     puesto_f = (body.puesto_firma or "").strip() or None
-    try:
-        await db.execute("ALTER TABLE cat_tecnicos ADD COLUMN IF NOT EXISTS puesto_firma TEXT")
-    except Exception:
-        pass
-    if body.password:
+    tel_val = (body.telefono or "").strip() or None
+    email_val = (body.email or "").strip() or None
+    pwd_clean = str(body.password or "").strip()
+    await _asegurar_seq_y_cols_tecnicos(db)
+    if pwd_clean:
         row = await db.fetchrow(
             """
             UPDATE cat_tecnicos
             SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
                 puesto_firma = $5, password_hash = $6, telefono = $7, email = $8
             WHERE id = $9
-            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
+            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, COALESCE(activo, TRUE) AS activo
             """,
-            nom, usr, body.rol or "Técnico", body.roles,
-            puesto_f, _hash_sha256(body.password), body.telefono, body.email, int(tid),
+            nom, usr, rol_val, body.roles,
+            puesto_f, _hash_sha256(pwd_clean), tel_val, email_val, int(tid),
         )
     else:
         row = await db.fetchrow(
@@ -819,10 +874,10 @@ async def put_tecnico_desktop(
             SET nombre_completo = $1, usuario = $2, rol = $3, roles = $4,
                 puesto_firma = $5, telefono = $6, email = $7
             WHERE id = $8
-            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, activo
+            RETURNING id, nombre_completo, usuario, rol, COALESCE(puesto_firma, '') AS puesto_firma, telefono, email, COALESCE(activo, TRUE) AS activo
             """,
-            nom, usr, body.rol or "Técnico", body.roles,
-            puesto_f, body.telefono, body.email, int(tid),
+            nom, usr, rol_val, body.roles,
+            puesto_f, tel_val, email_val, int(tid),
         )
     if not row:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
@@ -837,11 +892,11 @@ async def put_tecnico_desktop(
 @router.delete("/catalogos/tecnicos/{tid}", summary="Desactivar técnico/usuario (Solo Admin)")
 async def delete_tecnico_desktop(
     tid: int,
+    hard: bool = Query(False),
     db=Depends(get_db),
     current_user: dict = _ADMIN_ONLY,
 ):
-    await db.execute("UPDATE cat_tecnicos SET activo = FALSE WHERE id = $1", int(tid))
-    return {"ok": True}
+    return await eliminar_usuario_tecnico_async(db, tid, hard=hard)
 
 
 class FusionBody(BaseModel):

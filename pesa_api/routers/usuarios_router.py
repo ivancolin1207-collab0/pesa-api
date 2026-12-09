@@ -15,7 +15,7 @@ import logging
 import re
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
 from pesa_api.core.database import get_db
@@ -23,6 +23,7 @@ from pesa_api.core.security import (
     es_rol_admin,
     get_current_user,
     id_tecnico_de,
+    require_roles,
     tiene_visibilidad_global,
 )
 
@@ -245,7 +246,16 @@ async def _obtener_firma_impl(target_id: Optional[int], db, current_user: dict) 
     real_id = await _resolver_id_tecnico(db, current_user, target_id)
     try:
         row = await db.fetchrow(
-            "SELECT COALESCE(firma_digital, '') AS firma FROM cat_tecnicos WHERE id = $1 LIMIT 1",
+            """
+            SELECT COALESCE(
+                NULLIF(TRIM(to_jsonb(t)->>'firma_base64'), ''),
+                NULLIF(TRIM(to_jsonb(t)->>'firma_digital'), ''),
+                ''
+            ) AS firma
+            FROM cat_tecnicos t
+            WHERE t.id = $1
+            LIMIT 1
+            """,
             real_id,
         )
     except Exception as exc:
@@ -273,6 +283,60 @@ async def _obtener_firma_impl(target_id: Optional[int], db, current_user: dict) 
         firma_base64=firma if tiene else None,
         firma_digital=firma if tiene else None,
     )
+
+
+class UsuarioCreateBody(BaseModel):
+    nombre_completo: str
+    usuario: str
+    rol: str = "Técnico"
+    roles: Optional[str] = None
+    puesto_firma: Optional[str] = None
+    password: Optional[str] = None
+    telefono: Optional[str] = None
+    email: Optional[str] = None
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    summary="Crear nuevo usuario o técnico activo (Solo Admin)",
+)
+@router.post("/", status_code=status.HTTP_201_CREATED, include_in_schema=False)
+async def crear_usuario_admin(
+    body: UsuarioCreateBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_roles("admin", "administrador")),
+):
+    from pesa_api.routers.desktop_router import TecnicoUpsertBody, crear_usuario_tecnico_async
+
+    return await crear_usuario_tecnico_async(
+        db,
+        TecnicoUpsertBody(
+            nombre_completo=body.nombre_completo,
+            usuario=body.usuario,
+            rol=body.rol,
+            roles=body.roles,
+            puesto_firma=body.puesto_firma,
+            password=body.password,
+            telefono=body.telefono,
+            email=body.email,
+        ),
+    )
+
+
+@router.delete(
+    "/{id_tecnico}",
+    summary="Desactivar o eliminar usuario/técnico (Solo Admin)",
+)
+async def eliminar_usuario_admin(
+    id_tecnico: int,
+    hard: bool = Query(False),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_roles("admin", "administrador")),
+):
+    from pesa_api.routers.desktop_router import eliminar_usuario_tecnico_async
+
+    return await eliminar_usuario_tecnico_async(db, id_tecnico, hard=hard)
 
 
 @router.put("/me/firma", response_model=FirmaStatus, summary="Guardar firma del usuario actual")

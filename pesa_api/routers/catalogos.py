@@ -867,6 +867,111 @@ async def listar_tipos_instrumento(
     return sorted([dict(r) for r in rows], key=lambda r: str(r.get("nombre") or "").lower())
 
 
+@router.get(
+    "/catalogos/campo",
+    summary="Catálogos de campo para todos los roles (incluye TÉCNICO, sin ruta admin)",
+    tags=["Catálogos"],
+)
+async def obtener_catalogos_campo(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Devuelve en una sola llamada los catálogos de solo lectura necesarios para operar en campo:
+    clientes, sucursales/direcciones, tipos de servicio, tipos de instrumento, patrones y marcas/modelos.
+    Accesible con cualquier rol autenticado (incluido TECNICO) con tolerancia a tablas secundarias vacías.
+    """
+    clientes_list: list[dict[str, Any]] = []
+    sucursales_list: list[dict[str, Any]] = []
+    try:
+        clientes_list, sucursales_list = await obtener_clientes_con_sucursales_reales(db, activo=True)
+    except Exception as exc_cli:
+        logger.warning("[CATALOGOS CAMPO] Error consultando clientes/sucursales: %s", exc_cli)
+
+    tipos_servicio_list: list[dict[str, Any]] = []
+    try:
+        rows_ts = await db.fetch(
+            "SELECT DISTINCT ON (id) id, nombre, COALESCE(descripcion, '') AS descripcion FROM cat_tipo_servicio ORDER BY id ASC"
+        )
+        tipos_servicio_list = [dict(r) for r in rows_ts]
+    except Exception as exc_ts:
+        logger.warning("[CATALOGOS CAMPO] Error consultando cat_tipo_servicio: %s", exc_ts)
+
+    tipos_inst_list: list[dict[str, Any]] = []
+    try:
+        rows_ti = await db.fetch(
+            "SELECT DISTINCT ON (id) id, nombre, COALESCE(descripcion, '') AS descripcion FROM cat_tipo_instrumento ORDER BY id, nombre ASC"
+        )
+        tipos_inst_list = sorted([dict(r) for r in rows_ti], key=lambda x: str(x.get("nombre") or "").lower())
+    except Exception:
+        try:
+            rows_ti_fb = await db.fetch(
+                """
+                SELECT ROW_NUMBER() OVER (ORDER BY tipo_instrumento) AS id,
+                       tipo_instrumento AS nombre,
+                       '' AS descripcion
+                FROM (
+                    SELECT DISTINCT tipo_instrumento
+                    FROM ordenes_servicio
+                    WHERE tipo_instrumento IS NOT NULL AND TRIM(tipo_instrumento) <> ''
+                ) t
+                ORDER BY nombre ASC
+                """
+            )
+            tipos_inst_list = [dict(r) for r in rows_ti_fb]
+        except Exception as exc_ti:
+            logger.warning("[CATALOGOS CAMPO] Error consultando tipos de instrumento: %s", exc_ti)
+
+    patrones_list: list[dict[str, Any]] = []
+    try:
+        from services.informe_ajuste_service import asegurar_tablas_informes_async
+        await asegurar_tablas_informes_async(db)
+        rows_pat = await db.fetch(
+            """
+            SELECT id, numero_certificado, identificador, descripcion, clase_exactitud,
+                   piezas, material, COALESCE(activo, TRUE) AS activo, vigencia
+            FROM patrones_pesas
+            WHERE COALESCE(activo, TRUE) = TRUE
+            ORDER BY id ASC
+            """
+        )
+        patrones_list = [
+            {
+                "id": r["id"],
+                "numero_certificado": r["numero_certificado"],
+                "identificador": r["identificador"],
+                "descripcion": r["descripcion"],
+                "clase_exactitud": r["clase_exactitud"],
+                "piezas": r["piezas"] or "",
+                "material": r["material"] or "",
+                "activo": bool(r["activo"]),
+                "vigencia": r["vigencia"].isoformat() if hasattr(r["vigencia"], "isoformat") else r["vigencia"],
+            }
+            for r in rows_pat
+        ]
+    except Exception as exc_pat:
+        logger.warning("[CATALOGOS CAMPO] Error consultando patrones_pesas: %s", exc_pat)
+
+    marcas_modelos_list: list[dict[str, Any]] = []
+    try:
+        rows_mm = await db.fetch(
+            "SELECT id, marca, modelo FROM catalogo_marcas_modelos ORDER BY marca ASC, modelo ASC"
+        )
+        marcas_modelos_list = [dict(r) for r in rows_mm]
+    except Exception as exc_mm:
+        logger.warning("[CATALOGOS CAMPO] Error consultando marcas/modelos: %s", exc_mm)
+
+    return {
+        "ok": True,
+        "clientes": clientes_list,
+        "sucursales": sucursales_list,
+        "tipos_servicio": tipos_servicio_list,
+        "tipos_instrumento": tipos_inst_list,
+        "patrones": patrones_list,
+        "marcas_modelos": marcas_modelos_list,
+    }
+
+
 # ── Listar Órdenes de Servicio ──────────────────────────────────────────────────
 
 @router.get(

@@ -415,38 +415,39 @@ class TecnicoRepository(BaseRepository):
             return _api_call("POST", "/api/v1/desktop/catalogos/tecnicos", json_body=body, ok_codes=(200, 201)) or {}
 
         roles_json = data.get("roles") or None    # JSON string: '["Técnico", "Técnico Calibrador"]'
+        usuario_clean = "".join(str(data.get("usuario") or "").split())
         params = {
-            "nombre_completo": data.get("nombre_completo") or "",
-            "usuario":         data.get("usuario") or "",
-            "rol":             data.get("rol") or "Técnico",
+            "nombre_completo": str(data.get("nombre_completo") or "").strip(),
+            "usuario":         usuario_clean,
+            "rol":             str(data.get("rol") or "").strip() or "Técnico",
             "roles":           roles_json,
             "puesto_firma":    data.get("puesto_firma"),
             "telefono":        data.get("telefono"),
             "email":           data.get("email"),
         }
 
-        pwd = data.get("password")
+        pwd = str(data.get("password") or "").strip()
         if pwd:
             params["password_hash"] = _hash_password(pwd)
             query_with_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, password_hash, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(password_hash)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, password_hash, telefono, email, activo)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(password_hash)s, %(telefono)s, %(email)s, TRUE)
                 RETURNING *
             """
             query_without_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, password_hash, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(password_hash)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, password_hash, telefono, email, activo)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(password_hash)s, %(telefono)s, %(email)s, TRUE)
                 RETURNING *
             """
         else:
             query_with_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, roles, puesto_firma, telefono, email, activo)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(roles)s, %(puesto_firma)s, %(telefono)s, %(email)s, TRUE)
                 RETURNING *
             """
             query_without_roles = """
-                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, telefono, email)
-                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(telefono)s, %(email)s)
+                INSERT INTO cat_tecnicos (nombre_completo, usuario, rol, telefono, email, activo)
+                VALUES (%(nombre_completo)s, %(usuario)s, %(rol)s, %(telefono)s, %(email)s, TRUE)
                 RETURNING *
             """
 
@@ -483,18 +484,19 @@ class TecnicoRepository(BaseRepository):
             return _api_call("PUT", f"/api/v1/desktop/catalogos/tecnicos/{int(record_id)}", json_body=body, ok_codes=(200,)) or {}
 
         roles_json = data.get("roles") or None
+        usuario_clean = "".join(str(data.get("usuario") or "").split())
         params = {
             "id":              record_id,
-            "nombre_completo": data.get("nombre_completo") or "",
-            "usuario":         data.get("usuario") or "",
-            "rol":             data.get("rol") or "Técnico",
+            "nombre_completo": str(data.get("nombre_completo") or "").strip(),
+            "usuario":         usuario_clean,
+            "rol":             str(data.get("rol") or "").strip() or "Técnico",
             "roles":           roles_json,
             "puesto_firma":    data.get("puesto_firma"),
             "telefono":        data.get("telefono"),
             "email":           data.get("email"),
         }
 
-        pwd = data.get("password")
+        pwd = str(data.get("password") or "").strip()
         if pwd:
             params["password_hash"] = _hash_password(pwd)
             query_with_roles = """
