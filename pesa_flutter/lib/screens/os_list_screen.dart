@@ -17,6 +17,7 @@ import '../services/firma_tecnico_service.dart';
 import '../services/local_db_service.dart';
 import '../services/metrology_helper.dart';
 import '../services/mi_calidad_service.dart';
+import '../services/pdf_service.dart';
 import '../services/pdf_storage_service.dart';
 import '../services/solicitudes_firma_service.dart';
 import '../services/sync_service.dart';
@@ -1270,35 +1271,23 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
         });
       }
     } catch (e) {
-      if (e.toString().contains('404')) {
-        final sqldb = await LocalDbService.instance.database;
-        await sqldb.update(
-          'ordenes_servicio',
-          {
-            'has_pdf': 0,
-            'estatus': 'Asignada',
-            'estado': 'PROCESO',
-            'sync_status': 'Pendiente',
-            'sync_check_status': 'ASIGNADA',
-            'pdf_url': null,
-          },
-          where: 'folio_os = ? OR folio = ?',
-          whereArgs: [folio, folio],
+      if (ctx.mounted) {
+        final openedLocal = await _abrirFallbackLocalPdf(
+          ctx,
+          folio,
+          os,
+          reason: e.toString().contains('404')
+              ? 'Vista local — pendiente de sincronizar con servidor'
+              : 'Vista local — sin conexión con servidor',
         );
-        try {
-          os['has_pdf'] = 0;
-          os['estatus'] = 'Asignada';
-          os['estado'] = 'PROCESO';
-          os['sync_status'] = 'Pendiente';
-          os['sync_check_status'] = 'ASIGNADA';
-          os['pdf_url'] = null;
-        } catch (_) {}
-        if (mounted) await _loadLocal();
+        if (openedLocal) return;
+      }
+      if (e.toString().contains('404')) {
         if (ctx.mounted) {
           ScaffoldMessenger.of(ctx).showSnackBar(
             SnackBar(
               backgroundColor: Colors.orange.shade800,
-              content: Text('La orden $folio no tiene formato generado en el servidor. Se habilitó para captura.'),
+              content: Text('La orden $folio aún no tiene PDF en servidor ni copia local. Los datos capturados se conservan intactos.'),
               duration: const Duration(seconds: 4),
             ),
           );
@@ -1354,6 +1343,109 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
     }
   }
 
+  Future<bool> _abrirFallbackLocalPdf(
+    BuildContext ctx,
+    String folio,
+    Map<String, dynamic> os, {
+    String reason = 'Vista local — pendiente de sincronizar con servidor',
+  }) async {
+    try {
+      String? localPath;
+      final memP = (os['pdf_path_local'] as String? ?? '').trim();
+      if (memP.isNotEmpty && File(memP).existsSync() && File(memP).lengthSync() > 500) {
+        localPath = memP;
+      }
+      final localOs = await LocalDbService.instance.getOsByFolio(folio);
+      if (localPath == null && localOs != null) {
+        final dbP = (localOs['pdf_path_local'] as String? ?? '').trim();
+        if (dbP.isNotEmpty && File(dbP).existsSync() && File(dbP).lengthSync() > 500) {
+          localPath = dbP;
+        } else {
+          final b64 = (localOs['pdf_b64_local'] as String? ?? '').trim();
+          if (b64.isNotEmpty) {
+            final docDir = await getApplicationDocumentsDirectory();
+            final pdfDir = Directory('${docDir.path}/pdfs');
+            if (!await pdfDir.exists()) await pdfDir.create(recursive: true);
+            final restored = File('${pdfDir.path}/OS-$folio.pdf');
+            await restored.writeAsBytes(base64Decode(b64), flush: true, mode: FileMode.write);
+            if (restored.existsSync() && restored.lengthSync() > 500) {
+              localPath = restored.path;
+            }
+          }
+        }
+      }
+      localPath ??= await LocalDbService.instance.resolvePdfPathFromDisk(folio);
+
+      // Si no existe archivo en disco aún, regenerar en memoria local desde SQLite si hay datos/firma
+      if (localPath == null || !File(localPath).existsSync() || File(localPath).lengthSync() <= 500) {
+        final src = <String, dynamic>{...os, ...?localOs};
+        final fTec = (src['firma_tecnico'] ?? '').toString().trim();
+        final fCli = (src['firma_cliente'] ?? src['firma_cliente_b64'] ?? '').toString().trim();
+        List<Map<String, dynamic>> _decList(dynamic raw) {
+          if (raw == null) return const [];
+          try {
+            final dec = raw is String ? jsonDecode(raw) : raw;
+            if (dec is List) {
+              return dec.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+            }
+          } catch (_) {}
+          return const [];
+        }
+        final repRows = _decList(src['rep_json']);
+        final excRows = _decList(src['exc_json']);
+        final exacRows = _decList(src['exac_json']);
+        if (fCli.isNotEmpty || repRows.isNotEmpty || excRows.isNotEmpty || exacRows.isNotEmpty) {
+          final gen = await PdfService.instance.generarPdfFinal(
+            osData: src,
+            repRows: repRows,
+            excRows: excRows,
+            exacRows: exacRows,
+            firmaTecBase64: fTec.isNotEmpty ? fTec : null,
+            firmaCliBase64: fCli.isNotEmpty ? fCli : null,
+            modoPreviewSinFirma: fCli.isEmpty,
+          );
+          if (File(gen).existsSync() && File(gen).lengthSync() > 500) {
+            localPath = gen;
+          }
+        }
+      }
+
+      if (localPath == null || !File(localPath).existsSync() || File(localPath).lengthSync() <= 500) {
+        return false;
+      }
+      if (!ctx.mounted) return true;
+      ScaffoldMessenger.of(ctx).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFFD97706),
+          content: Text(reason),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      try {
+        final openRes = await OpenFilex.open(localPath);
+        if ((openRes.type == ResultType.noAppToOpen || openRes.type == ResultType.error) && ctx.mounted) {
+          ctx.push('/pdf-viewer', extra: {
+            'pdfPath': localPath,
+            'pdfBytes': File(localPath).readAsBytesSync(),
+            'folio': folio,
+          });
+        }
+      } catch (_) {
+        if (ctx.mounted) {
+          ctx.push('/pdf-viewer', extra: {
+            'pdfPath': localPath,
+            'pdfBytes': File(localPath).readAsBytesSync(),
+            'folio': folio,
+          });
+        }
+      }
+      return true;
+    } catch (e) {
+      debugPrint('[Dashboard] Fallback local PDF error para $folio: $e');
+      return false;
+    }
+  }
+
   Future<void> _descargarPdfConNomenclatura(BuildContext context, Map<String, dynamic> os) async {
     final folio = (os['folio_os'] as String? ?? os['folio'] as String? ?? '').trim();
     if (folio.isEmpty) return;
@@ -1393,35 +1485,23 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
           os['pdf_path_local'] = downloaded;
         }
       } catch (e) {
-        if (e.toString().contains('404')) {
-          final sqldb = await LocalDbService.instance.database;
-          await sqldb.update(
-            'ordenes_servicio',
-            {
-              'has_pdf': 0,
-              'estatus': 'Asignada',
-              'estado': 'PROCESO',
-              'sync_status': 'Pendiente',
-              'sync_check_status': 'ASIGNADA',
-              'pdf_url': null,
-            },
-            where: 'folio_os = ? OR folio = ?',
-            whereArgs: [folio, folio],
+        if (context.mounted) {
+          final openedLocal = await _abrirFallbackLocalPdf(
+            context,
+            folio,
+            os,
+            reason: e.toString().contains('404')
+                ? 'Vista local — pendiente de sincronizar con servidor'
+                : 'Vista local — sin conexión con servidor',
           );
-          try {
-            os['has_pdf'] = 0;
-            os['estatus'] = 'Asignada';
-            os['estado'] = 'PROCESO';
-            os['sync_status'] = 'Pendiente';
-            os['sync_check_status'] = 'ASIGNADA';
-            os['pdf_url'] = null;
-          } catch (_) {}
-          if (mounted) await _loadLocal();
+          if (openedLocal) return;
+        }
+        if (e.toString().contains('404')) {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 backgroundColor: Colors.orange.shade800,
-                content: Text('La orden $folio no tiene formato generado en el servidor. Se habilitó para captura.'),
+                content: Text('La orden $folio aún no tiene PDF en servidor ni copia local. Los datos capturados se conservan intactos.'),
                 duration: const Duration(seconds: 4),
               ),
             );
@@ -4150,6 +4230,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
               color: _kCarmineRed,
               backgroundColor: c.border,
             ),
+          const _PendientesSubidaBanner(),
           const _SolicitudFirmaWindowsBanner(),
           const _MiCalidadAlertCard(),
 
@@ -5343,6 +5424,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
           onToggleRepositorio: onToggleRepositorio,
         ),
         state._buildAdminEntrenamientoBar(context),
+        const _PendientesSubidaBanner(),
         const _SolicitudFirmaWindowsBanner(),
         const _MiCalidadAlertCard(),
         if (state._searchingRemote)
@@ -7034,6 +7116,95 @@ class _SolicitudFirmaWindowsBanner extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Banner ámbar reutilizable y testeable para alertar cuando existen órdenes firmadas
+/// o con PDF pendientes de subir al servidor, evitando cualquier pérdida de información.
+class PendientesSubidaBanner extends StatelessWidget {
+  final int count;
+  final bool syncing;
+  final VoidCallback onUploadNow;
+
+  const PendientesSubidaBanner({
+    super.key,
+    required this.count,
+    required this.syncing,
+    required this.onUploadNow,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (count <= 0) return const SizedBox.shrink();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = isDark ? const Color(0xFF3B2F13) : const Color(0xFFFEF3C7);
+    final border = isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
+    final fg = isDark ? const Color(0xFFFDE68A) : const Color(0xFF92400E);
+
+    return Container(
+      key: const Key('pendientes_subida_banner'),
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: border, width: 1.2),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_upload_outlined, color: border, size: 18),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              'Tienes $count orden(es) firmada(s) pendientes de subir al servidor',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: fg,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: border,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: const Size(0, 34),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            onPressed: syncing ? null : onUploadNow,
+            child: Text(
+              syncing ? 'Subiendo…' : 'Subir ahora',
+              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PendientesSubidaBanner extends StatelessWidget {
+  const _PendientesSubidaBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    SyncService? sync;
+    try {
+      sync = context.watch<SyncService>();
+    } catch (_) {
+      return const SizedBox.shrink();
+    }
+    return PendientesSubidaBanner(
+      count: sync.pendingSignedCount,
+      syncing: sync.state == SyncState.syncing || sync.isSyncing,
+      onUploadNow: () => sync!.performSync(forceFull: false),
     );
   }
 }

@@ -1243,6 +1243,7 @@ class _FirmaScreenState extends State<FirmaScreen>
                 fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
                 firmadoAt: firmadoAtIso,
               );
+              await LocalDbService.instance.eliminarRespaldoEmergenciaLocal(folio);
               await LocalDbService.instance.updateOsSyncCheckStatus(
                 folio,
                 'SUBIDA_SERVIDOR',

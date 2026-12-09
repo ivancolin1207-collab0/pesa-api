@@ -15,6 +15,259 @@ class LocalDbService {
   LocalDbService._();
   Database? _db;
 
+  /// Permite redirigir la carpeta `respaldo_ordenes` durante pruebas unitarias sin Plugins nativos.
+  static Directory? testBackupDirOverride;
+
+  /// Conjunto estático de estados cerrados / firmados / protegidos contra sobrescritura.
+  static const Set<String> estadosProtegidos = {
+    'CERRADO',
+    'CERRADA',
+    'COMPLETADA',
+    'COMPLETADO',
+    'COMPLETADA_DIGITAL',
+    'COMPLETADA_FISICA',
+    'FIRMADA',
+    'FIRMADO',
+    'ESCANEADA',
+    'PENDIENTE_FIRMA',
+    'REABIERTA',
+  };
+
+  static bool _isNonEmptyVal(dynamic val) {
+    if (val == null) return false;
+    final s = val.toString().trim();
+    if (s.isEmpty) return false;
+    final low = s.toLowerCase();
+    return low != 'null' && low != 'none' && low != '[]' && low != '{}';
+  }
+
+  static bool esRegistroLocalProtegido(Map<String, dynamic>? row) {
+    if (row == null || row.isEmpty) return false;
+    if (row['is_dirty'] == 1 || row['is_dirty'] == true) return true;
+    if (row['needs_push'] == 1 || row['needs_push'] == true) return true;
+    final est = (row['estado'] ?? '').toString().trim().toUpperCase();
+    final eSt = (row['estatus'] ?? '').toString().trim().toUpperCase();
+    if (estadosProtegidos.contains(est) ||
+        estadosProtegidos.contains(eSt) ||
+        eSt == 'PENDIENTE DE FIRMA' ||
+        est == 'CANCELADA' ||
+        eSt == 'CANCELADA') {
+      return true;
+    }
+    if ((row['has_pdf'] == 1 || row['has_pdf'] == true) &&
+        (row['pdf_subido'] == 0 || row['pdf_subido'] == false || row['pdf_subido'] == null)) {
+      return true;
+    }
+    for (final k in const [
+      'firma_cliente',
+      'firma_cliente_b64',
+      'pdf_path_local',
+      'pdf_b64_local',
+      'rep_json',
+      'exc_json',
+      'exac_json',
+      'partidas',
+      'celdas_json',
+    ]) {
+      if (_isNonEmptyVal(row[k])) return true;
+    }
+    return false;
+  }
+
+  /// Combina una fila entrante del servidor con el estado local siguiendo la regla NEVER-WIPE:
+  /// jamás sobrescribe órdenes locales firmadas, con cambios pendientes o con mediciones locales
+  /// cuando el servidor devuelve estado abierto (`PROCESO`/`ASIGNADA`) o campos vacíos.
+  static Map<String, dynamic> mergeServerOrderPreservingLocal(
+    Map<String, dynamic>? local,
+    Map<String, dynamic> server,
+  ) {
+    final merged = Map<String, dynamic>.from(server);
+    if (local == null || local.isEmpty) return merged;
+
+    final bool protected = esRegistroLocalProtegido(local);
+    if (!protected) {
+      for (final k in const [
+        'firma_tecnico',
+        'firma_cliente',
+        'firma_cliente_nombre',
+        'nombre_ing',
+        'puesto_ing',
+        'pdf_path_local',
+        'pdf_b64_local',
+      ]) {
+        if (!_isNonEmptyVal(merged[k]) && _isNonEmptyVal(local[k])) {
+          merged[k] = local[k];
+        }
+      }
+      return merged;
+    }
+
+    // Conservar estado, estatus, flags de sincronización, firmas y lecturas locales
+    const preserveKeys = <String>[
+      'estado',
+      'estatus',
+      'is_dirty',
+      'needs_push',
+      'sync_status',
+      'is_synced',
+      'pdf_subido',
+      'has_pdf',
+      'pdf_path_local',
+      'pdf_b64_local',
+      'firma_tecnico',
+      'firma_cliente',
+      'firma_cliente_b64',
+      'firma_cliente_nombre',
+      'nombre_ing',
+      'puesto_ing',
+      'dictamen',
+      'observaciones',
+      'fecha',
+      'fecha_servicio',
+      'fecha_cierre',
+      'firmado_at',
+      'rep_json',
+      'exc_json',
+      'exac_json',
+      'partidas',
+      'celdas_json',
+      'datos_tecnicos_json',
+      'marca',
+      'modelo',
+      'ns',
+      'id_equipo',
+      'ubicacion',
+      'alcance_max',
+      'div_minima',
+      'tipo_instrumento',
+      'numero_cca',
+      'numero_dve',
+    ];
+    for (final k in preserveKeys) {
+      if (_isNonEmptyVal(local[k])) {
+        merged[k] = local[k];
+      } else if (k == 'is_dirty' || k == 'needs_push' || k == 'is_synced' || k == 'pdf_subido' || k == 'has_pdf') {
+        if (local.containsKey(k) && local[k] != null) {
+          merged[k] = local[k];
+        }
+      }
+    }
+
+    // Preservar estado cerrado/pendiente_firma local frente a borrador servidor
+    final locEst = (local['estado'] ?? '').toString().trim().toUpperCase();
+    final srvEst = (server['estado'] ?? '').toString().trim().toUpperCase();
+    if (estadosProtegidos.contains(locEst) && !estadosProtegidos.contains(srvEst)) {
+      merged['estado'] = local['estado'];
+      if (_isNonEmptyVal(local['estatus'])) merged['estatus'] = local['estatus'];
+    }
+
+    // Si el servidor aún no refleja cierre/PDF o hay bandera sucia, mantener pendiente de push
+    if (local['is_dirty'] == 1 || local['is_dirty'] == true || local['needs_push'] == 1 || local['needs_push'] == true) {
+      merged['is_dirty'] = 1;
+      merged['needs_push'] = 1;
+      if ((local['sync_status'] ?? '').toString().trim().isNotEmpty) {
+        merged['sync_status'] = local['sync_status'];
+      }
+      merged['is_synced'] = 0;
+    }
+
+    return merged;
+  }
+
+  static String _sanitizeFolioFileName(String folio) {
+    return folio.trim().replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_');
+  }
+
+  Future<Directory> _getRespaldoOrdenesDir() async {
+    if (testBackupDirOverride != null) {
+      if (!await testBackupDirOverride!.exists()) {
+        await testBackupDirOverride!.create(recursive: true);
+      }
+      return testBackupDirOverride!;
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(docs.path, 'respaldo_ordenes'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Guarda respaldo de emergencia JSON en `<docs>/respaldo_ordenes/{folio}.json` antes de HTTP.
+  Future<File?> guardarRespaldoEmergenciaLocal(
+    String folio,
+    Map<String, dynamic> snapshot,
+  ) async {
+    final cleanFolio = folio.trim();
+    if (cleanFolio.isEmpty) return null;
+    try {
+      final dir = await _getRespaldoOrdenesDir();
+      final safe = _sanitizeFolioFileName(cleanFolio);
+      final target = File(p.join(dir.path, '$safe.json'));
+      final tmp = File(p.join(dir.path, '$safe.json.tmp'));
+      final payload = <String, dynamic>{
+        ...snapshot,
+        'folio_os': cleanFolio,
+        'backup_saved_at': DateTime.now().toUtc().toIso8601String(),
+      };
+      await tmp.writeAsString(jsonEncode(payload), flush: true);
+      if (await target.exists()) {
+        await target.delete();
+      }
+      return await tmp.rename(target.path);
+    } catch (e) {
+      debugPrint('[LocalDB] No se pudo guardar respaldo JSON para $cleanFolio: $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> leerRespaldoEmergenciaLocal(String folio) async {
+    final cleanFolio = folio.trim();
+    if (cleanFolio.isEmpty) return null;
+    try {
+      final dir = await _getRespaldoOrdenesDir();
+      final f = File(p.join(dir.path, '${_sanitizeFolioFileName(cleanFolio)}.json'));
+      if (!await f.exists()) return null;
+      final decoded = jsonDecode(await f.readAsString());
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (e) {
+      debugPrint('[LocalDB] Error leyendo respaldo JSON para $cleanFolio: $e');
+      return null;
+    }
+  }
+
+  Future<void> eliminarRespaldoEmergenciaLocal(String folio) async {
+    final cleanFolio = folio.trim();
+    if (cleanFolio.isEmpty) return;
+    try {
+      final dir = await _getRespaldoOrdenesDir();
+      final f = File(p.join(dir.path, '${_sanitizeFolioFileName(cleanFolio)}.json'));
+      if (await f.exists()) {
+        await f.delete();
+      }
+    } catch (e) {
+      debugPrint('[LocalDB] Error eliminando respaldo JSON para $cleanFolio: $e');
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> listarRespaldosEmergenciaLocal() async {
+    try {
+      final dir = await _getRespaldoOrdenesDir();
+      final out = <Map<String, dynamic>>[];
+      await for (final entity in dir.list()) {
+        if (entity is File && entity.path.endsWith('.json')) {
+          try {
+            final dec = jsonDecode(await entity.readAsString());
+            if (dec is Map) out.add(Map<String, dynamic>.from(dec));
+          } catch (_) {}
+        }
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
   // ── Schema — se aplica en onCreate / onUpgrade (ver método init()) ─────────
   // Las sentencias DDL se ejecutan individualmente para evitar problemas con
   // el split por ';' al incluir PRAGMA y comentarios SQL multilínea.
@@ -1001,20 +1254,26 @@ class LocalDbService {
     final info = await db.rawQuery('PRAGMA table_info(ordenes_servicio)');
     final validCols = info.map((r) => r['name'] as String).toSet();
 
-    // [PULL PROTEGIDO] Folios trabajados localmente (cerrados, sucios, con PDF,
-    // mediciones o firmas) NUNCA se reemplazan con REPLACE: se fusionan vía upsertOs.
+    // [PULL PROTEGIDO] Folios existentes o trabajados localmente (cerrados, sucios,
+    // pendientes de push, con PDF o mediciones) NUNCA se reemplazan con REPLACE: se fusionan vía upsertOs.
     final protegidos = <String>{};
     try {
       final locales = await db.rawQuery('''
         SELECT folio_os FROM ordenes_servicio
         WHERE COALESCE(is_dirty, 0) = 1
-           OR UPPER(COALESCE(estado, '')) IN ('CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','FIRMADA')
-           OR UPPER(COALESCE(estatus, '')) IN ('CERRADO','CERRADA','COMPLETADA')
+           OR COALESCE(needs_push, 0) = 1
+           OR UPPER(COALESCE(estado, '')) IN ('CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','FIRMADA','ESCANEADA','PENDIENTE_FIRMA','REABIERTA')
+           OR UPPER(COALESCE(estatus, '')) IN ('CERRADO','CERRADA','COMPLETADA','ESCANEADA','PENDIENTE_FIRMA','PENDIENTE DE FIRMA')
+           OR (COALESCE(has_pdf, 0) = 1 AND COALESCE(pdf_subido, 0) = 0)
            OR COALESCE(pdf_path_local, '') <> ''
            OR COALESCE(pdf_b64_local, '') <> ''
            OR COALESCE(rep_json, '') NOT IN ('', '[]', 'null')
+           OR COALESCE(exc_json, '') NOT IN ('', '[]', 'null')
            OR COALESCE(exac_json, '') NOT IN ('', '[]', 'null')
+           OR COALESCE(partidas, '') NOT IN ('', '[]', 'null')
+           OR COALESCE(celdas_json, '') NOT IN ('', '[]', 'null')
            OR COALESCE(firma_cliente, '') <> ''
+           OR (folio_os IS NOT NULL AND TRIM(folio_os) <> '')
       ''');
       for (final r in locales) {
         final f = (r['folio_os'] as String? ?? '').trim();
@@ -1365,7 +1624,7 @@ class LocalDbService {
           }
         }
 
-        batch.insert('ordenes_servicio', safeRow, conflictAlgorithm: ConflictAlgorithm.replace);
+        batch.insert('ordenes_servicio', safeRow, conflictAlgorithm: ConflictAlgorithm.ignore);
         final dt = raw['datos_tecnicos_json'];
         final String dtStr = dt?.toString().trim() ?? '';
         final bool instrumentoVacioServidor = !esCerrada && (
@@ -1376,9 +1635,7 @@ class LocalDbService {
            (safeRow['modelo'] == null || safeRow['modelo'].toString().trim().isEmpty) &&
            (safeRow['tipo_instrumento'] == null || safeRow['tipo_instrumento'].toString().trim().isEmpty))
         );
-        if (instrumentoVacioServidor) {
-          batch.delete('borradores_captura', where: 'folio_os = ?', whereArgs: [folio]);
-        } else if (dtStr.isNotEmpty && dtStr != '{}') {
+        if (!instrumentoVacioServidor && dtStr.isNotEmpty && dtStr != '{}') {
           batch.insert('borradores_captura', {
             'folio_os': folio,
             'draft_json': dtStr,
@@ -1865,20 +2122,25 @@ class LocalDbService {
           return true;
         }
 
+        final int localNeedsPush = _toInt(ex['needs_push'], 0);
         final bool statusIsClosed = exEstatus == 'CERRADO' ||
             exEstatus == 'CERRADA' ||
             exEstatus == 'COMPLETADA' ||
-            {'CERRADO', 'CERRADA', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'COMPLETADA_FISICA', 'FIRMADA'}.contains(exEstado);
+            exEstatus == 'ESCANEADA' ||
+            exEstatus == 'PENDIENTE_FIRMA' ||
+            exEstatus == 'PENDIENTE DE FIRMA' ||
+            {'CERRADO', 'CERRADA', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'COMPLETADA_FISICA', 'FIRMADA', 'ESCANEADA', 'PENDIENTE_FIRMA', 'REABIERTA'}.contains(exEstado);
 
         final bool hasPdfPath = pdfPath != null && pdfPath.isNotEmpty;
         final bool hasPdfB64 = pdfB64 != null && pdfB64.isNotEmpty;
         final bool pdfDiskExists = await checkPdfExistsOnDisk(folio, pdfPath);
-        final bool hasLocalChanges = localIsDirty == 1;
+        final bool hasLocalChanges = localIsDirty == 1 || localNeedsPush == 1;
+        final bool esProtegido = esRegistroLocalProtegido(ex);
 
-        final bool tienePdfFirmadoLocal = statusIsClosed && (hasPdfPath || hasPdfB64 || pdfDiskExists);
+        final bool tienePdfFirmadoLocal = statusIsClosed && (hasPdfPath || hasPdfB64 || pdfDiskExists || _isNonEmptyVal(ex['firma_cliente']));
         final bool localIsClosed = srvEsCancelada
             ? tienePdfFirmadoLocal
-            : (statusIsClosed || hasPdfPath || hasPdfB64 || pdfDiskExists || hasLocalChanges);
+            : (statusIsClosed || hasPdfPath || hasPdfB64 || pdfDiskExists || hasLocalChanges || esProtegido);
 
         // REGLA 1 (REGLA DE ORO): CANDADO ESTRICTO CONTRA SOBRESCRITURA
         // SI la orden local ya está cerrada o fue trabajada localmente (tiene cambios pendientes o PDF):
@@ -1911,12 +2173,18 @@ class LocalDbService {
             if (ex['creado_formato_at'] != null && ex['creado_formato_at'].toString().trim().isNotEmpty) 'creado_formato_at': ex['creado_formato_at'],
             if (ex['creado_por'] != null && ex['creado_por'].toString().trim().isNotEmpty) 'creado_por': ex['creado_por'],
             if (ex['firmado_at'] != null && ex['firmado_at'].toString().trim().isNotEmpty) 'firmado_at': ex['firmado_at'],
-            'estado': (ex['estado'] != null && ex['estado'].toString().isNotEmpty && ex['estado'] != 'PROCESO')
+            'estado': (ex['estado'] != null && ex['estado'].toString().trim().isNotEmpty && ex['estado'].toString().trim().toUpperCase() != 'PROCESO')
                 ? ex['estado']
-                : 'COMPLETADA_DIGITAL',
-            'estatus': (exEstado == 'PENDIENTE_FIRMA' || exEstatus == 'PENDIENTE_FIRMA')
+                : ((statusIsClosed || hasPdfPath || hasPdfB64 || pdfDiskExists || _isNonEmptyVal(ex['firma_cliente']))
+                    ? 'COMPLETADA_DIGITAL'
+                    : (row['estado'] ?? ex['estado'] ?? 'PROCESO')),
+            'estatus': (exEstado == 'PENDIENTE_FIRMA' || exEstatus == 'PENDIENTE_FIRMA' || exEstatus == 'PENDIENTE DE FIRMA')
                 ? 'PENDIENTE_FIRMA'
-                : 'Cerrado',
+                : ((statusIsClosed || hasPdfPath || hasPdfB64 || pdfDiskExists || _isNonEmptyVal(ex['firma_cliente']))
+                    ? 'Cerrado'
+                    : ((ex['estatus'] != null && ex['estatus'].toString().trim().isNotEmpty)
+                        ? ex['estatus']
+                        : (row['estatus'] ?? 'Asignada'))),
             if (row['pendiente_firma'] != null && !statusIsClosed) 'pendiente_firma': row['pendiente_firma'],
             if (row['tecnico_recaba_firma_id'] != null) 'tecnico_recaba_firma_id': row['tecnico_recaba_firma_id'],
             if (row['tecnico_recaba_firma_nombre'] != null) 'tecnico_recaba_firma_nombre': row['tecnico_recaba_firma_nombre'],
@@ -1927,6 +2195,7 @@ class LocalDbService {
             if (ex['pdf_b64_local'] != null) 'pdf_b64_local': ex['pdf_b64_local'],
             if (ex['pdf_subido'] != null) 'pdf_subido': ex['pdf_subido'],
             if (ex['is_dirty'] != null) 'is_dirty': ex['is_dirty'],
+            if (ex['needs_push'] != null) 'needs_push': ex['needs_push'],
             if (ex['firma_tecnico'] != null) 'firma_tecnico': ex['firma_tecnico'],
             if (ex['firma_cliente'] != null) 'firma_cliente': ex['firma_cliente'],
             if (ex['firma_cliente_nombre'] != null) 'firma_cliente_nombre': ex['firma_cliente_nombre'],
@@ -1937,6 +2206,9 @@ class LocalDbService {
             if (ex['rep_json'] != null) 'rep_json': ex['rep_json'],
             if (ex['exc_json'] != null) 'exc_json': ex['exc_json'],
             if (ex['exac_json'] != null) 'exac_json': ex['exac_json'],
+            if (_isNonEmptyVal(ex['partidas'])) 'partidas': ex['partidas'],
+            if (_isNonEmptyVal(ex['celdas_json'])) 'celdas_json': ex['celdas_json'],
+            if (_isNonEmptyVal(ex['datos_tecnicos_json'])) 'datos_tecnicos_json': ex['datos_tecnicos_json'],
           };
 
           // Solo actualizar metadatos externos si el servidor confirma SUBIDA_SERVIDOR o AUDITADA_ADMIN
@@ -3003,6 +3275,19 @@ class LocalDbService {
         }
       }
       debugPrint('[LocalDB] savePdfPath exitoso para $folioKey (localId: $localId, path: $path, fecha: $hoy, syncCheck: $syncCheck)');
+      if (folioKey.isNotEmpty) {
+        if (isDirty == 1) {
+          final snapRow = await getOsByFolio(folioKey);
+          await guardarRespaldoEmergenciaLocal(folioKey, {
+            ...?snapRow,
+            ...sanitized,
+            'folio_os': folioKey,
+            'pdf_path_local': path,
+          });
+        } else if (uploadOk && isOnline) {
+          await eliminarRespaldoEmergenciaLocal(folioKey);
+        }
+      }
     } catch (e) {
       debugPrint('[LocalDB] Error en savePdfPath: $e');
     }
@@ -3383,6 +3668,9 @@ class LocalDbService {
       if (existingCols.contains('firmado_at')) {
         upd['firmado_at'] = firmadoIso;
       }
+      if (existingCols.contains('needs_push')) {
+        upd['needs_push'] = 1;
+      }
       if (fechaCreacionLogistica != null &&
           fechaCreacionLogistica.trim().isNotEmpty &&
           existingCols.contains('fecha_creacion_logistica')) {
@@ -3401,6 +3689,12 @@ class LocalDbService {
       'nombre_ing':    nombreIng,
       'puesto_ing':    puestoIng,
       'sincronizado':  0,
+    });
+    final snapAfterSign = await getOsByFolio(folio);
+    await guardarRespaldoEmergenciaLocal(folio, {
+      ...?snapAfterSign,
+      ...upd,
+      'folio_os': folio,
     });
   }
 
@@ -4038,9 +4332,32 @@ class LocalDbService {
     final r = await db.rawQuery('''
       SELECT COUNT(*) as c FROM ordenes_servicio 
       WHERE is_dirty = 1 
+         OR COALESCE(needs_push, 0) = 1
          OR sync_status = 'PENDIENTE'
          OR sync_status = 'PENDIENTE_ACTUALIZAR'
          OR (pdf_path_local IS NOT NULL AND (pdf_subido = 0 OR pdf_subido IS NULL) AND (estado IN ('COMPLETADA', 'COMPLETADA_DIGITAL', 'CERRADA', 'CERRADO', 'FIRMADA') OR estatus = 'Cerrado'))
+    ''');
+    return (r.first['c'] as int?) ?? 0;
+  }
+
+  /// Cantidad de órdenes firmadas / cerradas / con PDF local pendientes de subir al servidor.
+  Future<int> getPendingSignedCount() async {
+    final db = await _ensureInit();
+    final r = await db.rawQuery('''
+      SELECT COUNT(*) as c FROM ordenes_servicio
+      WHERE (
+        COALESCE(is_dirty, 0) = 1
+        OR COALESCE(needs_push, 0) = 1
+        OR sync_status IN ('PENDIENTE', 'PENDIENTE_ACTUALIZAR')
+        OR (COALESCE(pdf_path_local, '') <> '' AND COALESCE(pdf_subido, 0) = 0)
+      )
+      AND (
+        COALESCE(firma_cliente, '') <> ''
+        OR COALESCE(pdf_path_local, '') <> ''
+        OR COALESCE(has_pdf, 0) = 1
+        OR UPPER(COALESCE(estado, '')) IN ('FIRMADA', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'COMPLETADA_FISICA', 'CERRADO', 'CERRADA', 'PENDIENTE_FIRMA')
+        OR UPPER(COALESCE(estatus, '')) IN ('CERRADO', 'CERRADA', 'COMPLETADA', 'PENDIENTE_FIRMA', 'PENDIENTE DE FIRMA')
+      )
     ''');
     return (r.first['c'] as int?) ?? 0;
   }

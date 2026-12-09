@@ -47,6 +47,7 @@ class SyncService extends ChangeNotifier {
   SyncErrorKind? _lastErrorKind;
   bool      _sessionExpired = false;
   int       _pending   = 0;
+  int       _pendingSignedCount = 0;
   DateTime? _lastSync;
   int       _clientesCount = 0;
   int       _sucursalesCount = 0;
@@ -68,12 +69,28 @@ class SyncService extends ChangeNotifier {
   final Future<void> Function()? _testPullEquipos;
   final Future<void> Function()? _testPullFirma;
   final Future<void> Function()? _testClearInvalidToken;
+  final Future<int> Function()? _testPushPending;
 
   String? get errorMessage => _errorMessage;
   SyncErrorKind? get lastErrorKind => _lastErrorKind;
   bool get isOffline => _state == SyncState.offline;
   bool get sessionExpired => _sessionExpired;
+  int get pendingCount => _pending;
+  int get pendingSignedCount => _pendingSignedCount;
   int get syncedOrdersCount => _orders.length;
+
+  Future<int> refreshPendingCount() async {
+    try {
+      final totalPend = await LocalDbService.instance.getPendingCount();
+      final signedPend = await LocalDbService.instance.getPendingSignedCount();
+      _pending = totalPend;
+      _pendingSignedCount = signedPend;
+      notifyListeners();
+      return signedPend;
+    } catch (_) {
+      return _pendingSignedCount;
+    }
+  }
   int get syncedClientesCount => _clientesCount;
   int get syncedSucursalesCount => _sucursalesCount;
   List<String> get syncWarnings => List.unmodifiable(_syncWarnings);
@@ -112,7 +129,8 @@ class SyncService extends ChangeNotifier {
         _testPullAdminCatalogos = null,
         _testPullEquipos = null,
         _testPullFirma = null,
-        _testClearInvalidToken = null {
+        _testClearInvalidToken = null,
+        _testPushPending = null {
     if (autoStartMonitor) {
       startNetworkMonitor();
     }
@@ -132,6 +150,7 @@ class SyncService extends ChangeNotifier {
     Future<void> Function()? pullEquipos,
     Future<void> Function()? pullFirma,
     Future<void> Function()? clearInvalidToken,
+    Future<int> Function()? pushPending,
     List<Map<String, dynamic>> initialOrders = const [],
     int initialClientesCount = 0,
     int initialSucursalesCount = 0,
@@ -147,8 +166,10 @@ class SyncService extends ChangeNotifier {
         _testPullAdminCatalogos = pullAdminCatalogos,
         _testPullEquipos = pullEquipos,
         _testPullFirma = pullFirma,
-        _testClearInvalidToken = clearInvalidToken {
+        _testClearInvalidToken = clearInvalidToken,
+        _testPushPending = pushPending {
     _orders = List<Map<String, dynamic>>.from(initialOrders);
+    _updateCounters(_orders);
     _clientesCount = initialClientesCount;
     _sucursalesCount = initialSucursalesCount;
   }
@@ -238,7 +259,9 @@ class SyncService extends ChangeNotifier {
       setOrdersFromPull(localDbOrders);
       _clientesCount = await db.getConteoCatalogoClientes();
       _sucursalesCount = await db.getConteoCatalogoSucursales();
-      debugPrint('[Sync] Dashboard recargado incondicionalmente desde SQLite: ${localDbOrders.length} OS, $_clientesCount clientes, $_sucursalesCount direcciones');
+      _pending = await db.getPendingCount();
+      _pendingSignedCount = await db.getPendingSignedCount();
+      debugPrint('[Sync] Dashboard recargado incondicionalmente desde SQLite: ${localDbOrders.length} OS, $_clientesCount clientes, $_sucursalesCount direcciones (pendientes=$_pendingSignedCount)');
       notifyListeners();
     } catch (e) {
       debugPrint('[Sync cargarOrdenes] Error: $e');
@@ -275,6 +298,7 @@ class SyncService extends ChangeNotifier {
     int proceso = 0;
     int cerrado = 0;
     int fisico  = 0;
+    int pendSigned = 0;
 
     final db = LocalDbService.instance;
 
@@ -307,6 +331,20 @@ class SyncService extends ChangeNotifier {
         proceso++;
       }
 
+      final bool isDirtyOrNeedsPush = o['is_dirty'] == 1 ||
+          o['is_dirty'] == true ||
+          o['needs_push'] == 1 ||
+          o['needs_push'] == true ||
+          (o['sync_status']?.toString().trim().toUpperCase() == 'PENDIENTE') ||
+          (hasLocalPdf && o['pdf_subido'] != 1 && o['pdf_subido'] != true);
+      final bool hasFirmaOrCerrada = isCerrada ||
+          estado == 'PENDIENTE_FIRMA' ||
+          estatus == 'PENDIENTE_FIRMA' ||
+          (o['firma_cliente'] ?? '').toString().trim().isNotEmpty;
+      if (isDirtyOrNeedsPush && hasFirmaOrCerrada) {
+        pendSigned++;
+      }
+
       if (modalidad.contains('FISIC') || modalidad.contains('FÍSIC')) {
         fisico++;
       }
@@ -315,6 +353,7 @@ class SyncService extends ChangeNotifier {
     _kpiProceso = proceso;
     _kpiCerrado = cerrado;
     _kpiFisico  = fisico;
+    _pendingSignedCount = pendSigned;
   }
 
   SyncState get state         => _state;
@@ -531,6 +570,13 @@ class SyncService extends ChangeNotifier {
       }
 
       // ── Fase 1: PUSH — cada sub-operación aislada con timeout propio ──────
+      if (_testMode && _testPushPending != null) {
+        try {
+          await _testPushPending!();
+        } catch (e) {
+          debugPrint('[Sync TEST PUSH] Error ignorado: $e');
+        }
+      }
       if (!_testMode) {
         _message = 'Subiendo cambios locales...';
         notifyListeners();
@@ -548,7 +594,7 @@ class SyncService extends ChangeNotifier {
 
         try {
           final parcialesOk = await _pushInstrumentosParcialesPendientes()
-              .timeout(const Duration(seconds: 15), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 30), onTimeout: () => 0);
           if (parcialesOk > 0) {
             debugPrint('[Sync PUSH Parcial] $parcialesOk actualizaciones de instrumento enviadas');
           }
@@ -558,7 +604,7 @@ class SyncService extends ChangeNotifier {
 
         try {
           final pushed = await _pushPendientes()
-              .timeout(const Duration(seconds: 25), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 150), onTimeout: () => 0);
           debugPrint('[Sync PUSH] $pushed OS subidas');
         } catch (e) {
           debugPrint('[Sync PUSH pendientes] Error ignorado: $e');
@@ -566,7 +612,7 @@ class SyncService extends ChangeNotifier {
 
         try {
           final rehacerOk = await _pushRehacerPendientes()
-              .timeout(const Duration(seconds: 12), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 25), onTimeout: () => 0);
           if (rehacerOk > 0) debugPrint('[Sync PUSH REHACER] $rehacerOk reaperturas propagadas al servidor');
         } catch (e) {
           debugPrint('[Sync PUSH REHACER] Error ignorado: $e');
@@ -574,7 +620,7 @@ class SyncService extends ChangeNotifier {
 
         try {
           final resets = await _pushResetsPendientes()
-              .timeout(const Duration(seconds: 10), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 20), onTimeout: () => 0);
           if (resets > 0) debugPrint('[Sync PUSH RESET] $resets resets propagados al servidor');
         } catch (e) {
           debugPrint('[Sync PUSH RESET] Error ignorado: $e');
@@ -582,7 +628,7 @@ class SyncService extends ChangeNotifier {
 
         try {
           final canc = await _pushCancelacionesPendientes()
-              .timeout(const Duration(seconds: 12), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 25), onTimeout: () => 0);
           if (canc > 0) debugPrint('[Sync PUSH CANCELAR] $canc cancelaciones/reactivaciones sincronizadas');
         } catch (e) {
           debugPrint('[Sync PUSH CANCELAR] Error ignorado: $e');
@@ -590,15 +636,22 @@ class SyncService extends ChangeNotifier {
 
         try {
           final pfPushed = await _pushPendienteFirmaPendientes()
-              .timeout(const Duration(seconds: 20), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 40), onTimeout: () => 0);
           if (pfPushed > 0) debugPrint('[Sync PUSH PENDIENTE_FIRMA] $pfPushed órdenes pendientes de firma subidas');
         } catch (e) {
           debugPrint('[Sync PUSH PENDIENTE_FIRMA] Error ignorado: $e');
         }
 
         try {
+          await _pushFirmasPendientes()
+              .timeout(const Duration(seconds: 45), onTimeout: () {});
+        } catch (e) {
+          debugPrint('[Sync PUSH Firmas] Error ignorado: $e');
+        }
+
+        try {
           final pdfsPushed = await _subirPdfsPendientes()
-              .timeout(const Duration(seconds: 90), onTimeout: () => 0);
+              .timeout(const Duration(seconds: 180), onTimeout: () => 0);
           debugPrint('[Sync PUSH PDF] $pdfsPushed PDFs subidos');
         } catch (e) {
           debugPrint('[Sync PUSH PDF] Error ignorado: $e');
@@ -616,6 +669,9 @@ class SyncService extends ChangeNotifier {
         } catch (e) {
           debugPrint('[Sync PUSH Email] Error ignorado: $e');
         }
+        try {
+          _pendingSignedCount = await LocalDbService.instance.getPendingSignedCount();
+        } catch (_) {}
       }
 
       bool catalogStale = forceFull;
@@ -643,13 +699,6 @@ class SyncService extends ChangeNotifier {
           }
         } else {
           debugPrint('[Sync] Catálogos frescos (< 24h) — skip PUSH marcas/modelos');
-        }
-
-        try {
-          await _pushFirmasPendientes()
-              .timeout(const Duration(seconds: 10), onTimeout: () {});
-        } catch (e) {
-          debugPrint('[Sync PUSH Firmas] Error ignorado: $e');
         }
 
         final db = await LocalDbService.instance.database;
@@ -1005,13 +1054,10 @@ class SyncService extends ChangeNotifier {
   /// Alias para sincronizar todo el flujo (push órdenes, PDFs, correos y pull).
   Future<void> sincronizar() => performSync();
 
-  // ── Push: Subir OS con estado is_dirty=1 (solo las sucias) ─────────────────
-  //   Concurrencia: Future.wait envía hasta 3 órdenes en paralelo.
+  // ── Push: Subir OS con estado is_dirty=1 / needs_push=1 (secuencial con reintentos) ─
 
   Future<int> _pushPendientes() async {
     final db      = LocalDbService.instance;
-    // Consulta estricta: SOLO registros con cambios locales no sincronizados
-    // (is_dirty = 1 OR sync_status = 'PENDIENTE')
     final pending = await db.getOsPendientes();
 
     if (pending.isEmpty) {
@@ -1019,23 +1065,26 @@ class SyncService extends ChangeNotifier {
       return 0;
     }
 
-    debugPrint('[Sync PUSH] ${pending.length} pendientes → subida concurrente (lotes de 3)');
+    debugPrint('[Sync PUSH] ${pending.length} pendientes → subida secuencial garantizada con reintentos');
 
-    // Lotes de 3 en paralelo con timeout 10s por orden — según spec v3.1.20
-    const batchSize = 3;
     int uploaded = 0;
-
-    for (int i = 0; i < pending.length; i += batchSize) {
-      final batch = pending.sublist(
-          i, (i + batchSize) > pending.length ? pending.length : (i + batchSize));
-
-      final results = await Future.wait(
-        batch.map((os) =>
-            _subirUnaOrden(os)
-                .timeout(const Duration(seconds: 25), onTimeout: () => false)
-                .catchError((_) => false)),
-      );
-      uploaded += results.where((ok) => ok == true).length;
+    for (final os in pending) {
+      final folio = ((os['folio_os'] ?? os['folio']) as String? ?? '').trim();
+      bool ok = false;
+      for (int intento = 1; intento <= 2; intento++) {
+        try {
+          ok = await _subirUnaOrden(os)
+              .timeout(const Duration(seconds: 25), onTimeout: () => false);
+        } catch (e) {
+          debugPrint('[Sync PUSH] Error intento $intento para $folio: $e');
+          ok = false;
+        }
+        if (ok) break;
+        if (intento < 2) {
+          await Future.delayed(const Duration(milliseconds: 400));
+        }
+      }
+      if (ok) uploaded++;
     }
     return uploaded;
   }
@@ -1347,39 +1396,60 @@ class SyncService extends ChangeNotifier {
       }
 
       if (response != null && (response.statusCode == 200 || response.statusCode == 201)) {
+        Map<String, dynamic> respJson = {};
+        try {
+          final dec = jsonDecode(response.body);
+          if (dec is Map) respJson = Map<String, dynamic>.from(dec);
+        } catch (_) {}
+        if (respJson['ok'] == false) {
+          debugPrint('[PUSH] ❌ Servidor respondió ok=false para $folio: ${response.body}');
+          return false;
+        }
+        final bool envioFirmaCli = (os['firma_cliente'] ?? '').toString().trim().isNotEmpty;
+        if (envioFirmaCli &&
+            respJson.containsKey('firma_guardada') &&
+            respJson['firma_guardada'] != true) {
+          debugPrint('[PUSH] ❌ Servidor no confirmó firma_guardada=true para $folio; manteniendo pendiente.');
+          return false;
+        }
+
         bool pdfUploadedOk = false;
-        if (pdfFile != null && await pdfFile.exists()) {
+        final bool tienePdfLocal = pdfFile != null && await pdfFile.exists();
+        if (tienePdfLocal) {
           try {
             pdfUploadedOk = await ApiService.instance.uploadPdf(
               folio, pdfFile,
               osId: os['local_id'] as int?,
               data: payload,
-            ).timeout(const Duration(seconds: 25), onTimeout: () => false);
+            ).timeout(const Duration(seconds: 30), onTimeout: () => false);
           } catch (_) {}
         }
 
+        // Si había PDF local y falló la subida binaria, conservar dirty/needs_push para reintento
+        final bool todoConfirmado = !tienePdfLocal || pdfUploadedOk;
+
         final sqldb = await db.database;
-        // Solo aquí marcar como enviada en vista 'ordenes'
-        try {
-          await sqldb.update(
-            'ordenes',
-            {'sync_status': 'Enviada', 'needs_push': 0},
-            where: 'folio = ?',
-            whereArgs: [folio],
-          );
-        } catch (e) {
-          debugPrint('[PUSH] sqldb.update ordenes: $e');
+        if (todoConfirmado) {
+          try {
+            await sqldb.update(
+              'ordenes',
+              {'sync_status': 'Enviada', 'needs_push': 0},
+              where: 'folio = ?',
+              whereArgs: [folio],
+            );
+          } catch (e) {
+            debugPrint('[PUSH] sqldb.update ordenes: $e');
+          }
         }
 
-        // Y en tabla ordenes_servicio
         await sqldb.update(
           'ordenes_servicio',
           {
-            'sync_status': cerradaLocal ? 'Enviada' : 'SINCRONIZADO',
-            'needs_push': 0,
-            'is_dirty': 0,
-            'is_synced': 1,
-            if (cerradaLocal) 'sync_check_status': 'SUBIDA_SERVIDOR',
+            'sync_status': todoConfirmado ? (cerradaLocal ? 'Enviada' : 'SINCRONIZADO') : 'PENDIENTE',
+            'needs_push': todoConfirmado ? 0 : 1,
+            'is_dirty': todoConfirmado ? 0 : 1,
+            'is_synced': todoConfirmado ? 1 : 0,
+            if (cerradaLocal && todoConfirmado) 'sync_check_status': 'SUBIDA_SERVIDOR',
             if (pdfUploadedOk) 'pdf_subido': 1,
           },
           where: 'folio_os = ? OR folio = ?',
@@ -1387,15 +1457,21 @@ class SyncService extends ChangeNotifier {
         );
 
         updateLocalOrder(folio, {
-          'is_dirty': 0,
-          if (cerradaLocal) 'sync_check_status': 'SUBIDA_SERVIDOR',
-          'is_synced': 1,
-          'sync_status': cerradaLocal ? 'Enviada' : 'SINCRONIZADO',
-          'needs_push': 0,
+          'is_dirty': todoConfirmado ? 0 : 1,
+          if (cerradaLocal && todoConfirmado) 'sync_check_status': 'SUBIDA_SERVIDOR',
+          'is_synced': todoConfirmado ? 1 : 0,
+          'sync_status': todoConfirmado ? (cerradaLocal ? 'Enviada' : 'SINCRONIZADO') : 'PENDIENTE',
+          'needs_push': todoConfirmado ? 0 : 1,
           if (pdfUploadedOk) 'pdf_subido': 1,
         });
-        debugPrint('[PUSH] ✅ Folio $folio confirmado por backend (HTTP ${response.statusCode}) → Marcada como Enviada');
-        return true;
+
+        if (todoConfirmado) {
+          await db.eliminarRespaldoEmergenciaLocal(folio);
+          debugPrint('[PUSH] ✅ Folio $folio confirmado por backend (HTTP ${response.statusCode}) → respaldo limpiado');
+          return true;
+        }
+        debugPrint('[PUSH] ⚠️ Folio $folio sincronizado sin PDF (pendiente reintentar PDF)');
+        return false;
       } else {
         // Mantener en pendiente y arrojar log
         debugPrint('Error sincronizando folio $folio: ${response?.statusCode} - ${response?.body}');
@@ -1997,10 +2073,13 @@ class SyncService extends ChangeNotifier {
           debugPrint('[Sync] ✅ PDF binario subido exitosamente a Render para $folio');
           await db.markPdfSubido(osId ?? 0, folio: folio);
           await db.updateOsSyncCheckStatus(folio, 'SUBIDA_SERVIDOR', isSynced: 1, pdfSubido: 1);
+          await db.eliminarRespaldoEmergenciaLocal(folio);
           updateLocalOrder(folio, {
             'sync_check_status': 'SUBIDA_SERVIDOR',
             'is_synced': 1,
             'sync_status': 'SINCRONIZADO',
+            'is_dirty': 0,
+            'needs_push': 0,
             'pdf_subido': 1,
           });
           subidos++;
@@ -2327,290 +2406,12 @@ class SyncService extends ChangeNotifier {
             }).toList()
           : osList;
 
-      // ── Inserción en bloque con transacción atómica en SQLite ──────────────
+      // ── Inserción/fusión atómica protegida en SQLite (REGLA NEVER-WIPE) ───────
+      // Todos los registros ya existentes en SQLite pasan obligatoriamente por
+      // `upsertOs` + `mergeServerOrderPreservingLocal`; jamás se sobrescriben
+      // cambios sucios, firmas locales ni borradores activos desde Pull.
       final insertedCount = await db.insertOrdenesBatch(filteredList);
-      debugPrint('[Sync PULL] ✅ Guardadas $insertedCount órdenes en bloque atómico en SQLite');
-
-      // ── UPDATE directo obligatorio en SQLite local (PULL) ────────────────
-      final sqldb = await db.database;
-      final foliosColaParcial = await db.getFoliosEnColaInstrumentoParcial();
-      for (final remota in filteredList) {
-        final folio = (remota['folio_os'] ?? remota['folio'])?.toString().trim();
-        if (folio == null || folio.isEmpty) continue;
-        final bool tieneParcialPendiente = foliosColaParcial.contains(folio);
-
-        final String estatusRemoto = (remota['estatus'] ?? remota['estado'] ?? 'Asignada').toString();
-        final String estadoRemotoRaw = (remota['estado'] ?? '').toString().trim();
-        final String? pdfUrl = remota['pdf_url']?.toString().trim();
-        final bool esPendienteFirma = remota['pendiente_firma'] == true ||
-            remota['pendiente_firma'] == 1 ||
-            estadoRemotoRaw.toUpperCase() == 'PENDIENTE_FIRMA' ||
-            estatusRemoto.toUpperCase() == 'PENDIENTE_FIRMA';
-
-        final localPdf = await db.resolvePdfPathFromDisk(folio);
-        final bool localPdfFile = !esPendienteFirma &&
-            localPdf != null &&
-            File(localPdf).existsSync() &&
-            File(localPdf).lengthSync() > 500;
-
-        // Comprobar existencia real de PDF sin descargar blobs Base64 en listado
-        final bool tienePdfRemoto = !esPendienteFirma &&
-            ((remota['tiene_pdf'] == true || remota['tiene_pdf'] == 1) ||
-                (remota['has_pdf'] == true || remota['has_pdf'] == 1) ||
-                (pdfUrl != null && pdfUrl.isNotEmpty && !pdfUrl.contains('null') && !pdfUrl.contains('404')));
-        final bool tienePdf = localPdfFile || tienePdfRemoto;
-
-        final int hasPdfVal = tienePdf ? 1 : 0;
-        final String estatusFinal = esPendienteFirma
-            ? 'PENDIENTE_FIRMA'
-            : (tienePdf
-                ? (estatusRemoto.isNotEmpty ? estatusRemoto : 'Cerrado')
-                : (estatusRemoto.isNotEmpty ? estatusRemoto : 'Asignada'));
-        final String estadoFinal = esPendienteFirma
-            ? 'PENDIENTE_FIRMA'
-            : (tienePdf
-                ? 'COMPLETADA_DIGITAL'
-                : (estadoRemotoRaw.isNotEmpty ? estadoRemotoRaw : 'PROCESO'));
-        final String tecnicoFinal = (remota['tecnico'] ?? remota['tecnico_nombre'] ?? '').toString();
-        final String modalidadFinal = (remota['modalidad'] ?? 'Digital').toString();
-        final String? pdfUrlFinal = tienePdf ? pdfUrl : null;
-        final int pendienteFirmaInt = esPendienteFirma ? 1 : 0;
-        final int? recabaIdVal = int.tryParse('${remota['tecnico_recaba_firma_id'] ?? ''}');
-        final String? recabaNomVal = remota['tecnico_recaba_firma_nombre']?.toString().trim();
-        final String? asignadoFirmaPorVal = remota['asignado_firma_por']?.toString().trim();
-        final String? fechaAsigFirmaVal = remota['fecha_asignacion_firma']?.toString().trim();
-        final String? firmaRecabadaPorVal = remota['firma_recabada_por']?.toString().trim();
-        final String? firmaTecRemota = (remota['firma_tecnico'] ?? remota['firma_tecnico_b64'])?.toString().trim();
-
-        final rawIdTec = int.tryParse(remota['id_tecnico']?.toString() ?? remota['tecnico_id']?.toString() ?? '');
-        int? idTecnicoVal = rawIdTec;
-        if (idTecnicoVal == null || idTecnicoVal <= 0) {
-          final tecNorm = normalizarTexto(tecnicoFinal);
-          if (tecNorm.contains('nestor')) idTecnicoVal = 9;
-          else if (tecNorm.contains('terrazas')) idTecnicoVal = 10;
-          else if (tecNorm.contains('guevara') || tecNorm.contains('daikki')) idTecnicoVal = 8;
-          else if (tecNorm.contains('fernando')) idTecnicoVal = 4;
-          else if (tecNorm.contains('segovia') || tecNorm.contains('alessandro')) idTecnicoVal = 7;
-          else if (tecNorm.contains('jimenez') || tecNorm.contains('jhonny')) idTecnicoVal = 44;
-          else if (tecNorm.contains('landaverde')) idTecnicoVal = 171;
-          else if (tecNorm.contains('adriana')) idTecnicoVal = 11;
-          else if (tecNorm.contains('jessica')) idTecnicoVal = 1;
-          else if (tecNorm.contains('ivan')) idTecnicoVal = 2;
-        }
-
-        String? partidasVal;
-        final rawPartidas = remota['partidas'] ?? remota['refacciones'] ?? remota['items'];
-        if (rawPartidas is String && rawPartidas.trim().isNotEmpty) {
-          partidasVal = rawPartidas;
-        } else if (rawPartidas is List && rawPartidas.isNotEmpty) {
-          partidasVal = jsonEncode(rawPartidas);
-        } else if (remota['datos_tecnicos_json'] != null) {
-          try {
-            final dtObj = remota['datos_tecnicos_json'] is String
-                ? jsonDecode(remota['datos_tecnicos_json'])
-                : remota['datos_tecnicos_json'];
-            if (dtObj is Map) {
-              final cand = dtObj['partidas'] ?? dtObj['refacciones'] ?? dtObj['items'];
-              if (cand is List) {
-                partidasVal = jsonEncode(cand);
-              } else if (cand is String) {
-                partidasVal = cand;
-              }
-            }
-          } catch (_) {}
-        }
-        final String? tipoDocVal = (remota['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.startsWith('RMA') ? 'RMA' : (folio.startsWith('RE') ? 'RE' : (folio.startsWith('LP') ? 'LP' : (folio.startsWith('LV') ? 'LV' : 'OS')))))))?.toString();
-        final String? dtVal = remota['datos_tecnicos_json']?.toString();
-
-        // 1. UPDATE directo en 'ordenes' (mediante trigger INSTEAD OF UPDATE) exactamente como pide el spec
-        try {
-          await sqldb.rawUpdate('''
-            UPDATE ordenes 
-            SET estatus = ?, 
-                tecnico = ?, 
-                has_pdf = ?, 
-                pdf_url = ?, 
-                modalidad = ?,
-                sync_status = 'Sincronizado'
-            WHERE folio = ?
-          ''', [
-            estatusFinal,
-            tecnicoFinal,
-            hasPdfVal,
-            pdfUrlFinal,
-            modalidadFinal,
-            folio,
-          ]);
-        } catch (e) {
-          debugPrint('[Sync PULL rawUpdate ordenes] Error: $e');
-        }
-
-        final int srvCorreoEnv = (remota['correo_enviado'] == true || remota['correo_enviado'] == 1 || remota['correo_enviado'] == '1' || remota['email_enviado'] == true || remota['email_enviado'] == 1 || remota['email_enviado'] == '1') ? 1 : 0;
-        final String? srvCorreoDest = (remota['correo_destino'] ?? remota['correo_cliente'])?.toString().trim();
-        final String srvCorreoCc = (remota['correo_cc']?.toString().trim().isNotEmpty == true)
-            ? remota['correo_cc'].toString().trim()
-            : 'recepcion@basculaspesa.com.mx';
-        final String srvFechaCorreo = formatearFechaHoraMexico(
-          remota['fecha_envio_correo'] ?? remota['fecha_envio_email'],
-        );
-
-        final int? srvId = int.tryParse('${remota['id'] ?? ''}');
-        final String? srvFecha = remota['fecha']?.toString();
-        final String? srvDireccion = remota['direccion']?.toString();
-
-        // 2. UPDATE directo en ordenes_servicio
-        final updatedCount = await sqldb.rawUpdate('''
-          UPDATE ordenes_servicio 
-          SET id = COALESCE(?, id),
-              fecha = COALESCE(NULLIF(?, ''), fecha),
-              direccion = COALESCE(NULLIF(?, ''), direccion),
-              estatus = ?, 
-              estado = CASE WHEN ? = 1 THEN 'COMPLETADA_DIGITAL' ELSE COALESCE(?, estado) END,
-              tecnico = ?, 
-              id_tecnico = COALESCE(?, id_tecnico),
-              has_pdf = ?, 
-              pdf_url = ?, 
-              modalidad = ?,
-              sync_status = 'Sincronizado',
-              sync_check_status = CASE WHEN ? = 1 THEN 'SUBIDA_SERVIDOR' ELSE sync_check_status END,
-              is_synced = 1,
-              is_dirty = 0,
-              needs_push = 0,
-              partidas = COALESCE(?, partidas),
-              tipo_documento = COALESCE(?, tipo_documento),
-              cantidad_celdas = COALESCE(?, cantidad_celdas),
-              celdas_json = CASE WHEN ? = 1 THEN celdas_json ELSE COALESCE(?, celdas_json) END,
-              datos_tecnicos_json = CASE WHEN ? = 1 THEN datos_tecnicos_json ELSE COALESCE(?, datos_tecnicos_json) END,
-              correo_enviado = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(correo_enviado, 0) END,
-              email_enviado = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_enviado, 0) END,
-              correo_destino = COALESCE(NULLIF(?, ''), correo_destino, correo_cliente),
-              correo_cliente = COALESCE(NULLIF(?, ''), correo_cliente, correo_destino),
-              correo_cc = COALESCE(NULLIF(?, ''), correo_cc, 'recepcion@basculaspesa.com.mx'),
-              fecha_envio_correo = COALESCE(NULLIF(?, ''), fecha_envio_correo, fecha_envio_email),
-              fecha_envio_email = COALESCE(NULLIF(?, ''), fecha_envio_email, fecha_envio_correo),
-              pendiente_firma = ?,
-              tecnico_recaba_firma_id = ?,
-              tecnico_recaba_firma_nombre = NULLIF(?, ''),
-              asignado_firma_por = COALESCE(NULLIF(?, ''), asignado_firma_por),
-              fecha_asignacion_firma = COALESCE(NULLIF(?, ''), fecha_asignacion_firma),
-              firma_recabada_por = COALESCE(NULLIF(?, ''), firma_recabada_por),
-              firma_tecnico = COALESCE(NULLIF(?, ''), firma_tecnico)
-          WHERE folio_os = ? OR folio = ?
-        ''', [
-          srvId,
-          srvFecha ?? '',
-          srvDireccion ?? '',
-          estatusFinal,
-          hasPdfVal,
-          estadoFinal,
-          tecnicoFinal,
-          idTecnicoVal,
-          hasPdfVal,
-          pdfUrlFinal,
-          modalidadFinal,
-          hasPdfVal,
-          partidasVal,
-          tipoDocVal,
-          int.tryParse('${remota['cantidad_celdas'] ?? ''}'),
-          tieneParcialPendiente ? 1 : 0,
-          remota['celdas_json']?.toString(),
-          tieneParcialPendiente ? 1 : 0,
-          dtVal,
-          srvCorreoEnv,
-          srvCorreoEnv,
-          srvCorreoDest ?? '',
-          srvCorreoDest ?? '',
-          srvCorreoCc,
-          srvFechaCorreo,
-          srvFechaCorreo,
-          pendienteFirmaInt,
-          recabaIdVal,
-          recabaNomVal ?? '',
-          asignadoFirmaPorVal ?? '',
-          fechaAsigFirmaVal ?? '',
-          firmaRecabadaPorVal ?? '',
-          firmaTecRemota ?? '',
-          folio,
-          folio,
-        ]);
-
-        // Si la orden viene en ASIGNADA / En Proceso (no cerrada) y el servidor trae datos de instrumento vacíos,
-        // sobrescribir las columnas locales incluso si vienen vacías ('') o null y limpiar borrador viejo,
-        // EXCEPTO cuando hay datos parciales de instrumento pendientes de subir.
-        if (hasPdfVal == 0 && !tieneParcialPendiente && !esPendienteFirma) {
-          final String srvMarca = (remota['marca'] ?? '').toString().trim();
-          final String srvModelo = (remota['modelo'] ?? '').toString().trim();
-          final String srvNs = (remota['ns'] ?? remota['serie'] ?? '').toString().trim();
-          final String srvIdEq = (remota['id_equipo'] ?? '').toString().trim();
-          final String srvUbic = (remota['ubicacion'] ?? '').toString().trim();
-          final String srvTipoInst = (remota['tipo_instrumento'] ?? '').toString().trim();
-          final bool srvLimpio = (dtVal != null && dtVal.contains('instrumento_limpio_manual')) ||
-              (srvMarca.isEmpty && srvModelo.isEmpty && srvTipoInst.isEmpty);
-          if (srvLimpio) {
-            try {
-              await sqldb.rawUpdate('''
-                UPDATE ordenes_servicio
-                SET marca = ?,
-                    modelo = ?,
-                    ns = ?,
-                    id_equipo = ?,
-                    ubicacion = ?,
-                    tipo_instrumento = ?,
-                    alcance_max = NULL,
-                    div_minima = NULL,
-                    instrumento_capacidad = '',
-                    instrumento_division = '',
-                    aplica_excentricidad = 1,
-                    usa_sustitucion = 0
-                WHERE (folio_os = ? OR folio = ?)
-                  AND UPPER(COALESCE(estado, '')) NOT IN ('CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','FIRMADA')
-                  AND COALESCE(pdf_path_local, '') = ''
-              ''', [srvMarca, srvModelo, srvNs, srvIdEq, srvUbic, srvTipoInst, folio, folio]);
-              await sqldb.delete('borradores_captura', where: 'folio_os = ?', whereArgs: [folio]);
-            } catch (e) {
-              debugPrint('[Sync PULL] Limpieza de instrumento vacío ($folio): $e');
-            }
-          }
-        }
-
-        if (updatedCount == 0) {
-          await sqldb.insert('ordenes_servicio', {
-            'id': srvId,
-            'folio_os': folio,
-            'folio': folio,
-            'fecha': srvFecha,
-            'estatus': estatusFinal,
-            'estado': estadoFinal,
-            'tecnico': tecnicoFinal,
-            'id_tecnico': idTecnicoVal,
-            'cliente': (remota['cliente'] ?? remota['cliente_nombre'] ?? '').toString(),
-            'sucursal': (remota['sucursal'] ?? remota['sucursal_nombre'] ?? '').toString(),
-            'direccion': srvDireccion,
-            'tipo_servicio': (remota['tipo_servicio'] ?? remota['tipo_servicio_nombre'] ?? '').toString(),
-            'has_pdf': hasPdfVal,
-            'pdf_url': pdfUrlFinal,
-            'modalidad': modalidadFinal,
-            'sync_status': 'Sincronizado',
-            'sync_check_status': tienePdf ? 'SUBIDA_SERVIDOR' : 'ASIGNADA',
-            'is_synced': 1,
-            'is_dirty': 0,
-            'needs_push': 0,
-            'partidas': partidasVal,
-            'tipo_documento': tipoDocVal,
-            if (remota['cantidad_celdas'] != null) 'cantidad_celdas': int.tryParse('${remota['cantidad_celdas']}') ?? 1,
-            if (remota['celdas_json'] != null) 'celdas_json': remota['celdas_json'].toString(),
-            'datos_tecnicos_json': dtVal,
-            'pendiente_firma': pendienteFirmaInt,
-            if (recabaIdVal != null) 'tecnico_recaba_firma_id': recabaIdVal,
-            if (recabaNomVal != null && recabaNomVal.isNotEmpty) 'tecnico_recaba_firma_nombre': recabaNomVal,
-            if (asignadoFirmaPorVal != null && asignadoFirmaPorVal.isNotEmpty) 'asignado_firma_por': asignadoFirmaPorVal,
-            if (fechaAsigFirmaVal != null && fechaAsigFirmaVal.isNotEmpty) 'fecha_asignacion_firma': fechaAsigFirmaVal,
-            if (firmaRecabadaPorVal != null && firmaRecabadaPorVal.isNotEmpty) 'firma_recabada_por': firmaRecabadaPorVal,
-            if (firmaTecRemota != null && firmaTecRemota.isNotEmpty) 'firma_tecnico': firmaTecRemota,
-            'updated_at': remota['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
-          });
-        }
-      }
+      debugPrint('[Sync PULL] ✅ Guardadas/fusionadas $insertedCount órdenes de forma segura en SQLite');
 
       // Solo DESPUÉS de confirmar que se insertaron registros con éxito, actualizar en UTC:
       if (insertedCount > 0) {
