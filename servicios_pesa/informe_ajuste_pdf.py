@@ -443,19 +443,62 @@ def _draw_kv_grid_wrapped(
 # -----------------------------------------------------------------------------
 # Helpers de inferencia y gráficos vectoriales para Hoja 2 (Excentricidad)
 # -----------------------------------------------------------------------------
+LEYENDA_NO_EXC_OTRO = "Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica."
+
 _NO_APLICA_META: Dict[str, Tuple[str, str]] = {
     "tolva": ("Tolva", "Tolva - pesaje de carga estática"),
     "tanque": ("Tanque", "Tanque - pesaje de carga estática"),
     "silo": ("Silo", "Silo - pesaje de carga estática"),
     "grua": ("Grúa / Colgante", "Grúa / Colgante - pesaje de carga suspendida"),
     "patin": ("Patín / Transpaleta", "Patín / Transpaleta - pesaje móvil de carga"),
+    "otro": ("Otro", LEYENDA_NO_EXC_OTRO),
 }
+
+
+def _resolver_tipo_instrumento_limpio(datos: Dict[str, Any], default: str = "Báscula electrónica") -> str:
+    """Retorna el tipo de instrumento real, resolviendo 'Otro' a su especificación."""
+    raw = str(datos.get("tipo_instrumento") or datos.get("tipo_equipo") or "").strip()
+    if raw.lower() in ("otro", "otro (especificar)"):
+        espec = str(
+            datos.get("tipo_instrumento_otro")
+            or datos.get("excentricidad_otro_especificacion")
+            or ""
+        ).strip()
+        if espec and espec.lower() not in ("otro", "otro (especificar)"):
+            return espec
+        return default
+    return raw or default
 
 
 def _inferir_tipo_no_aplica_informe(datos: Dict[str, Any]) -> Tuple[str, str, str]:
     """Determina `(clave, etiqueta, descripcion)` cuando no aplica excentricidad."""
+    ico = str(datos.get("excentricidad_icono") or "").strip().upper()
+    if ico == "OTRO":
+        etiq, desc = _NO_APLICA_META["otro"]
+        return ("otro", etiq, desc)
+    if ico in ("GRUA", "PATIN", "TANQUE", "TOLVA", "SILO"):
+        key_ico = ico.lower()
+        etiq, desc = _NO_APLICA_META[key_ico]
+        return (key_ico, etiq, desc)
+
+    motivo_exp = str(
+        datos.get("motivo_no_excentricidad")
+        or datos.get("tipo_no_apto")
+        or datos.get("motivo_no_aplica")
+        or datos.get("tipo_no_aplica_exc")
+        or ""
+    ).strip()
+    if motivo_exp.lower() in (
+        "otro",
+        "otro (especificar)",
+        "otro (sin ícono — especificar)",
+        "otro (sin icono — especificar)",
+    ):
+        etiq, desc = _NO_APLICA_META["otro"]
+        return ("otro", etiq, desc)
+
     candidates = [
-        str(datos.get("motivo_no_excentricidad") or ""),
+        motivo_exp,
         str(datos.get("tipo_instrumento") or ""),
         str(datos.get("tipo_equipo") or ""),
     ]
@@ -479,13 +522,23 @@ def _inferir_tipo_no_aplica_informe(datos: Dict[str, Any]) -> Tuple[str, str, st
             etiq, desc = _NO_APLICA_META["tolva"]
             return ("tolva", etiq, desc)
 
+    if str(datos.get("excentricidad_otro_especificacion") or "").strip() or motivo_exp:
+        etiq, desc = _NO_APLICA_META["otro"]
+        return ("otro", etiq, desc)
+
     etiq, desc = _NO_APLICA_META["tolva"]
     return ("tolva", etiq, desc)
 
 
 def _es_instrumento_sin_excentricidad_explicito(datos: Dict[str, Any]) -> bool:
-    """True si el tipo/motivo explícito corresponde a Tolva, Tanque, Silo, Grúa o Patín."""
-    txt = f"{datos.get('motivo_no_excentricidad') or ''} {datos.get('tipo_instrumento') or ''}".lower()
+    """True si el tipo/motivo explícito indica que no aplica excentricidad."""
+    ico = str(datos.get("excentricidad_icono") or "").strip().upper()
+    if ico in ("OTRO", "TOLVA", "TANQUE", "SILO", "GRUA", "PATIN"):
+        return True
+    motivo_low = str(datos.get("motivo_no_excentricidad") or "").strip().lower()
+    if motivo_low in ("otro", "otro (especificar)") or bool(str(datos.get("excentricidad_otro_especificacion") or "").strip()):
+        return True
+    txt = f"{motivo_low} {datos.get('tipo_instrumento') or ''}".lower()
     return any(k in txt for k in ("tolva", "tanque", "silo", "grua", "grúa", "gancho", "colgante", "patin", "patín", "transpaleta"))
 
 
@@ -1104,7 +1157,8 @@ def _draw_grafica_error_linealidad(
     col_zero = colors.HexColor("#9CA3AF")
     col_emt_fill = colors.HexColor("#F8FAFC")
     col_emt_line = colors.HexColor("#94A3B8")
-    col_err_ini = colors.HexColor("#64748B")
+    col_lect_ini = PESA_RED
+    col_lect_fin = colors.HexColor("#16A34A")
 
     # Contenedor blanco sobrio + banda de cabecera con acento lateral rojo
     d.add(Rect(0, 0, width, box_h, fillColor=colors.white, strokeColor=col_border, strokeWidth=0.6))
@@ -1112,34 +1166,44 @@ def _draw_grafica_error_linealidad(
     hdr_y = box_h - hdr_h
     d.add(Rect(0, hdr_y, width, hdr_h, fillColor=col_hdr_bg, strokeColor=col_border, strokeWidth=0.55))
     d.add(Rect(0, hdr_y, 2.0 * mm, hdr_h, fillColor=col_red, strokeColor=None, strokeWidth=0))
+    titulo_graf = "GRÁFICA DE PRUEBA DE LINEALIDAD"
+    titulo_fs = 7.8 if width >= 460 else 7.1
     d.add(
         String(
             4.0 * mm,
             hdr_y + 4.8,
-            "GRÁFICA DE ERROR DE LINEALIDAD",
+            titulo_graf,
             fontName=FONT_BOLD,
-            fontSize=7.8 if width >= 460 else 7.1,
+            fontSize=titulo_fs,
             fillColor=col_dark,
         )
     )
 
-    # Leyenda horizontal compacta integrada arriba a la derecha (7.0 pt)
+    # Leyenda horizontal compacta integrada arriba a la derecha (7.0 pt, sin solapamiento)
     leg_fs = 7.0
     leg_y = hdr_y + 7.7
-    x_it3 = width - 92.0
-    d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_red, strokeWidth=1.6))
-    d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.4))
-    d.add(String(x_it3 + 17.5, hdr_y + 5.0, "Error final (Después)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+    lbl_fin = "Lectura final"
+    lbl_ini = "Lectura inicial"
+    lbl_emt = "±EMT en servicio (NOM-010)"
 
-    x_it2 = x_it3 - 86.0
-    d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
-    d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=0.9))
-    d.add(String(x_it2 + 17.5, hdr_y + 5.0, "Error inicial (Antes)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+    w_fin = pdfmetrics.stringWidth(lbl_fin, FONT_REGULAR, leg_fs)
+    x_it3 = width - 8.0 - w_fin - 17.5
+    d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_lect_fin, strokeWidth=1.7))
+    d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.4))
+    d.add(String(x_it3 + 17.5, hdr_y + 5.0, lbl_fin, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
-    x_it1 = x_it2 - 114.0
-    if x_it1 >= 170.0:
+    w_ini = pdfmetrics.stringWidth(lbl_ini, FONT_REGULAR, leg_fs)
+    x_it2 = x_it3 - 12.0 - w_ini - 17.5
+    d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
+    d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=0.95))
+    d.add(String(x_it2 + 17.5, hdr_y + 5.0, lbl_ini, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+    w_emt = pdfmetrics.stringWidth(lbl_emt, FONT_REGULAR, leg_fs)
+    x_it1 = x_it2 - 12.0 - w_emt - 17.5
+    title_end_x = 4.0 * mm + pdfmetrics.stringWidth(titulo_graf, FONT_BOLD, titulo_fs) + 10.0
+    if x_it1 >= title_end_x:
         d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
-        d.add(String(x_it1 + 17.5, hdr_y + 5.0, "±EMT en servicio (NOM-010)", fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+        d.add(String(x_it1 + 17.5, hdr_y + 5.0, lbl_emt, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
     u_lbl = _clean_pdf_txt(unidad_med or "kg", "kg")
     e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
@@ -1168,7 +1232,7 @@ def _draw_grafica_error_linealidad(
             String(
                 px0 + pw / 2.0,
                 mid_y + 4.5,
-                "Capture puntos de linealidad para visualizar la gráfica de error.",
+                "Capture puntos de linealidad para visualizar la gráfica de prueba de linealidad.",
                 fontName=FONT_REGULAR,
                 fontSize=7.5,
                 fillColor=TEXT_LABEL,
@@ -1334,10 +1398,10 @@ def _draw_grafica_error_linealidad(
                 )
                 last_lbl_x = xx
 
-    # 3. Serie Error Inicial (Antes): polilínea recortada al marco + cuadrados huecos / indicadores ▲▼
+    # 3. Serie Lectura Inicial (Antes, Rojo #C8102E): polilínea recortada al marco + cuadrados huecos / indicadores ▲▼
     if len(pts_ini) >= 2:
         ini_flat = [coord for xv, yv in pts_ini for coord in (_mx(xv), _my(yv))]
-        d.add(PolyLine(ini_flat, strokeColor=col_err_ini, strokeWidth=1.2, strokeDashArray=[4, 2]))
+        d.add(PolyLine(ini_flat, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
 
     placed_top: List[Tuple[float, float]] = []
     placed_bot: List[Tuple[float, float]] = []
@@ -1345,7 +1409,7 @@ def _draw_grafica_error_linealidad(
         cx_p = _mx(xv)
         if not modo_pico_acotado or abs(yv) <= y_max + 1e-12:
             cy_p = _my(yv)
-            d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_err_ini, strokeWidth=1.0))
+            d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=1.0))
         else:
             is_up = yv > 0.0
             tip_y = (py1 - 0.6) if is_up else (py0 + 0.6)
@@ -1356,7 +1420,7 @@ def _draw_grafica_error_linealidad(
                 up=is_up,
                 half_w=3.2,
                 height=4.8,
-                fill_color=col_err_ini,
+                fill_color=col_lect_ini,
                 stroke_color=colors.white,
                 stroke_width=0.45,
             )
@@ -1396,25 +1460,25 @@ def _draw_grafica_error_linealidad(
                     peak_lbl,
                     fontName=FONT_BOLD,
                     fontSize=6.4,
-                    fillColor=col_err_ini,
+                    fillColor=col_lect_ini,
                     textAnchor="middle",
                 )
             )
 
-    # 4. Serie Error Final (Después): polilínea sólida roja + círculos rellenos siempre visibles encima
+    # 4. Serie Lectura Final (Después, Verde #16A34A): polilínea sólida + círculos rellenos siempre visibles encima
     if len(pts_fin) >= 2:
         fin_flat = [coord for xv, yv in pts_fin for coord in (_mx(xv), _my(yv))]
-        d.add(PolyLine(fin_flat, strokeColor=col_red, strokeWidth=1.6))
+        d.add(PolyLine(fin_flat, strokeColor=col_lect_fin, strokeWidth=1.7))
     for xv, yv in pts_fin:
         cx_p, cy_p = _mx(xv), _my(yv)
-        d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.45))
+        d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.45))
 
     # 5. Nota discreta cuando existe acotación de picos iniciales extremos
     if modo_pico_acotado:
         note_fs = 6.5
         t_pre = f"Escala ajustada a d = {d_fmt} {u_lbl} ("
         t_mid = "/"
-        t_suf = " indica error inicial fuera de escala)"
+        t_suf = " indica lectura inicial fuera de escala)"
         w_pre = pdfmetrics.stringWidth(t_pre, FONT_REGULAR, note_fs)
         w_mid = pdfmetrics.stringWidth(t_mid, FONT_REGULAR, note_fs)
         w_suf = pdfmetrics.stringWidth(t_suf, FONT_REGULAR, note_fs)
@@ -1424,11 +1488,11 @@ def _draw_grafica_error_linealidad(
         y_note = 2.6
         d.add(String(x_note, y_note, t_pre, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
         x_cur = x_note + w_pre
-        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 4.5, up=True, half_w=2.1, height=4.0, fill_color=col_err_ini, stroke_color=None, stroke_width=0)
+        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 4.5, up=True, half_w=2.1, height=4.0, fill_color=col_lect_ini, stroke_color=None, stroke_width=0)
         x_cur += tri_slot
         d.add(String(x_cur, y_note, t_mid, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
         x_cur += w_mid
-        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 0.5, up=False, half_w=2.1, height=4.0, fill_color=col_err_ini, stroke_color=None, stroke_width=0)
+        _add_vector_triangle(d, x_cur + tri_slot / 2.0, y_note + 0.5, up=False, half_w=2.1, height=4.0, fill_color=col_lect_ini, stroke_color=None, stroke_width=0)
         x_cur += tri_slot
         d.add(String(x_cur, y_note, t_suf, fontName=FONT_REGULAR, fontSize=note_fs, fillColor=TEXT_LABEL))
 
@@ -1550,7 +1614,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             [
                 ("ID / Tag", _clean_pdf_txt(datos.get("id_instrumento")), None),
                 ("Ubicación", _clean_pdf_txt(datos.get("ubicacion")), None),
-                ("Tipo de Instrumento", _clean_pdf_txt(datos.get("tipo_instrumento") or "Báscula electrónica"), None),
+                ("Tipo de Instrumento", _clean_pdf_txt(_resolver_tipo_instrumento_limpio(datos)), None),
             ],
             [
                 ("Capacidad Máxima (Máx)", _fmt_num(cap_max, unidad_med), None),
@@ -2098,42 +2162,68 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         y = min(end_left_y, y - block_h) - 6.5
     else:
         tipo_key, tipo_etiq, tipo_desc = _inferir_tipo_no_aplica_informe(datos)
-        card_h = 20.5 * mm
-        c.setFillColor(SUMMARY_BG)
-        c.setStrokeColor(SUMMARY_BORDER)
-        c.setLineWidth(0.6)
-        c.roundRect(margin, y - card_h, usable_w, card_h, 1.8 * mm, stroke=1, fill=1)
-        # Barra de acento lateral sutil
-        c.setFillColor(PESA_RED)
-        c.rect(margin, y - card_h, 1.8 * mm, card_h, stroke=0, fill=1)
+        if tipo_key == "otro":
+            card_h = 18.0 * mm
+            c.setFillColor(SUMMARY_BG)
+            c.setStrokeColor(SUMMARY_BORDER)
+            c.setLineWidth(0.6)
+            c.roundRect(margin, y - card_h, usable_w, card_h, 1.8 * mm, stroke=1, fill=1)
+            c.setFillColor(PESA_RED)
+            c.rect(margin, y - card_h, 1.8 * mm, card_h, stroke=0, fill=1)
 
-        # Gráfico vectorial izquierdo del tipo de instrumento
-        icon_zone_w = 34 * mm
-        _draw_no_aplica_instrument_icon(c, margin + 2 * mm + icon_zone_w / 2.0, y - card_h / 2.0, tipo_key)
-        c.setStrokeColor(LINE_GRAY)
-        c.setLineWidth(0.6)
-        c.line(margin + 2 * mm + icon_zone_w, y - 2.5 * mm, margin + 2 * mm + icon_zone_w, y - card_h + 2.5 * mm)
+            c.setFillColor(PESA_RED)
+            c.setFont(FONT_SECTION_TITLE[0], FONT_SECTION_TITLE[1])
+            c.drawCentredString(margin + usable_w / 2.0, y - 6.8 * mm, "NO APLICA PRUEBA DE EXCENTRICIDAD")
 
-        # Texto derecho centrado verticalmente
-        txt_x = margin + icon_zone_w + 6 * mm
-        txt_w = usable_w - icon_zone_w - 10 * mm
-        c.setFillColor(PESA_RED)
-        c.setFont(FONT_SECTION_TITLE[0], FONT_SECTION_TITLE[1])
-        c.drawString(txt_x, y - 7.5 * mm, "NO APLICA PRUEBA DE EXCENTRICIDAD")
-        _draw_paragraph_box(
-            c,
-            f"Instrumento tipo: {tipo_desc}. No requiere evaluación de excentricidad de carga.",
-            txt_x,
-            y - card_h + 2.5 * mm,
-            txt_w,
-            9.5 * mm,
-            font_name=FONT_FIELD_VALUE[0],
-            font_size=FONT_FIELD_VALUE[1],
-            leading=FONT_FIELD_VALUE[3],
-            color=FONT_FIELD_VALUE[2],
-            valign="top",
-        )
-        y -= (card_h + 6.5)
+            st_otro = ParagraphStyle(
+                name="_no_exc_otro",
+                fontName=FONT_FIELD_VALUE[0],
+                fontSize=FONT_FIELD_VALUE[1],
+                leading=FONT_FIELD_VALUE[3],
+                textColor=FONT_FIELD_VALUE[2],
+                alignment=TA_CENTER,
+            )
+            p_otro = Paragraph(_xml_escape(LEYENDA_NO_EXC_OTRO), st_otro)
+            _, ph_o = p_otro.wrapOn(c, usable_w - 16 * mm, card_h - 8 * mm)
+            p_otro.drawOn(c, margin + 8 * mm, max(y - card_h + 2.2 * mm, (y - 9.0 * mm) - ph_o))
+            y -= (card_h + 6.5)
+        else:
+            card_h = 20.5 * mm
+            c.setFillColor(SUMMARY_BG)
+            c.setStrokeColor(SUMMARY_BORDER)
+            c.setLineWidth(0.6)
+            c.roundRect(margin, y - card_h, usable_w, card_h, 1.8 * mm, stroke=1, fill=1)
+            # Barra de acento lateral sutil
+            c.setFillColor(PESA_RED)
+            c.rect(margin, y - card_h, 1.8 * mm, card_h, stroke=0, fill=1)
+
+            # Gráfico vectorial izquierdo del tipo de instrumento
+            icon_zone_w = 34 * mm
+            _draw_no_aplica_instrument_icon(c, margin + 2 * mm + icon_zone_w / 2.0, y - card_h / 2.0, tipo_key)
+            c.setStrokeColor(LINE_GRAY)
+            c.setLineWidth(0.6)
+            c.line(margin + 2 * mm + icon_zone_w, y - 2.5 * mm, margin + 2 * mm + icon_zone_w, y - card_h + 2.5 * mm)
+
+            # Texto derecho centrado verticalmente
+            txt_x = margin + icon_zone_w + 6 * mm
+            txt_w = usable_w - icon_zone_w - 10 * mm
+            c.setFillColor(PESA_RED)
+            c.setFont(FONT_SECTION_TITLE[0], FONT_SECTION_TITLE[1])
+            c.drawString(txt_x, y - 7.5 * mm, "NO APLICA PRUEBA DE EXCENTRICIDAD")
+            _draw_paragraph_box(
+                c,
+                f"Instrumento tipo: {tipo_desc}. No requiere evaluación de excentricidad de carga.",
+                txt_x,
+                y - card_h + 2.5 * mm,
+                txt_w,
+                9.5 * mm,
+                font_name=FONT_FIELD_VALUE[0],
+                font_size=FONT_FIELD_VALUE[1],
+                leading=FONT_FIELD_VALUE[3],
+                color=FONT_FIELD_VALUE[2],
+                valign="top",
+            )
+            y -= (card_h + 6.5)
 
     # ------------------------------------------------------------------
     # SECCIÓN 8: LINEALIDAD (Estándar o Cargas de Sustitución)

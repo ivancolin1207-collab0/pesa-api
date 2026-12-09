@@ -111,7 +111,7 @@ _FIXED_COL_WIDTHS: dict[int, int] = {
     _COL_REALIZADAS: 68,
     _COL_EN_BLANCO: 80,
     _COL_FECHAS: 188,
-    _COL_DESCARGA: 172,
+    _COL_DESCARGA: 184,
 }
 
 _MIN_STRETCH_WIDTHS: dict[int, int] = {
@@ -1099,7 +1099,7 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 f_btn = QFont(option.font)
                 f_btn.setPixelSize(10)
                 f_btn.setWeight(QFont.Weight.DemiBold)
-                bw = min(max(126.0, rect.width() - 12.0), 156.0)
+                bw = min(max(134.0, rect.width() - 10.0), 166.0)
                 bh = 23.0
                 bx = rect.center().x() - bw / 2.0
                 by = rect.top() + 5.0
@@ -1109,23 +1109,23 @@ class ControlRecepcionCellDelegate(QStyledItemDelegate):
                 painter.drawRoundedRect(b_rect, 6.5, 6.5)
                 painter.setFont(f_btn)
                 painter.setPen(QColor(_P["sem_green_fg"]))
-                lbl_again = "↻ Descargar otra vez"
+                lbl_again = "✓ Descargar otra vez"
                 el_ag = QFontMetrics(f_btn).elidedText(lbl_again, Qt.TextElideMode.ElideRight, int(bw - 10))
                 painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, el_ag)
 
                 tot_d = max(1, int(fila_d.get("total_descargas") or 1))
-                ts_short = formatear_fecha_hora_corta_es(ult_at) if len(ult_at) >= 10 else ult_at[:16]
+                ts_exact = ult_at[:16] if len(ult_at) >= 16 else ult_at
                 hist_lbl = f"Hist. ({tot_d})"
 
                 f_ts = QFont(option.font)
-                f_ts.setPixelSize(10)
+                f_ts.setPixelSize(9)
                 f_ts.setWeight(QFont.Weight.Normal)
                 f_hist = QFont(option.font)
-                f_hist.setPixelSize(10)
+                f_hist.setPixelSize(9)
                 f_hist.setWeight(QFont.Weight.DemiBold)
                 f_hist.setUnderline(True)
 
-                ts_prefix = f"{ts_short} · "
+                ts_prefix = f"{ts_exact} · "
                 w_ts = QFontMetrics(f_ts).horizontalAdvance(ts_prefix)
                 w_h = QFontMetrics(f_hist).horizontalAdvance(hist_lbl)
                 tot_w = w_ts + w_h
@@ -1781,7 +1781,7 @@ class DescargarLoteDialog(QDialog):
         saved_name = Path(dest_path).name
         self._lbl_status_dlg.setText(f"✓ Guardado {saved_name} · {ts_now}")
         if callable(self._on_trace_updated):
-            self._on_trace_updated(self._fila, ts_now, None, saved_name)
+            self._on_trace_updated(self._fila, ts_now, None, saved_name, incluidos)
 
     def _on_download_one(self, folio: str) -> None:
         from services.file_naming import construir_nombre_archivo_pdf
@@ -2156,6 +2156,7 @@ class ControlRecepcionTab(QWidget):
     """Módulo operativo Control de Recepción (exclusivo ADMIN y RECEPCION)."""
 
     goto_escaneos = pyqtSignal(str)
+    descarga_registrada = pyqtSignal(dict)
 
     PAGE_SIZE = 35
 
@@ -3309,16 +3310,36 @@ class ControlRecepcionTab(QWidget):
             pass
         return "RECEPCION"
 
+    def _find_canonical_fila(self, gkey: str, folio: Optional[str] = None) -> Optional[dict[str, Any]]:
+        """Localiza el dict original en `_all_filas` / `_filtered_filas` (evita copias QVariantMap)."""
+        gk_up = str(gkey or "").strip().upper()
+        fol_up = str(folio or "").strip().upper()
+        for src_list in (self._all_filas, self._filtered_filas):
+            for row_dict in src_list:
+                if not isinstance(row_dict, dict):
+                    continue
+                if gk_up and str(row_dict.get("grupo_key") or "").strip().upper() == gk_up:
+                    return row_dict
+                if fol_up:
+                    fl_list = [str(x).strip().upper() for x in (row_dict.get("folios_lista") or [])]
+                    if fol_up in fl_list:
+                        return row_dict
+        return None
+
     def _on_cell_clicked(self, row: int, col: int) -> None:
         item = self._table.item(row, col)
         if not item or item.data(_ROLE_ROW_KIND) != "data":
             return
-        fila = item.data(_ROLE_ROW_DATA)
-        if not isinstance(fila, dict):
+        fila_raw = item.data(_ROLE_ROW_DATA)
+        if not isinstance(fila_raw, dict):
             return
-        gkey = str(fila.get("grupo_key") or "").strip()
+        gkey = str(fila_raw.get("grupo_key") or "").strip()
         if not gkey:
             return
+        fila = self._find_canonical_fila(
+            gkey,
+            str((fila_raw.get("folios_lista") or [""])[0] or ""),
+        ) or fila_raw
 
         if col == _COL_FACTURA:
             dlg = _EditarCampoRecepcionDialog(
@@ -3500,32 +3521,114 @@ class ControlRecepcionTab(QWidget):
         self._last_cache_key = None
         self._hist_swr_cache.clear()
 
+    def _aplicar_marca_descarga_en_fila(
+        self,
+        target: dict[str, Any],
+        *,
+        ts_now: str,
+        usr: str,
+        folios_match: Optional[set[str]] = None,
+    ) -> list[str]:
+        """Actualiza un dict de fila (y sus folios_detalle coincidentes) tras una descarga."""
+        target["ultimo_descargado_at"] = ts_now
+        target["ultimo_descargado_por"] = usr
+        target["total_descargas"] = int(target.get("total_descargas") or 0) + 1
+        target["fue_descargado"] = True
+        updated_folios: list[str] = []
+        if isinstance(target.get("folios_detalle"), list):
+            for det in target["folios_detalle"]:
+                if not isinstance(det, dict):
+                    continue
+                f_det = str(det.get("folio") or "").strip().upper()
+                if not f_det:
+                    continue
+                if folios_match is None or f_det in folios_match:
+                    det["ultimo_descargado_at"] = ts_now
+                    det["ultimo_descargado_por"] = usr
+                    det["total_descargas"] = int(det.get("total_descargas") or 0) + 1
+                    det["fue_descargado"] = True
+                    updated_folios.append(str(det.get("folio") or "").strip())
+        if not updated_folios:
+            updated_folios = [str(f).strip() for f in (target.get("folios_lista") or []) if str(f).strip()]
+        return updated_folios
+
+    def notificar_descarga_externa(self, info: dict[str, Any]) -> None:
+        """Sincroniza filas en memoria e invalida SWR cuando Dashboard/Buscar descarga un PDF/ZIP."""
+        if not isinstance(info, dict):
+            return
+        folios_up = {str(f or "").strip().upper() for f in (info.get("folios") or []) if str(f or "").strip()}
+        if not folios_up:
+            return
+        ts_now = str(info.get("ultimo_descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        usr = str(info.get("ultimo_descargado_por") or self._current_user_name()).strip()
+        seen_objs: set[int] = set()
+        touched = False
+        for row_dict in (self._all_filas + self._filtered_filas):
+            if not isinstance(row_dict, dict) or id(row_dict) in seen_objs:
+                continue
+            fls = {str(x).strip().upper() for x in (row_dict.get("folios_lista") or []) if str(x).strip()}
+            gkey = str(row_dict.get("grupo_key") or "").strip().upper()
+            if (fls & folios_up) or (gkey in folios_up):
+                seen_objs.add(id(row_dict))
+                self._aplicar_marca_descarga_en_fila(row_dict, ts_now=ts_now, usr=usr, folios_match=folios_up)
+                touched = True
+        self._swr_cache.clear()
+        self._last_cache_key = None
+        self._hist_swr_cache.clear()
+        if touched and hasattr(self, "_table"):
+            self._render_current_page()
+
     def _on_descarga_trace_updated(
         self,
         fila: dict[str, Any],
         ts_now: str,
         folio_single: Optional[str],
         saved_filename: Optional[str] = None,
+        folios_lote: Optional[list[str]] = None,
     ) -> None:
         usr = self._current_user_name()
-        fila["ultimo_descargado_at"] = ts_now
-        fila["ultimo_descargado_por"] = usr
-        fila["total_descargas"] = int(fila.get("total_descargas") or 0) + 1
-        if folio_single and isinstance(fila.get("folios_detalle"), list):
-            for det in fila["folios_detalle"]:
-                if isinstance(det, dict) and str(det.get("folio") or "").strip().upper() == folio_single.strip().upper():
-                    det["ultimo_descargado_at"] = ts_now
-                    det["ultimo_descargado_por"] = usr
-                    det["total_descargas"] = int(det.get("total_descargas") or 0) + 1
-        if self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
-            self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
-            self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
+        gkey = str((fila or {}).get("grupo_key") or "").strip()
+        canon = self._find_canonical_fila(gkey, folio_single)
+        folios_match: Optional[set[str]] = None
+        if folios_lote:
+            folios_match = {str(f).strip().upper() for f in folios_lote if str(f).strip()}
+        elif folio_single:
+            folios_match = {str(folio_single).strip().upper()}
+
+        updated_folios: list[str] = []
+        seen_ids: set[int] = set()
+        for cand in (canon, fila):
+            if isinstance(cand, dict) and id(cand) not in seen_ids:
+                seen_ids.add(id(cand))
+                updated_folios = self._aplicar_marca_descarga_en_fila(
+                    cand, ts_now=ts_now, usr=usr, folios_match=folios_match
+                )
+        for cand_f in self._filtered_filas:
+            if isinstance(cand_f, dict) and id(cand_f) not in seen_ids:
+                if gkey and str(cand_f.get("grupo_key") or "").strip().upper() == gkey.upper():
+                    seen_ids.add(id(cand_f))
+                    self._aplicar_marca_descarga_en_fila(
+                        cand_f, ts_now=ts_now, usr=usr, folios_match=folios_match
+                    )
+
+        # Invalidar caché SWR para que futuros refrescos consulten Render fresco sin cache obsoleto
+        self._swr_cache.clear()
+        self._last_cache_key = None
         self._hist_swr_cache.clear()
         if saved_filename:
             self._lbl_status.setText(f"✓ Guardado {saved_filename}")
         self._render_current_page()
+        self._table.viewport().update()
         if self._active_view == "historial":
             self.refresh_historial(force_network=True)
+        try:
+            self.descarga_registrada.emit({
+                "folios": list(folios_match) if folios_match else updated_folios,
+                "ultimo_descargado_at": ts_now,
+                "ultimo_descargado_por": usr,
+            })
+        except Exception:
+            pass
 
     def _apply_optimistic_and_save(self, fila: dict[str, Any], updates: dict[str, Any]) -> None:
         gkey = str(fila.get("grupo_key") or "").strip()

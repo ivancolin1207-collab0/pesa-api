@@ -866,12 +866,24 @@ class ExcentricidadCondicionalWidget(QWidget):
             "Tanque",
             "Tolva",
             "Silo",
+            "Otro",
         ])
-        self._combo_motivo_no.setFixedWidth(300)
-        self._combo_motivo_no.currentIndexChanged.connect(
-            lambda: self.data_changed.emit()
-        )
+        self._combo_motivo_no.setFixedWidth(220)
+        self._combo_motivo_no.currentIndexChanged.connect(self._on_motivo_no_changed)
         no_lay.addWidget(self._combo_motivo_no)
+
+        self._inp_motivo_otro = QLineEdit()
+        self._inp_motivo_otro.setPlaceholderText("Especificar instrumento / motivo *")
+        self._inp_motivo_otro.setVisible(False)
+        self._inp_motivo_otro.textChanged.connect(lambda: self.data_changed.emit())
+        no_lay.addWidget(self._inp_motivo_otro, 1)
+
+        self._lbl_motivo_otro_info = QLabel(
+            "PDF sin ícono: Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica."
+        )
+        self._lbl_motivo_otro_info.setStyleSheet(f"color: {_GRAY}; font-size: 10px;")
+        self._lbl_motivo_otro_info.setVisible(False)
+        no_lay.addWidget(self._lbl_motivo_otro_info)
         no_lay.addStretch()
 
         root.addWidget(self._wgt_no)
@@ -1090,9 +1102,20 @@ class ExcentricidadCondicionalWidget(QWidget):
     def get_num_secciones(self) -> int:
         return self._spin_secciones.value()
 
+    def _on_motivo_no_changed(self) -> None:
+        es_otro = "otro" in self._combo_motivo_no.currentText().strip().lower()
+        if hasattr(self, "_inp_motivo_otro"):
+            self._inp_motivo_otro.setVisible(es_otro)
+        if hasattr(self, "_lbl_motivo_otro_info"):
+            self._lbl_motivo_otro_info.setVisible(es_otro)
+        if not self._blocking:
+            self.data_changed.emit()
+
     def get_tipo_no_aplica(self) -> str:
-        """Retorna el motivo de no aplicacion: 'grua', 'patin', 'tanque', 'tolva' o 'silo'."""
+        """Retorna el motivo de no aplicacion: 'grua', 'patin', 'tanque', 'tolva', 'silo' o 'otro'."""
         txt = self._combo_motivo_no.currentText().lower()
+        if "otro" in txt:
+            return "otro"
         if "grua" in txt or "grúa" in txt or "gancho" in txt:
             return "grua"
         if "patin" in txt or "patín" in txt or "transpaleta" in txt:
@@ -1105,9 +1128,30 @@ class ExcentricidadCondicionalWidget(QWidget):
             return "tolva"
         return "tolva"
 
-    def set_tipo_no_aplica(self, tipo: str) -> None:
-        tipo = (tipo or "").lower()
-        if "grua" in tipo or "grúa" in tipo or "gancho" in tipo or "colgante" in tipo:
+    def get_excentricidad_icono(self) -> str:
+        t = self.get_tipo_no_aplica()
+        return "OTRO" if t == "otro" else t.upper()
+
+    def get_excentricidad_otro_especificacion(self) -> str:
+        if self.get_tipo_no_aplica() != "otro" or not hasattr(self, "_inp_motivo_otro"):
+            return ""
+        return self._inp_motivo_otro.text().strip()
+
+    def set_excentricidad_otro_especificacion(self, text: str) -> None:
+        if hasattr(self, "_inp_motivo_otro"):
+            self._inp_motivo_otro.setText(str(text or "").strip())
+
+    def set_tipo_no_aplica(self, tipo: str, otro_especificacion: str = "") -> None:
+        tipo_raw = (tipo or "").strip()
+        tipo = tipo_raw.lower()
+        if tipo in ("otro", "otro (especificar)") or (
+            tipo_raw
+            and not any(k in tipo for k in ("grua", "grúa", "gancho", "colgante", "patin", "patín", "transpaleta", "silo", "tanque", "tolva"))
+        ):
+            self._combo_motivo_no.setCurrentText("Otro")
+            if hasattr(self, "_inp_motivo_otro"):
+                self._inp_motivo_otro.setText(otro_especificacion or ("" if tipo in ("otro", "otro (especificar)") else tipo_raw))
+        elif "grua" in tipo or "grúa" in tipo or "gancho" in tipo or "colgante" in tipo:
             self._combo_motivo_no.setCurrentText("Grúa")
         elif "patin" in tipo or "patín" in tipo or "transpaleta" in tipo:
             self._combo_motivo_no.setCurrentText("Patín")
@@ -1117,6 +1161,7 @@ class ExcentricidadCondicionalWidget(QWidget):
             self._combo_motivo_no.setCurrentText("Tanque")
         else:
             self._combo_motivo_no.setCurrentText("Tolva")
+        self._on_motivo_no_changed()
 
     def set_geometria_plataforma(self, geometria: str, secciones: int = 4) -> None:
         """Restaura la geometria al cargar una OS guardada."""

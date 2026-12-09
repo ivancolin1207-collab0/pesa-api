@@ -72,6 +72,8 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS capacidad_maxima DOUBLE PRECISION",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS division_minima DOUBLE PRECISION",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS tipo_instrumento VARCHAR(150)",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS excentricidad_icono VARCHAR(40)",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS excentricidad_otro_especificacion TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_enviado BOOLEAN DEFAULT FALSE",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_cliente TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_destino TEXT",

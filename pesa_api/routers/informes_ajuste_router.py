@@ -118,6 +118,8 @@ class InformeAjusteBody(BaseModel):
     excentricidad: Optional[List[Dict[str, Any]]] = None
     aplica_excentricidad: Optional[bool] = True
     motivo_no_excentricidad: Optional[str] = ""
+    excentricidad_icono: Optional[str] = ""
+    excentricidad_otro_especificacion: Optional[str] = ""
     forma_excentricidad: Optional[str] = "rectangular"
     aplica_cargas_sustitucion: Optional[bool] = False
     observaciones: Optional[str] = ""
@@ -614,7 +616,8 @@ async def precargar_desde_os(
                COALESCE(os.firma_tecnico_b64, os.firma_tecnico_descargada, t.firma_base64, t.firma_digital, '') AS firma_tecnico_b64,
                os.marca, os.modelo,
                COALESCE(os.ns, os.indicador_sn, os.indicador_serie, '') AS serie,
-               os.id_equipo, os.ubicacion, os.tipo_instrumento,
+               os.id_equipo, os.ubicacion,
+               COALESCE(NULLIF(TRIM(os.tipo_instrumento), ''), ti.nombre, '') AS tipo_instrumento,
                COALESCE(NULLIF(TRIM(os.capacidad_maxima::text), ''), NULLIF(TRIM(os.alcance_max::text), ''), NULLIF(TRIM(os.cap_maxima::text), ''), NULLIF(TRIM(os.instrumento_capacidad::text), ''), '') AS capacidad_maxima,
                COALESCE(NULLIF(TRIM(os.division_minima::text), ''), NULLIF(TRIM(os.div_verificacion::text), ''), NULLIF(TRIM(os.div_minima::text), ''), NULLIF(TRIM(os.instrumento_division::text), ''), '') AS division_minima,
                COALESCE(os.unidad_medida, 'kg') AS unidad_medida,
@@ -635,6 +638,7 @@ async def precargar_desde_os(
         LEFT JOIN cat_clientes c ON c.id = os.id_cliente
         LEFT JOIN cliente_sucursales cs ON cs.id = os.sucursal_id
         LEFT JOIN cat_tecnicos t ON t.id = os.id_tecnico
+        LEFT JOIN cat_tipo_instrumento ti ON ti.id = os.id_tipo_instrumento
         WHERE UPPER(os.folio_os) = UPPER($1)
         LIMIT 1
         """,
@@ -818,6 +822,8 @@ async def listar_informes_ajuste(
                mediciones_json, repetibilidad_json, excentricidad_json,
                COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
                COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+               COALESCE(excentricidad_icono, '') AS excentricidad_icono,
+               COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                observaciones, dictamen, max_error_inicial, max_error_final,
@@ -875,6 +881,8 @@ async def listar_bandeja_informes_ajuste(
                mediciones_json, repetibilidad_json, excentricidad_json,
                COALESCE(aplica_excentricidad, TRUE) AS aplica_excentricidad,
                COALESCE(motivo_no_excentricidad, '') AS motivo_no_excentricidad,
+               COALESCE(excentricidad_icono, '') AS excentricidad_icono,
+               COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                observaciones, dictamen, max_error_inicial, max_error_final,
@@ -1204,7 +1212,8 @@ async def crear_informe_ajuste(
                 observaciones, dictamen, max_error_inicial, max_error_final,
                 tecnico_id, tecnico_nombre, firma_tecnico_b64,
                 estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by,
-                motivo_no_excentricidad, forma_excentricidad, aplica_cargas_sustitucion, folio_bloqueado
+                motivo_no_excentricidad, excentricidad_icono, excentricidad_otro_especificacion,
+                forma_excentricidad, aplica_cargas_sustitucion, folio_bloqueado
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
@@ -1216,7 +1225,7 @@ async def crear_informe_ajuste(
                 $30, $31, $32, $33,
                 $34, $35, $36,
                 $37, '', $38, $39, $40, $41, $42,
-                $43, $44, $45, $46
+                $43, $44, $45, $46, $47, $48
             )
             RETURNING id
             """,
@@ -1237,6 +1246,8 @@ async def crear_informe_ajuste(
             estado_inicial, es_ent, norm.get("correo_destino") or "", "" if es_ent else RECEPCION_EMAIL,
             pdf_b64, str(current_user.get("username") or ""),
             norm.get("motivo_no_excentricidad") or "",
+            norm.get("excentricidad_icono") or "",
+            norm.get("excentricidad_otro_especificacion") or "",
             norm.get("forma_excentricidad") or "rectangular",
             bool(norm.get("aplica_cargas_sustitucion", False)),
             folio_bloq,
@@ -1319,6 +1330,7 @@ async def actualizar_informe_ajuste(
                 estado = $31, pdf_base64 = $32,
                 motivo_no_excentricidad = $34, forma_excentricidad = $35, aplica_cargas_sustitucion = $36,
                 numero_informe = $37, folio_bloqueado = $38,
+                excentricidad_icono = $39, excentricidad_otro_especificacion = $40,
                 updated_at = NOW()
             WHERE id = $33
             """,
@@ -1343,6 +1355,8 @@ async def actualizar_informe_ajuste(
             bool(norm.get("aplica_cargas_sustitucion", False)),
             num_actual,
             folio_bloq,
+            norm.get("excentricidad_icono") or "",
+            norm.get("excentricidad_otro_especificacion") or "",
         )
     out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)

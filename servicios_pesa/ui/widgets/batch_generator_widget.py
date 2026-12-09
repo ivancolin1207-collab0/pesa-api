@@ -338,17 +338,40 @@ class EquipoCard(QFrame):
         if matched.get("ubicacion"):
             self._inp_ubicacion.setText(str(matched["ubicacion"]))
         if matched.get("tipo_instrumento"):
+            _ti_m = str(matched["tipo_instrumento"]).strip()
             cmb = getattr(self, '_cmb_tipo_inst', None) or getattr(self, '_cmb_tipo', None)
             if cmb:
-                idx = cmb.findText(str(matched["tipo_instrumento"]), Qt.MatchFlag.MatchContains)
+                idx = -1
+                for i_c in range(cmb.count()):
+                    if str(cmb.itemData(i_c) or "") == "__OTRO__":
+                        continue
+                    txt_c = cmb.itemText(i_c).strip().lower()
+                    if txt_c == _ti_m.lower() or _ti_m.lower() in txt_c:
+                        idx = i_c
+                        break
                 if idx >= 0:
                     cmb.setCurrentIndex(idx)
+                else:
+                    idx_otro = cmb.findData("__OTRO__")
+                    if idx_otro >= 0:
+                        cmb.setCurrentIndex(idx_otro)
+                    if hasattr(self, "_inp_tipo_inst_otro"):
+                        self._inp_tipo_inst_otro.setText(_ti_m)
         if matched.get("aplica_excentricidad") is not None and hasattr(self, "_cmb_aplica_exc"):
             self._cmb_aplica_exc.setCurrentText("SÍ" if matched["aplica_excentricidad"] else "NO")
-        if matched.get("motivo_no_excentricidad") and hasattr(self, "_cmb_no"):
-            idx_m = self._cmb_no.findText(str(matched["motivo_no_excentricidad"]), Qt.MatchFlag.MatchContains)
-            if idx_m >= 0:
-                self._cmb_no.setCurrentIndex(idx_m)
+        if hasattr(self, "_cmb_no"):
+            _ico_m = str(matched.get("excentricidad_icono") or "").strip().upper()
+            _mot_m = str(matched.get("motivo_no_excentricidad") or "").strip()
+            if _ico_m == "OTRO" or _mot_m.lower() in ("otro", "otro (especificar)"):
+                self._cmb_no.setCurrentText("Otro")
+                if hasattr(self, "_inp_exc_otro"):
+                    self._inp_exc_otro.setText(
+                        str(matched.get("excentricidad_otro_especificacion") or matched.get("tipo_instrumento") or "")
+                    )
+            elif _mot_m:
+                idx_m = self._cmb_no.findText(_mot_m, Qt.MatchFlag.MatchContains)
+                if idx_m >= 0:
+                    self._cmb_no.setCurrentIndex(idx_m)
         if matched.get("aplica_cargas_sustitucion") is not None and hasattr(self, "_cmb_usa_enlaces"):
             self._cmb_usa_enlaces.setCurrentText("SÍ" if matched["aplica_cargas_sustitucion"] else "NO")
 
@@ -543,6 +566,12 @@ class EquipoCard(QFrame):
             self.set_tipos_instrumento(self._tipos_inst)
         self._cmb_tipo_inst.currentIndexChanged.connect(self._on_tipo_inst_changed)
         _col_tipo.addWidget(self._cmb_tipo_inst)
+        self._inp_tipo_inst_otro = QLineEdit()
+        self._inp_tipo_inst_otro.setPlaceholderText("Especificar tipo de instrumento (ej. Termobalanza) *")
+        self._inp_tipo_inst_otro.setFixedHeight(34)
+        self._inp_tipo_inst_otro.setVisible(False)
+        self._inp_tipo_inst_otro.textChanged.connect(self._on_tipo_inst_otro_changed)
+        _col_tipo.addWidget(self._inp_tipo_inst_otro)
         row2.addLayout(_col_tipo, stretch=2)
 
         # ── Contenedor unificado para Inicial + CCA (ocultar juntos según tipo de servicio) ──
@@ -702,10 +731,30 @@ class EquipoCard(QFrame):
             "Tanque",
             "Tolva",
             "Silo",
+            "Otro",
         ])
         self._cmb_no.setFixedHeight(38)
         self._cmb_no.currentIndexChanged.connect(self._on_motivo_no_changed)
         _col_no.addWidget(self._cmb_no)
+
+        self._wgt_exc_otro = QWidget()
+        self._wgt_exc_otro.setStyleSheet("background: transparent;")
+        _lay_exc_otro = QVBoxLayout(self._wgt_exc_otro)
+        _lay_exc_otro.setContentsMargins(0, 4, 0, 0)
+        _lay_exc_otro.setSpacing(3)
+        self._inp_exc_otro = QLineEdit()
+        self._inp_exc_otro.setPlaceholderText("Especificar instrumento / motivo (sin ícono) *")
+        self._inp_exc_otro.setFixedHeight(34)
+        _lbl_exc_otro_nota = QLabel(
+            "PDF sin ícono: Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica."
+        )
+        _lbl_exc_otro_nota.setProperty("role", "hint")
+        _lbl_exc_otro_nota.setWordWrap(True)
+        _lay_exc_otro.addWidget(self._inp_exc_otro)
+        _lay_exc_otro.addWidget(_lbl_exc_otro_nota)
+        self._wgt_exc_otro.setVisible(False)
+        _col_no.addWidget(self._wgt_exc_otro)
+
         _lay_no.addLayout(_col_no)
         self._wgt_no.setVisible(False)
         row3.addWidget(self._wgt_no, stretch=2)
@@ -850,7 +899,7 @@ class EquipoCard(QFrame):
         self._actualizar_visibilidad_secciones()
 
     def set_tipos_instrumento(self, tipos: list) -> None:
-        """Puebla dinámicamente el combo de tipos de instrumento desde PostgreSQL."""
+        """Puebla dinámicamente el combo de tipos de instrumento desde PostgreSQL y añade 'Otro (Especificar)'."""
         if not hasattr(self, '_cmb_tipo_inst') or not tipos:
             return
         self._tipos_inst = list(tipos)
@@ -859,6 +908,7 @@ class EquipoCard(QFrame):
         self._cmb_tipo_inst.blockSignals(True)
         self._cmb_tipo_inst.clear()
 
+        has_otro = False
         for item in tipos:
             if isinstance(item, (list, tuple)) and len(item) >= 2:
                 tid, tnom = item[0], item[1]
@@ -866,11 +916,22 @@ class EquipoCard(QFrame):
                 tid, tnom = item.get("id"), item.get("nombre")
             else:
                 tid, tnom = None, str(item)
-            self._cmb_tipo_inst.addItem(str(tnom), int(tid) if tid is not None else None)
+            tnom_s = str(tnom or "").strip()
+            if not tnom_s:
+                continue
+            if tnom_s.lower() in ("otro", "otro (especificar)"):
+                has_otro = True
+                self._cmb_tipo_inst.addItem("Otro (Especificar)", "__OTRO__")
+            else:
+                self._cmb_tipo_inst.addItem(tnom_s, int(tid) if tid is not None else None)
+        if not has_otro:
+            self._cmb_tipo_inst.addItem("Otro (Especificar)", "__OTRO__")
 
         # Restaurar selección previa por ID o texto, o por defecto a Báscula de plataforma
         idx = -1
-        if curr_data is not None:
+        if curr_data == "__OTRO__":
+            idx = self._cmb_tipo_inst.findData("__OTRO__")
+        elif curr_data is not None:
             try:
                 idx = self._cmb_tipo_inst.findData(int(curr_data))
             except Exception:
@@ -888,8 +949,44 @@ class EquipoCard(QFrame):
         if hasattr(self, '_cmb_aplica_exc'):
             self._on_tipo_inst_changed()
 
+    def _es_tipo_inst_otro(self) -> bool:
+        if not hasattr(self, '_cmb_tipo_inst'):
+            return False
+        return (
+            self._cmb_tipo_inst.currentData() == "__OTRO__"
+            or self._cmb_tipo_inst.currentText().strip().lower() in ("otro", "otro (especificar)")
+        )
+
+    def _on_tipo_inst_otro_changed(self, text: str) -> None:
+        if (
+            hasattr(self, "_cmb_aplica_exc")
+            and self._cmb_aplica_exc.currentText() == "NO"
+            and hasattr(self, "_cmb_no")
+            and "otro" in self._cmb_no.currentText().lower()
+            and hasattr(self, "_inp_exc_otro")
+            and not self._inp_exc_otro.text().strip()
+        ):
+            t_s = str(text or "").strip()
+            if t_s:
+                self._inp_exc_otro.setPlaceholderText(f"Ej. {t_s}")
+
     def _on_motivo_no_changed(self) -> None:
-        """Reacciona al cambio del combo 'Motivo No Aplica' para detectar Tanque."""
+        """Reacciona al cambio del combo 'Motivo No Aplica' para detectar Tanque u Otro."""
+        es_otro_mot = (
+            hasattr(self, "_cmb_no")
+            and "otro" in self._cmb_no.currentText().strip().lower()
+        )
+        if hasattr(self, "_wgt_exc_otro"):
+            self._wgt_exc_otro.setVisible(es_otro_mot)
+        if (
+            es_otro_mot
+            and hasattr(self, "_inp_exc_otro")
+            and not self._inp_exc_otro.text().strip()
+            and self._es_tipo_inst_otro()
+            and hasattr(self, "_inp_tipo_inst_otro")
+            and self._inp_tipo_inst_otro.text().strip()
+        ):
+            self._inp_exc_otro.setText(self._inp_tipo_inst_otro.text().strip())
         self._actualizar_visibilidad_enlaces()
 
     def _on_tipo_inst_changed(self) -> None:
@@ -899,6 +996,9 @@ class EquipoCard(QFrame):
         """
         if not hasattr(self, '_cmb_aplica_exc') or not hasattr(self, '_cmb_tipo_inst'):
             return
+        es_otro_ti = self._es_tipo_inst_otro()
+        if hasattr(self, '_inp_tipo_inst_otro'):
+            self._inp_tipo_inst_otro.setVisible(es_otro_ti)
         tipo_txt = self._cmb_tipo_inst.currentText()
         t_low = tipo_txt.lower()
         es_silo = "silo" in t_low and "tanque" not in t_low
@@ -945,6 +1045,8 @@ class EquipoCard(QFrame):
         else:
             self._cmb_aplica_exc.setEnabled(True)
             self._cmb_aplica_exc.setCurrentText("SÍ")
+
+        self._on_motivo_no_changed()
 
         # Regla metrológica de Puntos de Apoyo por default según Tipo de Instrumento
         if "plataforma" in t_low or "piso" in t_low:
@@ -1154,6 +1256,21 @@ class EquipoCard(QFrame):
         geo = None
         secciones = None
         tipo_no = None
+        exc_icono = ""
+        exc_otro_esp = ""
+
+        es_otro_inst = self._es_tipo_inst_otro()
+        tipo_inst_otro_val = _v("_inp_tipo_inst_otro") if es_otro_inst else ""
+        tipo_inst_eff = (
+            (tipo_inst_otro_val or "Báscula electrónica")
+            if es_otro_inst
+            else (_cmb("_cmb_tipo_inst", "Báscula de plataforma") or "Báscula de plataforma")
+        )
+        raw_ti_data = self._cmb_tipo_inst.currentData() if hasattr(self, '_cmb_tipo_inst') else None
+        try:
+            id_tipo_inst_eff = None if (es_otro_inst or raw_ti_data in (None, "", "__OTRO__")) else int(raw_ti_data)
+        except Exception:
+            id_tipo_inst_eff = None
 
         if aplica_exc:
             g = _cmb("_cmb_geo", "Libre")
@@ -1169,21 +1286,31 @@ class EquipoCard(QFrame):
         else:
             # Inferir tipo_no_aplica_exc desde el combo o desde el tipo de instrumento
             no_txt = _cmb("_cmb_no", "")
-            tipo_inst_txt = _cmb("_cmb_tipo_inst", "")
             no_low = no_txt.lower()
-            ti_low = tipo_inst_txt.lower()
-            if "silo" in no_low or ("silo" in ti_low and "tanque" not in ti_low and not no_low):
+            ti_low = tipo_inst_eff.lower()
+            if "otro" in no_low:
+                tipo_no = "otro"
+                exc_icono = "OTRO"
+                exc_otro_esp = _v("_inp_exc_otro") or tipo_inst_otro_val
+            elif "silo" in no_low or ("silo" in ti_low and "tanque" not in ti_low and not no_low):
                 tipo_no = "silo"
+                exc_icono = "SILO"
             elif "tanque" in no_low or "tanque" in ti_low:
                 tipo_no = "tanque"
+                exc_icono = "TANQUE"
             elif "tolva" in no_low or "tolva" in ti_low:
                 tipo_no = "tolva"
+                exc_icono = "TOLVA"
             elif any(k in no_low or k in ti_low for k in ("gancho", "grúa", "grua", "colgante")):
                 tipo_no = "grua"
+                exc_icono = "GRUA"
             elif any(k in no_low or k in ti_low for k in ("patín", "patin", "transpaleta")):
                 tipo_no = "patin"
+                exc_icono = "PATIN"
             else:
-                tipo_no = "tolva"   # fallback seguro con dibujo
+                tipo_no = "otro"
+                exc_icono = "OTRO"
+                exc_otro_esp = _v("_inp_exc_otro") or no_txt or tipo_inst_otro_val
 
         es_enlace_val = (
             "Tanque" in _cmb("_cmb_tipo_inst", "")
@@ -1254,8 +1381,9 @@ class EquipoCard(QFrame):
                 "sense":    _v("_inp_cable_sense", "Si/No") or "Si/No",
             },
             # ── Calibración ────────────────────────────────────────────────────
-            "id_tipo_instrumento":     int(self._cmb_tipo_inst.currentData()) if (hasattr(self, '_cmb_tipo_inst') and self._cmb_tipo_inst.currentData() is not None) else None,
-            "tipo_instrumento":        _cmb("_cmb_tipo_inst", "Báscula de plataforma"),
+            "id_tipo_instrumento":     id_tipo_inst_eff,
+            "tipo_instrumento":        tipo_inst_eff,
+            "tipo_instrumento_otro":   tipo_inst_otro_val,
             "inicial_calibrador":      ini,
             "tipo_calibracion_inicial": ini,
             "inicial":                 ini,
@@ -1267,9 +1395,11 @@ class EquipoCard(QFrame):
             "aplica_excentricidad":    aplica_exc,
             "geometria_plataforma":    geo,
             "tipo_no_aplica_exc":      tipo_no,
-            "motivo_no_excentricidad": _cmb("_cmb_no", "") if not aplica_exc else "",
-            "tipo_no_apto":            _cmb("_cmb_no", "") if not aplica_exc else "",
-            "motivo_no_aplica":        _cmb("_cmb_no", "") if not aplica_exc else "",
+            "motivo_no_excentricidad": ("otro" if tipo_no == "otro" else _cmb("_cmb_no", "")) if not aplica_exc else "",
+            "excentricidad_icono":     exc_icono if not aplica_exc else "",
+            "excentricidad_otro_especificacion": exc_otro_esp if not aplica_exc else "",
+            "tipo_no_apto":            ("otro" if tipo_no == "otro" else _cmb("_cmb_no", "")) if not aplica_exc else "",
+            "motivo_no_aplica":        ("otro" if tipo_no == "otro" else _cmb("_cmb_no", "")) if not aplica_exc else "",
             "puntos_apoyo":            filas_exc_val,
             "puntos_excentricidad":    puntos_exc,
             "filas_excentricidad":     filas_exc_val,
@@ -4811,8 +4941,16 @@ class BatchGeneratorWidget(QWidget):
                 "sucursal_id": datos.get("sucursal_id"),
                 "id_tecnico": datos.get("id_tecnico"),
                 "id_tipo_servicio": datos.get("id_tipo_servicio"),
-                "id_tipo_instrumento": eq0.get("id_tipo_instrumento") or datos.get("id_tipo_instrumento"),
+                "id_tipo_instrumento": eq0.get("id_tipo_instrumento") if eq0.get("id_tipo_instrumento") is not None else datos.get("id_tipo_instrumento"),
                 "tipo_instrumento": eq0.get("tipo_instrumento") or datos.get("tipo_instrumento"),
+                "tipo_instrumento_otro": eq0.get("tipo_instrumento_otro") or "",
+                "aplica_excentricidad": eq0.get("aplica_excentricidad") if "aplica_excentricidad" in eq0 else datos.get("aplica_excentricidad", True),
+                "motivo_no_excentricidad": eq0.get("motivo_no_excentricidad") or datos.get("motivo_no_excentricidad") or "",
+                "excentricidad_icono": eq0.get("excentricidad_icono") or "",
+                "excentricidad_otro_especificacion": eq0.get("excentricidad_otro_especificacion") or "",
+                "geometria_plataforma": eq0.get("geometria_plataforma") if "geometria_plataforma" in eq0 else datos.get("geometria_plataforma"),
+                "puntos_excentricidad": eq0.get("puntos_excentricidad") or datos.get("filas_excentricidad") or 5,
+                "puntos_exactitud": eq0.get("puntos_exactitud") or datos.get("filas_exactitud") or 5,
                 "marca": eq0.get("marca") or eq0.get("equipo_marca") or datos.get("indicador_marca"),
                 "modelo": eq0.get("modelo") or eq0.get("equipo_modelo") or datos.get("indicador_modelo"),
                 "serie": eq0.get("serie") or eq0.get("ns") or eq0.get("equipo_ns") or datos.get("indicador_serie"),
@@ -5303,6 +5441,28 @@ class BatchGeneratorWidget(QWidget):
                                     folio,
                                 ),
                             )
+                            try:
+                                _ico_db = str(datos_eq.get("excentricidad_icono") or "").strip().upper() if not _aplica_exc else None
+                                _esp_db = str(datos_eq.get("excentricidad_otro_especificacion") or "").strip() if not _aplica_exc else None
+                                cur.execute(
+                                    """
+                                    UPDATE ordenes_servicio
+                                    SET tipo_instrumento = COALESCE(%s, tipo_instrumento),
+                                        excentricidad_icono = COALESCE(%s, excentricidad_icono),
+                                        excentricidad_otro_especificacion = COALESCE(%s, excentricidad_otro_especificacion)
+                                    WHERE folio_os = %s
+                                    """,
+                                    (_tipo_ins_nombre, _ico_db, _esp_db, folio),
+                                )
+                            except Exception:
+                                if _tipo_ins_nombre:
+                                    try:
+                                        cur.execute(
+                                            "UPDATE ordenes_servicio SET tipo_instrumento = %s WHERE folio_os = %s",
+                                            (_tipo_ins_nombre, folio),
+                                        )
+                                    except Exception:
+                                        pass
                         except Exception as _exc_enl:
                             logger.debug("[RESERVAR] Columnas extendidas de enlaces omitidas: %s", _exc_enl)
 
@@ -5804,6 +5964,8 @@ class BatchGeneratorWidget(QWidget):
                 "geometria_plataforma":    datos.get("geometria_plataforma"),
                 "num_secciones":           datos.get("num_secciones"),
                 "tipo_no_aplica_exc":      datos.get("tipo_no_aplica_exc"),
+                "excentricidad_icono":     (equipo_data or {}).get("excentricidad_icono") or datos.get("excentricidad_icono") or "",
+                "excentricidad_otro_especificacion": (equipo_data or {}).get("excentricidad_otro_especificacion") or datos.get("excentricidad_otro_especificacion") or "",
                 **(equipo_data or {}),
             }
             # ── Alias de claves: el PDF generator busca ambas variantes ─────────
@@ -5930,6 +6092,8 @@ class BatchGeneratorWidget(QWidget):
             "geometria_plataforma":    datos.get("geometria_plataforma"),
             "num_secciones":           datos.get("num_secciones"),
             "tipo_no_aplica_exc":      datos.get("tipo_no_aplica_exc"),
+            "excentricidad_icono":     (equipo_data or {}).get("excentricidad_icono") or datos.get("excentricidad_icono") or "",
+            "excentricidad_otro_especificacion": (equipo_data or {}).get("excentricidad_otro_especificacion") or datos.get("excentricidad_otro_especificacion") or "",
             **(equipo_data or {}),
         }
         # DEBUG: confirmar que los campos de calibracion llegan al PDF

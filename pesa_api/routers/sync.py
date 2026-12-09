@@ -127,6 +127,8 @@ class OSCompleta(BaseModel):
     observaciones:         Optional[str]   = None
     aplica_excentricidad:  Optional[bool]  = True
     motivo_no_excentricidad: Optional[str] = None
+    excentricidad_icono: Optional[str] = None
+    excentricidad_otro_especificacion: Optional[str] = None
     num_celdas_camionera:  Optional[int]   = 0
     secciones_camionera:   Optional[int]   = 0
     filas_excentricidad:   Optional[int]   = 5
@@ -246,6 +248,9 @@ class PushPayload(BaseModel):
     holograma_actualizado: Optional[str] = None
     aplica_excentricidad: Optional[bool] = None
     motivo_no_excentricidad: Optional[str] = None
+    excentricidad_icono: Optional[str] = None
+    excentricidad_otro_especificacion: Optional[str] = None
+    tipo_instrumento_otro: Optional[str] = None
     filas_excentricidad: Optional[int] = None
     puntos_excentricidad: Optional[int] = None
     puntos_exactitud: Optional[int] = None
@@ -639,7 +644,7 @@ async def sync_pull(
             COALESCE(tc.nombre_completo, '') AS tecnico,
             COALESCE(tc.nombre_completo, '') AS tecnico_nombre,
             ce.codigo                        AS clase_exactitud_codigo,
-            COALESCE(ti.nombre,          '') AS tipo_instrumento,
+            COALESCE(NULLIF(TRIM(os.tipo_instrumento), ''), ti.nombre, '') AS tipo_instrumento,
             NULL::text                       AS pdf_b64,
             NULL::text                       AS firma_tecnico_descargada,
             -- Proyección ligera (v4.0.7): NO enviar blobs Base64 de firmas en listados masivos.
@@ -953,7 +958,11 @@ async def sync_pull(
                                 d["tipo_instrumento"] = str(dt_obj.get("tipo_instrumento"))
                             if dt_obj.get("aplica_excentricidad") is not None:
                                 d["aplica_excentricidad"] = bool(dt_obj.get("aplica_excentricidad"))
-                            for str_key in ("marca", "modelo", "ns", "serie", "ubicacion", "id_equipo", "numero_cca", "numero_dve", "motivo_no_excentricidad"):
+                            for str_key in (
+                                "marca", "modelo", "ns", "serie", "ubicacion", "id_equipo",
+                                "numero_cca", "numero_dve", "motivo_no_excentricidad",
+                                "excentricidad_icono", "excentricidad_otro_especificacion",
+                            ):
                                 if not d.get(str_key) and dt_obj.get(str_key):
                                     d[str_key] = str(dt_obj.get(str_key))
                             if not d.get("id_equipo") and dt_obj.get("id_indicador"):
@@ -1512,10 +1521,11 @@ async def sync_push(
         if any(v is not None for v in (
             payload.alcance_max, payload.capacidad_maxima,
             payload.div_minima, payload.division_minima,
-            payload.cliente, payload.tipo_instrumento,
+            payload.cliente, payload.tipo_instrumento, payload.tipo_instrumento_otro,
             payload.numero_cca, payload.cca,
             payload.numero_dve, payload.folio_dve,
             payload.aplica_excentricidad, payload.motivo_no_excentricidad,
+            payload.excentricidad_icono, payload.excentricidad_otro_especificacion,
             payload.holograma_anterior, payload.holograma_actualizado,
             payload.aplica_cargas_sustitucion, payload.aplica_enlaces_sustitucion,
             payload.aplica_sustitucion, payload.usa_sustitucion,
@@ -1525,6 +1535,28 @@ async def sync_push(
                 import re as _re
                 cap_v = parse_opt_float_re(payload.alcance_max if payload.alcance_max is not None else payload.capacidad_maxima)
                 div_v = parse_opt_float_re(payload.div_minima if payload.div_minima is not None else payload.division_minima)
+                _ti_push = str(payload.tipo_instrumento).strip() if payload.tipo_instrumento is not None else None
+                if _ti_push is not None and _ti_push.lower() in ("otro", "otro (especificar)"):
+                    _ti_o = str(
+                        payload.tipo_instrumento_otro
+                        or _dt_p.get("tipo_instrumento_otro")
+                        or payload.excentricidad_otro_especificacion
+                        or _dt_p.get("excentricidad_otro_especificacion")
+                        or ""
+                    ).strip()
+                    _ti_push = _ti_o if (_ti_o and _ti_o.lower() not in ("otro", "otro (especificar)")) else None
+                _ti_push_provided = _ti_push is not None and _ti_push != ""
+                _id_ti_push = None
+                if _ti_push_provided:
+                    try:
+                        _ti_row = await db.fetchrow(
+                            "SELECT id FROM cat_tipo_instrumento WHERE LOWER(TRIM(nombre)) = LOWER(TRIM($1)) LIMIT 1",
+                            _ti_push,
+                        )
+                        if _ti_row:
+                            _id_ti_push = int(_ti_row["id"])
+                    except Exception:
+                        _id_ti_push = None
                 cca_raw = payload.numero_cca if payload.numero_cca is not None else payload.cca
                 dve_raw = payload.numero_dve if payload.numero_dve is not None else payload.folio_dve
                 cca_v = "" if (cca_raw is not None and _re.match(r"^(CCA|DVE)\.\d{2}\.?$", str(cca_raw).strip(), flags=_re.I)) else cca_raw
@@ -1551,6 +1583,19 @@ async def sync_push(
                         else (payload.num_enlaces_sustitucion if payload.num_enlaces_sustitucion is not None else payload.num_enlaces)
                     )
                 )
+                _mot_p = payload.motivo_no_excentricidad
+                _ico_p = payload.excentricidad_icono.strip().upper() if payload.excentricidad_icono is not None else None
+                _esp_p = payload.excentricidad_otro_especificacion.strip() if payload.excentricidad_otro_especificacion is not None else None
+                if payload.aplica_excentricidad is True:
+                    _mot_p = ""
+                    _ico_p = ""
+                    _esp_p = ""
+                elif payload.aplica_excentricidad is False and (
+                    _ico_p == "OTRO"
+                    or str(_mot_p or "").strip().lower() in ("otro", "otro (especificar)", "otro (sin ícono — especificar)", "otro (sin icono — especificar)")
+                ):
+                    _mot_p = "otro"
+                    _ico_p = "OTRO"
                 try:
                     await db.execute(
                         """
@@ -1561,6 +1606,7 @@ async def sync_push(
                             division_minima            = COALESCE($2, division_minima),
                             cliente                    = COALESCE($3, cliente),
                             tipo_instrumento           = COALESCE($4, tipo_instrumento),
+                            id_tipo_instrumento        = CASE WHEN $13::boolean THEN $14 ELSE id_tipo_instrumento END,
                             numero_cca                 = COALESCE($5, numero_cca),
                             numero_dve                 = COALESCE($6, numero_dve),
                             aplica_excentricidad       = COALESCE($7, aplica_excentricidad),
@@ -1571,12 +1617,12 @@ async def sync_push(
                             aplica_cargas_sustitucion  = COALESCE($11, aplica_cargas_sustitucion),
                             aplica_enlaces_sustitucion = COALESCE($11, aplica_enlaces_sustitucion),
                             cantidad_enlaces           = COALESCE($12, cantidad_enlaces)
-                        WHERE id = $13
+                        WHERE id = $15
                         """,
-                        cap_v, div_v, payload.cliente, payload.tipo_instrumento,
-                        cca_v, dve_v, payload.aplica_excentricidad, payload.motivo_no_excentricidad,
+                        cap_v, div_v, payload.cliente, _ti_push,
+                        cca_v, dve_v, payload.aplica_excentricidad, _mot_p,
                         payload.holograma_anterior, payload.holograma_actualizado,
-                        sust_v, cant_enl_v, os_id,
+                        sust_v, cant_enl_v, _ti_push_provided, _id_ti_push, os_id,
                     )
                 except Exception:
                     await db.execute(
@@ -1599,11 +1645,24 @@ async def sync_push(
                             cantidad_enlaces           = COALESCE($12, cantidad_enlaces)
                         WHERE id = $13
                         """,
-                        cap_v, div_v, payload.cliente, payload.tipo_instrumento,
-                        cca_v, dve_v, payload.aplica_excentricidad, payload.motivo_no_excentricidad,
+                        cap_v, div_v, payload.cliente, _ti_push,
+                        cca_v, dve_v, payload.aplica_excentricidad, _mot_p,
                         payload.holograma_anterior, payload.holograma_actualizado,
                         sust_v, cant_enl_v, os_id,
                     )
+                if _ico_p is not None or _esp_p is not None:
+                    try:
+                        await db.execute(
+                            """
+                            UPDATE ordenes_servicio SET
+                                excentricidad_icono = COALESCE($1, excentricidad_icono),
+                                excentricidad_otro_especificacion = COALESCE($2, excentricidad_otro_especificacion)
+                            WHERE id = $3
+                            """,
+                            _ico_p, _esp_p, os_id,
+                        )
+                    except Exception:
+                        pass
             except Exception as e_ext:
                 logger.warning("[SYNC PUSH] Error guardando campos extra de equipo para %s: %s", payload.folio_os, e_ext)
 

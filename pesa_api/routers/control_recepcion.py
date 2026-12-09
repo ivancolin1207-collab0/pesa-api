@@ -102,6 +102,15 @@ class RegistrarExportExcelBody(BaseModel):
     servicio: Optional[str] = "Exportación Excel (.xlsx)"
 
 
+class RegistrarDescargaExternaBody(BaseModel):
+    folios: list[str]
+    tipo_descarga: str = "PDF"
+    grupo_key: Optional[str] = None
+    nombre_archivo: Optional[str] = None
+    empresa: Optional[str] = None
+    servicio: Optional[str] = None
+
+
 _FECHAS_BACKFILL_EJECUTADO = False
 
 
@@ -1224,6 +1233,129 @@ async def descargar_lote_zip_recepcion(
     current_user: dict = Depends(require_descarga_recepcion),
 ):
     return await ejecutar_descargar_lote_zip_recepcion(
+        body=body,
+        db=db,
+        current_user=current_user,
+    )
+
+
+async def ejecutar_registrar_descarga_externa(
+    body: RegistrarDescargaExternaBody,
+    db,
+    current_user: dict,
+) -> dict[str, Any]:
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo Admin, Recepción o Logística pueden registrar descargas.",
+        )
+    folios_clean = [str(f or "").strip() for f in (body.folios or []) if str(f or "").strip()]
+    if not folios_clean:
+        raise HTTPException(status_code=400, detail="Debes indicar al menos un folio descargado.")
+
+    await _asegurar_tabla_control_recepcion(db)
+    now_mx = now_mexico_naive()
+    por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Usuario"
+    ).strip()
+    por_rol = str(current_user.get("role") or current_user.get("rol") or "").strip() or None
+    tipo = str(body.tipo_descarga or "PDF").strip().upper()
+    if tipo not in ("PDF", "ZIP"):
+        tipo = "ZIP" if len(folios_clean) > 1 else "PDF"
+    ev_uuid = uuid.uuid4().hex
+    fname = str(body.nombre_archivo or "").strip()
+    folios_resumen = (
+        f"{folios_clean[0]} a {folios_clean[-1]} ({len(folios_clean)} PDFs)"
+        if len(folios_clean) > 1
+        else folios_clean[0]
+    )
+
+    registrados: list[str] = []
+    for fol in folios_clean:
+        row_ord = await db.fetchrow(
+            """
+            SELECT os.folio_os, os.id_lote, os.ubicacion, os.id_equipo, os.modelo,
+                   os.tipo_servicio, os.numero_cca, os.datos_tecnicos_json,
+                   cl.razon_social AS cliente_razon,
+                   ts.nombre AS tipo_srv_cat
+            FROM ordenes_servicio os
+            LEFT JOIN cat_clientes cl ON cl.id = os.id_cliente
+            LEFT JOIN cat_tipo_servicio ts ON ts.id = os.id_tipo_servicio
+            WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM($1))
+            ORDER BY os.id DESC LIMIT 1
+            """,
+            fol,
+        )
+        rd = dict(row_ord) if row_ord else {}
+        actual_fol = str(rd.get("folio_os") or fol).strip()
+        emp_nom = str(
+            body.empresa
+            or rd.get("cliente_razon")
+            or ("Stock / Taller Básculas PESA" if actual_fol.upper().startswith("OSOCC-") and not rd.get("ubicacion") else rd.get("ubicacion") or "")
+        ).strip()
+        srv_raw = str(body.servicio or rd.get("tipo_srv_cat") or rd.get("tipo_servicio") or "").strip()
+        srv_nom = formatear_tipo_servicio_recepcion(srv_raw, actual_fol)
+        gkey_eff = str(body.grupo_key or rd.get("id_lote") or actual_fol).strip()
+        id_inst = extraer_id_instrumento(rd) if rd else ""
+        es_lote_f = bool(str(rd.get("id_lote") or "").strip()) or len(folios_clean) > 1
+        cca_val = (extraer_cca_anotado(rd, {}, es_lote=es_lote_f) or "") if rd else ""
+        fname_eff = fname or (
+            construir_nombre_archivo_pdf(
+                {**rd, "folio_os": actual_fol, "empresa": emp_nom, "tipo_servicio": srv_nom},
+                {},
+                es_lote=es_lote_f,
+            )
+            if rd
+            else f"{actual_fol}.pdf"
+        )
+        await db.execute(
+            """
+            INSERT INTO recepcion_descargas (
+                folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                folios_resumen, cantidad_archivos
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            """,
+            actual_fol,
+            gkey_eff,
+            tipo,
+            por_nom,
+            por_rol,
+            now_mx,
+            ev_uuid,
+            emp_nom,
+            srv_nom,
+            id_inst,
+            cca_val,
+            fname_eff,
+            folios_resumen,
+            len(folios_clean),
+        )
+        registrados.append(actual_fol)
+
+    return {
+        "ok": True,
+        "folios": registrados,
+        "tipo_descarga": tipo,
+        "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
+        "descargado_por": por_nom,
+        "total_registrados": len(registrados),
+    }
+
+
+@router.post(
+    "/registrar-descarga",
+    summary="Registrar descarga PDF/ZIP realizada desde Dashboard o Buscar/Historial (ADMIN / RECEPCION / LOGISTICA)",
+)
+async def registrar_descarga_externa_recepcion(
+    body: RegistrarDescargaExternaBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_registrar_descarga_externa(
         body=body,
         db=db,
         current_user=current_user,

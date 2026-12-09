@@ -100,6 +100,7 @@ class CrearOrdenBody(BaseModel):
     id_tipo_servicio:        Optional[int] = None
     id_tipo_instrumento:     Optional[int] = None
     tipo_instrumento:        Optional[str] = None
+    tipo_instrumento_otro:   Optional[str] = None
     fecha:                   Optional[str] = None
     observaciones:           Optional[str] = None
     cantidad:                int = 1              # 1..100
@@ -121,6 +122,8 @@ class CrearOrdenBody(BaseModel):
     holograma_actualizado:   Optional[str] = None
     aplica_excentricidad:    Optional[bool] = True
     motivo_no_excentricidad: Optional[str] = None
+    excentricidad_icono:     Optional[str] = None
+    excentricidad_otro_especificacion: Optional[str] = None
     puntos_excentricidad:    Optional[int] = None
     filas_excentricidad:     Optional[int] = None
     puntos_exactitud:        Optional[int] = None
@@ -166,12 +169,15 @@ class ActualizarInstrumentoBody(BaseModel):
     div_minima:              Optional[Union[float, str]] = None
     ubicacion:               Optional[str] = None
     tipo_instrumento:        Optional[str] = None
+    tipo_instrumento_otro:   Optional[str] = None
     numero_cca:              Optional[str] = None
     cca:                     Optional[str] = None
     numero_dve:              Optional[str] = None
     folio_dve:               Optional[str] = None
     aplica_excentricidad:    Optional[bool] = None
     motivo_no_excentricidad: Optional[str] = None
+    excentricidad_icono:     Optional[str] = None
+    excentricidad_otro_especificacion: Optional[str] = None
     puntos_excentricidad:    Optional[int] = None
     filas_excentricidad:     Optional[int] = None
     puntos_exactitud:        Optional[int] = None
@@ -1050,7 +1056,7 @@ async def get_ordenes(
                 ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
             END AS tipo_servicio,
             os.id_tipo_instrumento,
-            COALESCE(ti.nombre, '') AS tipo_instrumento,
+            COALESCE(NULLIF(TRIM(os.tipo_instrumento), ''), ti.nombre, '') AS tipo_instrumento,
             COALESCE(os.aplica_excentricidad, true) AS aplica_excentricidad,
             COALESCE(os.filas_excentricidad, 5) AS filas_excentricidad,
             COALESCE(os.puntos_excentricidad, os.filas_excentricidad, 5) AS puntos_excentricidad,
@@ -1790,7 +1796,35 @@ async def crear_orden(
         f_cap_num = _parse_float_opt(f_cap_raw)
         f_div_num = _parse_float_opt(f_div_str)
         f_tipo_inst_id = _to_int_opt(eq_raw.get("id_tipo_instrumento"), body.id_tipo_instrumento)
-        f_tipo_inst_txt = str(eq_raw.get("tipo_instrumento") or "").strip() or None
+        _raw_ti_txt = str(eq_raw.get("tipo_instrumento") or body.tipo_instrumento or "").strip()
+        if _raw_ti_txt.lower() in ("otro", "otro (especificar)"):
+            _raw_ti_txt = str(
+                eq_raw.get("tipo_instrumento_otro")
+                or body.tipo_instrumento_otro
+                or eq_raw.get("excentricidad_otro_especificacion")
+                or body.excentricidad_otro_especificacion
+                or ""
+            ).strip()
+        f_tipo_inst_txt = _raw_ti_txt or None
+        if f_tipo_inst_txt:
+            try:
+                if f_tipo_inst_id is not None:
+                    _ti_chk = await db.fetchrow(
+                        "SELECT id FROM cat_tipo_instrumento WHERE id = $1 AND LOWER(TRIM(nombre)) = LOWER(TRIM($2)) LIMIT 1",
+                        int(f_tipo_inst_id),
+                        f_tipo_inst_txt,
+                    )
+                    if not _ti_chk:
+                        f_tipo_inst_id = None
+                if f_tipo_inst_id is None:
+                    _ti_chk2 = await db.fetchrow(
+                        "SELECT id FROM cat_tipo_instrumento WHERE LOWER(TRIM(nombre)) = LOWER(TRIM($1)) LIMIT 1",
+                        f_tipo_inst_txt,
+                    )
+                    if _ti_chk2:
+                        f_tipo_inst_id = int(_ti_chk2["id"])
+            except Exception:
+                pass
 
         _cca_raw_eq = eq_raw.get("numero_cca") or eq_raw.get("folio_cca") or eq_raw.get("cca") or (body.numero_cca if idx == 0 else None)
         _cca_cand = _limpiar_num_reg(_cca_raw_eq)
@@ -1802,12 +1836,35 @@ async def crear_orden(
         f_holo_act = str(eq_raw.get("holograma_actualizado") or "").strip() if _permite_dve else ""
 
         f_aplica_exc = _to_bool_opt(eq_raw.get("aplica_excentricidad"), True)
-        f_motivo_no = str(
+        _mot_raw = str(
             eq_raw.get("motivo_no_excentricidad")
             or eq_raw.get("motivo_no_aplica")
             or eq_raw.get("tipo_no_apto")
             or ""
-        ).strip() if not f_aplica_exc else None
+        ).strip()
+        _ico_raw = str(
+            eq_raw.get("excentricidad_icono")
+            or body.excentricidad_icono
+            or ""
+        ).strip().upper()
+        _esp_raw = str(
+            eq_raw.get("excentricidad_otro_especificacion")
+            or body.excentricidad_otro_especificacion
+            or ""
+        ).strip()
+        if not f_aplica_exc:
+            if _ico_raw == "OTRO" or _mot_raw.lower() in ("otro", "otro (especificar)", "otro (sin ícono — especificar)", "otro (sin icono — especificar)"):
+                f_motivo_no = "otro"
+                f_exc_icono = "OTRO"
+                f_exc_otro = _esp_raw
+            else:
+                f_motivo_no = _mot_raw
+                f_exc_icono = _ico_raw
+                f_exc_otro = _esp_raw
+        else:
+            f_motivo_no = None
+            f_exc_icono = None
+            f_exc_otro = None
         f_pts_exc = _to_int_opt(
             eq_raw.get("puntos_excentricidad") or eq_raw.get("filas_excentricidad") or eq_raw.get("puntos_apoyo"),
             5,
@@ -1911,6 +1968,8 @@ async def crear_orden(
                 "motivo_no_excentricidad": f_motivo_no,
                 "motivo_no_aplica": f_motivo_no,
                 "tipo_no_apto": f_motivo_no,
+                "excentricidad_icono": f_exc_icono or None,
+                "excentricidad_otro_especificacion": f_exc_otro or None,
                 "puntos_excentricidad": f_pts_exc,
                 "filas_excentricidad": f_pts_exc,
                 "puntos_apoyo": f_pts_exc,
@@ -2094,6 +2153,32 @@ async def crear_orden(
         except Exception:
             pass
 
+        if f_tipo_inst_txt or f_exc_icono or f_exc_otro:
+            try:
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio
+                    SET tipo_instrumento = COALESCE($1, tipo_instrumento),
+                        excentricidad_icono = COALESCE($2, excentricidad_icono),
+                        excentricidad_otro_especificacion = COALESCE($3, excentricidad_otro_especificacion)
+                    WHERE folio_os = $4
+                    """,
+                    f_tipo_inst_txt,
+                    f_exc_icono or None,
+                    f_exc_otro or None,
+                    folio,
+                )
+            except Exception:
+                if f_tipo_inst_txt:
+                    try:
+                        await db.execute(
+                            "UPDATE ordenes_servicio SET tipo_instrumento = $1 WHERE folio_os = $2",
+                            f_tipo_inst_txt,
+                            folio,
+                        )
+                    except Exception:
+                        pass
+
         if pref == "OSOCC":
             try:
                 await db.execute(
@@ -2154,6 +2239,8 @@ async def crear_orden(
             "holograma_actualizado": f_holo_act,
             "aplica_excentricidad": f_aplica_exc,
             "motivo_no_excentricidad": f_motivo_no or "",
+            "excentricidad_icono": f_exc_icono or "",
+            "excentricidad_otro_especificacion": f_exc_otro or "",
             "filas_excentricidad": f_pts_exc,
             "puntos_excentricidad": f_pts_exc,
             "puntos_exactitud": f_pts_exact,
@@ -2320,6 +2407,10 @@ async def actualizar_instrumento_parcial(
     id_ind_val = id_ind_raw.strip() if id_ind_raw is not None else None
     ubic_val = body.ubicacion.strip() if body.ubicacion is not None else None
     tipo_inst_val = body.tipo_instrumento.strip() if body.tipo_instrumento is not None else None
+    if tipo_inst_val is not None and tipo_inst_val.lower() in ("otro", "otro (especificar)"):
+        _otro_ti = str(body.tipo_instrumento_otro or body.excentricidad_otro_especificacion or "").strip()
+        if _otro_ti and _otro_ti.lower() not in ("otro", "otro (especificar)"):
+            tipo_inst_val = _otro_ti
 
     cap_raw = body.capacidad_maxima if body.capacidad_maxima is not None else body.alcance_max
     cap_str = str(cap_raw).strip() if cap_raw is not None else None
@@ -2337,8 +2428,18 @@ async def actualizar_instrumento_parcial(
 
     aplica_exc_val = body.aplica_excentricidad
     motivo_no_val = body.motivo_no_excentricidad.strip() if body.motivo_no_excentricidad is not None else None
+    exc_ico_val = body.excentricidad_icono.strip().upper() if body.excentricidad_icono is not None else None
+    exc_otro_val = body.excentricidad_otro_especificacion.strip() if body.excentricidad_otro_especificacion is not None else None
     if aplica_exc_val is True:
         motivo_no_val = ""
+        exc_ico_val = ""
+        exc_otro_val = ""
+    elif aplica_exc_val is False and (
+        exc_ico_val == "OTRO"
+        or (motivo_no_val or "").lower() in ("otro", "otro (especificar)", "otro (sin ícono — especificar)", "otro (sin icono — especificar)")
+    ):
+        motivo_no_val = "otro"
+        exc_ico_val = "OTRO"
 
     # Fusionar en datos_tecnicos_json existente sin perder mediciones ni otros metadatos
     dt_existing: dict = {}
@@ -2390,6 +2491,8 @@ async def actualizar_instrumento_parcial(
         "tipo_instrumento": tipo_inst_val,
         "aplica_excentricidad": aplica_exc_val,
         "motivo_no_excentricidad": motivo_no_val,
+        "excentricidad_icono": exc_ico_val,
+        "excentricidad_otro_especificacion": exc_otro_val,
         "puntos_excentricidad": pts_exc_val,
         "filas_excentricidad": pts_exc_val,
         "puntos_exactitud": pts_exact_val,
@@ -2421,8 +2524,9 @@ async def actualizar_instrumento_parcial(
 
     dt_json_final = json.dumps(dt_existing, ensure_ascii=False)
 
-    # Resolver id_tipo_instrumento si se proporcionó nombre
+    # Resolver id_tipo_instrumento si se proporcionó nombre (limpiar a NULL si es tipo personalizado "Otro")
     id_tipo_inst = None
+    tipo_inst_provided = tipo_inst_val is not None
     if tipo_inst_val:
         try:
             ti_r = await db.fetchrow(
@@ -2449,7 +2553,8 @@ async def actualizar_instrumento_parcial(
                 div_minima              = COALESCE($9, div_minima),
                 instrumento_capacidad   = COALESCE($10, instrumento_capacidad),
                 instrumento_division    = COALESCE($11, instrumento_division),
-                id_tipo_instrumento     = COALESCE($12, id_tipo_instrumento),
+                id_tipo_instrumento     = CASE WHEN $30::boolean THEN $12 ELSE id_tipo_instrumento END,
+                tipo_instrumento        = COALESCE($31, tipo_instrumento),
                 numero_cca              = CASE WHEN $13::boolean THEN $14 ELSE numero_cca END,
                 numero_dve              = CASE WHEN $15::boolean THEN $16 ELSE numero_dve END,
                 aplica_excentricidad    = COALESCE($17, aplica_excentricidad),
@@ -2500,6 +2605,8 @@ async def actualizar_instrumento_parcial(
             geo_val,
             aplica_enl_val,
             cant_enl_val,
+            tipo_inst_provided,
+            tipo_inst_val,
         )
     except Exception as exc_upd:
         logger.warning("[PATCH INSTRUMENTO] UPDATE completo falló (%s), usando fallback compatible", exc_upd)
@@ -2536,6 +2643,22 @@ async def actualizar_instrumento_parcial(
             dt_json_final,
             actual_id,
         )
+
+    if exc_ico_val is not None or exc_otro_val is not None:
+        try:
+            await db.execute(
+                """
+                UPDATE ordenes_servicio
+                SET excentricidad_icono = COALESCE($1, excentricidad_icono),
+                    excentricidad_otro_especificacion = COALESCE($2, excentricidad_otro_especificacion)
+                WHERE id = $3
+                """,
+                exc_ico_val,
+                exc_otro_val,
+                actual_id,
+            )
+        except Exception:
+            pass
 
     # Registrar marca/modelo y equipo de sucursal para autocompletado futuro
     eff_marca = marca_val if marca_val is not None else str(row["marca"] or "").strip()

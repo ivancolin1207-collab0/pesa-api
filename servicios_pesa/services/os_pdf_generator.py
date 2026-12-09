@@ -288,11 +288,20 @@ def _parse_aplica_excentricidad(os_data: dict) -> bool:
     return True  # fallback seguro
 
 
+LEYENDA_NO_EXC_OTRO = "Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica."
+
+
 def _inferir_tipo_no_aplica(os_data: dict) -> str:
     """
     Infiere el tipo de instrumento no apto para excentricidad.
-    Retorna: 'grua' | 'patin' | 'tanque' | 'tolva' | 'silo' (o texto capturado)
+    Retorna: 'grua' | 'patin' | 'tanque' | 'tolva' | 'silo' | 'otro'
     """
+    ico = str(os_data.get("excentricidad_icono") or "").strip().upper()
+    if ico == "OTRO":
+        return "otro"
+    if ico in ("GRUA", "PATIN", "TANQUE", "TOLVA", "SILO"):
+        return ico.lower()
+
     motivo_exp = str(
         os_data.get("motivo_no_excentricidad")
         or os_data.get("tipo_no_apto")
@@ -300,6 +309,14 @@ def _inferir_tipo_no_aplica(os_data: dict) -> str:
         or os_data.get("tipo_no_aplica_exc")
         or ""
     ).strip()
+    if motivo_exp.lower() in (
+        "otro",
+        "otro (especificar)",
+        "otro (sin ícono — especificar)",
+        "otro (sin icono — especificar)",
+    ):
+        return "otro"
+
     tipo_inst = str(os_data.get("tipo_instrumento") or os_data.get("tipo_equipo") or "").strip()
 
     for src in (motivo_exp, tipo_inst):
@@ -317,7 +334,9 @@ def _inferir_tipo_no_aplica(os_data: dict) -> str:
         if "tolva" in s:
             return "tolva"
 
-    return motivo_exp if motivo_exp else "tolva"
+    if str(os_data.get("excentricidad_otro_especificacion") or "").strip() or motivo_exp:
+        return "otro"
+    return "tolva"
 
 def _flag_sustitucion_estricto(raw) -> bool:
     """True SOLO si el valor es explícitamente verdadero (True/1/'1'/'true'/'SI'/'SÍ')."""
@@ -1005,6 +1024,17 @@ class OsPdfGenerator:
             os_data.get("instrumento")       or
             ""
         ).strip()
+        if _tipo_inst.lower() in ("otro", "otro (especificar)"):
+            _tipo_otro = str(
+                os_data.get("tipo_instrumento_otro")
+                or os_data.get("excentricidad_otro_especificacion")
+                or ""
+            ).strip()
+            _tipo_inst = (
+                _tipo_otro
+                if _tipo_otro and _tipo_otro.lower() not in ("otro", "otro (especificar)")
+                else ""
+            )
         # Si aún vacío, deducir desde geometria_plataforma
         if not _tipo_inst:
             _geo_raw = (os_data.get("geometria_plataforma") or "").lower()
@@ -1879,9 +1909,20 @@ class OsPdfGenerator:
             desc_linea = "Báscula tipo: Tolva - pesaje de proceso"
             draw_fn = self._dibujar_icono_tolva
         else:
-            limpio = (tipo_no or "Instrumento especial").strip().replace("—", "-").replace("–", "-").replace("•", "-")
-            desc_linea = f"Báscula tipo: {limpio}"
-            draw_fn = self._dibujar_icono_tolva
+            from reportlab.lib.utils import simpleSplit
+            ley_lines = simpleSplit(LEYENDA_NO_EXC_OTRO, "Helvetica", 6.2, max(40.0, w - 16.0))
+            block_lines = [("NO APLICA PRUEBA DE EXCENTRICIDAD", "Helvetica-Bold", 6.6, _ICON_COLOR)]
+            for ln in ley_lines:
+                block_lines.append((ln, "Helvetica", 6.2, _BLACK))
+            line_h = 9.0
+            total_h_txt = len(block_lines) * line_h
+            ty = y_bottom + (body_h + total_h_txt) / 2.0 - 6.0
+            for text_ln, font_name, font_size, text_color in block_lines:
+                c.setFillColor(text_color)
+                c.setFont(font_name, font_size)
+                c.drawCentredString(cx, ty, text_ln)
+                ty -= line_h
+            return y_bottom
 
         msg_lineas = [
             ("NO APLICA PRUEBA DE EXCENTRICIDAD", "Helvetica-Bold", 6.5, _ICON_COLOR),

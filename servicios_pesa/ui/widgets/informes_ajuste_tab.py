@@ -2528,9 +2528,16 @@ class InformesAjusteTab(QWidget):
         self.cmb_motivo_no_exc.addItem("Silo", "silo")
         self.cmb_motivo_no_exc.addItem("Grúa / Colgante", "grua")
         self.cmb_motivo_no_exc.addItem("Patín / Transpaleta", "patin")
-        self.cmb_motivo_no_exc.currentIndexChanged.connect(lambda _i: self._schedule_preview_refresh())
+        self.cmb_motivo_no_exc.addItem("Otro (Sin ícono — especificar)", "otro")
+        self.cmb_motivo_no_exc.currentIndexChanged.connect(lambda _i: self._on_motivo_no_exc_changed())
         na_row.addWidget(lbl_m_na)
         na_row.addWidget(self.cmb_motivo_no_exc)
+        self.ed_exc_otro_espec = QLineEdit()
+        self.ed_exc_otro_espec.setPlaceholderText("Especificar instrumento (ej. Termobalanza) *")
+        self.ed_exc_otro_espec.setMinimumWidth(240)
+        self.ed_exc_otro_espec.setVisible(False)
+        self.ed_exc_otro_espec.textChanged.connect(lambda _t: self._schedule_preview_refresh())
+        na_row.addWidget(self.ed_exc_otro_espec, 1)
         na_row.addStretch()
         na_l.addLayout(na_row)
         self.lbl_no_aplica_exc = QLabel("En el PDF se mostrará el gráfico vectorial del instrumento seleccionado indicando que no aplica prueba de excentricidad.")
@@ -3962,9 +3969,15 @@ class InformesAjusteTab(QWidget):
             forma_val = str(d.get("forma_excentricidad") or "rectangular").lower()
             idx_f = self.cmb_forma_exc.findData(forma_val)
             self.cmb_forma_exc.setCurrentIndex(idx_f if idx_f >= 0 else 0)
-            mot_val = str(d.get("motivo_no_excentricidad") or "tolva").lower()
+            mot_val = (
+                "otro"
+                if str(d.get("excentricidad_icono") or "").strip().upper() == "OTRO"
+                else str(d.get("motivo_no_excentricidad") or "tolva").lower()
+            )
             idx_m = self.cmb_motivo_no_exc.findData(mot_val)
             self.cmb_motivo_no_exc.setCurrentIndex(idx_m if idx_m >= 0 else 0)
+            self.ed_exc_otro_espec.setText(str(d.get("excentricidad_otro_especificacion") or ""))
+            self._sync_exc_otro_ui(prefill_from_tipo=False)
             self._sync_exc_visibility(aplica_exc)
             exc_list = d.get("excentricidad") or []
             self._poblar_tabla_subprueba(self.tbl_excentricidad, exc_list, "exc")
@@ -4016,7 +4029,7 @@ class InformesAjusteTab(QWidget):
             self.ed_marca, self.ed_modelo, self.ed_serie, self.ed_id_eq,
             self.ed_ubicacion, self.ed_tipo, self.ed_cap, self.ed_div_e,
             self.ed_metodo, self.ed_norma, self.ed_trazabilidad, self.ed_observaciones,
-            self.ed_carga_exc_uniforme,
+            self.ed_carga_exc_uniforme, self.ed_exc_otro_espec,
         ):
             ed.setReadOnly(not editable)
         self.cmb_unidad.setEnabled(editable)
@@ -4672,11 +4685,37 @@ class InformesAjusteTab(QWidget):
             "carga_excentricidad": _safe_float_cell_txt(self.ed_carga_exc_uniforme.text()) if self.chk_aplica_exc.isChecked() else None,
             "aplica_excentricidad": self.chk_aplica_exc.isChecked(),
             "forma_excentricidad": self.cmb_forma_exc.currentData() or "rectangular",
-            "motivo_no_excentricidad": self.cmb_motivo_no_exc.currentData() if not self.chk_aplica_exc.isChecked() else "",
+            "motivo_no_excentricidad": (mot_na := str(self.cmb_motivo_no_exc.currentData() or "tolva")) if not self.chk_aplica_exc.isChecked() else "",
+            "excentricidad_icono": ("OTRO" if mot_na == "otro" else mot_na.upper()) if not self.chk_aplica_exc.isChecked() else "",
+            "excentricidad_otro_especificacion": self.ed_exc_otro_espec.text().strip() if (not self.chk_aplica_exc.isChecked() and mot_na == "otro") else "",
             "aplica_cargas_sustitucion": self.chk_sustitucion.isChecked(),
             "observaciones": self.ed_observaciones.toPlainText().strip(),
         })
         return payload
+
+    def _sync_exc_otro_ui(self, *, prefill_from_tipo: bool = True) -> None:
+        if not hasattr(self, "cmb_motivo_no_exc") or not hasattr(self, "ed_exc_otro_espec"):
+            return
+        is_otro = str(self.cmb_motivo_no_exc.currentData() or "") == "otro"
+        self.ed_exc_otro_espec.setVisible(is_otro)
+        if is_otro and prefill_from_tipo and not self.ed_exc_otro_espec.text().strip():
+            tipo_txt = self.ed_tipo.text().strip()
+            if tipo_txt and tipo_txt.lower() not in ("otro", "otro (especificar)"):
+                self.ed_exc_otro_espec.setText(tipo_txt)
+        if hasattr(self, "lbl_no_aplica_exc"):
+            if is_otro:
+                self.lbl_no_aplica_exc.setText(
+                    "En el PDF NO se dibujará ícono y se mostrará la leyenda: "
+                    "«Instrumento no apto para realizar prueba de excentricidad debido a su figura geométrica.»"
+                )
+            else:
+                self.lbl_no_aplica_exc.setText(
+                    "En el PDF se mostrará el gráfico vectorial del instrumento seleccionado indicando que no aplica prueba de excentricidad."
+                )
+
+    def _on_motivo_no_exc_changed(self) -> None:
+        self._sync_exc_otro_ui(prefill_from_tipo=True)
+        self._schedule_preview_refresh()
 
     def _schedule_preview_refresh(self, *_args: Any, delay_ms: Optional[int] = None) -> None:
         if self._updating_ui:

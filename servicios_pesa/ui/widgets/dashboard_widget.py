@@ -9,10 +9,10 @@ from __future__ import annotations
 import logging
 import os
 from datetime import date, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QTimer, QPoint, QSize, QRect, QDate, QTime, QThread, pyqtSlot
+    Qt, pyqtSignal, QTimer, QPoint, QSize, QRect, QDate, QTime, QThread, QObject, QRunnable, QThreadPool, pyqtSlot
 )
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -772,11 +772,11 @@ class SyncCheckDelegate(QStyledItemDelegate):
 # Helper PG + Delegate de 2 líneas para columna FECHAS (Creación vs Firma)
 # =============================================================================
 def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
-    """Lee creado_formato_at, creado_por y firmado_at para un subconjunto de folios sin alterar filas de 38 cols."""
+    """Lee creado_formato_at, creado_por, firmado_at y trazabilidad de descargas sin alterar filas de 38 cols."""
     clean = [str(f).strip() for f in (folios or []) if str(f or "").strip()]
     if not clean or conn is None:
         return {}
-    from services.control_recepcion_service import calcular_resumen_fechas
+    from services.control_recepcion_service import calcular_resumen_fechas, formatear_timestamp_mx
 
     rows_meta: list = []
     try:
@@ -811,6 +811,43 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
     except Exception:
         return {}
 
+    desc_map: dict[str, dict[str, Any]] = {}
+    upper_clean = sorted({f.upper() for f in clean})
+    if upper_clean:
+        try:
+            with conn.cursor() as cur_d:
+                cur_d.execute(
+                    """
+                    SELECT UPPER(TRIM(folio)) AS k,
+                           MAX(descargado_at)::text AS ult_at,
+                           (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ult_por,
+                           COUNT(*)::int AS tot
+                    FROM recepcion_descargas
+                    WHERE UPPER(TRIM(folio)) = ANY(%s)
+                      AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+                    GROUP BY UPPER(TRIM(folio))
+                    """,
+                    (upper_clean,),
+                )
+                for dr in cur_d.fetchall() or []:
+                    k_f = str(dr[0] or "").strip().upper()
+                    if not k_f:
+                        continue
+                    ult_at = formatear_timestamp_mx(dr[1]) if dr[1] else None
+                    ult_por = str(dr[2] or "").strip() or None
+                    tot_d = int(dr[3] or 0)
+                    desc_map[k_f] = {
+                        "fue_descargado": tot_d > 0 or bool(ult_at),
+                        "ultimo_descargado_at": ult_at,
+                        "ultimo_descargado_por": ult_por,
+                        "total_descargas": tot_d,
+                    }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
     out: dict[str, dict[str, Any]] = {}
     for row in rows_meta:
         if not row:
@@ -819,6 +856,8 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
         if not fol_k:
             continue
         res_f = calcular_resumen_fechas(row[1], row[3])
+        d_info = desc_map.get(fol_k.upper()) or {}
+        fue_d = bool(d_info.get("fue_descargado"))
         item = {
             "folio_os": fol_k,
             "creado_formato_at": res_f["creado_at"],
@@ -828,6 +867,11 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
             "etiqueta_delta": res_f["etiqueta_delta"],
             "chip_corto": res_f["chip_corto"],
             "nivel_fecha": res_f["nivel"],
+            "fue_descargado": fue_d,
+            "descargado": fue_d,
+            "ultimo_descargado_at": d_info.get("ultimo_descargado_at"),
+            "ultimo_descargado_por": d_info.get("ultimo_descargado_por"),
+            "total_descargas": int(d_info.get("total_descargas") or 0),
         }
         out[fol_k] = item
         out[fol_k.upper()] = item
@@ -934,6 +978,123 @@ class FechasTrazabilidadDelegate(QStyledItemDelegate):
         dyn_h = folio_idx.data(FolioInstrumentoDelegate.ROLE_ROW_HEIGHT) if folio_idx.isValid() else None
         base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 54
         return QSize(182, max(54, base_h))
+
+
+class DescargaBadgeDelegate(QStyledItemDelegate):
+    """Pinta la píldora semántica ✓ Descargado / Sin descargar en la columna DESCARGA."""
+
+    ROLE_DESCARGA_META = Qt.ItemDataRole.UserRole + 32
+    ROLE_HAS_PDF = Qt.ItemDataRole.UserRole + 33
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        from PyQt6.QtCore import QRectF as _QRectF
+        from ui.theme import PALETTE as _P
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = option.rect
+            if option.state & QStyle.StateFlag.State_Selected:
+                painter.fillRect(rect, option.palette.highlight())
+            elif option.state & QStyle.StateFlag.State_MouseOver:
+                painter.fillRect(rect, QColor(_P["surface_hover"]))
+            else:
+                painter.fillRect(rect, QColor(_P["surface"]))
+
+            meta = index.data(self.ROLE_DESCARGA_META)
+            if not isinstance(meta, dict):
+                meta = {}
+            has_pdf = bool(index.data(self.ROLE_HAS_PDF))
+            fue_desc = bool(meta.get("fue_descargado") or meta.get("descargado"))
+            is_batch = bool(meta.get("is_batch"))
+            desc_cnt = int(meta.get("descargados_count") or 0)
+            pdfs_cnt = int(meta.get("pdfs_count") or 0)
+
+            if fue_desc:
+                if is_batch and pdfs_cnt > 1 and 0 < desc_cnt < pdfs_cnt:
+                    lbl = f"✓ Desc. {desc_cnt}/{pdfs_cnt}"
+                    bg_c, fg_c = _P["sem_amber_bg"], _P["sem_amber_fg"]
+                else:
+                    lbl = "✓ Descargado"
+                    bg_c, fg_c = _P["sem_green_bg"], _P["sem_green_fg"]
+
+                f_p = QFont(option.font)
+                f_p.setPixelSize(11)
+                f_p.setWeight(QFont.Weight.DemiBold)
+                fm = QFontMetrics(f_p)
+                pw = min(max(86.0, float(fm.horizontalAdvance(lbl) + 16)), float(max(40, rect.width() - 8)))
+                ph = 22.0
+                px = float(rect.left()) + max(4.0, (float(rect.width()) - pw) / 2.0)
+                py = float(rect.top()) + (float(rect.height()) - ph) / 2.0
+                pill_r = _QRectF(px, py, pw, ph)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(bg_c))
+                painter.drawRoundedRect(pill_r, 8.0, 8.0)
+                painter.setFont(f_p)
+                painter.setPen(QColor(fg_c))
+                el = fm.elidedText(lbl, Qt.TextElideMode.ElideRight, int(pw - 8))
+                painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, el)
+            elif has_pdf:
+                f_s = QFont(option.font)
+                f_s.setPixelSize(11)
+                f_s.setWeight(QFont.Weight.Normal)
+                painter.setFont(f_s)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(rect.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, "Sin descargar")
+            else:
+                f_m = QFont(option.font)
+                f_m.setPixelSize(11)
+                painter.setFont(f_m)
+                painter.setPen(QColor(_P["text_tertiary"]))
+                painter.drawText(rect.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, "—")
+        finally:
+            painter.restore()
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
+        folio_idx = index.siblingAtColumn(1)
+        dyn_h = folio_idx.data(FolioInstrumentoDelegate.ROLE_ROW_HEIGHT) if folio_idx.isValid() else None
+        base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 54
+        return QSize(114, max(54, base_h))
+
+
+class _ExtDownloadSignals(QObject):
+    finished = pyqtSignal(dict)
+
+
+class _RegisterExternalDownloadWorker(QRunnable):
+    def __init__(
+        self,
+        folios: list[str],
+        *,
+        tipo_descarga: str = "PDF",
+        nombre_archivo: Optional[str] = None,
+        updated_by: str = "",
+        user_role: str = "",
+    ):
+        super().__init__()
+        self.signals = _ExtDownloadSignals()
+        self._folios = list(folios or [])
+        self._tipo = tipo_descarga
+        self._nombre = nombre_archivo
+        self._updated_by = updated_by
+        self._user_role = user_role
+
+    def run(self) -> None:
+        try:
+            from services.control_recepcion_service import ControlRecepcionDesktopRepo
+            res = ControlRecepcionDesktopRepo.registrar_descarga_externa(
+                self._folios,
+                tipo_descarga=self._tipo,
+                nombre_archivo=self._nombre,
+                updated_by=self._updated_by,
+                user_role=self._user_role,
+            )
+            try:
+                self.signals.finished.emit(dict(res or {}))
+            except RuntimeError:
+                pass
+        except Exception as exc_reg:
+            logger.debug("No se pudo registrar descarga externa en recepcion_descargas: %s", exc_reg)
 
 
 # =============================================================================
@@ -2369,6 +2530,7 @@ class DashboardWidget(QWidget):
     solicitar_nuevo_formato   = pyqtSignal(str)
     solicitar_informe_ajuste  = pyqtSignal(str)
     navegar_a                 = pyqtSignal(str)
+    descarga_registrada       = pyqtSignal(dict)
 
     # ── Estilos de botones de acción — heredados del QSS global Apple Light / Dark ──
     _BTN_PDF_STYLE = ""
@@ -2405,8 +2567,10 @@ class DashboardWidget(QWidget):
     _COL_MODAL    = 7
     _COL_ESTADO   = 8
     _COL_SYNC     = 9
-    _COL_ACCIONES = 10  # columna dedicada de acciones limpias (2 botones + menú ⋯)
+    _COL_DESCARGA = 10  # píldora ✓ Descargado / Sin descargar
+    _COL_ACCIONES = 11  # columna dedicada de acciones limpias (2 botones + menú ⋯)
     _W_SYNC       = 96
+    _W_DESCARGA   = 114
     _W_ACCIONES   = 228   # ancho compacto: 2 acciones primarias + botón ⋯ dejando máximo respiro a la tabla
     _ITEM_PAD_H   = 10    # padding horizontal limpio de celda
 
@@ -3275,12 +3439,13 @@ class DashboardWidget(QWidget):
             "FECHAS",            # 2  - Creado vs Realizado/Firmado (2 líneas)
             "CLIENTE",           # 3  - Stretch (espacio central)
             "SUCURSAL / PLANTA", # 4  - Stretch secundario
-            "TÉCNICO",           # 5  - 150px fijo
-            "TIPO SERVICIO",     # 6  - badge, 210px
-            "MODALIDAD",         # 7  - badge, 100px
-            "ESTATUS",           # 8  - badge, 100px
-            "SYNC",              # 9  - badge, 100px fijo
-            "ACCIONES",          # 10 - botones, 430px fijo
+            "TÉCNICO",           # 5  - 128px fijo
+            "TIPO SERVICIO",     # 6  - badge, 156px
+            "MODALIDAD",         # 7  - badge, 94px
+            "ESTATUS",           # 8  - badge, 110px
+            "SYNC",              # 9  - badge, 96px fijo
+            "DESCARGA",          # 10 - badge ✓ Descargado / Sin descargar
+            "ACCIONES",          # 11 - botones, 228px fijo
         ]
         table.setColumnCount(len(cols))
         table.setHeaderLabels(cols)
@@ -3322,18 +3487,19 @@ class DashboardWidget(QWidget):
         header.setStretchLastSection(False)
 
         table.setColumnWidth(self._COL_CHK, 32)
-        table.setColumnWidth(self._COL_FOLIO, 310)
-        table.setColumnWidth(self._COL_FECHA, 182)
-        table.setColumnWidth(self._COL_CLIENTE, 162)
-        table.setColumnWidth(self._COL_SUCURSAL, 240)
-        table.setColumnWidth(self._COL_TECNICO, 132)
-        table.setColumnWidth(self._COL_SERVICIO, 176)
-        table.setColumnWidth(self._COL_MODAL, 98)
-        table.setColumnWidth(self._COL_ESTADO, 114)
+        table.setColumnWidth(self._COL_FOLIO, 290)
+        table.setColumnWidth(self._COL_FECHA, 174)
+        table.setColumnWidth(self._COL_CLIENTE, 152)
+        table.setColumnWidth(self._COL_SUCURSAL, 200)
+        table.setColumnWidth(self._COL_TECNICO, 128)
+        table.setColumnWidth(self._COL_SERVICIO, 156)
+        table.setColumnWidth(self._COL_MODAL, 94)
+        table.setColumnWidth(self._COL_ESTADO, 110)
         table.setColumnWidth(self._COL_SYNC, self._W_SYNC)
+        table.setColumnWidth(self._COL_DESCARGA, self._W_DESCARGA)
         table.setColumnWidth(self._COL_ACCIONES, self._W_ACCIONES)
 
-        # Delegates para columnas de folio compuesto, fechas 2 líneas, word-wrap, estado, modalidad, servicio y sync
+        # Delegates para columnas de folio compuesto, fechas 2 líneas, word-wrap, estado, modalidad, servicio, sync y descarga
         self._folio_delegate = FolioInstrumentoDelegate(table)
         table.setItemDelegateForColumn(self._COL_FOLIO,    self._folio_delegate)
 
@@ -3352,6 +3518,9 @@ class DashboardWidget(QWidget):
 
         self._sync_delegate = SyncCheckDelegate(table)
         table.setItemDelegateForColumn(self._COL_SYNC, self._sync_delegate)
+
+        self._descarga_delegate = DescargaBadgeDelegate(table)
+        table.setItemDelegateForColumn(self._COL_DESCARGA, self._descarga_delegate)
 
         table.customContextMenuRequested.connect(self._on_table_context_menu)
         table.itemDoubleClicked.connect(self._on_tree_item_double_click_full)
@@ -3431,6 +3600,158 @@ class DashboardWidget(QWidget):
     def _on_fechas_meta_ready(self, meta: dict) -> None:
         if isinstance(meta, dict):
             self._fechas_meta.update(meta)
+            self._refrescar_badges_descarga_en_tabla()
+
+    @staticmethod
+    def _build_descarga_tooltip(d_meta: dict[str, Any], has_pdf: bool, *, is_batch: bool = False) -> str:
+        if bool(d_meta.get("fue_descargado") or d_meta.get("descargado")):
+            ts_d = str(d_meta.get("ultimo_descargado_at") or "").strip() or "—"
+            por_d = str(d_meta.get("ultimo_descargado_por") or "").strip() or "Usuario"
+            cnt_d = max(1, int(d_meta.get("total_descargas") or 1))
+            vez_lbl = "1 vez" if cnt_d == 1 else f"{cnt_d} veces"
+            base = f"Descargado: {ts_d} · Por: {por_d} ({vez_lbl})"
+            if is_batch and int(d_meta.get("pdfs_count") or 0) > 1:
+                base += f"\n{int(d_meta.get('descargados_count') or 0)}/{int(d_meta.get('pdfs_count') or 0)} PDFs descargados"
+            return base
+        return "Sin descargar aún" if has_pdf else "Sin PDF disponible"
+
+    def _aplicar_celda_descarga(
+        self,
+        item: QTreeWidgetItem,
+        meta_f: dict[str, Any] | None,
+        has_pdf: bool,
+        *,
+        is_batch: bool = False,
+    ) -> None:
+        meta_clean = dict(meta_f) if isinstance(meta_f, dict) else {}
+        fue_desc = bool(meta_clean.get("fue_descargado") or meta_clean.get("descargado"))
+        item.setText(self._COL_DESCARGA, "✓ Descargado" if fue_desc else ("Sin descargar" if has_pdf else "—"))
+        item.setData(self._COL_DESCARGA, DescargaBadgeDelegate.ROLE_DESCARGA_META, meta_clean)
+        item.setData(self._COL_DESCARGA, DescargaBadgeDelegate.ROLE_HAS_PDF, bool(has_pdf))
+        item.setToolTip(
+            self._COL_DESCARGA,
+            self._build_descarga_tooltip(meta_clean, bool(has_pdf), is_batch=is_batch),
+        )
+
+    def _refrescar_badges_descarga_en_tabla(self) -> None:
+        if not hasattr(self, "_table") or self._table is None:
+            return
+        for i in range(self._table.topLevelItemCount()):
+            p_item = self._table.topLevelItem(i)
+            if not p_item:
+                continue
+            is_batch = bool(p_item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_IS_BATCH))
+            if is_batch:
+                grupo_ord = p_item.data(self._COL_FOLIO, Qt.ItemDataRole.UserRole + 20) or []
+                if isinstance(grupo_ord, list) and grupo_ord:
+                    lm = self._resolver_fechas_meta_lote(grupo_ord, "")
+                    has_p = bool(p_item.data(self._COL_DESCARGA, DescargaBadgeDelegate.ROLE_HAS_PDF))
+                    self._aplicar_celda_descarga(p_item, lm, has_p, is_batch=True)
+                for j in range(p_item.childCount()):
+                    c_item = p_item.child(j)
+                    if not c_item or c_item.text(self._COL_FOLIO) == "__LAZY_BATCH__":
+                        continue
+                    c_fol = str(c_item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_RAW_FOLIO) or "").strip()
+                    cm = self._resolver_fechas_meta(c_fol, "")
+                    chp = bool(c_item.data(self._COL_DESCARGA, DescargaBadgeDelegate.ROLE_HAS_PDF))
+                    self._aplicar_celda_descarga(c_item, cm, chp, is_batch=False)
+            else:
+                fol = str(p_item.data(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_RAW_FOLIO) or "").strip()
+                if fol:
+                    fm = self._resolver_fechas_meta(fol, "")
+                    hp = bool(p_item.data(self._COL_DESCARGA, DescargaBadgeDelegate.ROLE_HAS_PDF))
+                    self._aplicar_celda_descarga(p_item, fm, hp, is_batch=False)
+        self._table.viewport().update()
+
+    def _aplicar_marca_descarga_local(
+        self,
+        folios: list[str],
+        *,
+        ts_now: str,
+        usr: str,
+        emit_signal: bool = True,
+    ) -> None:
+        clean = [str(f or "").strip() for f in (folios or []) if str(f or "").strip()]
+        if not clean:
+            return
+        for fol in clean:
+            prev = self._fechas_meta.get(fol) or self._fechas_meta.get(fol.upper()) or {"folio_os": fol}
+            nxt = dict(prev)
+            nxt["fue_descargado"] = True
+            nxt["descargado"] = True
+            nxt["ultimo_descargado_at"] = ts_now
+            nxt["ultimo_descargado_por"] = usr
+            nxt["total_descargas"] = int(prev.get("total_descargas") or 0) + 1
+            self._fechas_meta[fol] = nxt
+            self._fechas_meta[fol.upper()] = nxt
+        self._cache_valid = False
+        self._swr.invalidate()
+        self._refrescar_badges_descarga_en_tabla()
+        if emit_signal:
+            try:
+                self.descarga_registrada.emit({
+                    "folios": clean,
+                    "ultimo_descargado_at": ts_now,
+                    "ultimo_descargado_por": usr,
+                })
+            except Exception:
+                pass
+
+    def notificar_descarga_externa(self, info: dict[str, Any]) -> None:
+        """Sincroniza badges ✓ Descargado e invalida SWR cuando Control de Recepción descarga."""
+        if not isinstance(info, dict):
+            return
+        folios = [str(f or "").strip() for f in (info.get("folios") or []) if str(f or "").strip()]
+        if not folios:
+            return
+        from services.control_recepcion_service import now_mexico_naive
+        ts_now = str(info.get("ultimo_descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        usr = str(info.get("ultimo_descargado_por") or "Usuario").strip()
+        self._aplicar_marca_descarga_local(folios, ts_now=ts_now, usr=usr, emit_signal=False)
+
+    def _registrar_descarga_externa_bg(
+        self,
+        folios: list[str],
+        *,
+        tipo_descarga: str = "PDF",
+        nombre_archivo: Optional[str] = None,
+    ) -> None:
+        clean = [str(f or "").strip() for f in (folios or []) if str(f or "").strip()]
+        if not clean or not _session_has_role("admin", "logistica", "recepcion"):
+            return
+        from services.control_recepcion_service import now_mexico_naive
+        usr_nom = (
+            (getattr(session, "nombre_completo", None) or getattr(session, "username", None) or "Usuario")
+            if _HAS_SESSION and session
+            else "Usuario"
+        )
+        usr_rol = str(getattr(session, "role", "") or "").upper() if _HAS_SESSION and session else ""
+        ts_now = now_mexico_naive().strftime("%Y-%m-%d %H:%M")
+        self._aplicar_marca_descarga_local(clean, ts_now=ts_now, usr=str(usr_nom), emit_signal=True)
+
+        worker = _RegisterExternalDownloadWorker(
+            clean,
+            tipo_descarga=tipo_descarga,
+            nombre_archivo=nombre_archivo,
+            updated_by=str(usr_nom),
+            user_role=usr_rol,
+        )
+
+        def _on_reg_done(res: dict[str, Any]) -> None:
+            if not isinstance(res, dict) or not res.get("ok"):
+                return
+            ts_srv = str(res.get("descargado_at") or ts_now).strip()[:16]
+            por_srv = str(res.get("descargado_por") or usr_nom).strip()
+            for fl in clean:
+                cur = self._fechas_meta.get(fl.upper()) or {}
+                cur["ultimo_descargado_at"] = ts_srv
+                cur["ultimo_descargado_por"] = por_srv
+                self._fechas_meta[fl] = cur
+                self._fechas_meta[fl.upper()] = cur
+            self._refrescar_badges_descarga_en_tabla()
+
+        worker.signals.finished.connect(_on_reg_done)
+        QThreadPool.globalInstance().start(worker)
 
     def _on_filter_changed(self) -> None:
         # Invalidar caché: el usuario cambió filtros, necesita datos frescos
@@ -4600,8 +4921,14 @@ class DashboardWidget(QWidget):
         cre_list = []
         fir_list = []
         por_list = []
+        desc_cands: list[tuple] = []
+        tot_desc_sum = 0
+        descargados_count = 0
+        pdfs_count = 0
         for r in (grupo_ord or []):
             fol_r = str(r[0] or "").strip()
+            if not self._is_row_cancelada(r) and self._check_real_has_pdf(fol_r, r):
+                pdfs_count += 1
             m_r = self._fechas_meta.get(fol_r) or self._fechas_meta.get(fol_r.upper())
             if isinstance(m_r, dict):
                 dt_c = parsear_timestamp_mexico_naive(m_r.get("creado_formato_at"))
@@ -4612,9 +4939,22 @@ class DashboardWidget(QWidget):
                     fir_list.append(dt_f)
                 if m_r.get("creado_por"):
                     por_list.append(str(m_r["creado_por"]))
+                if bool(m_r.get("fue_descargado") or m_r.get("descargado")):
+                    descargados_count += 1
+                    tot_desc_sum += int(m_r.get("total_descargas") or 1)
+                    dt_d = parsear_timestamp_mexico_naive(m_r.get("ultimo_descargado_at"))
+                    if dt_d is not None:
+                        desc_cands.append((dt_d, str(m_r.get("ultimo_descargado_por") or "").strip()))
         cre_eff = min(cre_list) if cre_list else (fallback_fecha or None)
         fir_eff = max(fir_list) if fir_list else None
         res = calcular_resumen_fechas(cre_eff, fir_eff)
+        ult_desc_at = None
+        ult_desc_por = None
+        if desc_cands:
+            desc_cands.sort(key=lambda t: t[0], reverse=True)
+            ult_desc_at = desc_cands[0][0].strftime("%Y-%m-%d %H:%M")
+            ult_desc_por = desc_cands[0][1] or None
+        fue_desc_lote = descargados_count > 0 or tot_desc_sum > 0
         return {
             "folio_os": "",
             "creado_formato_at": res["creado_at"],
@@ -4624,6 +4964,14 @@ class DashboardWidget(QWidget):
             "etiqueta_delta": res["etiqueta_delta"],
             "chip_corto": res["chip_corto"],
             "nivel_fecha": res["nivel"],
+            "fue_descargado": fue_desc_lote,
+            "descargado": fue_desc_lote,
+            "ultimo_descargado_at": ult_desc_at,
+            "ultimo_descargado_por": ult_desc_por,
+            "total_descargas": tot_desc_sum,
+            "is_batch": True,
+            "descargados_count": descargados_count,
+            "pdfs_count": pdfs_count,
         }
 
     def _populate_tree_item(
@@ -4654,6 +5002,7 @@ class DashboardWidget(QWidget):
         recaba_firma_nombre: str = "",
         firma_recabada_por: str = "",
         fechas_meta: Optional[dict] = None,
+        has_pdf: bool = False,
     ) -> None:
         """Rellena un QTreeWidgetItem pintado 100% con QStyledItemDelegate (cero QWidgets en FOLIO OS)."""
         folio_base = (raw_folio or folio_text.split(" - ")[0]).strip()
@@ -4789,6 +5138,9 @@ class DashboardWidget(QWidget):
         item.setData(self._COL_SYNC, Qt.ItemDataRole.DisplayRole, check_val)
         item.setToolTip(self._COL_SYNC, self._get_sync_check_tooltip(check_val))
 
+        # Col 10: píldora ✓ Descargado / Sin descargar
+        self._aplicar_celda_descarga(item, meta_f, bool(has_pdf), is_batch=is_batch_parent)
+
         # Sin fondo hardcoded en item: hereda la superficie del tema activo (#FFFFFF en Claro / #1C1C1E en Oscuro)
 
     @staticmethod
@@ -4821,7 +5173,7 @@ class DashboardWidget(QWidget):
             self._table.clear()
             self._table.setHeaderLabels([
                 "", "FOLIO OS", "FECHAS", "CLIENTE", "SUCURSAL / PLANTA",
-                "TÉCNICO", "TIPO SERVICIO", "MODALIDAD", "ESTATUS", "SYNC", "ACCIONES"
+                "TÉCNICO", "TIPO SERVICIO", "MODALIDAD", "ESTATUS", "SYNC", "DESCARGA", "ACCIONES"
             ])
 
             # ── DEDUPLICACIÓN: un solo registro por folio_os ──────────────────
@@ -4975,6 +5327,7 @@ class DashboardWidget(QWidget):
                         sync_label = self._get_sync_label(estado, sync_status)
 
                         lote_info_mail = self._extraer_info_correo_lote(grupo_ord)
+                        lote_has_any_pdf = any(self._check_real_has_pdf(str(r[0] or ""), r) for r in activas_grupo)
                         parent_item = QTreeWidgetItem(self._table)
                         self._populate_tree_item(
                             parent_item, texto_folio, fecha_str, cliente, sucursal,
@@ -4988,6 +5341,7 @@ class DashboardWidget(QWidget):
                             is_cancelled=(len(activas_grupo) == 0),
                             recaba_firma_nombre=recaba_lote,
                             fechas_meta=self._resolver_fechas_meta_lote(grupo_ord, str(rep[1] or "")),
+                            has_pdf=lote_has_any_pdf,
                         )
                         self._calcular_y_aplicar_altura_item(parent_item, is_child=False)
 
@@ -5109,6 +5463,7 @@ class DashboardWidget(QWidget):
             recaba_firma_nombre=recaba_nom,
             firma_recabada_por=recabada_por,
             fechas_meta=self._resolver_fechas_meta(folio, str(row[1] or "")),
+            has_pdf=has_real_pdf,
         )
         self._calcular_y_aplicar_altura_item(item, is_child=is_child)
 
@@ -7760,8 +8115,13 @@ class DashboardWidget(QWidget):
             )
             return
 
-        # 4. Registrar en BD y cambiar inmediatamente el check a 'Abierto' (✓✓ Verde)
+        # 4. Registrar en BD, marcar AUDITADA_ADMIN y sincronizar recepcion_descargas
         self._marcar_auditada_admin(clean_folio)
+        self._registrar_descarga_externa_bg(
+            [clean_folio],
+            tipo_descarga="PDF",
+            nombre_archivo=_os.path.basename(dest_path),
+        )
 
         QMessageBox.information(
             self, "PDF Descargado",
@@ -8404,6 +8764,12 @@ class DashboardWidget(QWidget):
             progress.close()
 
         if downloaded:
+            folios_dl = [fol for _, _, fol in downloaded if fol]
+            self._registrar_descarga_externa_bg(
+                folios_dl,
+                tipo_descarga="ZIP",
+                nombre_archivo=_os.path.basename(dest_path),
+            )
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Descarga por Lotes Exitosa")
             msg_box.setIcon(QMessageBox.Icon.Information)

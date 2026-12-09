@@ -978,6 +978,7 @@ def agrupar_ordenes_control_recepcion(
                 "ultimo_descargado_at": u_desc_at,
                 "ultimo_descargado_por": u_desc_por,
                 "total_descargas": tot_desc_x,
+                "fue_descargado": bool(u_desc_at or tot_desc_x > 0),
             })
 
             if _es_orden_cancelada(x):
@@ -1138,6 +1139,7 @@ def agrupar_ordenes_control_recepcion(
             "ultimo_descargado_at": grp_ult_desc_at,
             "ultimo_descargado_por": grp_ult_desc_por,
             "total_descargas": grp_tot_desc,
+            "fue_descargado": bool(grp_ult_desc_at or grp_tot_desc > 0),
             "os_ids": os_ids,
             "modalidad": modalidad_label,
             "responsable": responsable,
@@ -2784,5 +2786,132 @@ class ControlRecepcionDesktopRepo:
                 )
             conn.commit()
             return {"ok": True, "evento_uuid": ev_uuid, "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M")}
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def registrar_descarga_externa(
+        cls,
+        folios: list[str],
+        *,
+        tipo_descarga: str = "PDF",
+        grupo_key: Optional[str] = None,
+        nombre_archivo: Optional[str] = None,
+        empresa: str = "",
+        servicio: str = "",
+        updated_by: str = "",
+        user_role: str = "",
+    ) -> dict[str, Any]:
+        """Registra descargas PDF/ZIP realizadas desde Dashboard o Buscar/Historial en recepcion_descargas."""
+        clean_folios = [str(f or "").strip() for f in (folios or []) if str(f or "").strip()]
+        if not clean_folios:
+            return {"ok": False, "folios": [], "total_registrados": 0}
+
+        tipo = str(tipo_descarga or "PDF").strip().upper()
+        if tipo not in ("PDF", "ZIP"):
+            tipo = "ZIP" if len(clean_folios) > 1 else "PDF"
+
+        from services.api_client import api_client
+        if api_client.should_use_api():
+            resp = api_client.post(
+                "/api/recepcion/registrar-descarga",
+                json_body={
+                    "folios": clean_folios,
+                    "tipo_descarga": tipo,
+                    "grupo_key": grupo_key,
+                    "nombre_archivo": nombre_archivo,
+                    "empresa": empresa or None,
+                    "servicio": servicio or None,
+                },
+                timeout=(8.0, 20.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code == 200:
+                return dict(resp.json() or {})
+            detail = ""
+            try:
+                detail = str((resp.json() or {}).get("detail") or "")
+            except Exception:
+                detail = str(getattr(resp, "text", "") or "")[:200]
+            if code == 403:
+                return {"ok": False, "forbidden": True, "detail": detail}
+            raise RuntimeError(f"HTTP {code}: {detail or 'Error registrando descarga externa'}")
+
+        from database.connection import db_pool
+        from services.file_naming import (
+            construir_nombre_archivo_pdf,
+            extraer_cca_anotado,
+            extraer_id_instrumento,
+        )
+
+        now_mx = now_mexico_naive()
+        ev_uuid = uuid.uuid4().hex
+        por_nom = str(updated_by or "Usuario").strip() or "Usuario"
+        folios_resumen = (
+            f"{clean_folios[0]} a {clean_folios[-1]} ({len(clean_folios)} PDFs)"
+            if len(clean_folios) > 1
+            else clean_folios[0]
+        )
+        conn = db_pool.get_connection()
+        try:
+            cls.asegurar_tabla(conn)
+            with conn.cursor() as cur:
+                for fol in clean_folios:
+                    cur.execute(
+                        """
+                        SELECT os.folio_os, os.id_lote, os.ubicacion, os.id_equipo, os.modelo,
+                               os.tipo_servicio, os.numero_cca, os.datos_tecnicos_json,
+                               cl.razon_social, ts.nombre
+                        FROM ordenes_servicio os
+                        LEFT JOIN cat_clientes cl ON cl.id = os.id_cliente
+                        LEFT JOIN cat_tipo_servicio ts ON ts.id = os.id_tipo_servicio
+                        WHERE UPPER(TRIM(os.folio_os)) = UPPER(TRIM(%s))
+                        ORDER BY os.id DESC LIMIT 1
+                        """,
+                        (fol,),
+                    )
+                    r = cur.fetchone()
+                    actual_fol = str(r[0] or fol).strip() if r else fol
+                    emp_nom = str(empresa or (r[8] if r else "") or (r[2] if r else "") or "").strip()
+                    srv_raw = str(servicio or (r[9] if r else "") or (r[5] if r else "") or "").strip()
+                    srv_nom = formatear_tipo_servicio_recepcion(srv_raw, actual_fol)
+                    gkey_eff = str(grupo_key or (r[1] if r else "") or actual_fol).strip()
+                    ord_m = {
+                        "folio_os": actual_fol,
+                        "empresa": emp_nom,
+                        "id_equipo": (r[3] if r else "") or "",
+                        "modelo": (r[4] if r else "") or "",
+                        "tipo_servicio": srv_nom,
+                        "numero_cca": (r[6] if r else "") or "",
+                        "datos_tecnicos_json": (r[7] if r else None),
+                    }
+                    id_inst = extraer_id_instrumento(ord_m) if r else ""
+                    es_lote_f = bool(r and str(r[1] or "").strip()) or len(clean_folios) > 1
+                    cca_val = (extraer_cca_anotado(ord_m, {}, es_lote=es_lote_f) or "") if r else ""
+                    fname_eff = str(nombre_archivo or "").strip() or (
+                        construir_nombre_archivo_pdf(ord_m, {}, es_lote=es_lote_f) if r else f"{actual_fol}.pdf"
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO recepcion_descargas (
+                            folio, grupo_key, tipo_descarga, descargado_por, descargado_por_rol, descargado_at,
+                            evento_uuid, empresa, servicio, id_instrumento, cca_anotado, nombre_archivo,
+                            folios_resumen, cantidad_archivos
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            actual_fol, gkey_eff, tipo, por_nom, user_role or None, now_mx,
+                            ev_uuid, emp_nom, srv_nom, id_inst, cca_val, fname_eff,
+                            folios_resumen, len(clean_folios),
+                        ),
+                    )
+            conn.commit()
+            return {
+                "ok": True,
+                "folios": clean_folios,
+                "descargado_at": now_mx.strftime("%Y-%m-%d %H:%M"),
+                "descargado_por": por_nom,
+                "total_registrados": len(clean_folios),
+            }
         finally:
             db_pool.release_connection(conn)

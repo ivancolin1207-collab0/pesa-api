@@ -99,6 +99,45 @@ class OSFormWidget(QWidget):
 
     # ── UI Setup ──────────────────────────────────────────────────────────────
 
+    def _set_tipo_instrumento_str(self, tipo_raw: Any) -> None:
+        """Selecciona tipo de instrumento por ID/texto o activa 'Otro (Especificar)'."""
+        if not hasattr(self, "_combo_tipo_instrumento"):
+            return
+        ti_s = str(tipo_raw or "").strip()
+        if not ti_s:
+            return
+        idx = self._combo_tipo_instrumento.findData(tipo_raw)
+        if idx < 0:
+            idx = self._combo_tipo_instrumento.findText(ti_s, Qt.MatchFlag.MatchFixedString)
+        if idx < 0:
+            for i in range(self._combo_tipo_instrumento.count()):
+                if str(self._combo_tipo_instrumento.itemData(i) or "") == "__OTRO__":
+                    continue
+                txt_i = self._combo_tipo_instrumento.itemText(i).strip().lower()
+                if txt_i and ti_s.lower() in txt_i:
+                    idx = i
+                    break
+        if idx >= 0 and str(self._combo_tipo_instrumento.itemData(idx) or "") != "__OTRO__":
+            self._combo_tipo_instrumento.setCurrentIndex(idx)
+            if hasattr(self, "_txt_tipo_inst_otro"):
+                self._txt_tipo_inst_otro.clear()
+        else:
+            idx_ot = self._combo_tipo_instrumento.findData("__OTRO__")
+            if idx_ot >= 0:
+                self._combo_tipo_instrumento.setCurrentIndex(idx_ot)
+            if hasattr(self, "_txt_tipo_inst_otro"):
+                self._txt_tipo_inst_otro.setText(ti_s)
+        self._on_tipo_instrumento_combo_changed()
+
+    def _on_tipo_instrumento_combo_changed(self) -> None:
+        if not hasattr(self, "_combo_tipo_instrumento") or not hasattr(self, "_txt_tipo_inst_otro"):
+            return
+        es_otro = (
+            self._combo_tipo_instrumento.currentData() == "__OTRO__"
+            or self._combo_tipo_instrumento.currentText().strip().lower() in ("otro", "otro (especificar)")
+        )
+        self._txt_tipo_inst_otro.setVisible(es_otro)
+
     def _on_aplica_exc_changed(self) -> None:
         """Sincroniza el combo del encabezado con ExcentricidadCondicionalWidget interno."""
         aplica = self._combo_aplica_exc.currentText() in ("SI", "SÍ")
@@ -327,6 +366,15 @@ class OSFormWidget(QWidget):
         self._spin_div_minima.valueChanged.connect(lambda _v: self._sincronizar_nota_max_prima_os())
         
         self._combo_tipo_instrumento = QComboBox()
+        self._combo_tipo_instrumento.currentIndexChanged.connect(self._on_tipo_instrumento_combo_changed)
+        self._txt_tipo_inst_otro = _make_line_edit("Especificar tipo de instrumento (ej. Termobalanza) *", 120)
+        self._txt_tipo_inst_otro.setVisible(False)
+        _wgt_tipo_inst = QWidget()
+        _lay_ti = QVBoxLayout(_wgt_tipo_inst)
+        _lay_ti.setContentsMargins(0, 0, 0, 0)
+        _lay_ti.setSpacing(4)
+        _lay_ti.addWidget(self._combo_tipo_instrumento)
+        _lay_ti.addWidget(self._txt_tipo_inst_otro)
         self._txt_ubicacion       = _make_line_edit("Ej. Almacén 2", 200)
         self._spin_div_verificacion = make_spin(4)
 
@@ -341,7 +389,7 @@ class OSFormWidget(QWidget):
         grid_field("DIVISIÓN MÍNIMA (d)", self._spin_div_minima, 1, 2)
         
         # Fila 3 del Grid
-        grid_field("TIPO DE INSTRUMENTO", self._combo_tipo_instrumento, 2, 0)
+        grid_field("TIPO DE INSTRUMENTO", _wgt_tipo_inst, 2, 0)
         grid_field("UBICACIÓN INTERNA", self._txt_ubicacion, 2, 1)
         grid_field("DIVISIÓN VERIF. (e)", self._spin_div_verificacion, 2, 2)
 
@@ -644,6 +692,22 @@ class OSFormWidget(QWidget):
             self._tecnicos          = tecnico_repo.get_all()
             self._tipos_servicio    = tipo_servicio_repo.get_all()
             self._tipos_instrumento = tipo_instrumento_repo.get_all()
+            if hasattr(self, "_combo_tipo_instrumento") and self._combo_tipo_instrumento.count() == 0:
+                self._combo_tipo_instrumento.blockSignals(True)
+                self._combo_tipo_instrumento.addItem("— Seleccionar —", None)
+                has_otro_ti = False
+                for ti in self._tipos_instrumento:
+                    nom_ti = str((ti or {}).get("nombre") or "").strip()
+                    if not nom_ti:
+                        continue
+                    if nom_ti.lower() in ("otro", "otro (especificar)"):
+                        has_otro_ti = True
+                        self._combo_tipo_instrumento.addItem("Otro (Especificar)", "__OTRO__")
+                    else:
+                        self._combo_tipo_instrumento.addItem(nom_ti, (ti or {}).get("id"))
+                if not has_otro_ti:
+                    self._combo_tipo_instrumento.addItem("Otro (Especificar)", "__OTRO__")
+                self._combo_tipo_instrumento.blockSignals(False)
 
         except Exception as exc:
             logger.error(f"Error al cargar catálogos: {exc}")
@@ -747,7 +811,19 @@ class OSFormWidget(QWidget):
 
             # ── Resto de combos simples ───────────────────────────────────────
             self._set_combo_by_id(self._combo_tipo_servicio, os_data.get("id_tipo_servicio"))
-            self._set_combo_by_id(self._combo_tipo_instrumento, os_data.get("id_tipo_instrumento"))
+            _ti_saved = str(_field("tipo_instrumento") or "").strip()
+            if os_data.get("id_tipo_instrumento"):
+                self._set_combo_by_id(self._combo_tipo_instrumento, os_data.get("id_tipo_instrumento"))
+            elif _ti_saved:
+                idx_ti = self._combo_tipo_instrumento.findText(_ti_saved, Qt.MatchFlag.MatchFixedString)
+                if idx_ti >= 0:
+                    self._combo_tipo_instrumento.setCurrentIndex(idx_ti)
+                else:
+                    idx_ot = self._combo_tipo_instrumento.findData("__OTRO__")
+                    if idx_ot >= 0:
+                        self._combo_tipo_instrumento.setCurrentIndex(idx_ot)
+                    self._txt_tipo_inst_otro.setText(_ti_saved)
+            self._on_tipo_instrumento_combo_changed()
 
             aplica_exc = os_data.get("aplica_excentricidad")
             if aplica_exc is not None:
@@ -762,9 +838,12 @@ class OSFormWidget(QWidget):
                 exc_widget.set_geometria_plataforma(
                     geo, os_data.get("num_secciones", 4)
                 )
-            tipo_no = os_data.get("tipo_no_aplica_exc", "")
+            tipo_no = os_data.get("tipo_no_aplica_exc") or os_data.get("motivo_no_excentricidad") or ""
+            otro_esp = str(os_data.get("excentricidad_otro_especificacion") or _snapshot.get("excentricidad_otro_especificacion") or "").strip()
+            if str(os_data.get("excentricidad_icono") or _snapshot.get("excentricidad_icono") or "").strip().upper() == "OTRO":
+                tipo_no = "otro"
             if tipo_no:
-                exc_widget.set_tipo_no_aplica(tipo_no)
+                exc_widget.set_tipo_no_aplica(tipo_no, otro_especificacion=otro_esp)
 
             self._on_aplica_exc_changed()
             self._set_combo_by_id(self._combo_tecnico, os_data.get("id_tecnico"))
@@ -1029,9 +1108,7 @@ class OSFormWidget(QWidget):
         # Tipo de instrumento si está disponible
         tipo_inst = eq.get("tipo_instrumento")
         if tipo_inst:
-            idx = self._combo_tipo_instrumento.findData(tipo_inst)
-            if idx >= 0:
-                self._combo_tipo_instrumento.setCurrentIndex(idx)
+            self._set_tipo_instrumento_str(tipo_inst)
 
         logger.debug("ID Equipo seleccionado: %s / %s", eq.get("id_indicador_equipo"), eq.get("numero_serie"))
 
@@ -1050,6 +1127,9 @@ class OSFormWidget(QWidget):
         self._spin_div_minima.setValue(0)
         self._spin_div_verificacion.setValue(0)
         self._combo_tipo_instrumento.setCurrentIndex(0)
+        if hasattr(self, "_txt_tipo_inst_otro"):
+            self._txt_tipo_inst_otro.clear()
+            self._txt_tipo_inst_otro.setVisible(False)
 
     def _on_equipo_cat_changed(self, index: int) -> None:
         """Al seleccionar un equipo del catálogo: autocompleta Marca/Modelo/N/S/Capacidad/Div.Mín."""
@@ -1081,9 +1161,7 @@ class OSFormWidget(QWidget):
         # Configurar tipo instrumento si está disponible
         tipo_inst = eq.get("tipo_instrumento")
         if tipo_inst:
-            idx = self._combo_tipo_instrumento.findData(tipo_inst)
-            if idx >= 0:
-                self._combo_tipo_instrumento.setCurrentIndex(idx)
+            self._set_tipo_instrumento_str(tipo_inst)
 
         # Capacidad máxima → spin alcance_max (extraer número)
         cap_str = eq.get("capacidad_maxima") or ""
@@ -1159,6 +1237,19 @@ class OSFormWidget(QWidget):
             nombre=self._combo_tipo_servicio.currentText(),
             id_tipo=self._combo_tipo_servicio.currentData(),
         )
+        _ti_data = self._combo_tipo_instrumento.currentData()
+        _es_otro_ti = (
+            _ti_data == "__OTRO__"
+            or self._combo_tipo_instrumento.currentText().strip().lower() in ("otro", "otro (especificar)")
+        )
+        _ti_eff = (
+            self._txt_tipo_inst_otro.text().strip()
+            if _es_otro_ti
+            else self._combo_tipo_instrumento.currentText().strip()
+        )
+        if "—" in _ti_eff or "selecciona" in _ti_eff.lower():
+            _ti_eff = ""
+        _exc_w_save = self._pruebas_widget.excentricidad
         data = {
             "fecha": date(fecha_qdate.year(), fecha_qdate.month(), fecha_qdate.day()),
             "id_tipo_servicio":    self._combo_tipo_servicio.currentData(),
@@ -1166,7 +1257,8 @@ class OSFormWidget(QWidget):
             "sucursal_id":         self._combo_sucursal.currentData(),
             "equipo_catalogo_id":  self._combo_equipo_cat.currentData(),
             "id_tecnico":          self._combo_tecnico.currentData(),
-            "id_tipo_instrumento": self._combo_tipo_instrumento.currentData(),
+            "id_tipo_instrumento": None if _es_otro_ti else _ti_data,
+            "tipo_instrumento":    _ti_eff or None,
             "marca":               self._txt_marca.text().strip() or None,
             "modelo":              self._txt_modelo.text().strip() or None,
             "ns":                  self._txt_ns.text().strip() or None,
@@ -1183,18 +1275,27 @@ class OSFormWidget(QWidget):
             "valor_repetibilidad":  pruebas.get("valor_repetibilidad"),
             "valor_excentricidad":  pruebas.get("valor_excentricidad"),
             "id_clase_exactitud":   pruebas.get("id_clase_exactitud"),   # Código: I,II,III,IV
-            "aplica_excentricidad":   self._pruebas_widget.excentricidad.get_aplica_excentricidad(),
-            "filas_excentricidad":    self._pruebas_widget.excentricidad.get_filas_excentricidad(),
-            "geometria_plataforma":   self._pruebas_widget.excentricidad.get_geometria_plataforma()
-                                      if self._pruebas_widget.excentricidad.get_aplica_excentricidad()
+            "aplica_excentricidad":   _exc_w_save.get_aplica_excentricidad(),
+            "filas_excentricidad":    _exc_w_save.get_filas_excentricidad(),
+            "geometria_plataforma":   _exc_w_save.get_geometria_plataforma()
+                                      if _exc_w_save.get_aplica_excentricidad()
                                       else None,
-            "num_secciones":          self._pruebas_widget.excentricidad.get_num_secciones()
-                                      if self._pruebas_widget.excentricidad.get_aplica_excentricidad()
-                                      and self._pruebas_widget.excentricidad.get_geometria_plataforma() == "camionera"
+            "num_secciones":          _exc_w_save.get_num_secciones()
+                                      if _exc_w_save.get_aplica_excentricidad()
+                                      and _exc_w_save.get_geometria_plataforma() == "camionera"
                                       else None,
-            "tipo_no_aplica_exc":     self._pruebas_widget.excentricidad.get_tipo_no_aplica()
-                                      if not self._pruebas_widget.excentricidad.get_aplica_excentricidad()
+            "tipo_no_aplica_exc":     _exc_w_save.get_tipo_no_aplica()
+                                      if not _exc_w_save.get_aplica_excentricidad()
                                       else None,
+            "motivo_no_excentricidad": _exc_w_save.get_tipo_no_aplica()
+                                      if not _exc_w_save.get_aplica_excentricidad()
+                                      else "",
+            "excentricidad_icono":    _exc_w_save.get_excentricidad_icono()
+                                      if not _exc_w_save.get_aplica_excentricidad()
+                                      else "",
+            "excentricidad_otro_especificacion": _exc_w_save.get_excentricidad_otro_especificacion()
+                                      if not _exc_w_save.get_aplica_excentricidad()
+                                      else "",
             "repetibilidad":          pruebas.get("repetibilidad", []),
             "excentricidad":          pruebas.get("excentricidad", []),
             "exactitud":              pruebas.get("exactitud", []),
@@ -1264,8 +1365,12 @@ class OSFormWidget(QWidget):
                 # Inyectar tipo de instrumento desde el combo del widget
                 # (la vista puede devolver NULL si id_tipo_instrumento no se guardó
                 # correctamente, o si la OS es muy antigua)
-                if not os_data.get("tipo_instrumento"):
-                    ti_texto = self._combo_tipo_instrumento.currentText().strip()
+                if not os_data.get("tipo_instrumento") or str(os_data.get("tipo_instrumento") or "").strip().lower() in ("otro", "otro (especificar)"):
+                    ti_texto = (
+                        self._txt_tipo_inst_otro.text().strip()
+                        if self._combo_tipo_instrumento.currentData() == "__OTRO__"
+                        else self._combo_tipo_instrumento.currentText().strip()
+                    )
                     # Descartar placeholder
                     if ti_texto and "—" not in ti_texto and "selecciona" not in ti_texto.lower():
                         os_data["tipo_instrumento"] = ti_texto
@@ -1281,6 +1386,8 @@ class OSFormWidget(QWidget):
                         os_data["num_secciones"] = exc_w.get_num_secciones()
                 else:
                     os_data["tipo_no_aplica_exc"] = exc_w.get_tipo_no_aplica()
+                    os_data["excentricidad_icono"] = exc_w.get_excentricidad_icono()
+                    os_data["excentricidad_otro_especificacion"] = exc_w.get_excentricidad_otro_especificacion()
 
                 output_dir = Path(config.SERVER_FILES_BASE) / "PDF_OS"
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -1335,6 +1442,9 @@ class OSFormWidget(QWidget):
         self._combo_equipo_cat.setEnabled(False)
         self._combo_tipo_servicio.setCurrentIndex(0)
         self._combo_tipo_instrumento.setCurrentIndex(0)
+        if hasattr(self, "_txt_tipo_inst_otro"):
+            self._txt_tipo_inst_otro.clear()
+            self._txt_tipo_inst_otro.setVisible(False)
         self._combo_tecnico.setCurrentIndex(0)
         self._txt_direccion.clear()
 
@@ -1441,10 +1551,16 @@ class OSFormWidget(QWidget):
                     os_data["num_secciones"] = exc_w.get_num_secciones()
             else:
                 os_data["tipo_no_aplica_exc"] = exc_w.get_tipo_no_aplica()
+                os_data["excentricidad_icono"] = exc_w.get_excentricidad_icono()
+                os_data["excentricidad_otro_especificacion"] = exc_w.get_excentricidad_otro_especificacion()
 
             # Inyectar tipo de instrumento desde el combo del widget
-            if not os_data.get("tipo_instrumento"):
-                ti_texto = self._combo_tipo_instrumento.currentText().strip()
+            if not os_data.get("tipo_instrumento") or str(os_data.get("tipo_instrumento") or "").strip().lower() in ("otro", "otro (especificar)"):
+                ti_texto = (
+                    self._txt_tipo_inst_otro.text().strip()
+                    if self._combo_tipo_instrumento.currentData() == "__OTRO__"
+                    else self._combo_tipo_instrumento.currentText().strip()
+                )
                 if ti_texto and "—" not in ti_texto and "selecciona" not in ti_texto.lower():
                     os_data["tipo_instrumento"] = ti_texto
 

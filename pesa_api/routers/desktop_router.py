@@ -39,6 +39,7 @@ from services.control_recepcion_service import (  # noqa: E402
     SQL_BACKFILL_CREADO_PG,
     SQL_BACKFILL_FIRMADO_PG,
     calcular_resumen_fechas,
+    formatear_timestamp_mx,
     normalizar_criterio_fecha,
 )
 
@@ -335,7 +336,7 @@ async def get_desktop_dashboard(
                 os.pdf_url,
                 os.datos_tecnicos_json,
                 COALESCE(os.estatus, os.estado) AS estatus_real,
-                COALESCE(ti.nombre, os.tipo_instrumento, '') AS tipo_instrumento,
+                COALESCE(NULLIF(TRIM(os.tipo_instrumento), ''), ti.nombre, '') AS tipo_instrumento,
                 COALESCE(os.marca, '') AS marca,
                 COALESCE(os.modelo, '') AS modelo,
                 COALESCE(os.correo_enviado, os.email_enviado, FALSE) AS email_enviado,
@@ -399,7 +400,48 @@ async def get_desktop_dashboard(
         "firma_recabada_por",
     )
     rows_out = [[_json_scalar(r[c]) for c in col_order] for r in rows_rec]
+
+    # Enriquecer en 1 viaje SQL con trazabilidad agregada de recepcion_descargas (0 N+1)
+    descargas_map: dict[str, dict[str, Any]] = {}
+    folios_keys = sorted({
+        str(dict(r).get("folio_os") or "").strip().upper()
+        for r in rows_rec
+        if dict(r).get("folio_os")
+    })
+    if folios_keys:
+        try:
+            desc_rows = await db.fetch(
+                """
+                SELECT UPPER(TRIM(folio)) AS k,
+                       MAX(descargado_at)::text AS ultimo_descargado_at,
+                       (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                       COUNT(*)::int AS total_descargas
+                FROM recepcion_descargas
+                WHERE UPPER(TRIM(folio)) = ANY($1::text[])
+                  AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+                GROUP BY UPPER(TRIM(folio))
+                """,
+                folios_keys,
+            )
+            for dr in desc_rows or []:
+                dd = dict(dr)
+                k_f = str(dd.get("k") or "").strip().upper()
+                if not k_f:
+                    continue
+                ult_at = formatear_timestamp_mx(dd.get("ultimo_descargado_at")) if dd.get("ultimo_descargado_at") else None
+                ult_por = str(dd.get("ultimo_descargado_por") or "").strip() or None
+                tot_d = int(dd.get("total_descargas") or 0)
+                descargas_map[k_f] = {
+                    "fue_descargado": tot_d > 0 or bool(ult_at),
+                    "ultimo_descargado_at": ult_at,
+                    "ultimo_descargado_por": ult_por,
+                    "total_descargas": tot_d,
+                }
+        except Exception as exc_desc:
+            logger.debug("Consulta recepcion_descargas desktop omitida: %s", exc_desc)
+
     fechas_meta: dict[str, dict[str, Any]] = {}
+    descargas_meta: dict[str, dict[str, Any]] = {}
     registros: list[dict[str, Any]] = []
     for r in rows_rec:
         rd = dict(r)
@@ -407,6 +449,11 @@ async def get_desktop_dashboard(
         cre_eff = rd.get("creado_formato_at") or rd.get("fecha_str")
         fir_eff = rd.get("firmado_at")
         res_f = calcular_resumen_fechas(cre_eff, fir_eff)
+        d_info = descargas_map.get(fol_k.upper()) or {}
+        fue_desc = bool(d_info.get("fue_descargado"))
+        ult_desc_at = d_info.get("ultimo_descargado_at")
+        ult_desc_por = d_info.get("ultimo_descargado_por")
+        tot_desc = int(d_info.get("total_descargas") or 0)
         meta_item = {
             "folio_os": fol_k,
             "creado_formato_at": res_f["creado_at"],
@@ -416,10 +463,25 @@ async def get_desktop_dashboard(
             "etiqueta_delta": res_f["etiqueta_delta"],
             "chip_corto": res_f["chip_corto"],
             "nivel_fecha": res_f["nivel"],
+            "fue_descargado": fue_desc,
+            "descargado": fue_desc,
+            "ultimo_descargado_at": ult_desc_at,
+            "ultimo_descargado_por": ult_desc_por,
+            "total_descargas": tot_desc,
         }
         if fol_k:
             fechas_meta[fol_k] = meta_item
             fechas_meta[fol_k.upper()] = meta_item
+            d_only = {
+                "folio_os": fol_k,
+                "fue_descargado": fue_desc,
+                "descargado": fue_desc,
+                "ultimo_descargado_at": ult_desc_at,
+                "ultimo_descargado_por": ult_desc_por,
+                "total_descargas": tot_desc,
+            }
+            descargas_meta[fol_k] = d_only
+            descargas_meta[fol_k.upper()] = d_only
         registros.append(meta_item)
 
     return {
@@ -429,6 +491,7 @@ async def get_desktop_dashboard(
         "tecnicos": tecnicos,
         "rows": rows_out,
         "fechas_meta": fechas_meta,
+        "descargas_meta": descargas_meta,
         "registros": registros,
     }
 
@@ -481,6 +544,36 @@ async def get_desktop_orden(
     d["etiqueta_delta"] = res_f["etiqueta_delta"]
     d["chip_corto"] = res_f["chip_corto"]
     d["nivel_fecha"] = res_f["nivel"]
+    fol_ord = str(d.get("folio_os") or "").strip()
+    d["fue_descargado"] = False
+    d["descargado"] = False
+    d["ultimo_descargado_at"] = None
+    d["ultimo_descargado_por"] = None
+    d["total_descargas"] = 0
+    if fol_ord:
+        try:
+            dr = await db.fetchrow(
+                """
+                SELECT MAX(descargado_at)::text AS ultimo_descargado_at,
+                       (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                       COUNT(*)::int AS total_descargas
+                FROM recepcion_descargas
+                WHERE UPPER(TRIM(folio)) = UPPER(TRIM($1))
+                  AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+                """,
+                fol_ord,
+            )
+            if dr:
+                dr_d = dict(dr)
+                tot_o = int(dr_d.get("total_descargas") or 0)
+                ult_o = formatear_timestamp_mx(dr_d.get("ultimo_descargado_at")) if dr_d.get("ultimo_descargado_at") else None
+                d["fue_descargado"] = tot_o > 0 or bool(ult_o)
+                d["descargado"] = d["fue_descargado"]
+                d["ultimo_descargado_at"] = ult_o
+                d["ultimo_descargado_por"] = str(dr_d.get("ultimo_descargado_por") or "").strip() or None
+                d["total_descargas"] = tot_o
+        except Exception:
+            pass
     return d
 
 

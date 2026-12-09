@@ -1225,6 +1225,8 @@ class MainWindow(QMainWindow):
                 # Navegacion desacoplada: senal limpia sin traversal de arbol
                 if hasattr(w, "navegar_a"):
                     w.navegar_a.connect(self._navigate)
+                if hasattr(w, "descarga_registrada"):
+                    w.descarga_registrada.connect(lambda info: self._broadcast_descarga_registrada(info, source="dashboard"))
                 return w
 
             elif key == "mi_firma":
@@ -1321,6 +1323,8 @@ class MainWindow(QMainWindow):
                 # Navegacion desacoplada: senal limpia sin traversal de arbol
                 if hasattr(w, "navegar_a"):
                     w.navegar_a.connect(self._navigate)
+                if hasattr(w, "descarga_registrada"):
+                    w.descarga_registrada.connect(lambda info: self._broadcast_descarga_registrada(info, source="buscar_os"))
                 return w
 
             elif key == "control_recepcion":
@@ -1330,6 +1334,8 @@ class MainWindow(QMainWindow):
                 w = _cls()
                 if hasattr(w, "goto_escaneos"):
                     w.goto_escaneos.connect(self._on_goto_escaneos)
+                if hasattr(w, "descarga_registrada"):
+                    w.descarga_registrada.connect(lambda info: self._broadcast_descarga_registrada(info, source="control_recepcion"))
                 return w
 
             elif key == "recepcion_os":
@@ -1482,6 +1488,20 @@ class MainWindow(QMainWindow):
         w = self._pages.get("escaneos")
         if w and hasattr(w, "set_folio"):
             w.set_folio(folio)
+
+    def _broadcast_descarga_registrada(self, info: dict, *, source: str = "") -> None:
+        """Sincroniza badges ✓ Descargado e invalida cachés SWR entre Recepción, Dashboard y Buscar."""
+        if not hasattr(self, "_pages"):
+            return
+        for key in ("dashboard", "buscar_os", "control_recepcion"):
+            if key == source:
+                continue
+            page = self._pages.get(key)
+            if page is not None and hasattr(page, "notificar_descarga_externa"):
+                try:
+                    page.notificar_descarga_externa(info)
+                except Exception as exc_bc:
+                    logger.debug("Sync descarga_registrada(%s) omitido: %s", key, exc_bc)
 
     def ir_a_informe_ajuste(self, folio_os: str) -> None:
         self._navigate("informes_ajuste")
