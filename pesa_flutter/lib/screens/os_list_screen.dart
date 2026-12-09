@@ -524,9 +524,19 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
   /// Sincronización completamente silenciosa — SIN modal bloqueante.
   /// El usuario puede seguir navegando sin interrupciones.
   /// Al terminar muestra un SnackBar compacto flotante (3-4s).
-  Future<void> _sincronizarOrdenesServidor({bool forceFull = false}) async {
+  Future<void> _sincronizarOrdenesServidor({
+    bool forceFull = false,
+    bool manual = false,
+  }) async {
     if (!mounted) return;
     if (_syncDialogOpen) return; // guard doble-llamada
+
+    final syncCheck = context.read<SyncService>();
+    if ((syncCheck.state == SyncState.syncing || syncCheck.isSyncing) &&
+        !forceFull &&
+        !manual) {
+      return;
+    }
 
     _syncDialogOpen = true;
 
@@ -534,7 +544,7 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
     () async {
       try {
         final syncSvc = context.read<SyncService>();
-        if (syncSvc.state == SyncState.syncing) {
+        if (syncSvc.state == SyncState.syncing && (forceFull || manual)) {
           syncSvc.forceResetSync();
           await Future.delayed(const Duration(milliseconds: 100));
         }
@@ -560,55 +570,76 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
         if (!mounted) return;
 
         final sync = context.read<SyncService>();
+        final isMobileViewport = MediaQuery.sizeOf(context).width < kFoldableCoverBreakpoint;
 
         // ── SnackBar flotante: éxito o sincronización parcial ────────────
         if (sync.state == SyncState.success) {
           final hasWarn = sync.syncWarnings.isNotEmpty;
-          final msgText = hasWarn
-              ? 'Sincronizado (${sync.syncedOrdersCount} órdenes · ${sync.syncedClientesCount} clientes · ${sync.syncedSucursalesCount} direcciones) · Aviso: ${sync.syncWarnings.join(" · ")}'
-              : sync.syncSummaryLabel;
+          // En celular durante sync automático la franja superior ya indica estado;
+          // reservamos el SnackBar para sync manual, tablet o avisos parciales.
+          if (manual || hasWarn || !isMobileViewport) {
+            final msgText = hasWarn
+                ? 'Sincronizado (${sync.syncedOrdersCount} órdenes · ${sync.syncedClientesCount} clientes · ${sync.syncedSucursalesCount} direcciones) · Aviso: ${sync.syncWarnings.join(" · ")}'
+                : sync.syncSummaryLabel;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Row(children: [
+                Icon(
+                  hasWarn ? Icons.info_outline_rounded : Icons.check_circle_outline,
+                  color: Colors.white,
+                  size: 16,
+                ),
+                const SizedBox(width: 8),
+                Expanded(child: Text(
+                  msgText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12.5),
+                )),
+              ]),
+              backgroundColor: hasWarn ? const Color(0xFFB45309) : const Color(0xFF2E7D32),
+              duration: Duration(seconds: hasWarn ? 4 : 2),
+              behavior: SnackBarBehavior.floating,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              margin: const EdgeInsets.all(12),
+            ));
+          }
+        } else if (sync.state == SyncState.error || sync.state == SyncState.offline) {
+          // ── SnackBar flotante: distinguir 401 vs Sin conexión vs Error 500 ──
+          final bool isAuthExpired = sync.sessionExpired;
+          final bool isRealOffline = sync.state == SyncState.offline;
+          final errText = isAuthExpired
+              ? 'Sesión expirada (HTTP 401). Inicia sesión nuevamente.'
+              : (isRealOffline
+                  ? (sync.message.isNotEmpty ? sync.message : 'Sin conexión a la red — modo local activo')
+                  : ((sync.errorMessage != null && sync.errorMessage!.isNotEmpty)
+                      ? sync.errorMessage!
+                      : (sync.message.isNotEmpty ? sync.message : 'Error al sincronizar')));
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Row(children: [
               Icon(
-                hasWarn ? Icons.info_outline_rounded : Icons.check_circle_outline,
+                isRealOffline ? Icons.wifi_off_rounded : Icons.error_outline,
                 color: Colors.white,
                 size: 16,
               ),
               const SizedBox(width: 8),
               Expanded(child: Text(
-                msgText,
-                style: const TextStyle(fontSize: 12.5),
-              )),
-            ]),
-            backgroundColor: hasWarn ? const Color(0xFFB45309) : const Color(0xFF2E7D32),
-            duration: Duration(seconds: hasWarn ? 5 : 3),
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            margin: const EdgeInsets.all(12),
-          ));
-        } else if (sync.state == SyncState.error || sync.state == SyncState.offline) {
-          // ── SnackBar flotante: error real con botón Reintentar ─────────────
-          final errText = (sync.errorMessage != null && sync.errorMessage!.isNotEmpty)
-              ? sync.errorMessage!
-              : (sync.message.isNotEmpty ? sync.message : 'Error al sincronizar');
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Row(children: [
-              const Icon(Icons.error_outline, color: Colors.white, size: 16),
-              const SizedBox(width: 8),
-              Expanded(child: Text(
                 errText,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12),
               )),
             ]),
             backgroundColor: const Color(0xFFB81D24),
-            duration: const Duration(seconds: 8),
+            duration: const Duration(seconds: 6),
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             margin: const EdgeInsets.all(12),
             action: SnackBarAction(
-              label: 'Reintentar',
+              label: isAuthExpired ? 'Iniciar sesión' : 'Reintentar',
               textColor: Colors.white70,
-              onPressed: () => _sincronizarOrdenesServidor(forceFull: true),
+              onPressed: isAuthExpired
+                  ? () => context.go('/login')
+                  : () => _sincronizarOrdenesServidor(forceFull: true, manual: true),
             ),
           ));
           if (mounted) await _loadLocal();
@@ -3368,15 +3399,44 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _Header(
-                    sync: sync,
-                    onSync: () => _sincronizarOrdenesServidor(forceFull: true),
-                    onLongPressSync: () => _mostrarMenuSincronizacion(context),
-                    onRefresh: _loadLocal,
-                    puedeVerRepositorio: puedeVerRepositorio,
-                    vistaRepositorio: true,
-                    onToggleRepositorio: (v) => setState(() => _vistaRepositorio = v),
-                  ),
+                  Builder(builder: (hdrCtx) {
+                    if (MediaQuery.sizeOf(hdrCtx).width < kFoldableCoverBreakpoint) {
+                      int unread = 0;
+                      try {
+                        unread = hdrCtx.watch<MiCalidadService>().noLeidasFallas;
+                      } catch (_) {}
+                      return MobileDashboardHeader(
+                        displayName: auth.displayName,
+                        syncState: sync.state,
+                        syncErrorMessage: sync.errorMessage,
+                        hideTecnico: hideTecnico,
+                        isAdmin: auth.isAdmin,
+                        puedeVerRepositorio: puedeVerRepositorio,
+                        vistaRepositorio: true,
+                        unreadCalidadCount: unread,
+                        onOpenMenu: () => AppShell.toggleMenu(hdrCtx),
+                        onSync: () => _sincronizarOrdenesServidor(forceFull: true, manual: true),
+                        onCancelSync: sync.forceResetSync,
+                        onLongPressSync: () => _mostrarMenuSincronizacion(hdrCtx),
+                        onNewDoc: () async {
+                          await hdrCtx.push('/nuevo-doc');
+                          await _loadLocal();
+                        },
+                        onToggleRepositorio: (v) => setState(() => _vistaRepositorio = v),
+                        onOpenMiCalidad: () => hdrCtx.go('/mi-calidad'),
+                        onToggleTheme: () => ThemeController.instance.toggleLightDark(hdrCtx),
+                      );
+                    }
+                    return _Header(
+                      sync: sync,
+                      onSync: () => _sincronizarOrdenesServidor(forceFull: true, manual: true),
+                      onLongPressSync: () => _mostrarMenuSincronizacion(hdrCtx),
+                      onRefresh: _loadLocal,
+                      puedeVerRepositorio: puedeVerRepositorio,
+                      vistaRepositorio: true,
+                      onToggleRepositorio: (v) => setState(() => _vistaRepositorio = v),
+                    );
+                  }),
                   const Expanded(child: CalibracionesRepositorioView()),
                 ],
               )
@@ -3669,6 +3729,266 @@ List<Map<String, dynamic>> _filterIsolate(_FilterParams p) {
 // ═══════════════════════════════════════════════════════════════════════════
 // VISTA PARA CELULARES (MobilePhoneDashboard - < 650px)
 // ═══════════════════════════════════════════════════════════════════════════
+class MobileDashboardHeader extends StatelessWidget {
+  final String displayName;
+  final SyncState syncState;
+  final String? syncErrorMessage;
+  final bool hideTecnico;
+  final bool isAdmin;
+  final bool puedeVerRepositorio;
+  final bool vistaRepositorio;
+  final int unreadCalidadCount;
+  final VoidCallback onOpenMenu;
+  final VoidCallback onSync;
+  final VoidCallback onCancelSync;
+  final VoidCallback? onLongPressSync;
+  final VoidCallback onNewDoc;
+  final ValueChanged<bool>? onToggleRepositorio;
+  final VoidCallback onOpenMiCalidad;
+  final VoidCallback onToggleTheme;
+
+  const MobileDashboardHeader({
+    super.key,
+    required this.displayName,
+    required this.syncState,
+    this.syncErrorMessage,
+    required this.hideTecnico,
+    this.isAdmin = false,
+    this.puedeVerRepositorio = false,
+    this.vistaRepositorio = false,
+    this.unreadCalidadCount = 0,
+    required this.onOpenMenu,
+    required this.onSync,
+    required this.onCancelSync,
+    this.onLongPressSync,
+    required this.onNewDoc,
+    this.onToggleRepositorio,
+    required this.onOpenMiCalidad,
+    required this.onToggleTheme,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PesaColors.of(context);
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final isNarrowPhone = screenWidth < 480.0;
+
+    final rawName = displayName.trim();
+    final firstName = rawName.isNotEmpty ? rawName.split(RegExp(r'\s+')).first : 'Técnico';
+
+    final isOffline = syncState == SyncState.offline;
+    final isServerError = syncState == SyncState.error;
+    final isSyncing = syncState == SyncState.syncing;
+    final Color statusDotColor = isOffline
+        ? const Color(0xFFEF4444)
+        : (isServerError || isSyncing ? c.dotAmber : const Color(0xFF22C55E));
+    final String statusTooltip = isOffline
+        ? 'Sin conexión'
+        : (isServerError
+            ? (syncErrorMessage?.isNotEmpty == true ? syncErrorMessage! : 'Error del servidor')
+            : (isSyncing ? 'Sincronizando…' : 'En línea'));
+
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: isNarrowPhone ? 8 : 12,
+        vertical: isNarrowPhone ? 6 : 10,
+      ),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(bottom: BorderSide(color: c.border)),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            icon: Icon(Icons.menu_rounded, color: c.textPrimary, size: 24),
+            constraints: BoxConstraints(
+              minWidth: isNarrowPhone ? 40 : 44,
+              minHeight: 44,
+            ),
+            padding: EdgeInsets.zero,
+            onPressed: onOpenMenu,
+            tooltip: 'Menú',
+          ),
+          const SizedBox(width: 4),
+          Expanded(
+            child: isNarrowPhone
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          vistaRepositorio ? 'Calibraciones' : 'Órdenes',
+                          key: const Key('mobile_dashboard_title'),
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: c.textPrimary,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 16,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Tooltip(
+                        message: statusTooltip,
+                        child: Container(
+                          key: const Key('mobile_status_dot'),
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: statusDotColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Hola, $firstName',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: c.textPrimary,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                          letterSpacing: -0.2,
+                        ),
+                      ),
+                      Text(
+                        vistaRepositorio ? 'Repositorio de Calibraciones' : 'Básculas PESA · Órdenes',
+                        key: const Key('mobile_dashboard_title'),
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                      ),
+                    ],
+                  ),
+          ),
+          if (!isNarrowPhone) ...[
+            Tooltip(
+              message: statusTooltip,
+              child: PesaStatusBadge(
+                label: isOffline
+                    ? 'Offline'
+                    : (isServerError ? 'Error' : (isSyncing ? 'Sincronizando' : 'En línea')),
+                dotColor: statusDotColor,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              ),
+            ),
+            const SizedBox(width: 2),
+          ],
+          if (!isNarrowPhone || !isAdmin || unreadCalidadCount > 0)
+            IconButton(
+              key: const Key('btn_mi_calidad_bell_mobile'),
+              constraints: BoxConstraints(minWidth: isNarrowPhone ? 36 : 40, minHeight: 40),
+              padding: EdgeInsets.zero,
+              tooltip: unreadCalidadCount > 0
+                  ? 'Mi Calidad: $unreadCalidadCount observación(es) sin leer'
+                  : 'Mi Calidad y Observaciones',
+              onPressed: onOpenMiCalidad,
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(
+                    unreadCalidadCount > 0
+                        ? Icons.notifications_active_outlined
+                        : Icons.notifications_outlined,
+                    color: unreadCalidadCount > 0 ? c.brandAccent : c.textPrimary,
+                    size: isNarrowPhone ? 20 : 21,
+                  ),
+                  if (unreadCalidadCount > 0)
+                    Positioned(
+                      top: -4,
+                      right: -6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                        constraints: const BoxConstraints(minWidth: 16, minHeight: 15),
+                        decoration: BoxDecoration(
+                          color: _kCarmineRed,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          unreadCalidadCount > 99 ? '99+' : '$unreadCalidadCount',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          if (!isNarrowPhone)
+            IconButton(
+              key: const Key('dashboard_theme_toggle_mobile'),
+              constraints: const BoxConstraints(minWidth: 40, minHeight: 44),
+              icon: Icon(
+                c.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                color: c.textPrimary,
+                size: 20,
+              ),
+              tooltip: c.isDark ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro',
+              onPressed: onToggleTheme,
+            ),
+          GestureDetector(
+            onLongPress: onLongPressSync,
+            child: IconButton(
+              constraints: BoxConstraints(
+                minWidth: isNarrowPhone ? 40 : 44,
+                minHeight: 44,
+              ),
+              padding: EdgeInsets.zero,
+              icon: isSyncing
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: _kCarmineRed),
+                    )
+                  : Icon(Icons.sync_rounded, color: c.textPrimary, size: 22),
+              onPressed: isSyncing ? onCancelSync : onSync,
+              tooltip: isSyncing ? 'Toca para cancelar' : 'Sincronizar',
+            ),
+          ),
+          if (!hideTecnico)
+            IconButton(
+              constraints: BoxConstraints(
+                minWidth: isNarrowPhone ? 40 : 44,
+                minHeight: 44,
+              ),
+              padding: EdgeInsets.zero,
+              icon: Icon(Icons.add_circle_rounded, color: c.brandAccent, size: 25),
+              tooltip: 'Nuevo Documento',
+              onPressed: onNewDoc,
+            ),
+          if (!isNarrowPhone && puedeVerRepositorio && onToggleRepositorio != null)
+            IconButton(
+              key: const Key('os_vista_selector'),
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              icon: Icon(
+                vistaRepositorio ? Icons.assignment_outlined : Icons.folder_copy_outlined,
+                color: vistaRepositorio ? c.brandAccent : c.textPrimary,
+                size: 21,
+              ),
+              tooltip: vistaRepositorio ? 'Ver Órdenes' : 'Repositorio Calibraciones',
+              onPressed: () => onToggleRepositorio!(!vistaRepositorio),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _MobilePhoneDashboard extends StatelessWidget {
   final _OsListScreenState state;
   final SyncService sync;
@@ -3691,119 +4011,75 @@ class _MobilePhoneDashboard extends StatelessWidget {
     final c = PesaColors.of(context);
     final bottom = MediaQuery.of(context).viewPadding.bottom;
     final auth = context.watch<AuthService>();
-    final isOnline = sync.state != SyncState.offline && sync.state != SyncState.error;
-    final rawName = auth.displayName.trim();
-    final firstName = rawName.isNotEmpty ? rawName.split(RegExp(r'\s+')).first : 'Técnico';
+    final isNarrowPhone = MediaQuery.sizeOf(context).width < 480.0;
+    int unreadCalidad = 0;
+    try {
+      unreadCalidad = context.watch<MiCalidadService>().noLeidasFallas;
+    } catch (_) {}
 
     return Container(
       color: c.canvas,
       child: Column(
         children: [
-          // ── 1. HEADER LIMPIO CON SALUDO + ESTADO RED (PUNTO 6dp) ─────────
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: c.surface,
-              border: Border(bottom: BorderSide(color: c.border)),
-            ),
-            child: Row(
-              children: [
-                IconButton(
-                  icon: Icon(Icons.menu_rounded, color: c.textPrimary, size: 24),
-                  constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                  onPressed: () => AppShell.toggleMenu(context),
-                  tooltip: 'Menú',
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        'Hola, $firstName',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: c.textPrimary,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 16,
-                          letterSpacing: -0.2,
-                        ),
-                      ),
-                      Text(
-                        'Básculas PESA · Órdenes',
-                        style: TextStyle(color: c.textSecondary, fontSize: 11.5),
-                      ),
-                    ],
-                  ),
-                ),
-                PesaStatusBadge(
-                  label: isOnline ? 'En línea' : 'Offline',
-                  dotColor: isOnline ? c.dotGreen : c.dotAmber,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                ),
-                const SizedBox(width: 2),
-                const _MiCalidadBellButton(),
-                IconButton(
-                  key: const Key('dashboard_theme_toggle_mobile'),
-                  constraints: const BoxConstraints(minWidth: 40, minHeight: 44),
-                  icon: Icon(
-                    c.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-                    color: c.textPrimary,
-                    size: 20,
-                  ),
-                  tooltip: c.isDark ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro',
-                  onPressed: () => ThemeController.instance.toggleLightDark(context),
-                ),
-                GestureDetector(
-                  onLongPress: () => state._mostrarMenuSincronizacion(context),
-                  child: IconButton(
-                    constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                    icon: sync.state == SyncState.syncing
-                        ? const SizedBox(
-                            width: 18, height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: _kCarmineRed),
-                          )
-                        : Icon(Icons.sync_rounded, color: c.textPrimary, size: 22),
-                    onPressed: () {
-                      if (sync.state == SyncState.syncing) {
-                        sync.forceResetSync();
-                      } else {
-                        state._sincronizarOrdenesServidor();
-                      }
-                    },
-                    tooltip: sync.state == SyncState.syncing ? 'Toca para cancelar' : 'Sincronizar',
-                  ),
-                ),
-                if (!hideTecnico)
-                  IconButton(
-                    constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                    icon: Icon(Icons.add_circle_rounded, color: c.brandAccent, size: 26),
-                    tooltip: 'Nuevo Documento',
-                    onPressed: () async {
-                      await context.push('/nuevo-doc');
-                      await state._loadLocal();
-                    },
-                  ),
-                if (puedeVerRepositorio && onToggleRepositorio != null)
-                  IconButton(
-                    key: const Key('os_vista_selector'),
-                    constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                    icon: Icon(
-                      vistaRepositorio ? Icons.assignment_outlined : Icons.folder_copy_outlined,
-                      color: vistaRepositorio ? c.brandAccent : c.textPrimary,
-                      size: 21,
-                    ),
-                    tooltip: vistaRepositorio ? 'Ver Órdenes' : 'Repositorio Calibraciones',
-                    onPressed: () => onToggleRepositorio!(!vistaRepositorio),
-                  ),
-              ],
-            ),
+          // ── 1. HEADER LIMPIO RESPONSIVE (1 sola línea en celular angosto) ─
+          MobileDashboardHeader(
+            displayName: auth.displayName,
+            syncState: sync.state,
+            syncErrorMessage: sync.errorMessage,
+            hideTecnico: hideTecnico,
+            isAdmin: auth.isAdmin,
+            puedeVerRepositorio: puedeVerRepositorio,
+            vistaRepositorio: vistaRepositorio,
+            unreadCalidadCount: unreadCalidad,
+            onOpenMenu: () => AppShell.toggleMenu(context),
+            onSync: () => state._sincronizarOrdenesServidor(manual: true),
+            onCancelSync: sync.forceResetSync,
+            onLongPressSync: () => state._mostrarMenuSincronizacion(context),
+            onNewDoc: () async {
+              await context.push('/nuevo-doc');
+              await state._loadLocal();
+            },
+            onToggleRepositorio: onToggleRepositorio,
+            onOpenMiCalidad: () => context.go('/mi-calidad'),
+            onToggleTheme: () => ThemeController.instance.toggleLightDark(context),
           ),
 
           // ── 1.4 CONTROL SEGMENTADO ADMIN: Operación | Entrenamiento (N) ──
           state._buildAdminEntrenamientoBar(context),
+
+          if (isNarrowPhone && puedeVerRepositorio && onToggleRepositorio != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: c.surface,
+                border: Border(bottom: BorderSide(color: c.border)),
+              ),
+              child: Row(
+                children: [
+                  OutlinedButton.icon(
+                    key: const Key('os_vista_selector'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: vistaRepositorio ? Colors.white : c.textPrimary,
+                      backgroundColor: vistaRepositorio ? _kCarmineRed : c.surface,
+                      side: BorderSide(color: vistaRepositorio ? _kCarmineRed : c.border),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: const Size(0, 30),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+                    ),
+                    onPressed: () => onToggleRepositorio!(!vistaRepositorio),
+                    icon: Icon(
+                      vistaRepositorio ? Icons.assignment_outlined : Icons.folder_copy_outlined,
+                      size: 14,
+                    ),
+                    label: Text(
+                      vistaRepositorio ? 'Ver Órdenes' : 'Repositorio Calibraciones',
+                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ],
+              ),
+            ),
 
           // ── 1.5 BARRA DE ESTADO DE SINCRONIZACIÓN + ACCIÓN MANUAL ────────
           Container(
@@ -3816,25 +4092,33 @@ class _MobilePhoneDashboard extends StatelessWidget {
             child: Row(
               children: [
                 Icon(
-                  sync.syncWarnings.isNotEmpty
-                      ? Icons.warning_amber_rounded
-                      : Icons.cloud_done_outlined,
+                  sync.state == SyncState.offline
+                      ? Icons.wifi_off_rounded
+                      : (sync.syncWarnings.isNotEmpty || sync.state == SyncState.error
+                          ? Icons.warning_amber_rounded
+                          : Icons.cloud_done_outlined),
                   size: 14,
-                  color: sync.syncWarnings.isNotEmpty
-                      ? c.dotAmber
-                      : c.textSecondary,
+                  color: sync.state == SyncState.offline || sync.state == SyncState.error
+                      ? _kCarmineRed
+                      : (sync.syncWarnings.isNotEmpty ? c.dotAmber : c.textSecondary),
                 ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    sync.syncWarnings.isNotEmpty
-                        ? '${sync.syncSummaryLabel} · ${sync.syncWarnings.first}'
-                        : sync.syncSummaryLabel,
+                    sync.state == SyncState.offline
+                        ? 'Sin conexión a la red · ${sync.syncSummaryLabel}'
+                        : (sync.state == SyncState.error && (sync.errorMessage ?? '').isNotEmpty
+                            ? sync.errorMessage!
+                            : (sync.syncWarnings.isNotEmpty
+                                ? '${sync.syncSummaryLabel} · ${sync.syncWarnings.first}'
+                                : sync.syncSummaryLabel)),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11.5,
-                      color: c.textSecondary,
+                      color: (sync.state == SyncState.offline || sync.state == SyncState.error)
+                          ? c.brandAccent
+                          : c.textSecondary,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -3844,7 +4128,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(6),
                   onTap: sync.state == SyncState.syncing
                       ? null
-                      : () => state._sincronizarOrdenesServidor(forceFull: true),
+                      : () => state._sincronizarOrdenesServidor(forceFull: true, manual: true),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                     child: Text(
@@ -3943,6 +4227,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
               children: [
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.only(right: 20),
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     children: [
@@ -5141,6 +5426,7 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                 const SizedBox(height: 8),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.only(right: 20),
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     children: [
@@ -6498,11 +6784,15 @@ class _Header extends StatelessWidget {
                 Text(
                   vistaRepositorio ? 'Repositorio de Calibraciones' : 'Resumen Operativo de Servicios',
                   style: TextStyle(color: c.textPrimary, fontWeight: FontWeight.w700, fontSize: 15.5),
+                  maxLines: 1,
+                  softWrap: false,
                   overflow: TextOverflow.ellipsis,
                 ),
                 Text(
                   sync.syncSummaryLabel,
                   style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                  maxLines: 1,
+                  softWrap: false,
                   overflow: TextOverflow.ellipsis,
                 ),
               ],
@@ -6825,10 +7115,14 @@ class _SyncChip extends StatelessWidget {
       case SyncState.error:
         final errText = (sync.errorMessage != null && sync.errorMessage!.isNotEmpty)
             ? sync.errorMessage!
-            : (sync.message.isNotEmpty ? sync.message : 'Error');
-        return PesaStatusBadge(label: errText, dotColor: c.dotRed, textColor: c.brandAccent);
+            : (sync.message.isNotEmpty ? sync.message : 'Error al sincronizar');
+        final chipLabel = sync.sessionExpired ? 'Sesión expirada' : 'Error servidor';
+        return Tooltip(
+          message: errText,
+          child: PesaStatusBadge(label: chipLabel, dotColor: c.dotAmber, textColor: c.brandAccent),
+        );
       case SyncState.offline:
-        return PesaStatusBadge(label: 'Sin conexión', dotColor: c.dotAmber);
+        return PesaStatusBadge(label: 'Sin conexión', dotColor: c.dotRed, textColor: c.brandAccent);
       default:
         return PesaStatusBadge(label: 'En línea', dotColor: c.dotGreen);
     }

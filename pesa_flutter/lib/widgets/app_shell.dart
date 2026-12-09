@@ -7,8 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/auth_service.dart';
 import '../services/api_service.dart';
+import '../services/local_db_service.dart';
 import '../services/mi_calidad_service.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
@@ -158,11 +160,15 @@ class _AppShellState extends State<AppShell> {
       }
 
       try {
+        final prefs = await SharedPreferences.getInstance();
         const st = FlutterSecureStorage(
           aOptions: AndroidOptions(encryptedSharedPreferences: true),
         );
-        final savedUser = await st.read(key: 'pesa_username');
-        final savedPass = await st.read(key: 'pesa_cred_pass');
+        final savedUser = prefs.getString('pesa_username') ??
+            prefs.getString('pesa_cred_user') ??
+            await st.read(key: 'pesa_username');
+        final savedPass = prefs.getString('pesa_cred_pass') ??
+            await st.read(key: 'pesa_cred_pass');
         if (savedUser != null && savedPass != null && savedUser.isNotEmpty) {
           final err = await ApiService.instance.login(savedUser, savedPass);
           if (err == null) {
@@ -184,6 +190,11 @@ class _AppShellState extends State<AppShell> {
       }
 
       if (mounted) {
+        try {
+          context.read<SyncService>().resetForUserSwitch();
+          await context.read<AuthService>().logout();
+        } catch (_) {}
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Sesión expirada. Por favor inicia sesión nuevamente.'),
@@ -708,7 +719,11 @@ class _UserProfile extends StatelessWidget {
       ),
     );
     if (ok == true && context.mounted) {
-      await context.read<AuthService>().logout();
+      context.read<SyncService>().resetForUserSwitch();
+      await LocalDbService.instance.limpiarCacheCambioUsuario();
+      if (context.mounted) {
+        await context.read<AuthService>().logout();
+      }
       if (context.mounted) context.go('/login');
     }
   }

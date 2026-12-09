@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
@@ -45,6 +44,8 @@ class SyncService extends ChangeNotifier {
   bool      isSyncing  = false;
   String    _message   = '';
   String?   _errorMessage;
+  SyncErrorKind? _lastErrorKind;
+  bool      _sessionExpired = false;
   int       _pending   = 0;
   DateTime? _lastSync;
   int       _clientesCount = 0;
@@ -53,7 +54,25 @@ class SyncService extends ChangeNotifier {
   StreamSubscription? _connSub;
   Timer?    _syncWatchdog;  // [FIX-CUELGUE] Watchdog: libera el lock si sync excede 90s
 
+  // Hooks opcionales para pruebas unitarias determinísticas sin plugins nativos
+  final bool _testMode;
+  final bool Function()? _testIsAuthenticated;
+  final Future<bool> Function()? _testRestoreToken;
+  final Future<bool> Function()? _testRefreshSession;
+  final String? Function()? _testUserRole;
+  final String? Function()? _testUsername;
+  final Future<bool> Function()? _testPingServer;
+  final Future<List<Map<String, dynamic>>> Function(String? updatedAfter)? _testPullOrders;
+  final Future<Map<String, dynamic>?> Function()? _testPullCampoCatalogos;
+  final Future<Map<String, dynamic>?> Function()? _testPullAdminCatalogos;
+  final Future<void> Function()? _testPullEquipos;
+  final Future<void> Function()? _testPullFirma;
+  final Future<void> Function()? _testClearInvalidToken;
+
   String? get errorMessage => _errorMessage;
+  SyncErrorKind? get lastErrorKind => _lastErrorKind;
+  bool get isOffline => _state == SyncState.offline;
+  bool get sessionExpired => _sessionExpired;
   int get syncedOrdersCount => _orders.length;
   int get syncedClientesCount => _clientesCount;
   int get syncedSucursalesCount => _sucursalesCount;
@@ -80,8 +99,81 @@ class SyncService extends ChangeNotifier {
     return await _pushEmailsPendientes();
   }
 
-  SyncService() {
-    startNetworkMonitor();
+  SyncService({bool autoStartMonitor = true})
+      : _testMode = false,
+        _testIsAuthenticated = null,
+        _testRestoreToken = null,
+        _testRefreshSession = null,
+        _testUserRole = null,
+        _testUsername = null,
+        _testPingServer = null,
+        _testPullOrders = null,
+        _testPullCampoCatalogos = null,
+        _testPullAdminCatalogos = null,
+        _testPullEquipos = null,
+        _testPullFirma = null,
+        _testClearInvalidToken = null {
+    if (autoStartMonitor) {
+      startNetworkMonitor();
+    }
+  }
+
+  @visibleForTesting
+  SyncService.forTest({
+    bool Function()? isAuthenticated,
+    Future<bool> Function()? restoreToken,
+    Future<bool> Function()? refreshSession,
+    String? Function()? userRole,
+    String? Function()? username,
+    Future<bool> Function()? pingServer,
+    Future<List<Map<String, dynamic>>> Function(String? updatedAfter)? pullOrders,
+    Future<Map<String, dynamic>?> Function()? pullCampoCatalogos,
+    Future<Map<String, dynamic>?> Function()? pullAdminCatalogos,
+    Future<void> Function()? pullEquipos,
+    Future<void> Function()? pullFirma,
+    Future<void> Function()? clearInvalidToken,
+    List<Map<String, dynamic>> initialOrders = const [],
+    int initialClientesCount = 0,
+    int initialSucursalesCount = 0,
+  })  : _testMode = true,
+        _testIsAuthenticated = isAuthenticated,
+        _testRestoreToken = restoreToken,
+        _testRefreshSession = refreshSession,
+        _testUserRole = userRole,
+        _testUsername = username,
+        _testPingServer = pingServer,
+        _testPullOrders = pullOrders,
+        _testPullCampoCatalogos = pullCampoCatalogos,
+        _testPullAdminCatalogos = pullAdminCatalogos,
+        _testPullEquipos = pullEquipos,
+        _testPullFirma = pullFirma,
+        _testClearInvalidToken = clearInvalidToken {
+    _orders = List<Map<String, dynamic>>.from(initialOrders);
+    _clientesCount = initialClientesCount;
+    _sucursalesCount = initialSucursalesCount;
+  }
+
+  /// Limpia todo estado en memoria al cambiar o cerrar sesión de usuario.
+  void resetForUserSwitch() {
+    _syncWatchdog?.cancel();
+    _syncWatchdog = null;
+    isSyncing = false;
+    _orders = [];
+    _kpiTotal = 0;
+    _kpiProceso = 0;
+    _kpiCerrado = 0;
+    _kpiFisico = 0;
+    _pending = 0;
+    _clientesCount = 0;
+    _sucursalesCount = 0;
+    _lastSync = null;
+    _state = SyncState.idle;
+    _message = '';
+    _errorMessage = null;
+    _lastErrorKind = null;
+    _sessionExpired = false;
+    _syncWarnings = [];
+    notifyListeners();
   }
 
   List<Map<String, dynamic>> _orders = [];
@@ -237,14 +329,17 @@ class SyncService extends ChangeNotifier {
     _connSub?.cancel();
     _connSub = Connectivity().onConnectivityChanged.listen((results) {
       final online = results.any((r) => r != ConnectivityResult.none);
-      if (online && _state != SyncState.syncing && !isSyncing) {
+      if (online &&
+          _state != SyncState.syncing &&
+          !isSyncing &&
+          (ApiService.instance.isAuthenticated || AuthService.usuarioActual != null)) {
         debugPrint('[Sync] 🌐 Red detectada activa (Wi-Fi/Datos móviles) — sincronizando automáticamente en segundo plano');
         sincronizarTodo();
       } else if (!online) {
         _setState(SyncState.offline, 'Sin conexión a la red');
       }
     });
-    // Verificar estado inicial
+    // Verificar estado inicial solo si ya existe sesión cargada
     _checkAndSync();
   }
 
@@ -254,6 +349,9 @@ class SyncService extends ChangeNotifier {
   }
 
   Future<void> _checkAndSync() async {
+    if (!ApiService.instance.isAuthenticated && AuthService.usuarioActual == null) {
+      return;
+    }
     final results = await Connectivity().checkConnectivity();
     final online  = results.any((r) => r != ConnectivityResult.none);
     if (online) await performSync();
@@ -317,12 +415,12 @@ class SyncService extends ChangeNotifier {
     // ═══════════════════════════════════════════════════════════════════════
     //  GUARD: un solo sync activo a la vez; el watchdog libera si se cuelga.
     // ═══════════════════════════════════════════════════════════════════════
-    if (_state == SyncState.syncing) {
+    if (_state == SyncState.syncing || isSyncing) {
       debugPrint('[Sync] Ya en curso — ignorando solicitud duplicada');
       return;
     }
 
-    if (forceFull) {
+    if (forceFull && !_testMode) {
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.remove('last_sync_timestamp');
@@ -331,8 +429,11 @@ class SyncService extends ChangeNotifier {
     }
 
     // Marcar estado Y bandera de forma atómica ANTES de cualquier await
-    _state    = SyncState.syncing;
-    _message  = 'Sincronizando...';
+    _state = SyncState.syncing;
+    _message = 'Sincronizando...';
+    _errorMessage = null;
+    _lastErrorKind = null;
+    _sessionExpired = false;
     isSyncing = true;
     notifyListeners();
 
@@ -341,8 +442,9 @@ class SyncService extends ChangeNotifier {
     _syncWatchdog = Timer(const Duration(seconds: 90), () {
       if (_state == SyncState.syncing || isSyncing) {
         debugPrint('[Sync] ⚠️ WATCHDOG 90s: forzando liberación del lock');
-        _state    = SyncState.error;
-        _message  = 'Tiempo agotado (90s). Toca para reintentar.';
+        _state = SyncState.offline;
+        _lastErrorKind = SyncErrorKind.networkOffline;
+        _message = 'Tiempo agotado (90s). Toca para reintentar.';
         isSyncing = false;
         notifyListeners();
       }
@@ -350,205 +452,245 @@ class SyncService extends ChangeNotifier {
 
     try {
       // ── Fase 0: Despertar servidor (Cold Start Render) ────────────────────
-      // Timeout ESTRICTO 3s — si Render no responde (cold start), continuar de inmediato
       try {
         _message = 'Despertando servidor...';
         notifyListeners();
-        await ApiService.instance.pingServer()
-            .timeout(const Duration(seconds: 3), onTimeout: () => false);
+        final pingFn = _testPingServer ?? ApiService.instance.pingServer;
+        await pingFn().timeout(const Duration(seconds: 3), onTimeout: () => false);
       } catch (_) {
         debugPrint('[Sync] pingServer ignorado — continuando');
       }
 
-      // ── Fase 0.5: Autenticación (sin HTTP si ya hay token en memoria) ─────
-      if (!ApiService.instance.isAuthenticated) {
+      final isAuthFn = _testIsAuthenticated;
+      bool hasAuthNow() => isAuthFn != null
+          ? isAuthFn()
+          : ApiService.instance.isAuthenticated;
+
+      // ── Fase 0.5: Autenticación (SharedPreferences -> SecureStorage -> Refresh) ─
+      if (!hasAuthNow()) {
         _message = 'Obteniendo sesión...';
         notifyListeners();
 
-        // Paso 1: cargar token de SecureStorage (sin llamada HTTP)
         bool tokenLoaded = false;
         try {
-          const st = FlutterSecureStorage(
-            aOptions: AndroidOptions(encryptedSharedPreferences: true),
-          );
-          final savedToken = await st
-              .read(key: 'jwt_token')
-              .timeout(const Duration(seconds: 5), onTimeout: () => null);
-          if (savedToken != null && savedToken.isNotEmpty) {
-            ApiService.instance.injectToken(savedToken);
-            tokenLoaded = true;
-            debugPrint('[SYNC] Token inyectado desde SecureStorage');
+          final restoreFn = _testRestoreToken;
+          if (restoreFn != null) {
+            tokenLoaded = await restoreFn();
+          } else if (!_testMode) {
+            tokenLoaded = await ApiService.instance
+                .restoreTokenFromStorage()
+                .timeout(const Duration(seconds: 5), onTimeout: () => false);
+          }
+          if (tokenLoaded) {
+            debugPrint('[SYNC] Token restaurado desde almacenamiento persistente');
           }
         } catch (e) {
-          debugPrint('[SYNC] Error leyendo token de storage: $e');
+          debugPrint('[SYNC] Error restaurando token de storage: $e');
         }
 
-        // Paso 2: renovación silenciosa automática si no había token cargado
-        if (!tokenLoaded) {
+        if (!tokenLoaded && !hasAuthNow()) {
           try {
-            final ok = await _renovarSesionSilenciosa()
-                .timeout(const Duration(seconds: 25), onTimeout: () => false);
-            if (!ok) {
-              debugPrint('[SYNC] _renovarSesionSilenciosa() no pudo obtener token (servidor frío o sin red)');
-            }
+            final refreshFn = _testRefreshSession ?? _renovarSesionSilenciosa;
+            await refreshFn().timeout(const Duration(seconds: 25), onTimeout: () => false);
           } catch (e) {
             debugPrint('[SYNC] Error en _renovarSesionSilenciosa inicial: $e');
           }
         }
 
-        if (!ApiService.instance.isAuthenticated) {
-          await _fallbackCargarLocal();
-          _state   = SyncState.offline;
-          _errorMessage = null;
-          _message = 'Modo local activo (reintentando conexión en segundo plano)';
+        if (!hasAuthNow()) {
+          if (!_testMode) await _fallbackCargarLocal();
+          final authKind = _testMode
+              ? SyncErrorKind.unauthorized
+              : ApiService.instance.lastAuthErrorKind;
+          if (authKind == SyncErrorKind.unauthorized) {
+            final clearFn = _testClearInvalidToken;
+            await (clearFn != null
+                ? clearFn()
+                : ApiService.instance.clearInvalidToken());
+            _state = SyncState.error;
+            _lastErrorKind = SyncErrorKind.unauthorized;
+            _sessionExpired = true;
+            _errorMessage = 'Sesión expirada (HTTP 401). Inicia sesión nuevamente.';
+            _message = _errorMessage!;
+            sessionExpiredEvents.add(null);
+          } else if (authKind == SyncErrorKind.serverError) {
+            _state = SyncState.error;
+            _lastErrorKind = SyncErrorKind.serverError;
+            _sessionExpired = false;
+            _errorMessage = 'Error del servidor al autenticar. Toca Reintentar.';
+            _message = _errorMessage!;
+          } else {
+            _state = SyncState.offline;
+            _lastErrorKind = SyncErrorKind.networkOffline;
+            _sessionExpired = false;
+            _errorMessage = null;
+            _message = 'Sin conexión a la red — modo local activo';
+          }
           return; // el finally liberará isSyncing
         }
       }
 
       // ── Fase 1: PUSH — cada sub-operación aislada con timeout propio ──────
-      _message = 'Subiendo cambios locales...';
-      notifyListeners();
+      if (!_testMode) {
+        _message = 'Subiendo cambios locales...';
+        notifyListeners();
 
-      // Reconciliación única (v3.1.20+73): órdenes cerradas que el servidor
-      // respondió 200 pero NO registró (id NULL en PostgreSQL) se re-encolan.
-      try {
-        final prefsRec = await SharedPreferences.getInstance();
-        if (!(prefsRec.getBool('reconcile_estatus_v73_done') ?? false)) {
-          final n = await LocalDbService.instance.marcarCerradasParaReenvio(dias: 30);
-          await prefsRec.setBool('reconcile_estatus_v73_done', true);
-          debugPrint('[Sync] ♻️ Reconciliación v73: $n órdenes cerradas re-encoladas para PUSH');
-        }
-      } catch (e) {
-        debugPrint('[Sync] Reconciliación v73 ignorada: $e');
-      }
-
-      try {
-        final parcialesOk = await _pushInstrumentosParcialesPendientes()
-            .timeout(const Duration(seconds: 15), onTimeout: () => 0);
-        if (parcialesOk > 0) {
-          debugPrint('[Sync PUSH Parcial] $parcialesOk actualizaciones de instrumento enviadas');
-        }
-      } catch (e) {
-        debugPrint('[Sync PUSH Parcial] Error ignorado: $e');
-      }
-
-      try {
-        final pushed = await _pushPendientes()
-            .timeout(const Duration(seconds: 25), onTimeout: () => 0);
-        debugPrint('[Sync PUSH] $pushed OS subidas');
-      } catch (e) {
-        debugPrint('[Sync PUSH pendientes] Error ignorado: $e');
-      }
-
-      // Reintentar resets, rehacer y cancelaciones que fallaron por red offline en el ciclo anterior
-      try {
-        final rehacerOk = await _pushRehacerPendientes()
-            .timeout(const Duration(seconds: 12), onTimeout: () => 0);
-        if (rehacerOk > 0) debugPrint('[Sync PUSH REHACER] $rehacerOk reaperturas propagadas al servidor');
-      } catch (e) {
-        debugPrint('[Sync PUSH REHACER] Error ignorado: $e');
-      }
-
-      try {
-        final resets = await _pushResetsPendientes()
-            .timeout(const Duration(seconds: 10), onTimeout: () => 0);
-        if (resets > 0) debugPrint('[Sync PUSH RESET] $resets resets propagados al servidor');
-      } catch (e) {
-        debugPrint('[Sync PUSH RESET] Error ignorado: $e');
-      }
-
-      try {
-        final canc = await _pushCancelacionesPendientes()
-            .timeout(const Duration(seconds: 12), onTimeout: () => 0);
-        if (canc > 0) debugPrint('[Sync PUSH CANCELAR] $canc cancelaciones/reactivaciones sincronizadas');
-      } catch (e) {
-        debugPrint('[Sync PUSH CANCELAR] Error ignorado: $e');
-      }
-
-      try {
-        final pfPushed = await _pushPendienteFirmaPendientes()
-            .timeout(const Duration(seconds: 20), onTimeout: () => 0);
-        if (pfPushed > 0) debugPrint('[Sync PUSH PENDIENTE_FIRMA] $pfPushed órdenes pendientes de firma subidas');
-      } catch (e) {
-        debugPrint('[Sync PUSH PENDIENTE_FIRMA] Error ignorado: $e');
-      }
-
-      try {
-        final pdfsPushed = await _subirPdfsPendientes()
-            .timeout(const Duration(seconds: 90), onTimeout: () => 0);
-        debugPrint('[Sync PUSH PDF] $pdfsPushed PDFs subidos');
-      } catch (e) {
-        debugPrint('[Sync PUSH PDF] Error ignorado: $e');
-      }
-
-      try {
-        final emailsPushed = await _pushEmailsPendientes()
-            .timeout(const Duration(seconds: 180), onTimeout: () => 0);
-        if (emailsPushed > 0) {
-          debugPrint('[Sync PUSH Email] $emailsPushed correos despachados');
-          _ultimosCorreosDespachados = emailsPushed;
-          _correosDespachadosSeq++;
-          notifyListeners();
-        }
-      } catch (e) {
-        debugPrint('[Sync PUSH Email] Error ignorado: $e');
-      }
-
-      // ── Catálogos: solo si han pasado > 24h desde la última descarga ──────
-      // Desacoplado del ciclo rutinario: NO actualizar clientes/técnicos en cada sync.
-      final lastCatSync = await LocalDbService.instance.getLastCatalogSyncTime();
-      final catalogStale = lastCatSync == null ||
-          DateTime.now().toUtc().difference(lastCatSync).inHours >= 24;
-
-      if (catalogStale) {
         try {
-          await _pushMarcasModelos()
-              .timeout(const Duration(seconds: 8), onTimeout: () {});
+          final prefsRec = await SharedPreferences.getInstance();
+          if (!(prefsRec.getBool('reconcile_estatus_v73_done') ?? false)) {
+            final n = await LocalDbService.instance.marcarCerradasParaReenvio(dias: 30);
+            await prefsRec.setBool('reconcile_estatus_v73_done', true);
+            debugPrint('[Sync] ♻️ Reconciliación v73: $n órdenes cerradas re-encoladas para PUSH');
+          }
         } catch (e) {
-          debugPrint('[Sync PUSH Marcas/Modelos] Error ignorado: $e');
+          debugPrint('[Sync] Reconciliación v73 ignorada: $e');
         }
-      } else {
-        debugPrint('[Sync] Catálogos frescos (< 24h) — skip PUSH marcas/modelos');
+
+        try {
+          final parcialesOk = await _pushInstrumentosParcialesPendientes()
+              .timeout(const Duration(seconds: 15), onTimeout: () => 0);
+          if (parcialesOk > 0) {
+            debugPrint('[Sync PUSH Parcial] $parcialesOk actualizaciones de instrumento enviadas');
+          }
+        } catch (e) {
+          debugPrint('[Sync PUSH Parcial] Error ignorado: $e');
+        }
+
+        try {
+          final pushed = await _pushPendientes()
+              .timeout(const Duration(seconds: 25), onTimeout: () => 0);
+          debugPrint('[Sync PUSH] $pushed OS subidas');
+        } catch (e) {
+          debugPrint('[Sync PUSH pendientes] Error ignorado: $e');
+        }
+
+        try {
+          final rehacerOk = await _pushRehacerPendientes()
+              .timeout(const Duration(seconds: 12), onTimeout: () => 0);
+          if (rehacerOk > 0) debugPrint('[Sync PUSH REHACER] $rehacerOk reaperturas propagadas al servidor');
+        } catch (e) {
+          debugPrint('[Sync PUSH REHACER] Error ignorado: $e');
+        }
+
+        try {
+          final resets = await _pushResetsPendientes()
+              .timeout(const Duration(seconds: 10), onTimeout: () => 0);
+          if (resets > 0) debugPrint('[Sync PUSH RESET] $resets resets propagados al servidor');
+        } catch (e) {
+          debugPrint('[Sync PUSH RESET] Error ignorado: $e');
+        }
+
+        try {
+          final canc = await _pushCancelacionesPendientes()
+              .timeout(const Duration(seconds: 12), onTimeout: () => 0);
+          if (canc > 0) debugPrint('[Sync PUSH CANCELAR] $canc cancelaciones/reactivaciones sincronizadas');
+        } catch (e) {
+          debugPrint('[Sync PUSH CANCELAR] Error ignorado: $e');
+        }
+
+        try {
+          final pfPushed = await _pushPendienteFirmaPendientes()
+              .timeout(const Duration(seconds: 20), onTimeout: () => 0);
+          if (pfPushed > 0) debugPrint('[Sync PUSH PENDIENTE_FIRMA] $pfPushed órdenes pendientes de firma subidas');
+        } catch (e) {
+          debugPrint('[Sync PUSH PENDIENTE_FIRMA] Error ignorado: $e');
+        }
+
+        try {
+          final pdfsPushed = await _subirPdfsPendientes()
+              .timeout(const Duration(seconds: 90), onTimeout: () => 0);
+          debugPrint('[Sync PUSH PDF] $pdfsPushed PDFs subidos');
+        } catch (e) {
+          debugPrint('[Sync PUSH PDF] Error ignorado: $e');
+        }
+
+        try {
+          final emailsPushed = await _pushEmailsPendientes()
+              .timeout(const Duration(seconds: 180), onTimeout: () => 0);
+          if (emailsPushed > 0) {
+            debugPrint('[Sync PUSH Email] $emailsPushed correos despachados');
+            _ultimosCorreosDespachados = emailsPushed;
+            _correosDespachadosSeq++;
+            notifyListeners();
+          }
+        } catch (e) {
+          debugPrint('[Sync PUSH Email] Error ignorado: $e');
+        }
       }
 
-      try {
-        await _pushFirmasPendientes()
-            .timeout(const Duration(seconds: 10), onTimeout: () {});
-      } catch (e) {
-        debugPrint('[Sync PUSH Firmas] Error ignorado: $e');
-      }
-
-      // ── Fase 2: PULL diferencial — verificación de conteo local y reset si vacía ───
-      final db = await LocalDbService.instance.database;
-      final prefs = await SharedPreferences.getInstance();
-
-      int conteoLocal = 0;
-      try {
-        conteoLocal = Sqflite.firstIntValue(
-          await db.rawQuery('SELECT COUNT(*) FROM ordenes')
-        ) ?? 0;
-      } catch (_) {
-        conteoLocal = Sqflite.firstIntValue(
-          await db.rawQuery('SELECT COUNT(*) FROM ordenes_servicio')
-        ) ?? 0;
-      }
-
+      bool catalogStale = forceFull;
       String? updatedAfter;
-      if (conteoLocal > 0) {
-        updatedAfter = prefs.getString('last_sync_timestamp');
-        await LocalDbService.instance.parchearTiposServicioConocidos();
-        final sinTipo = await LocalDbService.instance.contarSinTipoServicio();
-        if (sinTipo > 0) {
-          debugPrint('[SYNC] $sinTipo OS sin tipo_servicio → PULL completo');
+      final usuarioSync = AuthService.usuarioActual;
+      final currentUsername = (_testUsername?.call() ?? usuarioSync?.username ?? '').trim().toLowerCase();
+      final rolSync = (_testUserRole?.call() ?? usuarioSync?.rol ?? ApiService.instance.userRole ?? '').trim().toLowerCase();
+      final bool esRolGlobal = UsuarioActual.esRolAdmin(rolSync, currentUsername) ||
+          rolSync.contains('logist') ||
+          rolSync.contains('recep');
+      final bool isTecnicoRole = !esRolGlobal;
+
+      if (!_testMode) {
+        final lastCatSync = await LocalDbService.instance.getLastCatalogSyncTime();
+        catalogStale = forceFull ||
+            lastCatSync == null ||
+            DateTime.now().toUtc().difference(lastCatSync).inHours >= 24;
+
+        if (catalogStale) {
+          try {
+            await _pushMarcasModelos()
+                .timeout(const Duration(seconds: 8), onTimeout: () {});
+          } catch (e) {
+            debugPrint('[Sync PUSH Marcas/Modelos] Error ignorado: $e');
+          }
+        } else {
+          debugPrint('[Sync] Catálogos frescos (< 24h) — skip PUSH marcas/modelos');
+        }
+
+        try {
+          await _pushFirmasPendientes()
+              .timeout(const Duration(seconds: 10), onTimeout: () {});
+        } catch (e) {
+          debugPrint('[Sync PUSH Firmas] Error ignorado: $e');
+        }
+
+        final db = await LocalDbService.instance.database;
+        final prefs = await SharedPreferences.getInstance();
+
+        int conteoLocal = 0;
+        try {
+          conteoLocal = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM ordenes')
+          ) ?? 0;
+        } catch (_) {
+          conteoLocal = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM ordenes_servicio')
+          ) ?? 0;
+        }
+
+        if (conteoLocal > 0) {
+          updatedAfter = prefs.getString('last_sync_timestamp');
+          await LocalDbService.instance.parchearTiposServicioConocidos();
+          final sinTipo = await LocalDbService.instance.contarSinTipoServicio();
+          if (sinTipo > 0) {
+            debugPrint('[SYNC] $sinTipo OS sin tipo_servicio → PULL completo');
+            updatedAfter = null;
+            await prefs.remove('last_sync_timestamp');
+          }
+        } else {
+          debugPrint('[SYNC] Base local vacía (0 registros). Forzando PULL completo sin updated_after.');
+          await prefs.remove('last_sync_timestamp');
+          await LocalDbService.instance.resetLastSyncTime();
+          updatedAfter = null;
+        }
+
+        final prevSyncUser = prefs.getString('last_sync_user') ?? '';
+        if (forceFull ||
+            (currentUsername.isNotEmpty && prevSyncUser != currentUsername) ||
+            (esRolGlobal && conteoLocal < 20)) {
           updatedAfter = null;
           await prefs.remove('last_sync_timestamp');
         }
       } else {
-        // SI LOCAL ESTÁ EN 0, OBLIGAR CARGA COMPLETA
-        debugPrint("[SYNC] Base local vacía (0 registros). Forzando PULL completo sin updated_after.");
-        await prefs.remove('last_sync_timestamp');
-        await LocalDbService.instance.resetLastSyncTime();
-        updatedAfter = null;
+        catalogStale = true;
       }
 
       _message = 'Descargando órdenes y catálogos...';
@@ -556,94 +698,152 @@ class SyncService extends ChangeNotifier {
 
       final moduleWarnings = <String>[];
       int pullCount = 0;
+      bool ordersOnlineOk = false;
+      bool catalogOnlineOk = false;
+      bool unauthorizedFailure = false;
+      Object? ordersFailure;
+      Object? catalogFailure;
 
-      // Detectar cambio de usuario/rol para que al entrar como Admin descargue todas las OS recientes sin filtro previo
-      final usuarioSync = AuthService.usuarioActual;
-      final currentUsername = (usuarioSync?.username ?? '').trim().toLowerCase();
-      final rolSync = (usuarioSync?.rol ?? ApiService.instance.userRole ?? '').toLowerCase();
-      final esAdminSync = UsuarioActual.esRolAdmin(rolSync, currentUsername) ||
-          rolSync.contains('logist') ||
-          rolSync.contains('recep');
-
-      final prevSyncUser = prefs.getString('last_sync_user') ?? '';
-      if (forceFull ||
-          (currentUsername.isNotEmpty && prevSyncUser != currentUsername) ||
-          (esAdminSync && conteoLocal < 20)) {
-        updatedAfter = null;
-        await prefs.remove('last_sync_timestamp');
-      }
-
-      // ── Módulo 2.1: Órdenes de Servicio (aislado en su propio try/catch) ───
+      // ── Módulo 2.1: Órdenes de Servicio (bloque independiente) ────────────
       try {
-        pullCount = await _pullNuevos(updatedAfter: updatedAfter)
-            .timeout(const Duration(seconds: 40));
-        if (currentUsername.isNotEmpty) {
-          await prefs.setString('last_sync_user', currentUsername);
+        if (_testMode) {
+          final fetched = await (_testPullOrders?.call(updatedAfter) ?? Future.value(const <Map<String, dynamic>>[]))
+              .timeout(const Duration(seconds: 40));
+          setOrdersFromPull(fetched);
+          pullCount = fetched.length;
+        } else {
+          pullCount = await _pullNuevos(updatedAfter: updatedAfter)
+              .timeout(const Duration(seconds: 40));
+          if (currentUsername.isNotEmpty) {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString('last_sync_user', currentUsername);
+          }
         }
-      } on TimeoutException {
-        moduleWarnings.add('Sync órdenes: Timeout (40s)');
-        await _fallbackCargarLocal();
-      } on SocketException catch (e) {
-        moduleWarnings.add('Sync órdenes: Sin red (${e.message})');
-        await _fallbackCargarLocal();
-      } on HttpException catch (e) {
-        if (e.message.contains('401')) {
-          final refreshed = await _renovarSesionSilenciosa()
+        ordersOnlineOk = true;
+      } catch (e) {
+        final kind = classifySyncError(e);
+        if (kind == SyncErrorKind.unauthorized) {
+          final refreshFn = _testRefreshSession ?? _renovarSesionSilenciosa;
+          final refreshed = await refreshFn()
               .timeout(const Duration(seconds: 25), onTimeout: () => false);
           if (refreshed) {
             try {
-              pullCount = await _pullNuevos(updatedAfter: updatedAfter)
-                  .timeout(const Duration(seconds: 35));
+              if (_testMode) {
+                final fetched = await (_testPullOrders?.call(updatedAfter) ?? Future.value(const <Map<String, dynamic>>[]))
+                    .timeout(const Duration(seconds: 35));
+                setOrdersFromPull(fetched);
+                pullCount = fetched.length;
+              } else {
+                pullCount = await _pullNuevos(updatedAfter: updatedAfter)
+                    .timeout(const Duration(seconds: 35));
+              }
+              ordersOnlineOk = true;
             } catch (eRetry) {
-              moduleWarnings.add('Sync órdenes: $eRetry');
-              await _fallbackCargarLocal();
+              if (classifySyncError(eRetry) == SyncErrorKind.unauthorized) {
+                unauthorizedFailure = true;
+              }
+              ordersFailure = eRetry;
             }
           } else {
-            moduleWarnings.add('Sync órdenes: Sesión no renovada (${e.message})');
-            await _fallbackCargarLocal();
+            unauthorizedFailure = true;
+            ordersFailure = e;
           }
+        } else if (kind == SyncErrorKind.forbidden) {
+          debugPrint('[Sync órdenes] HTTP 403 ignorado: $e');
         } else {
-          moduleWarnings.add('Sync órdenes: ${e.message}');
-          await _fallbackCargarLocal();
+          ordersFailure = e;
+          moduleWarnings.add(_formatoWarningModulo('órdenes', e, kind));
+          if (!_testMode) await _fallbackCargarLocal();
         }
-      } catch (e) {
-        moduleWarnings.add('Sync órdenes: $e');
-        await _fallbackCargarLocal();
       }
 
-      // ── Módulo 2.2: Clientes, Direcciones/Sucursales y Técnicos (aislado) ──
+      // ── Módulo 2.2: Catálogos por rol (TECNICO -> /catalogos/campo; ADMIN -> /admin/catalogos) ─
       try {
-        final existingCliCount = await LocalDbService.instance.getConteoCatalogoClientes();
-        final existingSuc = await LocalDbService.instance.getCatalogoSucursales();
-        final bool requiereCatAdmin = forceFull ||
+        int existingCliCount = _clientesCount;
+        int existingSucCount = _sucursalesCount;
+        if (!_testMode) {
+          existingCliCount = await LocalDbService.instance.getConteoCatalogoClientes();
+          existingSucCount = await LocalDbService.instance.getConteoCatalogoSucursales();
+        }
+        final bool requiereCat = forceFull ||
             catalogStale ||
             existingCliCount == 0 ||
-            existingSuc.isEmpty ||
-            esAdminSync;
-        if (requiereCatAdmin) {
-          final okCat = await _pullAdminCatalogos()
-              .timeout(const Duration(seconds: 35), onTimeout: () => false);
-          if (!okCat && ApiService.instance.lastCatalogError != null) {
+            existingSucCount == 0 ||
+            esRolGlobal;
+
+        if (requiereCat) {
+          Map<String, dynamic>? catData;
+          if (_testMode) {
+            catData = isTecnicoRole
+                ? await (_testPullCampoCatalogos?.call() ?? Future.value(null))
+                : await (_testPullAdminCatalogos?.call() ?? Future.value(null));
+          } else {
+            catData = isTecnicoRole
+                ? await ApiService.instance.getCampoCatalogos().timeout(const Duration(seconds: 35))
+                : await ApiService.instance.getAdminCatalogos().timeout(const Duration(seconds: 35));
+          }
+
+          if (catData != null && catData.isNotEmpty) {
+            final cliList = (catData['clientes'] as List?) ?? const [];
+            final sucList = (catData['sucursales'] as List?) ?? (catData['direcciones'] as List?) ?? const [];
+            if (!_testMode) {
+              await LocalDbService.instance.guardarCatalogosAdmin(catData);
+              await LocalDbService.instance.setLastCatalogSyncTime(DateTime.now().toUtc());
+              _clientesCount = await LocalDbService.instance.getConteoCatalogoClientes();
+              _sucursalesCount = await LocalDbService.instance.getConteoCatalogoSucursales();
+            } else {
+              _clientesCount = cliList.length;
+              _sucursalesCount = sucList.length;
+            }
+            catalogOnlineOk = true;
+          } else if (ApiService.instance.lastCatalogError != null && !isTecnicoRole) {
             moduleWarnings.add('Sync clientes: ${ApiService.instance.lastCatalogError}');
           }
+        } else {
+          _clientesCount = existingCliCount;
+          _sucursalesCount = existingSucCount;
+          catalogOnlineOk = true;
         }
-        _clientesCount = await LocalDbService.instance.getConteoCatalogoClientes();
-        _sucursalesCount = await LocalDbService.instance.getConteoCatalogoSucursales();
       } catch (e) {
-        moduleWarnings.add('Sync clientes: $e');
+        final kind = classifySyncError(e);
+        if (kind == SyncErrorKind.unauthorized) {
+          final refreshFn = _testRefreshSession ?? _renovarSesionSilenciosa;
+          final refreshed = await refreshFn()
+              .timeout(const Duration(seconds: 25), onTimeout: () => false);
+          if (!refreshed) {
+            unauthorizedFailure = true;
+          }
+          catalogFailure = e;
+        } else if (kind == SyncErrorKind.forbidden) {
+          // Un 403 en un sub-catálogo nunca debe marcar sin conexión ni cancelar el sync principal
+          debugPrint('[Sync clientes] HTTP 403 omitido sin marcar offline: $e');
+        } else {
+          catalogFailure = e;
+          moduleWarnings.add(_formatoWarningModulo('clientes', e, kind));
+        }
       }
 
-      // ── Módulo 2.2b: Expediente Maestro de Básculas y Celdas (Offline-First) ──
+      // ── Módulo 2.2b: Expediente Maestro de Básculas y Celdas (aislado) ────
       if (catalogStale || forceFull) {
         try {
-          await _pullEquiposCliente().timeout(const Duration(seconds: 22));
+          if (_testMode) {
+            await (_testPullEquipos?.call() ?? Future.value())
+                .timeout(const Duration(seconds: 22));
+          } else {
+            await _pullEquiposCliente().timeout(const Duration(seconds: 22));
+          }
         } catch (e) {
-          debugPrint('[Sync Equipos] Aviso: $e');
+          final kind = classifySyncError(e);
+          if (kind == SyncErrorKind.forbidden) {
+            debugPrint('[Sync Equipos] HTTP 403 omitido');
+          } else {
+            debugPrint('[Sync Equipos] Aviso: $e');
+          }
         }
       }
 
       // ── Módulo 2.3: Marcas y Modelos (aislado) ────────────────────────────
-      if (catalogStale || forceFull) {
+      if (!_testMode && (catalogStale || forceFull)) {
         try {
           await _pullMarcasModelos().timeout(const Duration(seconds: 12));
           await LocalDbService.instance.setLastCatalogSyncTime(DateTime.now().toUtc());
@@ -654,80 +854,145 @@ class SyncService extends ChangeNotifier {
 
       // ── Módulo 2.4: Perfil y Firma Digital (aislado) ──────────────────────
       try {
-        final idTecSync = usuarioSync?.id ?? ApiService.instance.lastIdTecnico ?? 0;
-        if (currentUsername.isNotEmpty || idTecSync > 0) {
-          await FirmaTecnicoService.instance
-              .syncFirmaFromCloud(currentUsername, idTecSync)
-              .timeout(const Duration(seconds: 12), onTimeout: () => null);
+        if (_testMode) {
+          await (_testPullFirma?.call() ?? Future.value())
+              .timeout(const Duration(seconds: 12));
+        } else {
+          final idTecSync = usuarioSync?.id ?? ApiService.instance.lastIdTecnico ?? 0;
+          if (currentUsername.isNotEmpty || idTecSync > 0) {
+            await FirmaTecnicoService.instance
+                .syncFirmaFromCloud(currentUsername, idTecSync)
+                .timeout(const Duration(seconds: 12), onTimeout: () => null);
+          }
         }
       } catch (e) {
-        moduleWarnings.add('Sync firma: $e');
+        final kind = classifySyncError(e);
+        if (kind == SyncErrorKind.forbidden) {
+          debugPrint('[Sync firma] HTTP 403 omitido');
+        } else {
+          debugPrint('[Sync firma] Aviso no bloqueante: $e');
+        }
       }
 
-      await cargarOrdenes();
-      _clientesCount = await LocalDbService.instance.getConteoCatalogoClientes();
-      _sucursalesCount = await LocalDbService.instance.getConteoCatalogoSucursales();
+      if (!_testMode) {
+        await cargarOrdenes();
+        _clientesCount = await LocalDbService.instance.getConteoCatalogoClientes();
+        _sucursalesCount = await LocalDbService.instance.getConteoCatalogoSucursales();
+        await _refreshPending();
+      }
+
       _syncWarnings = moduleWarnings;
       _lastSync = DateTime.now();
-      await _refreshPending();
 
-      if (moduleWarnings.isEmpty) {
+      // ── Resolución estricta de estado post-sync ───────────────────────────
+      if (unauthorizedFailure) {
+        final clearFn = _testClearInvalidToken;
+        await (clearFn != null
+            ? clearFn()
+            : ApiService.instance.clearInvalidToken());
+        _state = SyncState.error;
+        _lastErrorKind = SyncErrorKind.unauthorized;
+        _sessionExpired = true;
+        _errorMessage = 'Sesión expirada (HTTP 401). Inicia sesión nuevamente.';
+        _message = _errorMessage!;
+        sessionExpiredEvents.add(null);
+      } else if (ordersOnlineOk || catalogOnlineOk) {
+        // Tener 0 órdenes asignadas con HTTP 200 ES sincronización exitosa en línea.
         _state = SyncState.success;
+        _lastErrorKind = null;
+        _sessionExpired = false;
+        _errorMessage = moduleWarnings.isNotEmpty ? moduleWarnings.join(' · ') : null;
+        _message = moduleWarnings.isEmpty
+            ? (pullCount > 0
+                ? 'Sincronizado ($pullCount OS actualizadas · $_clientesCount clientes · $_sucursalesCount direcciones)'
+                : syncSummaryLabel)
+            : 'Sincronización parcial: $_errorMessage';
+      } else {
+        final failures = <Object>[
+          if (ordersFailure != null) ordersFailure,
+          if (catalogFailure != null) catalogFailure,
+        ];
+        final kinds = failures.map(classifySyncError).toSet();
+        if (failures.isNotEmpty &&
+            kinds.every((k) => k == SyncErrorKind.networkOffline)) {
+          _state = SyncState.offline;
+          _lastErrorKind = SyncErrorKind.networkOffline;
+          _errorMessage = null;
+          _message = 'Sin conexión a la red — modo local activo';
+        } else if (kinds.contains(SyncErrorKind.serverError)) {
+          _state = SyncState.error;
+          _lastErrorKind = SyncErrorKind.serverError;
+          final detail = moduleWarnings.isNotEmpty
+              ? moduleWarnings.join(' · ')
+              : failures.map((e) => e.toString()).join(' · ');
+          _errorMessage = 'Error del servidor al sincronizar: $detail';
+          _message = _errorMessage!;
+        } else {
+          _state = SyncState.error;
+          _lastErrorKind = kinds.isNotEmpty ? kinds.first : SyncErrorKind.other;
+          _errorMessage = moduleWarnings.isNotEmpty
+              ? moduleWarnings.join(' · ')
+              : 'Error al sincronizar. Toca Reintentar.';
+          _message = _errorMessage!;
+        }
+      }
+      notifyListeners();
+
+      if (!_testMode && AuthService.esSupervisorCalibracionActual) {
+        unawaited(_refrescarRepositorioCalibraciones());
+      }
+    } catch (e, st) {
+      final kind = classifySyncError(e);
+      debugPrint('[SYNC ERROR] EXCEPCIÓN GENERAL ($kind): $e\n$st');
+      if (kind == SyncErrorKind.networkOffline) {
+        _state = SyncState.offline;
+        _lastErrorKind = SyncErrorKind.networkOffline;
         _errorMessage = null;
-        _message = pullCount > 0
-            ? 'Sincronizado ($pullCount OS actualizadas · $_clientesCount clientes · $_sucursalesCount direcciones)'
-            : syncSummaryLabel;
-      } else if (_orders.isNotEmpty || _clientesCount > 0) {
-        _state = SyncState.success;
-        _errorMessage = moduleWarnings.join(' · ');
-        _message = 'Sincronización parcial: $_errorMessage';
+        _message = 'Sin conexión a la red — modo local activo';
       } else {
         _state = SyncState.error;
-        _errorMessage = moduleWarnings.join(' · ');
+        _lastErrorKind = kind;
+        _errorMessage = 'Excepción: $e';
         _message = _errorMessage!;
       }
       notifyListeners();
-
-      if (AuthService.esSupervisorCalibracionActual) {
-        unawaited(_refrescarRepositorioCalibraciones());
-      }
-
-    } catch (e, st) {
-      final msg = 'Excepción: $e';
-      debugPrint('[SYNC ERROR] EXCEPCIÓN GENERAL: $msg\n$st');
-      _state   = SyncState.error;
-      _errorMessage = msg;
-      _message = msg;
-      notifyListeners();
-      await _fallbackCargarLocal();
-
+      if (!_testMode) await _fallbackCargarLocal();
     } finally {
-      // ╔══════════════════════════════════════════════════════════════╗
-      // ║  LIBERACIÓN OBLIGATORIA E INCONDICIONAL DEL LOCK            ║
-      // ║  Este bloque SIEMPRE se ejecuta — sin importar qué pasó     ║
-      // ╚══════════════════════════════════════════════════════════════╝
       _syncWatchdog?.cancel();
       _syncWatchdog = null;
-      isSyncing     = false;
-      // Guard de seguridad: si por algún motivo el estado quedó en syncing
+      isSyncing = false;
       if (_state == SyncState.syncing) {
-        _state   = SyncState.error;
+        _state = SyncState.error;
+        _lastErrorKind = SyncErrorKind.other;
         _message = _errorMessage ?? 'Sincronización interrumpida. Toca para reintentar.';
       }
       notifyListeners();
-      // Persistir timestamp en SharedPreferences SOLO si el sync fue exitoso Y SQLite tiene registros
-      // (evita guardar timestamp si la base local quedó vacía).
-      if (_state == SyncState.success) {
+      if (!_testMode && _state == SyncState.success) {
         try {
           final countNow = await LocalDbService.instance.getConteoTotal();
-          if (countNow > 0) {
+          final catNow = _clientesCount;
+          if (countNow > 0 || catNow > 0) {
             final prefs = await SharedPreferences.getInstance();
             await prefs.setString('last_sync_timestamp', DateTime.now().toUtc().toIso8601String());
           }
         } catch (_) {}
       }
-      notifyListeners();
-      debugPrint('[Sync] finally → isSyncing=false, estado=${_state.name}');
+      debugPrint('[Sync] finally → isSyncing=false, estado=${_state.name}, kind=${_lastErrorKind?.name}');
+    }
+  }
+
+  static String _formatoWarningModulo(String modulo, Object error, SyncErrorKind kind) {
+    switch (kind) {
+      case SyncErrorKind.networkOffline:
+        return 'Sin red en $modulo (${error is TimeoutException ? 'timeout' : 'conexión'})';
+      case SyncErrorKind.serverError:
+        return 'Error servidor en $modulo: $error';
+      case SyncErrorKind.unauthorized:
+        return 'Sesión expirada en $modulo (HTTP 401)';
+      case SyncErrorKind.forbidden:
+        return 'Acceso restringido en $modulo (HTTP 403)';
+      case SyncErrorKind.other:
+        return 'Error en $modulo: $error';
     }
   }
 

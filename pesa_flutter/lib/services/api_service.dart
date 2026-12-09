@@ -9,16 +9,81 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'auth_service.dart';
+import 'config_service.dart';
 import 'local_db_service.dart';
 import 'metrology_helper.dart';
 import '../utils/fechas_trazabilidad.dart';
+
+enum SyncErrorKind { networkOffline, unauthorized, forbidden, serverError, other }
+
+class ApiHttpException implements HttpException {
+  final int statusCode;
+  final String endpoint;
+  final String detail;
+  @override
+  final Uri? uri;
+
+  ApiHttpException(
+    this.statusCode,
+    this.endpoint, [
+    this.detail = '',
+    this.uri,
+  ]);
+
+  @override
+  String get message =>
+      'HTTP $statusCode${detail.isNotEmpty ? ' - $detail' : ''}'
+      '${endpoint.isNotEmpty ? ' ($endpoint)' : ''}';
+
+  @override
+  String toString() => message;
+}
+
+SyncErrorKind classifySyncError(Object error) {
+  if (error is SocketException ||
+      error is TimeoutException ||
+      error is HandshakeException ||
+      error is http.ClientException) {
+    return SyncErrorKind.networkOffline;
+  }
+  if (error is ApiHttpException) {
+    if (error.statusCode == 401) return SyncErrorKind.unauthorized;
+    if (error.statusCode == 403) return SyncErrorKind.forbidden;
+    if (error.statusCode >= 500 || error.statusCode == 404 || error.statusCode == 422) {
+      return SyncErrorKind.serverError;
+    }
+    return SyncErrorKind.other;
+  }
+  final msg = error.toString().toLowerCase();
+  if (msg.contains('socketexception') ||
+      msg.contains('failed host lookup') ||
+      msg.contains('network is unreachable') ||
+      msg.contains('connection refused') ||
+      msg.contains('connection reset') ||
+      msg.contains('connection closed') ||
+      msg.contains('handshakeexception') ||
+      msg.contains('timeoutexception') ||
+      msg.contains('timed out')) {
+    return SyncErrorKind.networkOffline;
+  }
+  if (msg.contains('401') || msg.contains('unauthorized') || msg.contains('token inválido')) {
+    return SyncErrorKind.unauthorized;
+  }
+  if (msg.contains('403') || msg.contains('forbidden') || msg.contains('acceso denegado')) {
+    return SyncErrorKind.forbidden;
+  }
+  if (RegExp(r'\bhttp\s*5\d\d\b').hasMatch(msg) || msg.contains('500') || msg.contains('502') || msg.contains('503')) {
+    return SyncErrorKind.serverError;
+  }
+  return SyncErrorKind.other;
+}
 
 class ApiService {
   static final ApiService instance = ApiService._();
   ApiService._();
 
   // URL base — se sobreescribe desde ConfigService al iniciar la app
-  static const String _defaultBase = 'https://pesa-api-za9i.onrender.com';
+  static const String _defaultBase = ConfigService.defaultServerUrl;
   static const _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
@@ -28,6 +93,7 @@ class ApiService {
   String? _token;
   bool _isRefreshing = false;
   bool _credentialsRevoked = false;
+  SyncErrorKind? _lastAuthErrorKind;
 
   // Timeouts — 90s para tolerar cold-start de Render (~50-80s). 120s para sync.
   Duration _connTimeout = const Duration(seconds: 90);
@@ -42,12 +108,24 @@ class ApiService {
   String? _lastNombre; // Nombre completo del último login exitoso
   int?    _lastIdTecnico; // ID en cat_tecnicos del último login
 
-  bool    get isAuthenticated    => _token != null;
-  String? get token              => _token;
-  String? get userRole           => _userRole;
-  String? get lastNombre         => _lastNombre;
-  int?    get lastIdTecnico      => _lastIdTecnico;
-  bool    get credentialsRevoked => _credentialsRevoked;
+  bool           get isAuthenticated    => _token != null;
+  String?        get token              => _token;
+  String?        get userRole           => _userRole;
+  String?        get lastNombre         => _lastNombre;
+  int?           get lastIdTecnico      => _lastIdTecnico;
+  bool           get credentialsRevoked => _credentialsRevoked;
+  SyncErrorKind? get lastAuthErrorKind  => _lastAuthErrorKind;
+
+  /// Carga `jwt_token` desde `SharedPreferences` o `FlutterSecureStorage` sin llamadas de red.
+  Future<bool> restoreTokenFromStorage() async {
+    if (_token != null && _token!.isNotEmpty) return true;
+    final saved = await _readStoredValue('jwt_token');
+    if (saved != null && saved.trim().isNotEmpty) {
+      injectToken(saved.trim());
+      return true;
+    }
+    return false;
+  }
 
   Future<String?> _readStoredValue(String key) async {
     try {
@@ -98,6 +176,7 @@ class ApiService {
   /// Devuelve null si el login fue exitoso.
   /// Devuelve un String descriptivo si hubo error (para mostrarlo en la UI).
   Future<String?> login(String username, String password) async {
+    _lastAuthErrorKind = null;
     try {
       final resp = await http.post(
         Uri.parse('$_baseUrl/auth/login'),
@@ -108,13 +187,14 @@ class ApiService {
         }),
       ).timeout(_connTimeout);  // 90s — tolera cold-start de Render
 
-      debugPrint('[API Login] Status: ${resp.statusCode} Body: ${resp.body}');
+      debugPrint('[API Login] Status: ${resp.statusCode}');
 
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         _token = data['access_token'] as String?;
         final refreshToken = data['refresh_token'] as String?;
         _credentialsRevoked = false;
+        _lastAuthErrorKind = null;
 
         if (_token != null) {
           await _writeStoredValue('jwt_token', _token!);
@@ -164,12 +244,14 @@ class ApiService {
           debugPrint('[API Login] \u2705 Token guardado — rol: $_userRole | nombre: $_lastNombre | idTec: $_lastIdTecnico');
           return null; // éxito
         }
+        _lastAuthErrorKind = SyncErrorKind.serverError;
         return 'El servidor no devolvió un token válido (respuesta incompleta).';
       }
 
       // Errores HTTP específicos con mensaje claro
       switch (resp.statusCode) {
         case 401:
+          _lastAuthErrorKind = SyncErrorKind.unauthorized;
           try {
             final body = jsonDecode(resp.body);
             final detail = (body as Map<String, dynamic>)['detail'] as String?;
@@ -180,24 +262,37 @@ class ApiService {
           return 'Credenciales incorrectas (401). Verifica tu usuario y contraseña.';
         case 403:
           _credentialsRevoked = true;
+          _lastAuthErrorKind = SyncErrorKind.forbidden;
           return 'Acceso denegado (403). Tu cuenta puede estar inactiva o dada de baja.';
         case 422:
+          _lastAuthErrorKind = SyncErrorKind.serverError;
           return 'Error de formato (422). Contacta soporte técnico.';
         case 500:
         case 502:
         case 503:
+          _lastAuthErrorKind = SyncErrorKind.serverError;
           return 'Error interno del servidor (${resp.statusCode}). Intenta en unos minutos.';
         default:
+          _lastAuthErrorKind = SyncErrorKind.serverError;
           return 'Respuesta inesperada del servidor: HTTP ${resp.statusCode}.\n'
               'Cuerpo: ${resp.body.length > 120 ? resp.body.substring(0, 120) + "..." : resp.body}';
       }
     } on SocketException {
+      _lastAuthErrorKind = SyncErrorKind.networkOffline;
       return 'Sin conexión a la red.\n'
           'Verifica que la tablet tenga Wi-Fi activo y pueda alcanzar:\n$_baseUrl';
+    } on HandshakeException {
+      _lastAuthErrorKind = SyncErrorKind.networkOffline;
+      return 'Error de conexión TLS con el servidor:\n$_baseUrl';
+    } on http.ClientException {
+      _lastAuthErrorKind = SyncErrorKind.networkOffline;
+      return 'No se pudo conectar al servidor:\n$_baseUrl';
     } on TimeoutException {
+      _lastAuthErrorKind = SyncErrorKind.networkOffline;
       return 'Tiempo de espera agotado (>90s).\n'
           'El servidor puede estar iniciando (cold-start). Intenta de nuevo en 30 segundos.';
     } catch (e) {
+      _lastAuthErrorKind = classifySyncError(e);
       return 'Error inesperado: $e';
     }
   }
@@ -272,6 +367,7 @@ class ApiService {
             _token = data['access_token'] as String?;
             final newRefresh = data['refresh_token'] as String?;
             _credentialsRevoked = false;
+            _lastAuthErrorKind = null;
             if (_token != null) {
               await _writeStoredValue('jwt_token', _token!);
               if (newRefresh != null) {
@@ -280,10 +376,16 @@ class ApiService {
               debugPrint('[API] ✅ _renovarSesionSilenciosa() vía refresh_token exitoso');
               return true;
             }
+          } else if (resp.statusCode == 401) {
+            _lastAuthErrorKind = SyncErrorKind.unauthorized;
           } else if (resp.statusCode == 403) {
             _credentialsRevoked = true;
+            _lastAuthErrorKind = SyncErrorKind.forbidden;
+          } else {
+            _lastAuthErrorKind = SyncErrorKind.serverError;
           }
         } catch (e) {
+          _lastAuthErrorKind = classifySyncError(e);
           debugPrint('[API] refresh_token falló: $e');
         }
       }
@@ -327,8 +429,13 @@ class ApiService {
       if (resp.statusCode == 401) {
         debugPrint('[API] Token rechazado por servidor (401) — ejecutando _renovarSesionSilenciosa...');
         final ok = await _renovarSesionSilenciosa();
-        debugPrint('[API] _renovarSesionSilenciosa post-401: ${ok ? "OK" : "Fallo — se mantiene sesión local"}');
+        if (!ok && _lastAuthErrorKind != SyncErrorKind.networkOffline) {
+          _token = null;
+          _lastAuthErrorKind = SyncErrorKind.unauthorized;
+        }
+        debugPrint('[API] _renovarSesionSilenciosa post-401: ${ok ? "OK" : "Fallo"}');
       } else if (resp.statusCode == 200) {
+        _lastAuthErrorKind = null;
         debugPrint('[API] Token validado contra servidor OK');
         try {
           final data = jsonDecode(resp.body) as Map<String, dynamic>;
@@ -367,15 +474,55 @@ class ApiService {
     }
   }
 
-  Future<void> logout() async {
+  /// Limpia tokens inválidos de memoria y almacenamiento sin borrar credenciales guardadas de auto-login.
+  Future<void> clearInvalidToken() async {
     _token = null;
-    _credentialsRevoked = false;
-    await _storage.delete(key: 'jwt_token');
-    await _storage.delete(key: 'jwt_refresh_token');
+    for (final k in const ['jwt_token', 'jwt_refresh_token']) {
+      try {
+        await _storage.delete(key: k);
+      } catch (_) {}
+      try {
+        await _legacyStorage.delete(key: k);
+      } catch (_) {}
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('jwt_token');
       await prefs.remove('jwt_refresh_token');
+    } catch (_) {}
+  }
+
+  Future<void> logout() async {
+    _token = null;
+    _userRole = null;
+    _lastNombre = null;
+    _lastIdTecnico = null;
+    _credentialsRevoked = false;
+    _lastAuthErrorKind = null;
+    const keys = [
+      'jwt_token',
+      'jwt_refresh_token',
+      'pesa_cred_user',
+      'pesa_cred_pass',
+      'pesa_username',
+      'pesa_nombre_completo',
+      'pesa_role',
+      'pesa_id_tecnico',
+      'firma_cloud_login',
+    ];
+    for (final k in keys) {
+      try {
+        await _storage.delete(key: k);
+      } catch (_) {}
+      try {
+        await _legacyStorage.delete(key: k);
+      } catch (_) {}
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final k in keys) {
+        await prefs.remove(k);
+      }
       await prefs.setBool('pesa_session_active', false);
     } catch (_) {}
   }
@@ -598,9 +745,8 @@ class ApiService {
         return list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
       } else {
         final det = _detalleError(utf8.decode(resp.bodyBytes, allowMalformed: true));
-        final msg = 'HTTP ${resp.statusCode} - $det';
-        debugPrint('[SYNC ERROR] $msg');
-        throw HttpException(msg);
+        debugPrint('[SYNC ERROR] HTTP ${resp.statusCode} - $det ($endpointPath)');
+        throw ApiHttpException(resp.statusCode, endpointPath, det, uri);
       }
     } on TimeoutException catch (e) {
       debugPrint('[SyncPull] ⏱ TIMEOUT (${_syncTimeout.inSeconds}s): $e');
@@ -1245,7 +1391,7 @@ class ApiService {
     final resp = await _getWithRetry(uri, timeout: _connTimeout);
 
     if (resp.statusCode == 200) {
-      final body = jsonDecode(resp.body);
+      final body = jsonDecode(utf8.decode(resp.bodyBytes));
       if (body is List) return body.cast<Map<String, dynamic>>();
       // Algunos endpoints devuelven { "items": [...] }
       if (body is Map && body.containsKey('items')) {
@@ -1253,8 +1399,12 @@ class ApiService {
       }
       return [];
     }
-    throw HttpException(
-        'getCatalogo($endpoint) failed: HTTP ${resp.statusCode}');
+    throw ApiHttpException(
+      resp.statusCode,
+      endpoint,
+      _detalleError(utf8.decode(resp.bodyBytes, allowMalformed: true)),
+      uri,
+    );
   }
 
   // ── Catálogo Marcas y Modelos ────────────────────────────────────────────
@@ -1541,6 +1691,145 @@ class ApiService {
     };
   }
 
+  /// Catálogos de campo de solo lectura para rol `TECNICO` (NUNCA llama endpoints `/api/admin/*`).
+  /// Intenta primero `GET /api/v1/catalogos/campo` y, si no está disponible (404),
+  /// consulta en bloques independientes `/api/v1/clientes`, `/api/v1/sucursales`,
+  /// `/api/v1/tipos-servicio`, `/api/v1/tipos-instrumento` y `/api/v1/marcas-modelos`.
+  Future<Map<String, dynamic>?> getCampoCatalogos() async {
+    _lastCatalogError = null;
+    for (final path in const ['/api/v1/catalogos/campo', '/api/catalogos/campo']) {
+      final uri = Uri.parse('$_baseUrl$path');
+      final resp = await _getWithRetry(uri, timeout: const Duration(seconds: 35));
+      if (resp.statusCode == 200) {
+        final dec = jsonDecode(utf8.decode(resp.bodyBytes));
+        final map = dec is Map<String, dynamic>
+            ? dec
+            : (dec is Map ? Map<String, dynamic>.from(dec) : null);
+        if (map != null) {
+          final rawCli = (map['clientes'] as List?) ?? const [];
+          final rawSuc = (map['sucursales'] as List?) ?? const [];
+          final sucsNorm = rawSuc.whereType<Map>().map((s) => _normalizarSucursalMap(s)).toList();
+          final sucsByCli = <int, List<Map<String, dynamic>>>{};
+          for (final s in sucsNorm) {
+            final cid = s['cliente_id'] as int?;
+            if (cid != null && cid > 0) {
+              sucsByCli.putIfAbsent(cid, () => []).add(s);
+            }
+          }
+          final clientesNorm = rawCli.whereType<Map>().map((c) {
+            final cid = int.tryParse('${c['id'] ?? c['id_cliente'] ?? ''}') ?? 0;
+            return _normalizarClienteMap(c, sucsByCli[cid] ?? const []);
+          }).toList();
+          final rawMM = (map['marcas_modelos'] as List?) ?? const [];
+          final historial = rawMM
+              .whereType<Map>()
+              .map((mm) => {
+                    'cliente': '',
+                    'sucursal': '',
+                    'marca': (mm['marca'] ?? '').toString(),
+                    'modelo': (mm['modelo'] ?? '').toString(),
+                    'serie': '',
+                    'id_indicador': '',
+                    'capacidad_maxima': '',
+                    'division_minima': '',
+                    'ubicacion': '',
+                    'tipo_instrumento': '',
+                  })
+              .toList();
+          return {
+            'clientes': clientesNorm,
+            'sucursales': sucsNorm,
+            'tecnicos': const <Map<String, dynamic>>[],
+            'tipos_servicio': (map['tipos_servicio'] as List?) ?? const [],
+            'tipos_instrumento': (map['tipos_instrumento'] as List?) ?? const [],
+            'historial_instrumentos': historial,
+          };
+        }
+      } else if (resp.statusCode == 401) {
+        throw ApiHttpException(
+          401,
+          path,
+          _detalleError(utf8.decode(resp.bodyBytes, allowMalformed: true)),
+          uri,
+        );
+      } else if (resp.statusCode != 404 && resp.statusCode != 403) {
+        throw ApiHttpException(
+          resp.statusCode,
+          path,
+          _detalleError(utf8.decode(resp.bodyBytes, allowMalformed: true)),
+          uri,
+        );
+      }
+    }
+
+    // Fallback cuando el servidor no expone /catalogos/campo aún: endpoints de campo en bloques aislados.
+    List<Map<String, dynamic>> clientes = [];
+    List<Map<String, dynamic>> sucursales = [];
+    List<Map<String, dynamic>> tiposSvc = [];
+    List<Map<String, dynamic>> tiposInst = [];
+    List<Map<String, dynamic>> marcasModelos = [];
+
+    clientes = await getCatalogo('/api/v1/clientes');
+    try {
+      sucursales = await getCatalogo('/api/v1/sucursales');
+    } catch (e) {
+      debugPrint('[API] getCampoCatalogos sucursales warning (no bloqueante): $e');
+    }
+    try {
+      tiposSvc = await getCatalogo('/api/v1/tipos-servicio');
+    } catch (e) {
+      debugPrint('[API] getCampoCatalogos tipos-servicio warning: $e');
+    }
+    try {
+      tiposInst = await getCatalogo('/api/v1/tipos-instrumento');
+    } catch (e) {
+      debugPrint('[API] getCampoCatalogos tipos-instrumento warning: $e');
+    }
+    try {
+      marcasModelos = await getMarcasModelos();
+    } catch (_) {}
+
+    final sucsNorm = sucursales.map((s) => _normalizarSucursalMap(s)).toList();
+    final sucsByCli = <int, List<Map<String, dynamic>>>{};
+    for (final s in sucsNorm) {
+      final cid = s['cliente_id'] as int?;
+      if (cid != null && cid > 0) {
+        sucsByCli.putIfAbsent(cid, () => []).add(s);
+      }
+    }
+    final clientesEnriquecidos = clientes.map((c) {
+      final cid = int.tryParse('${c['id'] ?? c['id_cliente'] ?? ''}') ?? 0;
+      return _normalizarClienteMap(c, sucsByCli[cid] ?? const []);
+    }).toList();
+    final allSucs = <Map<String, dynamic>>[];
+    for (final c in clientesEnriquecidos) {
+      final list = (c['sucursales'] as List?)?.whereType<Map<String, dynamic>>() ?? const [];
+      allSucs.addAll(list);
+    }
+    final historial = marcasModelos
+        .map((mm) => {
+              'cliente': '',
+              'sucursal': '',
+              'marca': (mm['marca'] ?? '').toString(),
+              'modelo': (mm['modelo'] ?? '').toString(),
+              'serie': '',
+              'id_indicador': '',
+              'capacidad_maxima': '',
+              'division_minima': '',
+              'ubicacion': '',
+              'tipo_instrumento': '',
+            })
+        .toList();
+    return {
+      'clientes': clientesEnriquecidos,
+      'sucursales': allSucs.isNotEmpty ? allSucs : sucsNorm,
+      'tecnicos': const <Map<String, dynamic>>[],
+      'tipos_servicio': tiposSvc,
+      'tipos_instrumento': tiposInst,
+      'historial_instrumentos': historial,
+    };
+  }
+
   /// Envía actualización ligera y parcial de datos de instrumento (`PATCH /api/ordenes/{folio}/instrumento`)
   /// manteniendo el estatus de la orden abierto (`EN_PROCESO` / `ASIGNADA`) sin finalizarla.
   Future<bool> patchInstrumentoOrden(
@@ -1766,7 +2055,7 @@ class ApiService {
   // ── Configuracion ────────────────────────────────────────────────────────
 
   void setBaseUrl(String url) {
-    _baseUrl = url.trimRight().replaceAll(RegExp(r'/+$'), '');
+    _baseUrl = ConfigService.sanitizeServerUrl(url);
   }
 
   String get baseUrl => _baseUrl;

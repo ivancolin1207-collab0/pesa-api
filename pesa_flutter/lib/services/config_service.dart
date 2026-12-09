@@ -1,12 +1,17 @@
 // lib/services/config_service.dart
 // Gestiona la configuracion persistente de la app (URL del servidor, timeout, etc.)
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class ConfigService {
   static final ConfigService instance = ConfigService._();
   ConfigService._();
 
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
+  static const _legacyStorage = FlutterSecureStorage();
   static const _kServerUrl   = 'server_url';
   static const _kConnTimeout = 'conn_timeout_sec';
   static const _kSyncTimeout = 'sync_timeout_sec';
@@ -15,40 +20,83 @@ class ConfigService {
   static const defaultConnTimeout = 90;   // Render: toleramos hasta 90s de cold-start
   static const defaultSyncTimeout = 120;
 
-  Future<String> getServerUrl() async {
-    final saved = await _storage.read(key: _kServerUrl);
-    if (saved == null || saved.trim().isEmpty) {
-      // Primera ejecución: persistir el default para que quede precargado
-      await _storage.write(key: _kServerUrl, value: defaultServerUrl);
+  /// Normaliza y protege contra URLs vacías o localhost/loopback accidentales en producción.
+  static String sanitizeServerUrl(String? raw) {
+    final clean = (raw ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (clean.isEmpty) return defaultServerUrl;
+    final uri = Uri.tryParse(clean);
+    if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https') || uri.host.isEmpty) {
       return defaultServerUrl;
     }
-    return saved.trim();
+    final h = uri.host.toLowerCase();
+    if (h == '127.0.0.1' || h == 'localhost' || h == '0.0.0.0' || h == '10.0.2.2' || h == '::1') {
+      return defaultServerUrl;
+    }
+    return clean;
+  }
+
+  Future<String?> _readSafe(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pVal = prefs.getString(key);
+      if (pVal != null && pVal.trim().isNotEmpty) return pVal.trim();
+    } catch (_) {}
+    for (final st in const [_storage, _legacyStorage]) {
+      try {
+        final sVal = await st.read(key: key);
+        if (sVal != null && sVal.trim().isNotEmpty) return sVal.trim();
+      } catch (e) {
+        debugPrint('[ConfigService] SecureStorage read($key) error: $e');
+      }
+    }
+    return null;
+  }
+
+  Future<void> _writeSafe(String key, String value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, value);
+    } catch (_) {}
+    try {
+      await _storage.write(key: key, value: value);
+    } catch (e) {
+      debugPrint('[ConfigService] SecureStorage write($key) error: $e');
+    }
+  }
+
+  Future<String> getServerUrl() async {
+    final saved = await _readSafe(_kServerUrl);
+    final sanitized = sanitizeServerUrl(saved);
+    if (saved == null || saved.isEmpty || sanitized != saved) {
+      await _writeSafe(_kServerUrl, sanitized);
+    }
+    return sanitized;
   }
 
   Future<int> getConnTimeout() async {
-    final s = await _storage.read(key: _kConnTimeout);
+    final s = await _readSafe(_kConnTimeout);
     return int.tryParse(s ?? '') ?? defaultConnTimeout;
   }
 
   Future<int> getSyncTimeout() async {
-    final s = await _storage.read(key: _kSyncTimeout);
+    final s = await _readSafe(_kSyncTimeout);
     return int.tryParse(s ?? '') ?? defaultSyncTimeout;
   }
 
   Future<void> setServerUrl(String url) async {
-    final clean = url.trim().replaceAll(RegExp(r'/+$'), '');
-    await _storage.write(key: _kServerUrl, value: clean);
+    final clean = sanitizeServerUrl(url);
+    await _writeSafe(_kServerUrl, clean);
   }
 
   Future<void> setConnTimeout(int seconds) async =>
-      _storage.write(key: _kConnTimeout, value: seconds.toString());
+      _writeSafe(_kConnTimeout, seconds.toString());
 
   Future<void> setSyncTimeout(int seconds) async =>
-      _storage.write(key: _kSyncTimeout, value: seconds.toString());
+      _writeSafe(_kSyncTimeout, seconds.toString());
 
   Future<void> resetToDefaults() async {
-    await _storage.write(key: _kServerUrl,   value: defaultServerUrl);
-    await _storage.write(key: _kConnTimeout, value: defaultConnTimeout.toString());
-    await _storage.write(key: _kSyncTimeout, value: defaultSyncTimeout.toString());
+    await _writeSafe(_kServerUrl, defaultServerUrl);
+    await _writeSafe(_kConnTimeout, defaultConnTimeout.toString());
+    await _writeSafe(_kSyncTimeout, defaultSyncTimeout.toString());
   }
 }

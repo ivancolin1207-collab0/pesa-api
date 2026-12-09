@@ -2436,6 +2436,28 @@ class LocalDbService {
     return totalEliminadas;
   }
 
+  /// Limpia caché local no sucia al cambiar de cuenta en el dispositivo para evitar
+  /// mezclar órdenes, borradores o notificaciones de calidad de un usuario previo.
+  Future<void> limpiarCacheCambioUsuario() async {
+    try {
+      final db = await _ensureInit();
+      await db.delete('ordenes_servicio', where: 'is_dirty = 0');
+      for (final table in const [
+        'borradores_captura',
+        'mi_calidad_observaciones',
+        'mi_calidad_resumen_cache',
+      ]) {
+        try {
+          await db.delete(table);
+        } catch (_) {}
+      }
+      await resetLastSyncTime();
+      debugPrint('[LocalDB] Caché limpia tras cambio de usuario');
+    } catch (e) {
+      debugPrint('[LocalDB] limpiarCacheCambioUsuario warning: $e');
+    }
+  }
+
   Future<Map<String, dynamic>?> getOs(int localId) async {
     final db = await _ensureInit();
     final rows = await db.query(

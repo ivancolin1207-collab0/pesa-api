@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'theme/pesa_theme.dart';
 import 'services/auth_service.dart';
@@ -62,7 +63,7 @@ void main() async {
     debugPrint('[PESA] ERROR al inicializar SQLite: $e\n$st');
   }
 
-  // Cargar configuración de red
+  // Cargar configuración de red (aislado de token recovery para evitar saltos por Keystore)
   try {
     final cfg       = ConfigService.instance;
     final serverUrl = await cfg.getServerUrl();
@@ -74,13 +75,18 @@ void main() async {
       connTimeout: Duration(seconds: connTmo.clamp(3, 60)),
       syncTimeout: Duration(seconds: syncTmo.clamp(10, 90)),
     );
+  } catch (e, st) {
+    ApiService.instance.setBaseUrl(ConfigService.defaultServerUrl);
+    debugPrint('[PESA] ERROR al cargar config (usando default Render): $e\n$st');
+  }
 
-    // Restaurar JWT guardado → habilita auto-login
+  // Restaurar JWT guardado → habilita auto-login
+  try {
     await ApiService.instance.loadSavedToken();
     debugPrint('[PESA] URL base: ${ApiService.instance.baseUrl}');
     debugPrint('[PESA] Token: ${ApiService.instance.isAuthenticated ? "OK" : "NO (login requerido)"}');
   } catch (e, st) {
-    debugPrint('[PESA] ERROR al cargar config: $e\n$st');
+    debugPrint('[PESA] ERROR al restaurar token: $e\n$st');
   }
 
   runApp(const PesaTabletApp());
@@ -314,14 +320,18 @@ class _SplashScreenState extends State<_SplashScreen> {
         }
       } else {
         // ── Paso 3: silentRefresh falló → intentar login offline automático ─
-        // Usar las credenciales guardadas en SecureStorage (pesa_username + offline_plain)
+        // Usar las credenciales guardadas (SharedPreferences + SecureStorage)
         debugPrint('[SPLASH] silentRefresh falló — intentando auto-login offline...');
         try {
+          final prefs = await SharedPreferences.getInstance();
           const storage = FlutterSecureStorage(
             aOptions: AndroidOptions(encryptedSharedPreferences: true),
           );
-          final savedUser = await storage.read(key: 'pesa_username');
-          final savedPass = await storage.read(key: 'pesa_cred_pass');
+          final savedUser = prefs.getString('pesa_username') ??
+              prefs.getString('pesa_cred_user') ??
+              await storage.read(key: 'pesa_username');
+          final savedPass = prefs.getString('pesa_cred_pass') ??
+              await storage.read(key: 'pesa_cred_pass');
           if (savedUser != null && savedPass != null && savedUser.isNotEmpty) {
             final offlineErr = await auth.loginOffline(savedUser, savedPass);
             if (offlineErr == null) {

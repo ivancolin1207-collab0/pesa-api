@@ -298,15 +298,19 @@ class AuthService extends ChangeNotifier {
     _authenticated  = true;
     _isOfflineMode  = offline;
     _idTecnico      = idTecnico ?? resolveKnownIdTecnico(username);
-    await _storage.write(key: 'pesa_username',       value: username);
-    await _storage.write(key: 'pesa_role',           value: _role!);
-    await _storage.write(key: 'pesa_cred_user',      value: username);
-    if (nombreCompleto != null) {
-      await _storage.write(key: 'pesa_nombre_completo', value: nombreCompleto);
-    }
-    if (_idTecnico != null) {
-      await _storage.write(key: 'pesa_id_tecnico', value: _idTecnico.toString());
-      await _storage.write(key: 'offline_id_tecnico_$username', value: _idTecnico.toString());
+    try {
+      await _storage.write(key: 'pesa_username',  value: username);
+      await _storage.write(key: 'pesa_role',      value: _role!);
+      await _storage.write(key: 'pesa_cred_user', value: username);
+      if (nombreCompleto != null) {
+        await _storage.write(key: 'pesa_nombre_completo', value: nombreCompleto);
+      }
+      if (_idTecnico != null) {
+        await _storage.write(key: 'pesa_id_tecnico', value: _idTecnico.toString());
+        await _storage.write(key: 'offline_id_tecnico_$username', value: _idTecnico.toString());
+      }
+    } catch (e) {
+      debugPrint('[AuthService] SecureStorage setSession warning: $e');
     }
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -319,11 +323,14 @@ class AuthService extends ChangeNotifier {
       }
       if (_idTecnico != null) {
         await prefs.setInt('pesa_id_tecnico', _idTecnico!);
+        await prefs.setInt('offline_id_tecnico_$username', _idTecnico!);
       }
       final fallbackPass = getDefaultPasswordForUser(username);
       if (fallbackPass != null && (prefs.getString('pesa_cred_pass') ?? '').isEmpty) {
         await prefs.setString('pesa_cred_pass', fallbackPass);
-        await _storage.write(key: 'pesa_cred_pass', value: fallbackPass);
+        try {
+          await _storage.write(key: 'pesa_cred_pass', value: fallbackPass);
+        } catch (_) {}
       }
     } catch (_) {}
 
@@ -344,22 +351,46 @@ class AuthService extends ChangeNotifier {
   Future<void> saveOfflineCredentials(String username, String password, String role,
       {String? nombreCompleto}) async {
     final hash = sha256.convert(utf8.encode(password)).toString();
-    await _storage.write(key: 'offline_hash_$username',   value: hash);
-    await _storage.write(key: 'offline_plain_$username',  value: password);
-    await _storage.write(key: 'offline_role_$username',   value: role);
-    await _storage.write(key: 'pesa_cred_user',           value: username.trim());
-    await _storage.write(key: 'pesa_cred_pass',           value: password.trim());
-    if (nombreCompleto != null) {
-      await _storage.write(key: 'offline_nombre_$username', value: nombreCompleto);
+    final userTrim = username.trim();
+    final passTrim = password.trim();
+    try {
+      await _storage.write(key: 'offline_hash_$userTrim',   value: hash);
+      await _storage.write(key: 'offline_plain_$userTrim',  value: passTrim);
+      await _storage.write(key: 'offline_role_$userTrim',   value: role);
+      await _storage.write(key: 'pesa_cred_user',           value: userTrim);
+      await _storage.write(key: 'pesa_cred_pass',           value: passTrim);
+      if (nombreCompleto != null) {
+        await _storage.write(key: 'offline_nombre_$userTrim', value: nombreCompleto);
+      }
+    } catch (e) {
+      debugPrint('[AuthService] SecureStorage saveOfflineCredentials warning: $e');
     }
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('pesa_session_active', true);
-      await prefs.setString('pesa_cred_user', username.trim());
-      await prefs.setString('pesa_cred_pass', password.trim());
-      await prefs.setString('offline_plain_$username', password.trim());
+      await prefs.setString('pesa_cred_user', userTrim);
+      await prefs.setString('pesa_cred_pass', passTrim);
+      await prefs.setString('offline_hash_$userTrim', hash);
+      await prefs.setString('offline_plain_$userTrim', passTrim);
+      await prefs.setString('offline_role_$userTrim', role);
+      if (nombreCompleto != null) {
+        await prefs.setString('offline_nombre_$userTrim', nombreCompleto);
+      }
     } catch (_) {}
-    debugPrint('[AuthService] Credenciales offline y de auto-login guardadas para: $username');
+    debugPrint('[AuthService] Credenciales offline y de auto-login guardadas para: $userTrim');
+  }
+
+  Future<String?> _readSecOrPrefs(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pVal = prefs.getString(key);
+      if (pVal != null && pVal.isNotEmpty) return pVal;
+    } catch (_) {}
+    try {
+      final sVal = await _storage.read(key: key);
+      if (sVal != null && sVal.isNotEmpty) return sVal;
+    } catch (_) {}
+    return null;
   }
 
   /// Login offline: acepta SHA-256 O texto plano (igual que el backend Python).
@@ -369,8 +400,8 @@ class AuthService extends ChangeNotifier {
     // Siempre refrescar el seed antes de intentar
     await _seedDefaultCredentials();
 
-    final storedHash  = await _storage.read(key: 'offline_hash_$username');
-    final storedPlain = await _storage.read(key: 'offline_plain_$username');
+    final storedHash  = await _readSecOrPrefs('offline_hash_$username');
+    final storedPlain = await _readSecOrPrefs('offline_plain_$username');
     final inputHash   = sha256.convert(utf8.encode(password)).toString();
 
     // [FIX] Fallback hardcoded: si SecureStorage devuelve null (bug post-install en Android),
@@ -400,16 +431,16 @@ class AuthService extends ChangeNotifier {
       return 'Contrasena incorrecta (modo offline).';
     }
 
-    final role   = await _storage.read(key: 'offline_role_$username')
+    final role   = await _readSecOrPrefs('offline_role_$username')
         ?? hardcodedRole ?? 'tecnico';
-    final nombre = await _storage.read(key: 'offline_nombre_$username')
-        ?? await _storage.read(key: 'pesa_nombre_completo')
+    final nombre = await _readSecOrPrefs('offline_nombre_$username')
+        ?? await _readSecOrPrefs('pesa_nombre_completo')
         ?? hardcodedNombre;
 
     // Persistir credenciales para renovación silenciosa cuando regrese Wi-Fi
     await saveOfflineCredentials(username, password, role, nombreCompleto: nombre);
 
-    final storedIdTec = await _storage.read(key: 'offline_id_tecnico_$username');
+    final storedIdTec = await _readSecOrPrefs('offline_id_tecnico_$username');
     final idTec = int.tryParse(storedIdTec ?? '') ?? resolveKnownIdTecnico(username);
 
     await setSession(username, role, nombreCompleto: nombre, offline: true, idTecnico: idTec);
@@ -444,31 +475,37 @@ class AuthService extends ChangeNotifier {
 
       // delete-before-write: evita que SecureStorage ignore escrituras si la
       // clave ya existe con cifrado distinto (bug conocido en Android).
-      await _storage.delete(key: 'offline_hash_$user');
-      await _storage.delete(key: 'offline_plain_$user');
-      await _storage.delete(key: 'offline_role_$user');
-      await _storage.delete(key: 'offline_nombre_$user');
+      try {
+        await _storage.delete(key: 'offline_hash_$user');
+        await _storage.delete(key: 'offline_plain_$user');
+        await _storage.delete(key: 'offline_role_$user');
+        await _storage.delete(key: 'offline_nombre_$user');
 
-      await _storage.write(key: 'offline_hash_$user',   value: hash);
-      await _storage.write(key: 'offline_plain_$user',  value: plain);
-      await _storage.write(key: 'offline_role_$user',   value: role);
-      await _storage.write(key: 'offline_nombre_$user', value: name);
+        await _storage.write(key: 'offline_hash_$user',   value: hash);
+        await _storage.write(key: 'offline_plain_$user',  value: plain);
+        await _storage.write(key: 'offline_role_$user',   value: role);
+        await _storage.write(key: 'offline_nombre_$user', value: name);
+      } catch (e) {
+        debugPrint('[AuthService] Seed SecureStorage warning ($user): $e');
+      }
     }
     debugPrint('[AuthService] Seed v5 completado (${_defaultOfflineUsers.length} usuarios)');
   }
 
   Future<void> _loadClaims() async {
     final prefs     = await SharedPreferences.getInstance();
-    _username       = await _storage.read(key: 'pesa_username') ?? prefs.getString('pesa_username');
-    _role           = normalizeRole(await _storage.read(key: 'pesa_role') ?? prefs.getString('pesa_role'));
-    _nombreCompleto = await _storage.read(key: 'pesa_nombre_completo') ?? prefs.getString('pesa_nombre_completo');
-    final idTecStr  = await _storage.read(key: 'pesa_id_tecnico');
-    if (idTecStr != null && idTecStr.isNotEmpty) {
-      _idTecnico = int.tryParse(idTecStr);
+    _username       = prefs.getString('pesa_username') ?? await _readSecOrPrefs('pesa_username');
+    _role           = normalizeRole(prefs.getString('pesa_role') ?? await _readSecOrPrefs('pesa_role'));
+    _nombreCompleto = prefs.getString('pesa_nombre_completo') ?? await _readSecOrPrefs('pesa_nombre_completo');
+    _idTecnico      = prefs.getInt('pesa_id_tecnico');
+    if (_idTecnico == null) {
+      final idTecStr = await _readSecOrPrefs('pesa_id_tecnico');
+      if (idTecStr != null && idTecStr.isNotEmpty) {
+        _idTecnico = int.tryParse(idTecStr);
+      }
     }
-    _idTecnico ??= prefs.getInt('pesa_id_tecnico');
     try {
-      final token = await _storage.read(key: 'jwt_token') ?? prefs.getString('jwt_token');
+      final token = prefs.getString('jwt_token') ?? await _readSecOrPrefs('jwt_token');
       if (token != null) {
         final parts = token.split('.');
         if (parts.length == 3) {
@@ -530,18 +567,40 @@ class AuthService extends ChangeNotifier {
 
   Future<void> logout() async {
     await ApiService.instance.logout();
-    await _storage.delete(key: 'pesa_username');
-    await _storage.delete(key: 'pesa_role');
-    await _storage.delete(key: 'pesa_nombre_completo');
+    for (final k in const [
+      'pesa_username',
+      'pesa_role',
+      'pesa_nombre_completo',
+      'pesa_cred_user',
+      'pesa_cred_pass',
+      'pesa_id_tecnico',
+    ]) {
+      try {
+        await _storage.delete(key: k);
+      } catch (_) {}
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('pesa_session_active', false);
+      for (final k in const [
+        'pesa_username',
+        'pesa_role',
+        'pesa_nombre_completo',
+        'pesa_cred_user',
+        'pesa_cred_pass',
+        'pesa_id_tecnico',
+        'last_sync_timestamp',
+        'last_sync_user',
+      ]) {
+        await prefs.remove(k);
+      }
     } catch (_) {}
     _authenticated  = false;
     _isOfflineMode  = false;
     _username       = null;
     _nombreCompleto = null;
     _role           = null;
+    _idTecnico      = null;
     _usuarioActual  = null;
     notifyListeners();
   }

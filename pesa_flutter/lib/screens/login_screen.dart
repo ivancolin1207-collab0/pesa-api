@@ -2,10 +2,12 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/config_service.dart';
 import '../services/local_db_service.dart';
+import '../services/sync_service.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/captura_firma_tecnico_dialog.dart';
 
@@ -310,12 +312,13 @@ class _LoginScreenState extends State<LoginScreen> {
     final username = _userCtrl.text.trim();
     final password = _passCtrl.text.trim();
 
-    // Guardar URL si el usuario la cambió
+    // Garantizar URL productiva sanitizada antes de autenticar
     final urlIngresada = _urlCtrl.text.trim();
-    if (urlIngresada.isNotEmpty) {
-      ApiService.instance.setBaseUrl(urlIngresada);
-      await ConfigService.instance.setServerUrl(urlIngresada);
-    }
+    final effectiveUrl = urlIngresada.isNotEmpty
+        ? ConfigService.sanitizeServerUrl(urlIngresada)
+        : await ConfigService.instance.getServerUrl();
+    ApiService.instance.setBaseUrl(effectiveUrl);
+    await ConfigService.instance.setServerUrl(effectiveUrl);
 
     try {
       debugPrint('[LOGIN] Intentando contra: ${ApiService.instance.baseUrl}');
@@ -335,7 +338,7 @@ class _LoginScreenState extends State<LoginScreen> {
         if (errorMsg == null) break;          // éxito
         if (!mounted) return;
 
-        // Si es error de credenciales (401) no reintentamos
+        // Si es error de credenciales (401/403) no reintentamos
         final es401 = errorMsg.contains('401') ||
                       errorMsg.contains('incorrectas') ||
                       errorMsg.contains('denegado');
@@ -355,6 +358,18 @@ class _LoginScreenState extends State<LoginScreen> {
       if (!mounted) return;
 
       if (errorMsg == null) {
+        // Limpiar caché de sesión previa si cambió la cuenta
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final prevUser = (prefs.getString('last_sync_user') ?? '').trim().toLowerCase();
+          if (prevUser.isNotEmpty && prevUser != username.trim().toLowerCase()) {
+            await LocalDbService.instance.limpiarCacheCambioUsuario();
+            if (mounted) context.read<SyncService>().resetForUserSwitch();
+          } else if (prevUser.isEmpty) {
+            if (mounted) context.read<SyncService>().resetForUserSwitch();
+          }
+        } catch (_) {}
+
         // Login online exitoso
         final auth   = context.read<AuthService>();
         final role   = ApiService.instance.userRole ?? 'tecnico';
@@ -368,7 +383,7 @@ class _LoginScreenState extends State<LoginScreen> {
         await auth.saveOfflineCredentials(username, password, role,
             nombreCompleto: nombre);
 
-        debugPrint('[LOGIN] \u2705 Sesión online — user: $username | rol: $role | idTec: $idTecnico');
+        debugPrint('[LOGIN] \u2705 Sesión online — user: $username | rol: $role | idTec: $idTecnico | auth=${ApiService.instance.isAuthenticated}');
 
         // [PRIVACIDAD ESTRICTA] Purga de órdenes de otros técnicos al iniciar sesión
         final esTecnico = auth.isTecnico;
