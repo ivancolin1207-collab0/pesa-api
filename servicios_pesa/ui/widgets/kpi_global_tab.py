@@ -15,25 +15,29 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
+from PyQt6.QtCore import QDate, QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QSlider,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -54,6 +58,24 @@ from services.ui_perf import SwrCache
 from ui.theme import PALETTE, PrimaryButton, SecondaryButton, StatusBadge, show_toast, theme_manager
 
 logger = logging.getLogger("ui.kpi_global_tab")
+
+
+def _clear_layout(layout) -> None:
+    """Limpia recursivamente widgets, sublayouts y spacers sin llamar deleteLater() sobre None."""
+    if layout is None:
+        return
+    while layout.count():
+        item = layout.takeAt(0)
+        if item is None:
+            continue
+        w = item.widget()
+        if w is not None:
+            w.setParent(None)
+            w.deleteLater()
+        else:
+            child_layout = item.layout()
+            if child_layout is not None:
+                _clear_layout(child_layout)
 
 
 def _semaforo_dot_color(sem: str) -> str:
@@ -78,6 +100,39 @@ def _semaforo_label(sem: str) -> str:
     return "Rojo"
 
 
+def _semaforo_level_text(sem: str) -> str:
+    s = str(sem or "").upper()
+    if s == "VERDE":
+        return "Excelente · Verde"
+    if s == "AMARILLO":
+        return "Atención · Amarillo"
+    if s == "SIN_DATOS":
+        return "Sin datos"
+    return "Crítico · Rojo"
+
+
+def _semaforo_pill_colors(sem: str) -> tuple[str, str]:
+    s = str(sem or "").upper()
+    if s == "VERDE":
+        return (PALETTE.get("sem_green_bg", "#DCFCE7"), PALETTE.get("sem_green_fg", "#15803D"))
+    if s == "AMARILLO":
+        return (PALETTE.get("sem_amber_bg", "#FEF3C7"), PALETTE.get("sem_amber_fg", "#B45309"))
+    if s == "SIN_DATOS":
+        return (PALETTE.get("surface_muted", "#F2F2F7"), PALETTE.get("text_secondary", "#6E6E73"))
+    return (PALETTE.get("sem_red_bg", "#FEE2E2"), PALETTE.get("sem_red_fg", "#B91C1C"))
+
+
+def _semaforo_accent_color(sem: str) -> str:
+    s = str(sem or "").upper()
+    if s == "VERDE":
+        return PALETTE.get("sem_green_accent", "#16A34A")
+    if s == "AMARILLO":
+        return PALETTE.get("sem_amber_accent", "#D97706")
+    if s == "SIN_DATOS":
+        return PALETTE.get("border_strong", "#D2D2D7")
+    return PALETTE.get("sem_red_accent", "#C8102E")
+
+
 def _parse_periodo(txt: str) -> tuple[Optional[int], Optional[int]]:
     raw = str(txt or "").strip()
     if not raw or raw.lower().startswith("todos"):
@@ -96,10 +151,11 @@ class KpiRingGauge(QWidget):
 
     def __init__(self, size: int = 126, parent=None) -> None:
         super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._size = int(size)
         self._score: float = 100.0
         self._subtitle: str = "Puntaje"
         self._ring_color: Optional[str] = None
-        self.setFixedSize(size, size)
+        self.setFixedSize(self._size, self._size)
 
     def set_value(self, score: float, subtitle: str = "Puntaje", semaforo: Optional[str] = None) -> None:
         self._score = max(0.0, min(100.0, float(score or 0.0)))
@@ -109,6 +165,8 @@ class KpiRingGauge(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
+        if not p.isActive():
+            return
         try:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             w = float(self.width())
@@ -119,22 +177,92 @@ class KpiRingGauge(QWidget):
 
             track_col = QColor(PALETTE.get("border", "#E5E5EA"))
             p.setPen(QPen(track_col, 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawArc(rect, 0, int(360 * 16))
+            p.drawArc(rect, 0, int(round(360 * 16)))
 
             prog_hex = self._ring_color or _semaforo_dot_color(calcular_semaforo(self._score))
             p.setPen(QPen(QColor(prog_hex), 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             span = -int(round((self._score / 100.0) * 360.0 * 16.0))
-            p.drawArc(rect, int(90 * 16), span)
+            p.drawArc(rect, int(round(90 * 16)), span)
 
             p.setPen(QColor(PALETTE.get("text_primary", "#1D1D1F")))
-            p.setFont(QFont("Segoe UI", 17, QFont.Weight.Bold))
+            font_px = 18 if self._size >= 132 else 17
+            p.setFont(QFont("Segoe UI", font_px, QFont.Weight.Bold))
             p.drawText(QRectF(0.0, h * 0.25, w, h * 0.34), Qt.AlignmentFlag.AlignCenter, f"{self._score:.1f}%")
 
             p.setPen(QColor(PALETTE.get("text_secondary", "#6E6E73")))
             p.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-            p.drawText(QRectF(8.0, h * 0.56, w - 16.0, h * 0.24), Qt.AlignmentFlag.AlignCenter, self._subtitle)
+            p.drawText(QRectF(10.0, h * 0.56, w - 20.0, h * 0.24), Qt.AlignmentFlag.AlignCenter, self._subtitle)
         finally:
-            p.end()
+            if p.isActive():
+                p.end()
+
+
+class _FaultOptionCard(QFrame):
+    """Tarjeta clicable de falta / sub-criterio con badge de descuento y borde activo."""
+
+    def __init__(self, criterio_id: int, nombre: str, puntos: float, parent=None) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.criterio_id = int(criterio_id)
+        self.nombre = str(nombre)
+        self.puntos = abs(float(puntos))
+        self.setObjectName("faultOptionCard")
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(46)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setSpacing(10)
+
+        self.checkbox = QCheckBox("")
+        self.checkbox.setFixedWidth(22)
+        self.checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.lbl_name = QLabel(self.nombre)
+        self.lbl_name.setWordWrap(True)
+        self.lbl_name.setProperty("pesa_skip_qss_adapt", True)
+
+        self.lbl_pts = QLabel(f"-{self.puntos:g} pts")
+        self.lbl_pts.setProperty("pesa_skip_qss_adapt", True)
+        self.lbl_pts.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        lay.addWidget(self.checkbox, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(self.lbl_name, 1, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self.lbl_pts, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.refresh_style()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.checkbox.setChecked(not self.checkbox.isChecked())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def refresh_style(self) -> None:
+        checked = bool(self.checkbox.isChecked())
+        is_dark = bool(theme_manager.is_dark)
+        if checked:
+            bg = "#2A181C" if is_dark else "#FFF8F9"
+            brd = PALETTE.get("brand_accent", "#C8102E")
+            bw = "1.5px"
+        else:
+            bg = PALETTE.get("surface", "#FFFFFF")
+            brd = PALETTE.get("border", "#E5E5EA")
+            bw = "1px"
+        self.setStyleSheet(
+            f"QFrame#faultOptionCard {{ background-color: {bg}; border: {bw} solid {brd}; border-radius: 10px; }}"
+        )
+        weight = "600" if checked else "500"
+        self.lbl_name.setStyleSheet(
+            f"color: {PALETTE.get('text_primary', '#1D1D1F')}; font-size: 12.5px; "
+            f"font-weight: {weight}; background: transparent; border: none;"
+        )
+        pill_bg = PALETTE.get("sem_red_bg", "#FEE2E2")
+        pill_fg = PALETTE.get("sem_red_fg", "#B91C1C")
+        self.lbl_pts.setStyleSheet(
+            f"background-color: {pill_bg}; color: {pill_fg}; border: none; border-radius: 6px; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
 
 
 class _KpiGlobalSignals(QObject):
@@ -263,9 +391,10 @@ class KpiGlobalTab(QWidget):
     """Módulo independiente KPI Global (ADMIN, LOGISTICA y RECEPCION)."""
 
     _ROW_H_RANKING = 42
-    _ROW_H_HISTORIAL = 44
+    _ROW_H_HISTORIAL = 46
     _ROW_H_CONFIG = 46
-    _W_ACCIONES_COL = 248
+    _W_ACCIONES_COL = 168
+    _W_ACCIONES_CRIT = 176
     _W_ACCIONES_PERSONAL = 332
 
     def __init__(self, parent=None, repo: Optional[KpiGlobalDesktopRepo] = None, auto_load: bool = True) -> None:
@@ -282,6 +411,12 @@ class KpiGlobalTab(QWidget):
         self._deleting_eval_ids: set[int] = set()
         self._pending_action_meta: Dict[int, Dict[str, Any]] = {}
 
+        self._manual_override = False
+        self._syncing_score_controls = False
+        self._applying_theme = False
+        self._last_lider_raw = "Sin evaluaciones"
+        self._last_lider_full = "Sin evaluaciones"
+
         self._config: Dict[str, Any] = {
             "areas": [],
             "personal": [],
@@ -293,6 +428,12 @@ class KpiGlobalTab(QWidget):
         self._evaluaciones: List[Dict[str, Any]] = []
         self._ranking_kpi_cols: List[Dict[str, Any]] = []
         self._cap_checks: List[tuple[int, str, float, QCheckBox]] = []
+        self._cap_fault_cards: List[_FaultOptionCard] = []
+        self._quick_score_btns: Dict[int, QPushButton] = {}
+        self._nav_tab_btns: List[QPushButton] = []
+        self._kpi_cards: Dict[str, QFrame] = {}
+        self._kpi_accent_bars: Dict[str, QFrame] = {}
+        self._sem_chips: Dict[str, QLabel] = {}
         self._cfg_weight_inputs: Dict[int, tuple[QLineEdit, QDoubleSpinBox, QDoubleSpinBox, QDoubleSpinBox]] = {}
         self._cfg_crit_inputs: Dict[int, tuple[QLineEdit, QDoubleSpinBox]] = {}
 
@@ -328,7 +469,7 @@ class KpiGlobalTab(QWidget):
         return puede_acceder_kpi_global({"roles": list(session.roles), "role": session.role})
 
     @staticmethod
-    def _make_table_btn(text: str, min_w: int = 84) -> QPushButton:
+    def _make_table_btn(text: str, min_w: int = 72) -> QPushButton:
         btn = QPushButton(text)
         btn.setProperty("variant", "tableBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -337,51 +478,87 @@ class KpiGlobalTab(QWidget):
         btn.setMinimumWidth(max(min_w, btn.sizeHint().width()))
         return btn
 
+    def _calc_acciones_col_width(self, labels: tuple[str, ...], base_min: int) -> int:
+        """Calcula ancho exacto para botones de tabla según fuente/QSS activo (>= base_min)."""
+        total = 0
+        for lbl in labels:
+            b = self._make_table_btn(lbl, min_w=64)
+            total += b.sizeHint().width()
+        needed = total + max(0, len(labels) - 1) * 6 + 30
+        return max(int(base_min), needed)
+
     # =========================================================================
-    # Construcción UI Apple/Linear en 2 filas de cabecera y subpestañas limpias
+    # Construcción UI Apple/Linear con visibilidad contextual limpia
     # =========================================================================
     def _build_ui(self) -> None:
         self.setProperty("canvas", True)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 16, 22, 14)
+        root.setContentsMargins(22, 16, 22, 12)
         root.setSpacing(12)
 
-        # Fila 1: Título y acciones principales
+        # Cabecera limpia de 1 fila
         hdr_row1 = QHBoxLayout()
         hdr_row1.setSpacing(10)
         tcol = QVBoxLayout()
         tcol.setSpacing(2)
         self.lbl_title = QLabel("KPI Global")
         self.lbl_title.setProperty("role", "pageTitle")
-        self.lbl_sub = QLabel("Evaluación ponderada de personal · Admin, Logística y Recepción")
+        self.lbl_sub = QLabel("Evaluación ponderada de desempeño")
         self.lbl_sub.setProperty("role", "muted")
         tcol.addWidget(self.lbl_title)
         tcol.addWidget(self.lbl_sub)
         hdr_row1.addLayout(tcol, 1)
 
-        self.btn_pdf = SecondaryButton("Exportar PDF")
+        self.btn_pdf = SecondaryButton("Exportar PDF", height=34)
         self.btn_pdf.setMinimumWidth(116)
-        self.btn_pdf.setFixedHeight(34)
         self.btn_pdf.clicked.connect(lambda: self._exportar("pdf"))
         hdr_row1.addWidget(self.btn_pdf)
 
-        self.btn_excel = SecondaryButton("Exportar Excel")
+        self.btn_excel = SecondaryButton("Exportar Excel", height=34)
         self.btn_excel.setMinimumWidth(122)
-        self.btn_excel.setFixedHeight(34)
         self.btn_excel.clicked.connect(lambda: self._exportar("excel"))
         hdr_row1.addWidget(self.btn_excel)
 
-        self.btn_nueva_eval = PrimaryButton("+ Nueva Evaluación")
+        self.btn_nueva_eval = PrimaryButton("+ Nueva Evaluación", height=34)
         self.btn_nueva_eval.setMinimumWidth(158)
-        self.btn_nueva_eval.setFixedHeight(34)
         self.btn_nueva_eval.clicked.connect(self._ir_a_nueva_evaluacion)
         hdr_row1.addWidget(self.btn_nueva_eval)
         root.addLayout(hdr_row1)
 
-        # Fila 2: Barra de filtros holgada (combos amplios sin recortar texto)
-        filter_bar = QFrame()
-        filter_bar.setProperty("card", True)
-        fb_lay = QHBoxLayout(filter_bar)
+        # Navegación segmentada limpia debajo de la cabecera
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(0)
+        self.seg_nav_frame = QFrame()
+        self.seg_nav_frame.setProperty("segmented", True)
+        seg_lay = QHBoxLayout(self.seg_nav_frame)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(4)
+        self._nav_tab_btns = []
+        for tab_idx, tab_title in enumerate((
+            "Tablero y Ranking",
+            "Evaluar Personal",
+            "Historial de Evaluaciones",
+            "Ponderaciones y Personal",
+        )):
+            btn = QPushButton(tab_title)
+            btn.setProperty("segmentBtn", True)
+            btn.setCheckable(True)
+            btn.setChecked(tab_idx == 0)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(32)
+            btn.setMinimumWidth(btn.sizeHint().width() + 20)
+            btn.clicked.connect(lambda _c=False, idx=tab_idx: self.subtabs.setCurrentIndex(idx))
+            seg_lay.addWidget(btn)
+            self._nav_tab_btns.append(btn)
+        nav_row.addWidget(self.seg_nav_frame)
+        nav_row.addStretch(1)
+        root.addLayout(nav_row)
+
+        # Barra de filtros contextual (visible en Tablero y Ranking e Historial)
+        self.filter_bar = QFrame()
+        self.filter_bar.setProperty("card", True)
+        fb_lay = QHBoxLayout(self.filter_bar)
         fb_lay.setContentsMargins(14, 10, 14, 10)
         fb_lay.setSpacing(10)
 
@@ -407,9 +584,8 @@ class KpiGlobalTab(QWidget):
         self.ed_buscar.setFixedHeight(34)
         self.ed_buscar.textChanged.connect(self._on_search_changed)
 
-        self.btn_refresh = SecondaryButton("Actualizar")
+        self.btn_refresh = SecondaryButton("Actualizar", height=34)
         self.btn_refresh.setMinimumWidth(104)
-        self.btn_refresh.setFixedHeight(34)
         self.btn_refresh.clicked.connect(lambda: self.recargar_todo(force_config=True))
 
         fb_lay.addWidget(lbl_per)
@@ -418,56 +594,133 @@ class KpiGlobalTab(QWidget):
         fb_lay.addWidget(self.cmb_area)
         fb_lay.addWidget(self.ed_buscar, 1)
         fb_lay.addWidget(self.btn_refresh)
-        root.addWidget(filter_bar)
+        root.addWidget(self.filter_bar)
 
-        # 4 Tarjetas KPI balanceadas (anchos iguales 1:1:1:1)
-        kpi_row = QHBoxLayout()
+        # 4 Tarjetas KPI ejecutivas (visibles únicamente en Tablero y Ranking)
+        self.kpi_cards_wrap = QWidget()
+        self.kpi_cards_wrap.setMinimumWidth(0)
+        self.kpi_cards_wrap.setStyleSheet("background: transparent; border: none;")
+        kpi_row = QHBoxLayout(self.kpi_cards_wrap)
+        kpi_row.setContentsMargins(0, 0, 0, 0)
         kpi_row.setSpacing(12)
         self._kpi_vals: Dict[str, QLabel] = {}
         self._kpi_subs: Dict[str, QLabel] = {}
+        self._kpi_cards = {}
+        self._kpi_accent_bars = {}
+        self._sem_chips = {}
+
         for key_k, title_k, def_val, def_sub in (
             ("promedio", "PROMEDIO DEL EQUIPO", "0.00%", "Evaluación ponderada del periodo"),
-            ("lider", "MEJOR DESEMPEÑO", "—", "Líder del periodo"),
-            ("personal", "PERSONAL EVALUADO", "0 / 0", "Colaboradores activos"),
-            ("semaforo", "SEMÁFORO GLOBAL", "0V · 0A · 0R", "Verde ≥90% · Amarillo ≥75%"),
+            ("lider", "MEJOR DESEMPEÑO", "—", "Sin evaluaciones"),
+            ("personal", "PERSONAL EVALUADO", "0 / 0", "0 evaluaciones registradas"),
+            ("semaforo", "SEMÁFORO GLOBAL", "0V · 0A · 0R", "Verde ≥ 90% · Amarillo ≥ 75%"),
         ):
             card = QFrame()
             card.setProperty("card", True)
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
-            cl.setSpacing(2)
+            card.setFixedHeight(92)
+            card.setMinimumWidth(0)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            card_h = QHBoxLayout(card)
+            card_h.setContentsMargins(10, 10, 14, 10)
+            card_h.setSpacing(10)
+
+            accent_bar = QFrame()
+            accent_bar.setFixedWidth(4)
+            accent_bar.setProperty("pesa_skip_qss_adapt", True)
+            accent_bar.setStyleSheet(
+                f"background-color: {PALETTE.get('brand_accent', '#C8102E')}; border: none; border-radius: 2px;"
+            )
+            card_h.addWidget(accent_bar)
+
+            cl = QVBoxLayout()
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(3)
             lb_t = QLabel(title_k)
             lb_t.setProperty("role", "fieldLabel")
-            lb_v = QLabel(def_val)
-            lb_v.setStyleSheet("font-size: 18px; font-weight: 700; background: transparent; border: none;")
+            lb_t.setMinimumWidth(0)
+            lb_t.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            cl.addWidget(lb_t)
+
+            if key_k == "semaforo":
+                chips_row = QHBoxLayout()
+                chips_row.setContentsMargins(0, 2, 0, 2)
+                chips_row.setSpacing(4)
+                for ckey, clabel in (("verde", "0 Verde"), ("amarillo", "0 Amarillo"), ("rojo", "0 Rojo")):
+                    chip = QLabel(clabel)
+                    chip.setProperty("pesa_skip_qss_adapt", True)
+                    chip.setMinimumWidth(0)
+                    chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    chips_row.addWidget(chip)
+                    self._sem_chips[ckey] = chip
+                chips_row.addStretch(1)
+                cl.addLayout(chips_row)
+                lb_v = QLabel(def_val)
+                lb_v.setVisible(False)
+            else:
+                lb_v = QLabel(def_val)
+                lb_v.setMinimumWidth(0)
+                lb_v.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                lb_v.setStyleSheet(
+                    "font-size: 22px; font-weight: 700; letter-spacing: -0.3px; background: transparent; border: none;"
+                )
+                cl.addWidget(lb_v)
+
             lb_s = QLabel(def_sub)
             lb_s.setProperty("role", "muted")
-            lb_s.setStyleSheet("font-size: 11px; background: transparent; border: none;")
-            cl.addWidget(lb_t)
-            cl.addWidget(lb_v)
+            lb_s.setMinimumWidth(0)
+            lb_s.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            lb_s.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
             cl.addWidget(lb_s)
+            cl.addStretch(1)
+
+            card_h.addLayout(cl, 1)
             kpi_row.addWidget(card, 1)
             self._kpi_vals[key_k] = lb_v
             self._kpi_subs[key_k] = lb_s
-        root.addLayout(kpi_row)
+            self._kpi_cards[key_k] = card
+            self._kpi_accent_bars[key_k] = accent_bar
 
-        # Sub-pestañas principales
+        root.addWidget(self.kpi_cards_wrap)
+
+        # Sub-pestañas sin bordes ni doble barra (controladas por la navegación segmentada)
         self.subtabs = QTabWidget()
+        self.subtabs.setObjectName("kpi_global_subtabs")
+        self.subtabs.tabBar().hide()
+        self.subtabs.setStyleSheet(
+            "QTabWidget#kpi_global_subtabs::pane { border: none; background: transparent; margin: 0px; padding: 0px; }"
+        )
         self.subtabs.addTab(self._build_tab_tablero(), "Tablero y Ranking")
         self.subtabs.addTab(self._build_tab_captura(), "Evaluar Personal")
         self.subtabs.addTab(self._build_tab_historial(), "Historial de Evaluaciones")
         self.tab_config_widget = self._build_tab_config()
         self.subtabs.addTab(self.tab_config_widget, "Ponderaciones y Personal")
+        self.subtabs.currentChanged.connect(self._on_subtab_changed)
         root.addWidget(self.subtabs, 1)
 
         self.lbl_status = QLabel("Listo")
         self.lbl_status.setProperty("role", "muted")
         root.addWidget(self.lbl_status)
 
+        self._on_subtab_changed(0)
+
+    def _on_subtab_changed(self, idx: int) -> None:
+        for i, btn in enumerate(self._nav_tab_btns):
+            btn.blockSignals(True)
+            btn.setChecked(i == idx)
+            btn.blockSignals(False)
+
+        # Visibilidad contextual: filtros en Tablero(0) e Historial(2); KPI cards únicamente en Tablero(0)
+        self.filter_bar.setVisible(idx in (0, 2))
+        self.kpi_cards_wrap.setVisible(idx == 0)
+
+        if idx == 1:
+            self._actualizar_contexto_colaborador()
+            self._recalcular_preview_captura()
+
     def _build_tab_tablero(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 10, 6, 4)
+        lay.setContentsMargins(0, 4, 0, 2)
         lay.setSpacing(10)
 
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -477,8 +730,8 @@ class KpiGlobalTab(QWidget):
         left.setProperty("card", True)
         left.setMinimumWidth(520)
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(12, 10, 12, 10)
-        ll.setSpacing(6)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(8)
         lbl_rk = QLabel("Clasificación Ponderada de Colaboradores")
         lbl_rk.setProperty("role", "subSectionTitle")
         ll.addWidget(lbl_rk)
@@ -510,10 +763,11 @@ class KpiGlobalTab(QWidget):
 
         right_content = QWidget()
         rl = QVBoxLayout(right_content)
-        rl.setContentsMargins(14, 12, 14, 14)
+        rl.setContentsMargins(16, 14, 16, 14)
         rl.setSpacing(10)
 
         top_ficha = QHBoxLayout()
+        top_ficha.setSpacing(12)
         self.ring_persona = KpiRingGauge(118)
         top_ficha.addWidget(self.ring_persona)
         meta_col = QVBoxLayout()
@@ -588,7 +842,7 @@ class KpiGlobalTab(QWidget):
             cod = str(k.get("codigo") or k.get("nombre") or "KPI").strip()
             nom = str(k.get("nombre") or cod).strip()
             peso = float(k.get("peso_porcentaje") or 0.0)
-            headers.append(f"{cod}\n({peso:g}%)")
+            headers.append(f"{cod} {peso:g}%")
             tooltips.append(f"{nom} ({peso:g}%)")
         headers.extend(["Final", "Progreso", "Estado", "Cal. PDF"])
         tooltips.extend(["Calificación Final Ponderada", "Barra de Progreso", "Semáforo de Desempeño", "% Calidad PDF (Revisión Formatos)"])
@@ -601,19 +855,22 @@ class KpiGlobalTab(QWidget):
                 it_h.setToolTip(tip)
 
         hdr = self.tbl_ranking.horizontalHeader()
-        hdr.setFixedHeight(38)
+        hdr.setFixedHeight(36)
         hdr.setMinimumSectionSize(36)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl_ranking.setColumnWidth(0, 36)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         self.tbl_ranking.setColumnWidth(1, 205)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tbl_ranking.setColumnWidth(2, 150)
+        self.tbl_ranking.setColumnWidth(2, 155)
 
+        fm_hdr = QFontMetrics(QFont("Segoe UI", 11, QFont.Weight.Bold))
         idx_kpi_start = 3
         for offset in range(len(self._ranking_kpi_cols)):
+            lbl_hdr = headers[idx_kpi_start + offset].upper()
+            w_kpi = max(84, int(fm_hdr.horizontalAdvance(lbl_hdr)) + 26)
             hdr.setSectionResizeMode(idx_kpi_start + offset, QHeaderView.ResizeMode.Fixed)
-            self.tbl_ranking.setColumnWidth(idx_kpi_start + offset, 82)
+            self.tbl_ranking.setColumnWidth(idx_kpi_start + offset, w_kpi)
 
         idx_calif = idx_kpi_start + len(self._ranking_kpi_cols)
         hdr.setSectionResizeMode(idx_calif, QHeaderView.ResizeMode.Fixed)
@@ -621,135 +878,390 @@ class KpiGlobalTab(QWidget):
         hdr.setSectionResizeMode(idx_calif + 1, QHeaderView.ResizeMode.Fixed)
         self.tbl_ranking.setColumnWidth(idx_calif + 1, 92)
         hdr.setSectionResizeMode(idx_calif + 2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_ranking.setColumnWidth(idx_calif + 2, 88)
+        self.tbl_ranking.setColumnWidth(idx_calif + 2, 90)
         hdr.setSectionResizeMode(idx_calif + 3, QHeaderView.ResizeMode.Fixed)
-        self.tbl_ranking.setColumnWidth(idx_calif + 3, 78)
+        self.tbl_ranking.setColumnWidth(idx_calif + 3, 80)
 
     def _build_tab_captura(self) -> QWidget:
-        w = QWidget()
-        lay = QHBoxLayout(w)
-        lay.setContentsMargins(6, 10, 6, 4)
-        lay.setSpacing(12)
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 2, 0, 0)
+        outer_lay.setSpacing(0)
 
+        self.cap_scroll = QScrollArea()
+        self.cap_scroll.setWidgetResizable(True)
+        self.cap_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.cap_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        scroll_body = QWidget()
+        lay = QHBoxLayout(scroll_body)
+        lay.setContentsMargins(0, 4, 0, 6)
+        lay.setSpacing(16)
+
+        def _make_field(lbl_text: str, widget: QWidget) -> QWidget:
+            box = QWidget()
+            box.setStyleSheet("background: transparent; border: none;")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(5)
+            lb = QLabel(lbl_text)
+            lb.setProperty("role", "fieldLabel")
+            bl.addWidget(lb)
+            bl.addWidget(widget)
+            return box
+
+        # ---------------------------------------------------------------------
+        # Tarjeta Izquierda (62%): Formulario ergonómico con etiquetas arriba
+        # ---------------------------------------------------------------------
         form_card = QFrame()
         form_card.setProperty("card", True)
+        form_card.setMinimumWidth(480)
         fl = QVBoxLayout(form_card)
-        fl.setContentsMargins(16, 14, 16, 14)
-        fl.setSpacing(10)
+        fl.setContentsMargins(20, 20, 20, 20)
+        fl.setSpacing(14)
 
-        hdr_f = QHBoxLayout()
         self.lbl_cap_mode = QLabel("Registrar Evaluación de Desempeño")
-        self.lbl_cap_mode.setProperty("role", "subSectionTitle")
-        hdr_f.addWidget(self.lbl_cap_mode, 1)
-        self.btn_cancel_edit = SecondaryButton("Cancelar Edición")
-        self.btn_cancel_edit.setVisible(False)
-        self.btn_cancel_edit.clicked.connect(self._limpiar_formulario_captura)
-        hdr_f.addWidget(self.btn_cancel_edit)
-        fl.addLayout(hdr_f)
+        self.lbl_cap_mode.setProperty("role", "sectionTitle")
+        fl.addWidget(self.lbl_cap_mode)
 
-        grid = QFormLayout()
-        grid.setSpacing(8)
+        # Sección 1 — Datos de la Evaluación (Grid 2 columnas)
+        sec1_lbl = QLabel("Datos de la Evaluación")
+        sec1_lbl.setProperty("role", "subSectionTitle")
+        fl.addWidget(sec1_lbl)
+
+        grid_s1 = QGridLayout()
+        grid_s1.setContentsMargins(0, 0, 0, 0)
+        grid_s1.setHorizontalSpacing(14)
+        grid_s1.setVerticalSpacing(12)
+        grid_s1.setColumnStretch(0, 1)
+        grid_s1.setColumnStretch(1, 1)
+
         self.cb_cap_area = QComboBox()
-        self.cb_cap_area.setMinimumWidth(220)
+        self.cb_cap_area.setFixedHeight(36)
+        self.cb_cap_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cb_cap_area.currentIndexChanged.connect(self._on_cap_area_changed)
+
         self.cb_cap_emp = QComboBox()
-        self.cb_cap_emp.setMinimumWidth(260)
+        self.cb_cap_emp.setFixedHeight(36)
+        self.cb_cap_emp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.cb_cap_emp.currentIndexChanged.connect(self._actualizar_contexto_colaborador)
+
         self.cb_cap_kpi = QComboBox()
-        self.cb_cap_kpi.setMinimumWidth(260)
+        self.cb_cap_kpi.setFixedHeight(36)
+        self.cb_cap_kpi.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cb_cap_kpi.currentIndexChanged.connect(self._on_cap_kpi_changed)
-        self.ed_cap_fecha = QLineEdit(ahora_mexico_naive().date().isoformat())
-        self.ed_cap_fecha.setPlaceholderText("YYYY-MM-DD")
+
+        now_d = ahora_mexico_naive().date()
+        self.ed_cap_fecha = QDateEdit()
+        self.ed_cap_fecha.setCalendarPopup(True)
+        self.ed_cap_fecha.setDisplayFormat("yyyy-MM-dd")
+        self.ed_cap_fecha.setDate(QDate(now_d.year, now_d.month, now_d.day))
+        self.ed_cap_fecha.setFixedHeight(36)
+        self.ed_cap_fecha.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
         self.ed_cap_ref = QLineEdit()
-        self.ed_cap_ref.setPlaceholderText("Ej. OS-26-895 / RE-26-631 (opcional)")
-        self.ed_cap_obs = QLineEdit()
-        self.ed_cap_obs.setPlaceholderText("Observaciones adicionales del evaluador (opcional)")
+        self.ed_cap_ref.setPlaceholderText("Ej. OS-26-911, RE-26-632...")
+        self.ed_cap_ref.setFixedHeight(36)
+        self.ed_cap_ref.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        grid_s1.addWidget(_make_field("Área", self.cb_cap_area), 0, 0)
+        grid_s1.addWidget(_make_field("Colaborador", self.cb_cap_emp), 0, 1)
+        grid_s1.addWidget(_make_field("KPI a evaluar", self.cb_cap_kpi), 1, 0)
+        grid_s1.addWidget(_make_field("Fecha", self.ed_cap_fecha), 1, 1)
+        grid_s1.addWidget(_make_field("Folio / Referencia (opcional)", self.ed_cap_ref), 2, 0, 1, 2)
+        fl.addLayout(grid_s1)
+
+        sep1 = QFrame()
+        sep1.setProperty("role", "separator")
+        sep1.setFixedHeight(1)
+        fl.addWidget(sep1)
+
+        # Sección 2 — Calificación y Criterios (adaptativa según el KPI)
+        sec2_hdr = QHBoxLayout()
+        sec2_hdr.setSpacing(10)
+        sec2_lbl = QLabel("Calificación y Criterios")
+        sec2_lbl.setProperty("role", "subSectionTitle")
+        sec2_hdr.addWidget(sec2_lbl)
+
+        self.lbl_cap_kpi_peso = QLabel("Peso: — · Verde ≥ — · Amarillo ≥ —")
+        self.lbl_cap_kpi_peso.setProperty("pesa_skip_qss_adapt", True)
+        sec2_hdr.addWidget(self.lbl_cap_kpi_peso)
+        sec2_hdr.addStretch(1)
+
+        self.btn_todo_bien = SecondaryButton("✓ 100% Sin faltas", height=30)
+        self.btn_todo_bien.setStyleSheet("padding: 2px 12px; font-size: 12px; font-weight: 600;")
+        self.btn_todo_bien.clicked.connect(self._marcar_todo_bien)
+        sec2_hdr.addWidget(self.btn_todo_bien)
+        fl.addLayout(sec2_hdr)
+
+        # A) Grid de tarjetas checkbox (solo visible cuando el KPI tiene faltas)
+        self.crit_cards_wrap = QWidget()
+        self.crit_cards_wrap.setStyleSheet("background: transparent; border: none;")
+        self.crit_grid_layout = QGridLayout(self.crit_cards_wrap)
+        self.crit_grid_layout.setContentsMargins(0, 2, 0, 2)
+        self.crit_grid_layout.setHorizontalSpacing(10)
+        self.crit_grid_layout.setVerticalSpacing(10)
+        self.crit_grid_layout.setColumnStretch(0, 1)
+        self.crit_grid_layout.setColumnStretch(1, 1)
+        fl.addWidget(self.crit_cards_wrap)
+
+        # B) Selector rápido de calificación + slider (visible cuando el KPI NO tiene faltas)
+        self.quick_score_wrap = QWidget()
+        self.quick_score_wrap.setStyleSheet("background: transparent; border: none;")
+        qs_lay = QVBoxLayout(self.quick_score_wrap)
+        qs_lay.setContentsMargins(0, 2, 0, 2)
+        qs_lay.setSpacing(10)
+
+        quick_btn_row = QHBoxLayout()
+        quick_btn_row.setContentsMargins(0, 0, 0, 0)
+        quick_btn_row.setSpacing(8)
+        lbl_q = QLabel("Calificación rápida:")
+        lbl_q.setProperty("role", "muted")
+        quick_btn_row.addWidget(lbl_q)
+
+        self._quick_score_btns = {}
+        for val_q in (100, 95, 90, 85, 80, 70):
+            qb = QPushButton(f"{val_q}%")
+            qb.setProperty("pesa_skip_qss_adapt", True)
+            qb.setCursor(Qt.CursorShape.PointingHandCursor)
+            qb.setFixedHeight(32)
+            qb.setMinimumWidth(52)
+            qb.clicked.connect(lambda _c=False, v=float(val_q): self._aplicar_puntaje_rapido(v))
+            quick_btn_row.addWidget(qb)
+            self._quick_score_btns[val_q] = qb
+        quick_btn_row.addStretch(1)
+        qs_lay.addLayout(quick_btn_row)
+
+        self.sld_cap_manual = QSlider(Qt.Orientation.Horizontal)
+        self.sld_cap_manual.setProperty("pesa_skip_qss_adapt", True)
+        self.sld_cap_manual.setRange(0, 100)
+        self.sld_cap_manual.setSingleStep(1)
+        self.sld_cap_manual.setPageStep(5)
+        self.sld_cap_manual.setValue(100)
+        self.sld_cap_manual.setFixedHeight(26)
+        self.sld_cap_manual.valueChanged.connect(self._on_slider_cap_changed)
+        qs_lay.addWidget(self.sld_cap_manual)
+        fl.addWidget(self.quick_score_wrap)
+
+        # Fila compacta sincronizada de puntaje numérico (0–100%)
+        manual_row = QHBoxLayout()
+        manual_row.setContentsMargins(0, 2, 0, 0)
+        manual_row.setSpacing(10)
+        self.lbl_cap_manual_title = QLabel("Puntaje (0–100%):")
+        self.lbl_cap_manual_title.setProperty("role", "fieldLabel")
         self.sp_cap_manual = QDoubleSpinBox()
         self.sp_cap_manual.setRange(0.0, 100.0)
+        self.sp_cap_manual.setDecimals(1)
+        self.sp_cap_manual.setSingleStep(1.0)
         self.sp_cap_manual.setValue(100.0)
         self.sp_cap_manual.setSuffix("%")
-        self.sp_cap_manual.valueChanged.connect(self._recalcular_preview_captura)
+        self.sp_cap_manual.setFixedHeight(36)
+        self.sp_cap_manual.setFixedWidth(116)
+        self.sp_cap_manual.valueChanged.connect(self._on_spin_cap_changed)
 
-        grid.addRow("Área:", self.cb_cap_area)
-        grid.addRow("Colaborador:", self.cb_cap_emp)
-        grid.addRow("KPI a evaluar:", self.cb_cap_kpi)
-        grid.addRow("Fecha (YYYY-MM-DD):", self.ed_cap_fecha)
-        grid.addRow("Folio / Referencia:", self.ed_cap_ref)
-        grid.addRow("Observaciones:", self.ed_cap_obs)
-        grid.addRow("Puntaje Manual (0-100):", self.sp_cap_manual)
-        fl.addLayout(grid)
+        self.lbl_cap_manual_hint = QLabel("")
+        self.lbl_cap_manual_hint.setProperty("role", "muted")
+        self.lbl_cap_manual_hint.setWordWrap(True)
 
-        self.lbl_cap_kpi_peso = QLabel("Ponderación del KPI: — · Meta Verde: — · Amarillo: —")
-        self.lbl_cap_kpi_peso.setProperty("role", "muted")
-        fl.addWidget(self.lbl_cap_kpi_peso)
+        manual_row.addWidget(self.lbl_cap_manual_title)
+        manual_row.addWidget(self.sp_cap_manual)
+        manual_row.addWidget(self.lbl_cap_manual_hint, 1)
+        fl.addLayout(manual_row)
 
-        self.btn_todo_bien = SecondaryButton("Marcar Todo Bien (100%)")
-        self.btn_todo_bien.clicked.connect(self._marcar_todo_bien)
-        fl.addWidget(self.btn_todo_bien, 0, Qt.AlignmentFlag.AlignLeft)
+        sep2 = QFrame()
+        sep2.setProperty("role", "separator")
+        sep2.setFixedHeight(1)
+        fl.addWidget(sep2)
 
-        scroll_crit = QScrollArea()
-        scroll_crit.setWidgetResizable(True)
-        self.crit_container = QWidget()
-        self.crit_layout = QVBoxLayout(self.crit_container)
-        self.crit_layout.setContentsMargins(6, 6, 6, 6)
-        self.crit_layout.setSpacing(6)
-        scroll_crit.setWidget(self.crit_container)
-        fl.addWidget(scroll_crit, 1)
+        # Sección 3 — Observaciones
+        self.ed_cap_obs = QPlainTextEdit()
+        self.ed_cap_obs.setFixedHeight(78)
+        self.ed_cap_obs.setPlaceholderText("Anota acuerdos de mejora, hallazgos o comentarios adicionales...")
+        fl.addWidget(_make_field("Observaciones / Acuerdos de mejora (opcional)", self.ed_cap_obs))
 
+        fl.addStretch(1)
+
+        sep3 = QFrame()
+        sep3.setProperty("role", "separator")
+        sep3.setFixedHeight(1)
+        fl.addWidget(sep3)
+
+        # Barra inferior de acciones
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        self.btn_limpiar_cap = SecondaryButton("Limpiar")
+        btn_row.setSpacing(10)
+        self.lbl_edit_notice = QLabel("")
+        self.lbl_edit_notice.setProperty("pesa_skip_qss_adapt", True)
+        self.lbl_edit_notice.setVisible(False)
+        btn_row.addWidget(self.lbl_edit_notice)
+
+        self.btn_cancel_edit = SecondaryButton("Cancelar edición", height=36)
+        self.btn_cancel_edit.setVisible(False)
+        self.btn_cancel_edit.clicked.connect(self._limpiar_formulario_captura)
+        btn_row.addWidget(self.btn_cancel_edit)
+
+        btn_row.addStretch(1)
+        self.btn_limpiar_cap = SecondaryButton("Limpiar", height=38)
+        self.btn_limpiar_cap.setMinimumWidth(98)
         self.btn_limpiar_cap.clicked.connect(self._limpiar_formulario_captura)
-        self.btn_guardar_eval = PrimaryButton("Guardar Evaluación")
-        self.btn_guardar_eval.setMinimumWidth(160)
+        self.btn_guardar_eval = PrimaryButton("Guardar Evaluación", height=38)
+        self.btn_guardar_eval.setMinimumWidth(165)
         self.btn_guardar_eval.clicked.connect(self._guardar_evaluacion)
         btn_row.addWidget(self.btn_limpiar_cap)
         btn_row.addWidget(self.btn_guardar_eval)
         fl.addLayout(btn_row)
-        lay.addWidget(form_card, 3)
 
+        lay.addWidget(form_card, 62)
+
+        # ---------------------------------------------------------------------
+        # Tarjeta Derecha (38%): Resumen de Evaluación en Vivo + Contexto
+        # ---------------------------------------------------------------------
         prev_card = QFrame()
         prev_card.setProperty("card", True)
+        prev_card.setMinimumWidth(315)
         pl = QVBoxLayout(prev_card)
-        pl.setContentsMargins(16, 18, 16, 18)
-        pl.setSpacing(10)
-        lbl_pv = QLabel("Vista Previa del Cálculo Ponderado en Vivo")
-        lbl_pv.setProperty("role", "subSectionTitle")
-        lbl_pv.setWordWrap(True)
+        pl.setContentsMargins(20, 20, 20, 20)
+        pl.setSpacing(12)
+
+        lbl_pv = QLabel("Resumen de Evaluación en Vivo")
+        lbl_pv.setProperty("role", "sectionTitle")
         lbl_pv.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pl.addWidget(lbl_pv)
 
-        self.ring_captura = KpiRingGauge(158)
+        self.ring_captura = KpiRingGauge(136)
         pl.addWidget(self.ring_captura, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self.badge_captura = StatusBadge("Verde", _semaforo_dot_color("VERDE"))
+        self.badge_captura = StatusBadge("Excelente · Verde", _semaforo_dot_color("VERDE"))
         pl.addWidget(self.badge_captura, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self.lbl_cap_impacto_pond = QLabel("Aporte ponderado: —")
-        self.lbl_cap_impacto_pond.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent; border: none;")
-        self.lbl_cap_impacto_pond.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pl.addWidget(self.lbl_cap_impacto_pond)
+        # Lista compacta de cálculo ponderado
+        breakdown_card = QFrame()
+        breakdown_card.setProperty("subCard", True)
+        bk_lay = QVBoxLayout(breakdown_card)
+        bk_lay.setContentsMargins(14, 12, 14, 12)
+        bk_lay.setSpacing(8)
 
-        self.lbl_cap_descuento = QLabel("Descuento: 0 pts · Sin faltas (100%)")
+        bk_grid = QGridLayout()
+        bk_grid.setContentsMargins(0, 0, 0, 0)
+        bk_grid.setHorizontalSpacing(10)
+        bk_grid.setVerticalSpacing(6)
+        bk_grid.setColumnStretch(1, 1)
+
+        def _add_kv(row_i: int, label_t: str) -> QLabel:
+            lk = QLabel(label_t)
+            lk.setProperty("role", "muted")
+            lk.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+            lv = QLabel("—")
+            lv.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            lv.setWordWrap(True)
+            lv.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent; border: none;")
+            bk_grid.addWidget(lk, row_i, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            bk_grid.addWidget(lv, row_i, 1, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+            return lv
+
+        self.lbl_pv_kpi_nombre = _add_kv(0, "KPI evaluado")
+        self.lbl_pv_peso = _add_kv(1, "Ponderación del KPI")
+        self.lbl_pv_metas = _add_kv(2, "Meta Verde / Amarillo")
+        bk_lay.addLayout(bk_grid)
+
+        self.aporte_highlight_box = QFrame()
+        self.aporte_highlight_box.setProperty("pesa_skip_qss_adapt", True)
+        ah_lay = QHBoxLayout(self.aporte_highlight_box)
+        ah_lay.setContentsMargins(12, 8, 12, 8)
+        ah_lay.setSpacing(8)
+        self.lbl_aporte_caption = QLabel("Aporte ponderado")
+        self.lbl_aporte_caption.setProperty("pesa_skip_qss_adapt", True)
+        self.lbl_cap_impacto_pond = QLabel("0.00 / 0.00 pts")
+        self.lbl_cap_impacto_pond.setProperty("pesa_skip_qss_adapt", True)
+        self.lbl_cap_impacto_pond.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ah_lay.addWidget(self.lbl_aporte_caption)
+        ah_lay.addStretch(1)
+        ah_lay.addWidget(self.lbl_cap_impacto_pond)
+        bk_lay.addWidget(self.aporte_highlight_box)
+
+        pen_col = QVBoxLayout()
+        pen_col.setContentsMargins(0, 2, 0, 0)
+        pen_col.setSpacing(2)
+        lbl_pen_t = QLabel("Penalizaciones")
+        lbl_pen_t.setProperty("role", "muted")
+        lbl_pen_t.setStyleSheet("font-size: 11px; font-weight: 600; background: transparent; border: none;")
+        self.lbl_cap_descuento = QLabel("Sin faltas (0 pts)")
         self.lbl_cap_descuento.setProperty("role", "muted")
         self.lbl_cap_descuento.setWordWrap(True)
-        self.lbl_cap_descuento.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pl.addWidget(self.lbl_cap_descuento)
-        pl.addStretch()
+        self.lbl_cap_descuento.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+        pen_col.addWidget(lbl_pen_t)
+        pen_col.addWidget(self.lbl_cap_descuento)
+        bk_lay.addLayout(pen_col)
+        pl.addWidget(breakdown_card)
 
-        lay.addWidget(prev_card, 2)
-        return w
+        sep_prev = QFrame()
+        sep_prev.setProperty("role", "separator")
+        sep_prev.setFixedHeight(1)
+        pl.addWidget(sep_prev)
+
+        # Bloque Contexto del Colaborador
+        lbl_ctx_t = QLabel("Contexto del Colaborador")
+        lbl_ctx_t.setProperty("role", "subSectionTitle")
+        pl.addWidget(lbl_ctx_t)
+
+        ctx_id_col = QVBoxLayout()
+        ctx_id_col.setContentsMargins(0, 0, 0, 0)
+        ctx_id_col.setSpacing(2)
+        self.lbl_ctx_emp_nombre = QLabel("Sin colaborador seleccionado")
+        self.lbl_ctx_emp_nombre.setWordWrap(True)
+        self.lbl_ctx_emp_nombre.setStyleSheet("font-size: 13.5px; font-weight: 700; background: transparent; border: none;")
+        self.lbl_ctx_emp_puesto = QLabel("Selecciona un colaborador para ver su historial del periodo")
+        self.lbl_ctx_emp_puesto.setProperty("role", "muted")
+        self.lbl_ctx_emp_puesto.setWordWrap(True)
+        self.lbl_ctx_emp_puesto.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+        ctx_id_col.addWidget(self.lbl_ctx_emp_nombre)
+        ctx_id_col.addWidget(self.lbl_ctx_emp_puesto)
+        pl.addLayout(ctx_id_col)
+
+        ctx_card = QFrame()
+        ctx_card.setProperty("subCard", True)
+        ctx_grid = QGridLayout(ctx_card)
+        ctx_grid.setContentsMargins(12, 10, 12, 10)
+        ctx_grid.setHorizontalSpacing(10)
+        ctx_grid.setVerticalSpacing(6)
+        ctx_grid.setColumnStretch(1, 1)
+
+        def _add_ctx_row(row_i: int, caption: str, bold: bool = True) -> QLabel:
+            lk = QLabel(caption)
+            lk.setProperty("role", "muted")
+            lk.setStyleSheet("font-size: 11.5px; background: transparent; border: none;")
+            lv = QLabel("—")
+            lv.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            lv.setWordWrap(True)
+            lv.setStyleSheet(
+                f"font-size: 12px; font-weight: {'700' if bold else '600'}; background: transparent; border: none;"
+            )
+            ctx_grid.addWidget(lk, row_i, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            ctx_grid.addWidget(lv, row_i, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return lv
+
+        self.lbl_ctx_prom = _add_ctx_row(0, "Promedio en periodo", bold=True)
+        self.lbl_ctx_evals = _add_ctx_row(1, "Evaluaciones previas", bold=False)
+        self.lbl_ctx_rank = _add_ctx_row(2, "Posición en ranking", bold=True)
+        pl.addWidget(ctx_card)
+
+        pl.addStretch(1)
+        lay.addWidget(prev_card, 38)
+
+        self.cap_scroll.setWidget(scroll_body)
+        outer_lay.addWidget(self.cap_scroll, 1)
+        return outer
 
     def _build_tab_historial(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 10, 6, 4)
+        lay.setContentsMargins(0, 4, 0, 2)
         lay.setSpacing(8)
 
         card = QFrame()
         card.setProperty("card", True)
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(12, 10, 12, 10)
-        cl.setSpacing(8)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(10)
 
         self.tbl_historial = QTableWidget(0, 8)
         self.tbl_historial.setHorizontalHeaderLabels([
@@ -765,26 +1277,28 @@ class KpiGlobalTab(QWidget):
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(0, 96)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tbl_historial.setColumnWidth(1, 190)
+        self.tbl_historial.setColumnWidth(1, 195)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(2, 190)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(3, 115)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_historial.setColumnWidth(4, 82)
+        self.tbl_historial.setColumnWidth(4, 92)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.tbl_historial.setColumnWidth(5, 155)
         hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        self.tbl_historial.setColumnWidth(7, self._W_ACCIONES_COL)
+        self.tbl_historial.setColumnWidth(
+            7, self._calc_acciones_col_width(("Editar", "Eliminar"), self._W_ACCIONES_COL)
+        )
         cl.addWidget(self.tbl_historial, 1)
 
         pag_row = QHBoxLayout()
         self.lbl_pag_info = QLabel("0 registros")
         self.lbl_pag_info.setProperty("role", "muted")
-        self.btn_prev = SecondaryButton("Anterior")
+        self.btn_prev = SecondaryButton("Anterior", height=32)
         self.btn_prev.clicked.connect(self._on_prev_page)
-        self.btn_next = SecondaryButton("Siguiente")
+        self.btn_next = SecondaryButton("Siguiente", height=32)
         self.btn_next.clicked.connect(self._on_next_page)
         pag_row.addWidget(self.lbl_pag_info)
         pag_row.addStretch()
@@ -798,15 +1312,20 @@ class KpiGlobalTab(QWidget):
     def _build_tab_config(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 10, 6, 4)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(0)
+
+        self.cfg_scroll = QScrollArea()
+        self.cfg_scroll.setWidgetResizable(True)
+        self.cfg_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.cfg_scroll.setMinimumSize(0, 0)
 
         self.cfg_subtabs = QTabWidget()
 
         # Sub-vista A: Ponderaciones de KPIs y Metas
         sub_a = QWidget()
         la = QVBoxLayout(sub_a)
-        la.setContentsMargins(8, 10, 8, 8)
+        la.setContentsMargins(10, 12, 10, 10)
         la.setSpacing(10)
 
         bar_area = QFrame()
@@ -819,11 +1338,11 @@ class KpiGlobalTab(QWidget):
         self.cmb_cfg_area.setMinimumWidth(165)
         self.cmb_cfg_area.currentIndexChanged.connect(lambda _i=0: self._render_cfg_kpis_area())
         ba_l.addWidget(self.cmb_cfg_area)
-        self.btn_renombrar_area = SecondaryButton("Renombrar")
+        self.btn_renombrar_area = SecondaryButton("Renombrar", height=34)
         self.btn_renombrar_area.setMinimumWidth(96)
         self.btn_renombrar_area.clicked.connect(self._renombrar_area)
         ba_l.addWidget(self.btn_renombrar_area)
-        self.btn_eliminar_area = SecondaryButton("Eliminar Área")
+        self.btn_eliminar_area = SecondaryButton("Eliminar Área", height=34)
         self.btn_eliminar_area.setMinimumWidth(112)
         self.btn_eliminar_area.clicked.connect(self._eliminar_area)
         ba_l.addWidget(self.btn_eliminar_area)
@@ -835,7 +1354,7 @@ class KpiGlobalTab(QWidget):
         self.chk_copiar_kpis_area = QCheckBox("Copiar KPIs base")
         self.chk_copiar_kpis_area.setChecked(True)
         ba_l.addWidget(self.chk_copiar_kpis_area)
-        self.btn_agregar_area = SecondaryButton("+ Nueva Área")
+        self.btn_agregar_area = SecondaryButton("+ Nueva Área", height=34)
         self.btn_agregar_area.setMinimumWidth(112)
         self.btn_agregar_area.clicked.connect(self._agregar_area)
         ba_l.addWidget(self.btn_agregar_area)
@@ -860,7 +1379,7 @@ class KpiGlobalTab(QWidget):
         self.sp_nk_amar.setRange(0.0, 100.0)
         self.sp_nk_amar.setValue(75.0)
         self.sp_nk_amar.setPrefix("Amar. ≥ ")
-        self.btn_agregar_kpi = SecondaryButton("+ Agregar KPI")
+        self.btn_agregar_kpi = SecondaryButton("+ Agregar KPI", height=34)
         self.btn_agregar_kpi.clicked.connect(self._agregar_kpi_area)
         bn_l.addWidget(self.ed_nk_nombre, 1)
         bn_l.addWidget(self.sp_nk_peso)
@@ -875,31 +1394,42 @@ class KpiGlobalTab(QWidget):
         ])
         self.tbl_cfg_kpis.verticalHeader().setVisible(False)
         self.tbl_cfg_kpis.verticalHeader().setDefaultSectionSize(self._ROW_H_CONFIG)
-        self.tbl_cfg_kpis.setMinimumHeight(210)
+        self.tbl_cfg_kpis.setMinimumHeight(140)
         kh = self.tbl_cfg_kpis.horizontalHeader()
         kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl_cfg_kpis.setColumnWidth(0, 95)
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for ci, w_c in ((2, 135), (3, 130), (4, 155), (5, 110)):
+        for ci, w_c in ((2, 135), (3, 130), (4, 155), (5, 112)):
             kh.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
             self.tbl_cfg_kpis.setColumnWidth(ci, w_c)
         la.addWidget(self.tbl_cfg_kpis, 1)
 
-        pie_w = QHBoxLayout()
+        pie_card = QFrame()
+        pie_card.setProperty("card", True)
+        pie_w = QHBoxLayout(pie_card)
+        pie_w.setContentsMargins(14, 10, 14, 10)
+        pie_w.setSpacing(12)
+        self.bar_cfg_suma = QProgressBar()
+        self.bar_cfg_suma.setProperty("pesa_skip_qss_adapt", True)
+        self.bar_cfg_suma.setRange(0, 100)
+        self.bar_cfg_suma.setValue(100)
+        self.bar_cfg_suma.setTextVisible(False)
+        self.bar_cfg_suma.setFixedHeight(9)
+        self.bar_cfg_suma.setFixedWidth(180)
         self.lbl_cfg_suma = QLabel("Suma total: 100.00%")
         self.lbl_cfg_suma.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent; border: none;")
-        self.btn_guardar_pesos = PrimaryButton("Guardar Ponderaciones")
-        self.btn_guardar_pesos.setMinimumWidth(175)
+        self.btn_guardar_pesos = PrimaryButton("Guardar Ponderaciones", height=36)
+        self.btn_guardar_pesos.setMinimumWidth(185)
         self.btn_guardar_pesos.clicked.connect(self._guardar_config_pesos)
-        pie_w.addWidget(self.lbl_cfg_suma)
-        pie_w.addStretch()
+        pie_w.addWidget(self.bar_cfg_suma)
+        pie_w.addWidget(self.lbl_cfg_suma, 1)
         pie_w.addWidget(self.btn_guardar_pesos)
-        la.addLayout(pie_w)
+        la.addWidget(pie_card)
 
         # Sub-vista B: Faltas y Sub-criterios
         sub_b = QWidget()
         lb = QVBoxLayout(sub_b)
-        lb.setContentsMargins(8, 10, 8, 8)
+        lb.setContentsMargins(10, 12, 10, 10)
         lb.setSpacing(10)
 
         bar_flt = QFrame()
@@ -928,7 +1458,7 @@ class KpiGlobalTab(QWidget):
         self.sp_nuevo_crit_pts.setRange(1.0, 100.0)
         self.sp_nuevo_crit_pts.setValue(10.0)
         self.sp_nuevo_crit_pts.setSuffix("%")
-        self.btn_agregar_crit = SecondaryButton("+ Agregar Falta")
+        self.btn_agregar_crit = SecondaryButton("+ Agregar Falta", height=34)
         self.btn_agregar_crit.clicked.connect(self._agregar_criterio)
         ac_l.addWidget(self.ed_nuevo_crit_nom, 1)
         ac_l.addWidget(self.sp_nuevo_crit_pts)
@@ -944,19 +1474,21 @@ class KpiGlobalTab(QWidget):
         ch.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.tbl_cfg_criterios.setColumnWidth(1, 120)
         ch.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_cfg_criterios.setColumnWidth(2, self._W_ACCIONES_COL)
+        self.tbl_cfg_criterios.setColumnWidth(
+            2, self._calc_acciones_col_width(("Guardar", "Quitar"), self._W_ACCIONES_CRIT)
+        )
         lb.addWidget(self.tbl_cfg_criterios, 1)
 
         # Sub-vista C: Catálogo de Personal Evaluado
         sub_c = QWidget()
         lc = QVBoxLayout(sub_c)
-        lc.setContentsMargins(8, 10, 8, 8)
+        lc.setContentsMargins(10, 12, 10, 10)
         lc.setSpacing(10)
 
         top_per_bar = QHBoxLayout()
         self.lbl_personal_stats = QLabel("Personal registrado: 0 · Técnicos PESA vinculados: 0")
         self.lbl_personal_stats.setProperty("role", "muted")
-        self.btn_sync_tecnicos = SecondaryButton("Sincronizar Técnicos")
+        self.btn_sync_tecnicos = SecondaryButton("Sincronizar Técnicos", height=34)
         self.btn_sync_tecnicos.setMinimumWidth(160)
         self.btn_sync_tecnicos.clicked.connect(self._sincronizar_tecnicos)
         top_per_bar.addWidget(self.lbl_personal_stats, 1)
@@ -984,7 +1516,9 @@ class KpiGlobalTab(QWidget):
         ph.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.tbl_personal.setColumnWidth(5, 78)
         ph.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.tbl_personal.setColumnWidth(6, self._W_ACCIONES_PERSONAL)
+        self.tbl_personal.setColumnWidth(
+            6, self._calc_acciones_col_width(("Editar", "Baja", "Eliminar"), self._W_ACCIONES_PERSONAL)
+        )
         lc.addWidget(self.tbl_personal, 1)
 
         add_per_card = QFrame()
@@ -1001,9 +1535,9 @@ class KpiGlobalTab(QWidget):
         self.cmb_nuevo_emp_usuario = QComboBox()
         self.cmb_nuevo_emp_usuario.setMinimumWidth(195)
         self.cmb_nuevo_emp_usuario.addItem("Sin cuenta PESA", None)
-        self.btn_agregar_emp = PrimaryButton("+ Agregar Colaborador")
+        self.btn_agregar_emp = PrimaryButton("+ Agregar Colaborador", height=36)
         self.btn_agregar_emp.clicked.connect(self._guardar_colaborador)
-        self.btn_cancel_emp = SecondaryButton("Cancelar")
+        self.btn_cancel_emp = SecondaryButton("Cancelar", height=36)
         self.btn_cancel_emp.setVisible(False)
         self.btn_cancel_emp.clicked.connect(self._limpiar_form_personal)
         ap_l.addWidget(self.ed_nuevo_emp_nom, 2)
@@ -1017,32 +1551,189 @@ class KpiGlobalTab(QWidget):
         self.cfg_subtabs.addTab(sub_a, "Áreas y Ponderaciones")
         self.cfg_subtabs.addTab(sub_b, "Faltas y Sub-criterios")
         self.cfg_subtabs.addTab(sub_c, "Catálogo de Personal Evaluado")
-        lay.addWidget(self.cfg_subtabs, 1)
+        self.cfg_scroll.setWidget(self.cfg_subtabs)
+        lay.addWidget(self.cfg_scroll, 1)
         return w
 
     # =========================================================================
-    # Permisos y Tema
+    # Permisos y Tema Dual (Claro y Oscuro)
     # =========================================================================
     def _sync_role_permissions(self) -> None:
         is_adm = self._is_admin()
         idx_cfg = self.subtabs.indexOf(self.tab_config_widget)
         if idx_cfg >= 0:
             self.subtabs.setTabVisible(idx_cfg, is_adm)
+            if len(self._nav_tab_btns) > idx_cfg:
+                self._nav_tab_btns[idx_cfg].setVisible(is_adm)
+            if not is_adm and self.subtabs.currentIndex() == idx_cfg:
+                self.subtabs.setCurrentIndex(0)
 
     def _on_theme_changed(self, _mode: str) -> None:
         self._apply_theme()
 
+    def _style_quick_score_buttons(self) -> None:
+        cur_val = round(float(self.sp_cap_manual.value()), 2)
+        is_dark = bool(theme_manager.is_dark)
+        brand = PALETTE.get("brand", "#C8102E")
+        surf = PALETTE.get("surface_elevated", "#F2F2F7") if is_dark else PALETTE.get("surface", "#FFFFFF")
+        brd = PALETTE.get("border_strong", "#D2D2D7")
+        fg = PALETTE.get("text_primary", "#1D1D1F")
+        hov = PALETTE.get("surface_hover", "#F2F2F7")
+        for val_int, btn in self._quick_score_btns.items():
+            active = abs(cur_val - float(val_int)) < 0.05
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {brand}; color: #FFFFFF; border: 1px solid {brand}; "
+                    "border-radius: 8px; padding: 0px 10px; font-size: 12px; font-weight: 700; min-height: 30px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {surf}; color: {fg}; border: 1px solid {brd}; "
+                    "border-radius: 8px; padding: 0px 10px; font-size: 12px; font-weight: 600; min-height: 30px; }}"
+                    f"QPushButton:hover {{ background-color: {hov}; border-color: {PALETTE.get('text_secondary', '#6E6E73')}; }}"
+                )
+
+    def _style_slider(self) -> None:
+        groove_bg = PALETTE.get("border", "#E5E5EA")
+        brand = PALETTE.get("brand", "#C8102E")
+        handle_bg = "#FFFFFF"
+        self.sld_cap_manual.setStyleSheet(
+            f"""
+            QSlider::groove:horizontal {{
+                background: {groove_bg};
+                height: 6px;
+                border-radius: 3px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {brand};
+                height: 6px;
+                border-radius: 3px;
+            }}
+            QSlider::handle:horizontal {{
+                background: {handle_bg};
+                border: 2px solid {brand};
+                width: 16px;
+                height: 16px;
+                margin: -6px 0;
+                border-radius: 9px;
+            }}
+            """
+        )
+
+    def _refresh_kpi_card_accents(self) -> None:
+        prom = float(self._resumen.get("promedio_equipo") or 0.0)
+        has_evals = int(self._resumen.get("total_evaluaciones") or 0) > 0
+        prom_sem = calcular_semaforo(prom, 90.0, 75.0) if has_evals else "SIN_DATOS"
+        mejor = self._resumen.get("mejor_desempeno") or {}
+        lider_cal = float(mejor.get("calificacion") or 0.0)
+        lider_sem = calcular_semaforo(lider_cal, 90.0, 75.0) if (mejor.get("lideres") or []) else "SIN_DATOS"
+        p_eval = int(self._resumen.get("personal_evaluado") or 0)
+        p_tot = int(self._resumen.get("total_personal_activo") or 0)
+        per_sem = "VERDE" if (p_tot > 0 and p_eval >= p_tot) else ("AMARILLO" if p_eval > 0 else "SIN_DATOS")
+
+        dist = self._resumen.get("distribucion_semaforo") or {}
+        n_v = int(dist.get("verde", 0))
+        n_a = int(dist.get("amarillo", 0))
+        n_r = int(dist.get("rojo", 0))
+        sem_global = "ROJO" if n_r > 0 else ("AMARILLO" if n_a > 0 else ("VERDE" if n_v > 0 else "SIN_DATOS"))
+
+        acc_map = {
+            "promedio": _semaforo_accent_color(prom_sem),
+            "lider": _semaforo_accent_color(lider_sem),
+            "personal": PALETTE.get("sem_blue_accent", "#2563EB") if per_sem == "AMARILLO" else _semaforo_accent_color(per_sem),
+            "semaforo": _semaforo_accent_color(sem_global),
+        }
+        for key_k, hex_c in acc_map.items():
+            bar = self._kpi_accent_bars.get(key_k)
+            if bar is not None:
+                bar.setStyleSheet(f"background-color: {hex_c}; border: none; border-radius: 2px;")
+
+        chip_styles = {
+            "verde": ("VERDE", n_v, "Verde"),
+            "amarillo": ("AMARILLO", n_a, "Amarillo"),
+            "rojo": ("ROJO", n_r, "Rojo"),
+        }
+        for ckey, (sem_k, count_v, word_l) in chip_styles.items():
+            chip = self._sem_chips.get(ckey)
+            if chip is None:
+                continue
+            bg, fg = _semaforo_pill_colors(sem_k)
+            chip.setText(f"{count_v} {word_l}")
+            chip.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; border: none; border-radius: 6px; "
+                "padding: 2px 6px; font-size: 11px; font-weight: 700;"
+            )
+
+    def _update_lider_subtitle_elide(self) -> None:
+        lb = self._kpi_subs.get("lider")
+        if lb is None:
+            return
+        max_w = max(165, lb.width() - 4 if lb.width() > 30 else 210)
+        fm = QFontMetrics(lb.font())
+        elided = fm.elidedText(self._last_lider_raw, Qt.TextElideMode.ElideRight, max_w)
+        lb.setText(elided)
+        lb.setToolTip(self._last_lider_full)
+        card = self._kpi_cards.get("lider")
+        if card is not None:
+            card.setToolTip(self._last_lider_full)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_lider_subtitle_elide()
+
     def _apply_theme(self) -> None:
+        if self._applying_theme:
+            return
+        self._applying_theme = True
         try:
             self.ring_persona.update()
             self.ring_captura.update()
+            self._refresh_kpi_card_accents()
+
+            bg_pill = PALETTE.get("surface_elevated", "#F2F2F7")
+            fg_pill = PALETTE.get("text_secondary", "#6E6E73")
+            brd_pill = PALETTE.get("border", "#E5E5EA")
+            self.lbl_cap_kpi_peso.setStyleSheet(
+                f"background-color: {bg_pill}; color: {fg_pill}; border: 1px solid {brd_pill}; "
+                "border-radius: 6px; padding: 3px 10px; font-size: 11.5px; font-weight: 600;"
+            )
+
+            bg_am, fg_am = _semaforo_pill_colors("AMARILLO")
+            self.lbl_edit_notice.setStyleSheet(
+                f"background-color: {bg_am}; color: {fg_am}; border: none; border-radius: 6px; "
+                "padding: 4px 10px; font-size: 11.5px; font-weight: 700;"
+            )
+
+            for card in self._cap_fault_cards:
+                card.refresh_style()
+
+            self._style_quick_score_buttons()
+            self._style_slider()
+
+            box_bg = PALETTE.get("surface_elevated", "#F2F2F7")
+            box_brd = PALETTE.get("border", "#E5E5EA")
+            self.aporte_highlight_box.setStyleSheet(
+                f"background-color: {box_bg}; border: 1px solid {box_brd}; border-radius: 8px;"
+            )
+            self.lbl_aporte_caption.setStyleSheet(
+                f"color: {PALETTE.get('text_primary', '#1D1D1F')}; font-size: 12.5px; "
+                "font-weight: 600; background: transparent; border: none;"
+            )
+            self.lbl_cap_impacto_pond.setStyleSheet(
+                f"color: {PALETTE.get('text_primary', '#1D1D1F')}; font-size: 14px; "
+                "font-weight: 700; background: transparent; border: none;"
+            )
+
             if self._resumen:
                 self._render_ranking(self._resumen.get("ranking") or [])
             if self._evaluaciones:
                 self._render_historial()
             self._actualizar_suma_pesos()
+            self._recalcular_preview_captura()
         except RuntimeError:
             pass
+        finally:
+            self._applying_theme = False
 
     # =========================================================================
     # SWR + Carga y Acciones 100% Asíncronas en QThreadPool
@@ -1062,6 +1753,10 @@ class KpiGlobalTab(QWidget):
         self._search_timer.stop()
         self._load_seq += 1
         self._action_seq += 1
+        try:
+            theme_manager.unsubscribe(self._on_theme_changed)
+        except Exception:
+            pass
 
     def _on_filter_changed(self, _idx: int = 0) -> None:
         self._current_page = 1
@@ -1196,20 +1891,32 @@ class KpiGlobalTab(QWidget):
         p_tot = int(self._resumen.get("total_personal_activo") or p_eval)
         dist = self._resumen.get("distribucion_semaforo") or {}
 
+        per_txt = str(self.cmb_periodo.currentText() or "").strip() or "Todos los periodos"
+        per_sub = "Evaluación global · Todos los periodos" if per_txt.lower().startswith("todos") else f"Periodo {per_txt}"
         self._kpi_vals["promedio"].setText(f"{prom:.2f}%")
-        lideres = mejor.get("lideres") or []
-        lider_txt = lideres[0] if len(lideres) == 1 else (mejor.get("texto") or "—")
-        full_lider = mejor.get("texto") or lider_txt
-        self._kpi_vals["lider"].setText(lider_txt if len(lider_txt) <= 28 else (lider_txt[:25] + "…"))
-        self._kpi_vals["lider"].setToolTip(full_lider)
-        self._kpi_subs["lider"].setText(
-            f"Calificación: {float(mejor.get('calificacion') or 0.0):.2f}%" if lideres else "Sin evaluaciones"
-        )
+        self._kpi_subs["promedio"].setText(per_sub)
+
+        lideres = list(mejor.get("lideres") or [])
+        lider_score = float(mejor.get("calificacion") or 0.0)
+        self._kpi_vals["lider"].setText(f"{lider_score:.1f}%" if lideres else "—")
+        if len(lideres) == 1:
+            self._last_lider_raw = str(lideres[0])
+            self._last_lider_full = f"{lideres[0]} ({lider_score:.2f}%)"
+        elif len(lideres) > 1:
+            joined = ", ".join(str(x) for x in lideres)
+            self._last_lider_raw = f"{len(lideres)} empatados: {joined}"
+            self._last_lider_full = f"{len(lideres)} empatados ({lider_score:.2f}%): {joined}"
+        else:
+            self._last_lider_raw = "Sin evaluaciones"
+            self._last_lider_full = "Sin evaluaciones registradas en el periodo"
+        self._update_lider_subtitle_elide()
+
         self._kpi_vals["personal"].setText(f"{p_eval} / {p_tot}")
         self._kpi_subs["personal"].setText(f"{int(self._resumen.get('total_evaluaciones') or 0)} evaluaciones registradas")
         self._kpi_vals["semaforo"].setText(
             f"{int(dist.get('verde', 0))}V · {int(dist.get('amarillo', 0))}A · {int(dist.get('rojo', 0))}R"
         )
+        self._refresh_kpi_card_accents()
 
         ranking = self._resumen.get("ranking") or []
         self._render_ranking(ranking)
@@ -1222,6 +1929,7 @@ class KpiGlobalTab(QWidget):
             self.tbl_desglose_kpi.setRowCount(0)
 
         self._render_historial()
+        self._actualizar_contexto_colaborador()
         self.lbl_pag_info.setText(f"Página {self._current_page} de {self._total_pages} · {total} registros")
         self.btn_prev.setEnabled(self._current_page > 1)
         self.btn_next.setEnabled(self._current_page < self._total_pages)
@@ -1358,6 +2066,7 @@ class KpiGlobalTab(QWidget):
                 wrap_b = QWidget()
                 bl = QHBoxLayout(wrap_b)
                 bl.setContentsMargins(4, 2, 4, 2)
+                bl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 bl.addWidget(badge)
                 self.tbl_ranking.setCellWidget(row_idx, col_c + 2, wrap_b)
 
@@ -1418,6 +2127,12 @@ class KpiGlobalTab(QWidget):
 
     def _render_historial(self) -> None:
         is_adm = self._is_admin()
+        self.tbl_historial.setColumnWidth(
+            7, self._calc_acciones_col_width(("Editar", "Eliminar"), self._W_ACCIONES_COL)
+        )
+        kpi_by_id = {
+            int(k["id"]): k for k in (self._config.get("kpis") or []) if k.get("id") is not None
+        }
         self.tbl_historial.setUpdatesEnabled(False)
         try:
             self.tbl_historial.setRowCount(0)
@@ -1430,9 +2145,26 @@ class KpiGlobalTab(QWidget):
                 self.tbl_historial.setItem(idx, 2, QTableWidgetItem(str(ev.get("kpi_nombre") or ev.get("kpi_codigo") or "")))
                 self.tbl_historial.setItem(idx, 3, QTableWidgetItem(str(ev.get("referencia_externa") or "—")))
 
-                it_pt = QTableWidgetItem(f"{float(ev.get('puntaje_normalizado') or 0):.1f}%")
-                it_pt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tbl_historial.setItem(idx, 4, it_pt)
+                pt_val = float(ev.get("puntaje_normalizado") or 0.0)
+                kmeta = kpi_by_id.get(int(ev.get("kpi_id") or 0))
+                meta_v = float(kmeta.get("meta_objetivo") or 90.0) if kmeta else 90.0
+                meta_a = float(kmeta.get("umbral_amarillo") or 75.0) if kmeta else 75.0
+                sem_ev = calcular_semaforo(pt_val, meta_v, meta_a)
+                p_bg, p_fg = _semaforo_pill_colors(sem_ev)
+
+                pt_wrap = QWidget()
+                pt_lay = QHBoxLayout(pt_wrap)
+                pt_lay.setContentsMargins(6, 4, 6, 4)
+                pt_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pt_pill = QLabel(f"{pt_val:.1f}%")
+                pt_pill.setProperty("pesa_skip_qss_adapt", True)
+                pt_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pt_pill.setStyleSheet(
+                    f"background-color: {p_bg}; color: {p_fg}; border: none; border-radius: 6px; "
+                    "padding: 3px 10px; font-size: 11.5px; font-weight: 700;"
+                )
+                pt_lay.addWidget(pt_pill)
+                self.tbl_historial.setCellWidget(idx, 4, pt_wrap)
 
                 ev_por = str(ev.get("evaluado_por_nombre") or "—")
                 if ev.get("evaluado_por_rol"):
@@ -1444,21 +2176,20 @@ class KpiGlobalTab(QWidget):
                 acc_l = QHBoxLayout(acc_box)
                 acc_l.setContentsMargins(4, 4, 4, 4)
                 acc_l.setSpacing(6)
+                acc_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 eid_val = int(ev["id"])
                 is_deleting = eid_val in self._deleting_eval_ids
-                btn_ed = self._make_table_btn("Editar", min_w=72)
+                btn_ed = self._make_table_btn("Editar", min_w=64)
                 btn_ed.setEnabled(not is_deleting)
                 btn_ed.clicked.connect(lambda _c=False, item=dict(ev): self._cargar_para_editar(item))
                 acc_l.addWidget(btn_ed)
                 if is_adm:
-                    btn_del = self._make_table_btn("..." if is_deleting else "Eliminar", min_w=80)
+                    btn_del = self._make_table_btn("..." if is_deleting else "Eliminar", min_w=64)
                     btn_del.setEnabled(not is_deleting)
                     btn_del.clicked.connect(
                         lambda _c=False, eid=eid_val, bd=btn_del, be=btn_ed: self._eliminar_evaluacion(eid, bd, be)
                     )
                     acc_l.addWidget(btn_del)
-                else:
-                    acc_l.addStretch()
                 self.tbl_historial.setCellWidget(idx, 7, acc_box)
         finally:
             self.tbl_historial.setUpdatesEnabled(True)
@@ -1512,7 +2243,8 @@ class KpiGlobalTab(QWidget):
 
             q_wrap = QWidget()
             ql = QHBoxLayout(q_wrap)
-            ql.setContentsMargins(6, 6, 6, 6)
+            ql.setContentsMargins(6, 4, 6, 4)
+            ql.setAlignment(Qt.AlignmentFlag.AlignCenter)
             btn_q = self._make_table_btn("Quitar", min_w=76)
             btn_q.clicked.connect(lambda _c=False, xid=kid, nom=str(k.get("nombre") or ""): self._quitar_kpi(xid, nom))
             ql.addWidget(btn_q)
@@ -1522,10 +2254,16 @@ class KpiGlobalTab(QWidget):
         self._actualizar_suma_pesos()
 
     def _actualizar_suma_pesos(self) -> None:
+        track = PALETTE.get("surface_elevated", "#F2F2F7")
         if not self._cfg_weight_inputs:
             self.lbl_cfg_suma.setText("Suma total: 0.00% (agrega KPIs para esta área)")
             self.lbl_cfg_suma.setStyleSheet(
                 f"color: {PALETTE.get('text_secondary', '#6E6E73')}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+            )
+            self.bar_cfg_suma.setValue(0)
+            self.bar_cfg_suma.setStyleSheet(
+                f"QProgressBar {{ background-color: {track}; border: none; border-radius: 4px; }}"
+                f"QProgressBar::chunk {{ background-color: {PALETTE.get('border_strong', '#D2D2D7')}; border-radius: 4px; }}"
             )
             self.btn_guardar_pesos.setEnabled(False)
             return
@@ -1541,16 +2279,23 @@ class KpiGlobalTab(QWidget):
             for kid, (ed_nom, sp_w, sp_m, sp_u) in self._cfg_weight_inputs.items()
         ]
         ok, suma, msg = validar_ponderaciones_area(payload_check)
+        self.bar_cfg_suma.setValue(max(0, min(100, int(round(suma)))))
         if ok:
+            chunk_c = PALETTE.get("sem_green_accent", "#16A34A")
             self.lbl_cfg_suma.setText(f"Suma total: {suma:.2f}% — Cuadrada (100.00%)")
             self.lbl_cfg_suma.setStyleSheet(
-                f"color: {PALETTE.get('dot_green', '#34C759')}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+                f"color: {PALETTE.get('sem_green_fg', '#15803D')}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
             )
         else:
+            chunk_c = PALETTE.get("sem_amber_accent", "#D97706") if suma < 100.0 else PALETTE.get("sem_red_accent", "#C8102E")
             self.lbl_cfg_suma.setText(f"Suma total: {suma:.2f}% — {msg}")
             self.lbl_cfg_suma.setStyleSheet(
-                f"color: {PALETTE.get('dot_red', '#C8102E')}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+                f"color: {PALETTE.get('sem_red_fg', '#C8102E')}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
             )
+        self.bar_cfg_suma.setStyleSheet(
+            f"QProgressBar {{ background-color: {track}; border: none; border-radius: 4px; }}"
+            f"QProgressBar::chunk {{ background-color: {chunk_c}; border-radius: 4px; }}"
+        )
         self.btn_guardar_pesos.setEnabled(ok)
 
     def _sync_cfg_crit_kpi_combo(self) -> None:
@@ -1596,8 +2341,9 @@ class KpiGlobalTab(QWidget):
 
             acc = QWidget()
             al = QHBoxLayout(acc)
-            al.setContentsMargins(4, 4, 4, 4)
+            al.setContentsMargins(6, 4, 6, 4)
             al.setSpacing(6)
+            al.setAlignment(Qt.AlignmentFlag.AlignCenter)
             btn_g = self._make_table_btn("Guardar", min_w=76)
             btn_g.clicked.connect(lambda _c=False, xcid=cid: self._guardar_criterio_existente(xcid))
             btn_q = self._make_table_btn("Quitar", min_w=74)
@@ -1643,8 +2389,9 @@ class KpiGlobalTab(QWidget):
 
             acc = QWidget()
             al = QHBoxLayout(acc)
-            al.setContentsMargins(4, 4, 4, 4)
+            al.setContentsMargins(6, 4, 6, 4)
             al.setSpacing(6)
+            al.setAlignment(Qt.AlignmentFlag.AlignCenter)
             btn_ed = self._make_table_btn("Editar", min_w=72)
             btn_ed.clicked.connect(lambda _c=False, item=dict(emp): self._cargar_emp_editar(item))
             btn_tog = self._make_table_btn("Baja" if act else "Alta", min_w=68)
@@ -1657,11 +2404,20 @@ class KpiGlobalTab(QWidget):
             self.tbl_personal.setCellWidget(idx, 6, acc)
 
     # =========================================================================
-    # Captura y Edición de Evaluaciones
+    # Captura y Edición de Evaluaciones (layout seguro, recálculo en vivo)
     # =========================================================================
     def _ir_a_nueva_evaluacion(self) -> None:
         self._limpiar_formulario_captura()
         self.subtabs.setCurrentIndex(1)
+
+    def _get_selected_cap_kpi(self) -> Optional[Dict[str, Any]]:
+        kpi_id = self.cb_cap_kpi.currentData()
+        if kpi_id is None:
+            return None
+        return next(
+            (k for k in (self._config.get("kpis") or []) if k.get("id") is not None and int(k["id"]) == int(kpi_id)),
+            None,
+        )
 
     def _on_cap_area_changed(self, _idx: int = 0) -> None:
         area_id = self.cb_cap_area.currentData()
@@ -1673,9 +2429,20 @@ class KpiGlobalTab(QWidget):
             k for k in (self._config.get("kpis") or [])
             if k.get("activo", True) and (area_id is None or int(k.get("area_id") or 0) == int(area_id))
         ]
-        self.cb_cap_emp.clear()
-        for e in emps:
-            self.cb_cap_emp.addItem(f"{e['nombre_completo']} ({e.get('puesto','')})", int(e["id"]))
+
+        prev_emp = self.cb_cap_emp.currentData()
+        self.cb_cap_emp.blockSignals(True)
+        try:
+            self.cb_cap_emp.clear()
+            for e in emps:
+                puesto = str(e.get("puesto") or "").strip()
+                lbl = f"{e['nombre_completo']} · {puesto}" if puesto else str(e["nombre_completo"])
+                self.cb_cap_emp.addItem(lbl, int(e["id"]))
+            idx_e = self.cb_cap_emp.findData(prev_emp)
+            if idx_e >= 0:
+                self.cb_cap_emp.setCurrentIndex(idx_e)
+        finally:
+            self.cb_cap_emp.blockSignals(False)
 
         self.cb_cap_kpi.blockSignals(True)
         try:
@@ -1684,85 +2451,197 @@ class KpiGlobalTab(QWidget):
                 self.cb_cap_kpi.addItem(f"{k['nombre']} ({float(k.get('peso_porcentaje') or 0):g}%)", int(k["id"]))
         finally:
             self.cb_cap_kpi.blockSignals(False)
+
         self._on_cap_kpi_changed()
+        self._actualizar_contexto_colaborador()
 
     def _on_cap_kpi_changed(self, _idx: int = 0) -> None:
-        kpi_id = self.cb_cap_kpi.currentData()
-        for i in reversed(range(self.crit_layout.count())):
-            it = self.crit_layout.itemAt(i)
-            if it and it.widget():
-                it.widget().setParent(None)
-                it.widget().deleteLater()
+        _clear_layout(self.crit_grid_layout)
         self._cap_checks.clear()
+        self._cap_fault_cards.clear()
+        self._manual_override = False
 
-        kpi = next((k for k in (self._config.get("kpis") or []) if int(k["id"]) == int(kpi_id or 0)), None)
+        kpi = self._get_selected_cap_kpi()
         if kpi:
-            self.lbl_cap_kpi_peso.setText(
-                f"Ponderación del KPI: {float(kpi.get('peso_porcentaje') or 0):g}%  ·  "
-                f"Meta Verde ≥ {float(kpi.get('meta_objetivo') or 90):g}%  ·  "
-                f"Amarillo ≥ {float(kpi.get('umbral_amarillo') or 75):g}%"
-            )
+            peso = float(kpi.get("peso_porcentaje") or 0.0)
+            meta_v = float(kpi.get("meta_objetivo") or 90.0)
+            meta_a = float(kpi.get("umbral_amarillo") or 75.0)
+            self.lbl_cap_kpi_peso.setText(f"Peso: {peso:g}% · Verde ≥ {meta_v:g}% · Amarillo ≥ {meta_a:g}%")
         else:
-            self.lbl_cap_kpi_peso.setText("Ponderación del KPI: —")
+            self.lbl_cap_kpi_peso.setText("Peso: — · Verde ≥ — · Amarillo ≥ —")
 
         criterios = [c for c in (kpi.get("criterios") or []) if c.get("activo", True)] if kpi else []
         has_crit = len(criterios) > 0
-        self.sp_cap_manual.setEnabled(not has_crit)
-        self.btn_todo_bien.setVisible(has_crit)
+        self.crit_cards_wrap.setVisible(has_crit)
+        self.quick_score_wrap.setVisible(not has_crit)
 
-        for c in criterios:
+        if has_crit:
+            self.lbl_cap_manual_title.setText("Ajuste manual (0–100%):")
+            self.lbl_cap_manual_hint.setText("Sincronizado con faltas marcadas (editable si requieres ajuste manual)")
+        else:
+            self.lbl_cap_manual_title.setText("Puntaje exacto (0–100%):")
+            self.lbl_cap_manual_hint.setText("Usa botones rápidos, deslizador o captura un valor exacto")
+
+        for idx, c in enumerate(criterios):
             cid = int(c["id"])
             nom = str(c["nombre_criterio"])
             pts = abs(float(c.get("puntos_maximos") or 0.0))
-            chk = QCheckBox(f"{nom}  (-{pts:g}%)")
-            chk.stateChanged.connect(self._recalcular_preview_captura)
-            self.crit_layout.addWidget(chk)
-            self._cap_checks.append((cid, nom, pts, chk))
-        self.crit_layout.addStretch()
+            card = _FaultOptionCard(cid, nom, pts)
+            card.checkbox.stateChanged.connect(self._on_fault_check_toggled)
+            self.crit_grid_layout.addWidget(card, idx // 2, idx % 2)
+            self._cap_checks.append((cid, nom, pts, card.checkbox))
+            self._cap_fault_cards.append(card)
+
+        self._set_score_controls(100.0)
+        self._recalcular_preview_captura()
+
+    def _set_score_controls(self, val: float) -> None:
+        clamped = max(0.0, min(100.0, float(val)))
+        self._syncing_score_controls = True
+        try:
+            self.sp_cap_manual.blockSignals(True)
+            self.sp_cap_manual.setValue(clamped)
+            self.sp_cap_manual.blockSignals(False)
+
+            self.sld_cap_manual.blockSignals(True)
+            self.sld_cap_manual.setValue(int(round(clamped)))
+            self.sld_cap_manual.blockSignals(False)
+        finally:
+            self._syncing_score_controls = False
+        self._style_quick_score_buttons()
+
+    def _on_fault_check_toggled(self, _state: int = 0) -> None:
+        self._manual_override = False
+        for card in self._cap_fault_cards:
+            card.refresh_style()
+        self._recalcular_preview_captura()
+
+    def _aplicar_puntaje_rapido(self, val: float) -> None:
+        self._manual_override = bool(self._cap_checks)
+        self._set_score_controls(val)
+        self._recalcular_preview_captura()
+
+    def _on_slider_cap_changed(self, val: int) -> None:
+        if self._syncing_score_controls:
+            return
+        self._set_score_controls(float(val))
+        self._recalcular_preview_captura()
+
+    def _on_spin_cap_changed(self, val: float) -> None:
+        if self._syncing_score_controls:
+            return
+        if self._cap_checks:
+            self._manual_override = True
+        self._syncing_score_controls = True
+        try:
+            self.sld_cap_manual.blockSignals(True)
+            self.sld_cap_manual.setValue(int(round(max(0.0, min(100.0, float(val))))))
+            self.sld_cap_manual.blockSignals(False)
+        finally:
+            self._syncing_score_controls = False
+        self._style_quick_score_buttons()
         self._recalcular_preview_captura()
 
     def _marcar_todo_bien(self) -> None:
         for _, _, _, chk in self._cap_checks:
+            chk.blockSignals(True)
             chk.setChecked(False)
+            chk.blockSignals(False)
+        for card in self._cap_fault_cards:
+            card.refresh_style()
+        self._manual_override = False
+        self._set_score_controls(100.0)
         self._recalcular_preview_captura()
 
     def _recalcular_preview_captura(self) -> float:
-        kpi_id = self.cb_cap_kpi.currentData()
-        kpi = next((k for k in (self._config.get("kpis") or []) if int(k["id"]) == int(kpi_id or 0)), None)
+        kpi = self._get_selected_cap_kpi()
         meta_obj = float(kpi.get("meta_objetivo") or 90.0) if kpi else 90.0
         umbral_am = float(kpi.get("umbral_amarillo") or 75.0) if kpi else 75.0
         peso_kpi = float(kpi.get("peso_porcentaje") or 0.0) if kpi else 0.0
+        kpi_nom = str(kpi.get("nombre") or "—") if kpi else "—"
 
-        if self._cap_checks:
+        if self._cap_checks and not self._manual_override:
             selected = [{"nombre_criterio": nom, "puntos_maximos": pts} for _, nom, pts, chk in self._cap_checks if chk.isChecked()]
-            puntaje, desc, resumen = calcular_puntaje_desde_criterios(selected)
+            puntaje, desc, _resumen = calcular_puntaje_desde_criterios(selected)
+            self._set_score_controls(puntaje)
+            if selected:
+                pen_txt = f"-{desc:g} pts · " + ", ".join(s["nombre_criterio"] for s in selected)
+            else:
+                pen_txt = "Sin faltas (0 pts)"
         else:
-            puntaje = round(self.sp_cap_manual.value(), 2)
-            desc = round(100.0 - puntaje, 2)
-            resumen = "Captura manual (0–100)"
+            puntaje = round(float(self.sp_cap_manual.value()), 2)
+            desc = round(max(0.0, 100.0 - puntaje), 2)
+            pen_txt = "Sin faltas (0 pts)" if desc <= 0 else f"-{desc:g} pts · Calificación manual"
+
         sem = calcular_semaforo(puntaje, meta_obj, umbral_am)
         self.ring_captura.set_value(puntaje, _semaforo_label(sem), sem)
-        self.badge_captura.set_status(_semaforo_label(sem), _semaforo_dot_color(sem))
+        self.badge_captura.set_status(_semaforo_level_text(sem), _semaforo_dot_color(sem))
+
+        self.lbl_pv_kpi_nombre.setText(kpi_nom)
+        self.lbl_pv_peso.setText(f"{peso_kpi:.1f}%")
+        self.lbl_pv_metas.setText(f"≥ {meta_obj:g}% / ≥ {umbral_am:g}%")
+
         aporte = round((puntaje * peso_kpi) / 100.0, 2) if peso_kpi > 0 else 0.0
-        self.lbl_cap_impacto_pond.setText(f"Aporte ponderado: {aporte:.2f} / {peso_kpi:g} pts")
-        self.lbl_cap_descuento.setText(f"Descuento: -{desc:g} pts · {resumen}")
+        self.lbl_cap_impacto_pond.setText(f"{aporte:.2f} / {peso_kpi:.2f} pts")
+        self.lbl_cap_descuento.setText(pen_txt)
+        self._style_quick_score_buttons()
         return puntaje
+
+    def _actualizar_contexto_colaborador(self, _idx: int = 0) -> None:
+        emp_id = self.cb_cap_emp.currentData()
+        if emp_id is None:
+            self.lbl_ctx_emp_nombre.setText("Sin colaborador seleccionado")
+            self.lbl_ctx_emp_puesto.setText("Agrega o selecciona un colaborador activo")
+            self.lbl_ctx_prom.setText("Primera evaluación en el periodo")
+            self.lbl_ctx_evals.setText("0 evaluaciones")
+            self.lbl_ctx_rank.setText("Sin clasificar")
+            return
+
+        eid = int(emp_id)
+        area_by_id = {int(a["id"]): str(a.get("nombre") or "") for a in (self._config.get("areas") or []) if a.get("id") is not None}
+        emp = next((e for e in (self._config.get("personal") or []) if e.get("id") is not None and int(e["id"]) == eid), None)
+        nombre = str(emp.get("nombre_completo") or "Colaborador") if emp else "Colaborador"
+        puesto = str(emp.get("puesto") or "").strip() if emp else ""
+        area_nom = str(emp.get("area_nombre") or area_by_id.get(int(emp.get("area_id") or 0), "")) if emp else ""
+
+        self.lbl_ctx_emp_nombre.setText(nombre)
+        puesto_line = " · ".join(p for p in (puesto, area_nom) if p)
+        self.lbl_ctx_emp_puesto.setText(puesto_line or "Sin puesto registrado")
+
+        ranking = self._resumen.get("ranking") or []
+        rk_row = next((r for r in ranking if r.get("empleado_id") is not None and int(r["empleado_id"]) == eid), None)
+        if rk_row is not None:
+            cal = float(rk_row.get("calificacion") or 0.0)
+            n_ev = int(rk_row.get("total_evaluaciones") or 0)
+            pos = int(rk_row.get("posicion") or 0)
+            self.lbl_ctx_prom.setText(f"{cal:.2f}%")
+            self.lbl_ctx_evals.setText(f"{n_ev} evaluación" if n_ev == 1 else f"{n_ev} evaluaciones")
+            self.lbl_ctx_rank.setText(f"#{pos} de {len(ranking)}" if pos > 0 else "Sin clasificar")
+        else:
+            self.lbl_ctx_prom.setText("Primera evaluación en el periodo")
+            self.lbl_ctx_evals.setText("0 evaluaciones")
+            self.lbl_ctx_rank.setText("Sin clasificar")
 
     def _limpiar_formulario_captura(self) -> None:
         self._editing_eval_id = None
+        self._manual_override = False
         self.lbl_cap_mode.setText("Registrar Evaluación de Desempeño")
         self.btn_guardar_eval.setText("Guardar Evaluación")
+        self.lbl_edit_notice.setVisible(False)
         self.btn_cancel_edit.setVisible(False)
-        self.ed_cap_fecha.setText(ahora_mexico_naive().date().isoformat())
+        now_d = ahora_mexico_naive().date()
+        self.ed_cap_fecha.setDate(QDate(now_d.year, now_d.month, now_d.day))
         self.ed_cap_ref.clear()
         self.ed_cap_obs.clear()
-        self.sp_cap_manual.setValue(100.0)
         self._marcar_todo_bien()
+        self._actualizar_contexto_colaborador()
 
     def _cargar_para_editar(self, ev: Dict[str, Any]) -> None:
         self._editing_eval_id = int(ev["id"])
-        self.lbl_cap_mode.setText(f"Editando Evaluación #{self._editing_eval_id}")
+        self.lbl_cap_mode.setText(f"Editar Evaluación #{self._editing_eval_id}")
         self.btn_guardar_eval.setText("Actualizar Evaluación")
+        self.lbl_edit_notice.setText(f"Editando evaluación #{self._editing_eval_id}")
+        self.lbl_edit_notice.setVisible(True)
         self.btn_cancel_edit.setVisible(True)
 
         idx_ar = self.cb_cap_area.findData(int(ev.get("area_id") or 0))
@@ -1775,15 +2654,33 @@ class KpiGlobalTab(QWidget):
         if idx_kp >= 0:
             self.cb_cap_kpi.setCurrentIndex(idx_kp)
 
-        self.ed_cap_fecha.setText(str(ev.get("fecha_evento") or "")[:10])
+        fecha_str = str(ev.get("fecha_evento") or "")[:10]
+        qd = QDate.fromString(fecha_str, "yyyy-MM-dd")
+        if qd.isValid():
+            self.ed_cap_fecha.setDate(qd)
         self.ed_cap_ref.setText(str(ev.get("referencia_externa") or ""))
-        self.ed_cap_obs.setText(str(ev.get("comentario") or ""))
+        self.ed_cap_obs.setPlainText(str(ev.get("comentario") or ""))
+
         cids = set(int(c) for c in (ev.get("criterios_ids") or []))
         for cid, _, _, chk in self._cap_checks:
+            chk.blockSignals(True)
             chk.setChecked(cid in cids)
+            chk.blockSignals(False)
+        for card in self._cap_fault_cards:
+            card.refresh_style()
+
+        pt_ev = float(ev.get("puntaje_normalizado") or 100.0)
         if not self._cap_checks:
-            self.sp_cap_manual.setValue(float(ev.get("puntaje_normalizado") or 100.0))
+            self._manual_override = False
+            self._set_score_controls(pt_ev)
+        elif not cids and pt_ev < 99.99:
+            self._manual_override = True
+            self._set_score_controls(pt_ev)
+        else:
+            self._manual_override = False
+
         self._recalcular_preview_captura()
+        self._actualizar_contexto_colaborador()
         self.subtabs.setCurrentIndex(1)
 
     def _guardar_evaluacion(self) -> None:
@@ -1792,16 +2689,17 @@ class KpiGlobalTab(QWidget):
         if not emp_id or not kpi_id:
             QMessageBox.warning(self, "Datos requeridos", "Selecciona colaborador y KPI antes de guardar.")
             return
-        cids = [cid for cid, _, _, chk in self._cap_checks if chk.isChecked()]
+        use_criterios = bool(self._cap_checks and not self._manual_override)
+        cids = [cid for cid, _, _, chk in self._cap_checks if chk.isChecked()] if use_criterios else []
         payload = {
             "area_id": self.cb_cap_area.currentData(),
             "empleado_id": int(emp_id),
             "kpi_id": int(kpi_id),
-            "fecha_evento": self.ed_cap_fecha.text().strip(),
+            "fecha_evento": self.ed_cap_fecha.date().toString("yyyy-MM-dd"),
             "referencia_externa": self.ed_cap_ref.text().strip() or None,
             "criterios_ids": cids,
-            "puntaje_manual": None if self._cap_checks else float(self.sp_cap_manual.value()),
-            "comentario": self.ed_cap_obs.text().strip() or None,
+            "puntaje_manual": None if use_criterios else float(self.sp_cap_manual.value()),
+            "comentario": self.ed_cap_obs.toPlainText().strip() or None,
         }
         edit_id = self._editing_eval_id
         if edit_id is not None:
