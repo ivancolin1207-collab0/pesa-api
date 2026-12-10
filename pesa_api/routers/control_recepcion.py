@@ -54,6 +54,8 @@ from services.control_recepcion_service import (  # noqa: E402
     agrupar_ordenes_control_recepcion,
     agrupar_y_filtrar_historial_descargas,
     calcular_kpis_control_recepcion,
+    construir_busqueda_facturas,
+    exportar_buscador_facturas_xlsx_bytes,
     exportar_control_recepcion_xlsx_bytes,
     filtrar_filas_control_recepcion,
     formatear_tipo_servicio_recepcion,
@@ -1418,4 +1420,269 @@ async def patch_control_recepcion(
         body=body,
         db=db,
         current_user=current_user,
+    )
+
+
+async def ejecutar_buscar_facturas(
+    db,
+    current_user: dict,
+    *,
+    factura: str = "",
+    cliente_id: Optional[int] = None,
+    cliente: str = "",
+    planta: str = "",
+    servicio: str = "",
+    folio: str = "",
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    estado: str = "facturadas",
+    page: int = 1,
+    limit: int = 35,
+) -> dict[str, Any]:
+    """Lógica compartida del endpoint GET /api/recepcion/buscar-facturas."""
+    if not puede_descargar_recepcion(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Buscador de Facturas es exclusivo para Admin, Recepción o Logística.",
+        )
+
+    await _asegurar_tabla_control_recepcion(db)
+    desde_dt = _parse_iso_date_param(desde, "desde")
+    hasta_dt = _parse_iso_date_param(hasta, "hasta")
+
+    ov_raw = await db.fetch(
+        """
+        SELECT grupo_key, factura_estatus, certificado_bs, confirmacion_os,
+               confirmacion_os_por, confirmacion_os_fecha::text AS confirmacion_os_fecha,
+               check_escaneada_manual, notas_recepcion,
+               updated_at::text AS updated_at, updated_by
+        FROM control_recepcion
+        """
+    )
+    overrides = {str(r["grupo_key"]): dict(r) for r in (ov_raw or []) if r and r.get("grupo_key")}
+
+    descargas_by_folio: dict[str, dict[str, Any]] = {}
+    descargas_by_grupo: dict[str, dict[str, Any]] = {}
+    try:
+        df_raw = await db.fetch(
+            """
+            SELECT UPPER(TRIM(folio)) AS k,
+                   MAX(descargado_at)::text AS ultimo_descargado_at,
+                   (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                   COUNT(*)::int AS total_descargas
+            FROM recepcion_descargas
+            WHERE COALESCE(TRIM(folio), '') <> ''
+              AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+            GROUP BY UPPER(TRIM(folio))
+            """
+        )
+        for r in df_raw or []:
+            rd = dict(r)
+            if rd.get("k"):
+                descargas_by_folio[str(rd["k"])] = {
+                    "ultimo_descargado_at": rd.get("ultimo_descargado_at"),
+                    "ultimo_descargado_por": rd.get("ultimo_descargado_por") or "",
+                    "total_descargas": int(rd.get("total_descargas") or 0),
+                }
+        dg_raw = await db.fetch(
+            """
+            SELECT UPPER(TRIM(grupo_key)) AS k,
+                   MAX(descargado_at)::text AS ultimo_descargado_at,
+                   (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                   COUNT(DISTINCT COALESCE(NULLIF(TRIM(evento_uuid), ''), id::text))::int AS total_descargas
+            FROM recepcion_descargas
+            WHERE COALESCE(TRIM(grupo_key), '') <> ''
+              AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+            GROUP BY UPPER(TRIM(grupo_key))
+            """
+        )
+        for r in dg_raw or []:
+            rd = dict(r)
+            if rd.get("k"):
+                descargas_by_grupo[str(rd["k"])] = {
+                    "ultimo_descargado_at": rd.get("ultimo_descargado_at"),
+                    "ultimo_descargado_por": rd.get("ultimo_descargado_por") or "",
+                    "total_descargas": int(rd.get("total_descargas") or 0),
+                }
+    except Exception as exc_d:
+        logger.debug("Consulta recepcion_descargas en buscar-facturas omitida: %s", exc_d)
+
+    def _build_sql(include_created_at: bool = True) -> str:
+        creado_expr = (
+            "COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text"
+            if include_created_at
+            else "COALESCE(os.creado_formato_at, os.fecha::timestamp)::text"
+        )
+        return f"""
+        SELECT sub.*
+        FROM (
+            SELECT DISTINCT ON (os.folio_os)
+                os.id,
+                os.folio_os,
+                os.fecha AS _fecha_sort,
+                os.fecha::text AS fecha,
+                {creado_expr} AS creado_formato_at,
+                COALESCE(os.creado_por, '') AS creado_por,
+                os.firmado_at::text AS firmado_at,
+                os.id_lote,
+                os.modalidad,
+                os.estado,
+                COALESCE(os.estatus, os.estado) AS estatus,
+                COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                os.id_tecnico,
+                os.id_cliente,
+                os.sucursal_id,
+                COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
+                COALESCE(
+                    cl.razon_social,
+                    CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+                         THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
+                         ELSE 'Sin cliente' END
+                ) AS empresa,
+                COALESCE(suc.nombre_sucursal, '') AS sucursal_nombre,
+                COALESCE(suc.direccion, '') AS sucursal_direccion,
+                COALESCE(cl.direccion, '') AS cliente_direccion,
+                COALESCE(os.ubicacion, '') AS ubicacion,
+                COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                COALESCE(os.id_equipo, '') AS id_equipo,
+                COALESCE(os.modelo, '') AS modelo,
+                os.datos_tecnicos_json,
+                COALESCE(os.numero_cca, '') AS numero_cca,
+                COALESCE(os.numero_dve, '') AS numero_dve,
+                (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+                 OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+                EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
+                os.pdf_path,
+                os.pdf_url
+            FROM ordenes_servicio os
+            LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social, direccion FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) suc ON os.sucursal_id = suc.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+            LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts ON os.id_tipo_servicio = ts.id
+            WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
+              AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%'
+              AND (os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+              AND (os.estatus IS NULL OR UPPER(TRIM(os.estatus)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+            ORDER BY os.folio_os, os.id DESC
+        ) sub
+        ORDER BY sub._fecha_sort DESC NULLS LAST, sub.id DESC
+        LIMIT 3000
+        """
+
+    try:
+        rows_raw = await db.fetch(_build_sql(True))
+    except Exception:
+        rows_raw = await db.fetch(_build_sql(False))
+    ordenes_rows = [dict(r) for r in (rows_raw or [])]
+
+    return construir_busqueda_facturas(
+        ordenes_rows,
+        overrides,
+        descargas_by_folio=descargas_by_folio,
+        descargas_by_grupo=descargas_by_grupo,
+        factura=factura,
+        cliente_id=cliente_id,
+        cliente=cliente,
+        planta=planta,
+        servicio=servicio,
+        folio=folio,
+        desde=desde_dt,
+        hasta=hasta_dt,
+        estado=estado,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/buscar-facturas",
+    summary="Buscador de Facturas agrupado por (factura, cliente, planta) con cascada Cliente -> Planta (ADMIN / RECEPCION / LOGISTICA)",
+)
+async def buscar_facturas_recepcion(
+    factura: str = Query(default="", description="Búsqueda parcial por número de factura"),
+    cliente_id: Optional[int] = Query(default=None),
+    cliente: str = Query(default=""),
+    planta: str = Query(default=""),
+    servicio: str = Query(default=""),
+    folio: str = Query(default=""),
+    desde: Optional[str] = Query(default=None),
+    hasta: Optional[str] = Query(default=None),
+    estado: str = Query(default="facturadas", description="facturadas | sin_factura | todas"),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=35, ge=1, le=200),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    return await ejecutar_buscar_facturas(
+        db=db,
+        current_user=current_user,
+        factura=factura,
+        cliente_id=cliente_id,
+        cliente=cliente,
+        planta=planta,
+        servicio=servicio,
+        folio=folio,
+        desde=desde,
+        hasta=hasta,
+        estado=estado,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/buscar-facturas/exportar-excel",
+    summary="Exportar resultados del Buscador de Facturas a Excel (.xlsx)",
+)
+async def exportar_buscar_facturas_excel_recepcion(
+    factura: str = Query(default=""),
+    cliente_id: Optional[int] = Query(default=None),
+    cliente: str = Query(default=""),
+    planta: str = Query(default=""),
+    servicio: str = Query(default=""),
+    folio: str = Query(default=""),
+    desde: Optional[str] = Query(default=None),
+    hasta: Optional[str] = Query(default=None),
+    estado: str = Query(default="facturadas"),
+    db=Depends(get_db),
+    current_user: dict = Depends(require_descarga_recepcion),
+):
+    res = await ejecutar_buscar_facturas(
+        db=db,
+        current_user=current_user,
+        factura=factura,
+        cliente_id=cliente_id,
+        cliente=cliente,
+        planta=planta,
+        servicio=servicio,
+        folio=folio,
+        desde=desde,
+        hasta=hasta,
+        estado=estado,
+        page=1,
+        limit=200,
+    )
+    items = list(res.get("items") or [])
+    filtros_p = [p for p in (
+        f"Factura: {factura}" if factura else "",
+        f"Cliente: {cliente}" if cliente else "",
+        f"Planta: {planta}" if planta else "",
+        f"Servicio: {servicio}" if servicio else "",
+        f"Folio: {folio}" if folio else "",
+        f"Estado: {estado}" if estado else "",
+    ) if p]
+    xlsx_bytes = await asyncio.to_thread(
+        exportar_buscador_facturas_xlsx_bytes,
+        items,
+        " | ".join(filtros_p),
+    )
+    fname = f"Facturas_PESA_{now_mexico_naive().date().isoformat()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "Cache-Control": "no-store",
+        },
     )

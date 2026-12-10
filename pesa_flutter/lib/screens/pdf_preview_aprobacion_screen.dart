@@ -5,8 +5,8 @@
 
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:printing/printing.dart';
 import '../theme/pesa_theme.dart';
+import '../widgets/zoomable_pdf_preview.dart';
 
 class PdfPreviewAprobacionScreen extends StatelessWidget {
   final String folio;
@@ -14,6 +14,7 @@ class PdfPreviewAprobacionScreen extends StatelessWidget {
   final String? tipoDocumento;
   final String? subtitulo;
   final Widget? customPreviewBody;
+  final PdfPageRasterizer? pageRasterizer;
 
   const PdfPreviewAprobacionScreen({
     super.key,
@@ -22,6 +23,7 @@ class PdfPreviewAprobacionScreen extends StatelessWidget {
     this.tipoDocumento,
     this.subtitulo,
     this.customPreviewBody,
+    this.pageRasterizer,
   });
 
   static Future<bool> mostrar(
@@ -220,36 +222,16 @@ class PdfPreviewAprobacionScreen extends StatelessWidget {
               ),
             ),
 
-            // Visor interactivo del PDF (hoja blanca rodeada por canvas #121214 en oscuro)
+            // Visor interactivo del PDF con Pinch-to-Zoom (1.0x–5.0x), doble toque y barra flotante
             Expanded(
               child: customPreviewBody ??
-                  PdfPreview(
-                    build: (format) async => pdfBytes,
-                    useActions: false,
-                    allowPrinting: false,
-                    allowSharing: false,
-                    canChangeOrientation: false,
-                    canChangePageFormat: false,
-                    canDebug: false,
-                    pdfFileName: '${cleanFolio}_VISTA_PREVIA_SIN_FIRMA.pdf',
-                    loadingWidget: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(color: c.brandAccent),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Preparando vista previa del documento...',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: c.textSecondary,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    scrollViewDecoration: BoxDecoration(color: c.canvas),
+                  ZoomablePdfPreview(
+                    pdfBytes: pdfBytes,
+                    backgroundColor: c.canvas,
+                    toolbarSurfaceColor: c.surface.withValues(alpha: 0.94),
+                    toolbarBorderColor: c.borderStrong,
+                    toolbarForegroundColor: c.textPrimary,
+                    pageRasterizer: pageRasterizer,
                   ),
             ),
 

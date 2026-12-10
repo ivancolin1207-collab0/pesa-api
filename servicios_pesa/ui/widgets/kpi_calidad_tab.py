@@ -14,7 +14,7 @@ import os
 import tempfile
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -418,18 +418,33 @@ class KpiCalidadTab(QWidget):
         self.lbl_doc_actual.setProperty("role", "subSectionTitle")
         bar.addWidget(self.lbl_doc_actual, 1)
 
-        for lbl_z, fn in (
-            ("−", lambda: self._cambiar_zoom(-0.2)),
-            ("100%", self._zoom_100),
-            ("+", lambda: self._cambiar_zoom(0.2)),
-            ("Ajustar ancho", self._zoom_ajustar_ancho),
-        ):
-            bz = QPushButton(lbl_z)
-            bz.setProperty("variant", "tableBtn")
-            bz.setFixedHeight(26)
-            bz.setCursor(Qt.CursorShape.PointingHandCursor)
-            bz.clicked.connect(fn)
-            bar.addWidget(bz)
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setProperty("variant", "tableBtn")
+        self.btn_zoom_out.setFixedHeight(26)
+        self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_out.clicked.connect(lambda: self._cambiar_zoom(-0.2))
+        bar.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_100 = QPushButton("100%")
+        self.btn_zoom_100.setProperty("variant", "tableBtn")
+        self.btn_zoom_100.setFixedHeight(26)
+        self.btn_zoom_100.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_100.clicked.connect(self._zoom_100)
+        bar.addWidget(self.btn_zoom_100)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setProperty("variant", "tableBtn")
+        self.btn_zoom_in.setFixedHeight(26)
+        self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_in.clicked.connect(lambda: self._cambiar_zoom(0.2))
+        bar.addWidget(self.btn_zoom_in)
+
+        self.btn_zoom_fit = QPushButton("Ajustar ancho")
+        self.btn_zoom_fit.setProperty("variant", "tableBtn")
+        self.btn_zoom_fit.setFixedHeight(26)
+        self.btn_zoom_fit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_fit.clicked.connect(self._zoom_ajustar_ancho)
+        bar.addWidget(self.btn_zoom_fit)
 
         self.btn_abrir_ext = QPushButton("Abrir externo")
         self.btn_abrir_ext.setProperty("variant", "tableBtn")
@@ -443,6 +458,8 @@ class KpiCalidadTab(QWidget):
         self.pdf_scroll = QScrollArea()
         self.pdf_scroll.setWidgetResizable(True)
         self.pdf_scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.pdf_scroll.viewport().installEventFilter(self)
+        self.pdf_scroll.setToolTip("Usa Ctrl + Rueda del ratón o los botones +/- para hacer zoom.")
 
         self.pdf_canvas = QWidget()
         self.pdf_canvas.setObjectName("kpi_pdf_canvas")
@@ -895,18 +912,46 @@ class KpiCalidadTab(QWidget):
             sh.setPixmap(pix)
             self._pdf_pages_lay.addWidget(sh, 0, Qt.AlignmentFlag.AlignHCenter)
 
+    def _sync_zoom_label(self) -> None:
+        if hasattr(self, "btn_zoom_100") and self.btn_zoom_100 is not None:
+            if getattr(self, "_fit_width", True):
+                self.btn_zoom_100.setText("100%")
+            else:
+                pct = max(40, int(round(self._preview_scale / 1.45 * 100)))
+                self.btn_zoom_100.setText(f"{pct}%")
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            hasattr(self, "pdf_scroll")
+            and self.pdf_scroll is not None
+            and obj is self.pdf_scroll.viewport()
+            and event.type() == QEvent.Type.Wheel
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            delta = event.angleDelta().y()
+            if delta != 0:
+                if getattr(self, "_fit_width", True):
+                    self._preview_scale = 1.45
+                self._cambiar_zoom(0.15 if delta > 0 else -0.15)
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
+
     def _cambiar_zoom(self, delta: float) -> None:
         self._fit_width = False
-        self._preview_scale = max(0.7, min(2.4, self._preview_scale + delta))
+        self._preview_scale = max(0.65, min(3.2, self._preview_scale + delta))
+        self._sync_zoom_label()
         self._render_pdf_pixmaps()
 
     def _zoom_100(self) -> None:
         self._fit_width = False
         self._preview_scale = 1.45
+        self._sync_zoom_label()
         self._render_pdf_pixmaps()
 
     def _zoom_ajustar_ancho(self) -> None:
         self._fit_width = True
+        self._sync_zoom_label()
         self._render_pdf_pixmaps()
 
     def _abrir_pdf_externo(self) -> None:

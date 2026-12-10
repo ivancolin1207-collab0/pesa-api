@@ -34,6 +34,7 @@ if _SERVICIOS_DIR_DESK not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR_DESK)
 
 from services.control_recepcion_service import (  # noqa: E402
+    DDL_CONTROL_RECEPCION_PG,
     DDL_FECHAS_TRAZABILIDAD_PG,
     SQL_BACKFILL_CREADO_FALLBACK_PG,
     SQL_BACKFILL_CREADO_PG,
@@ -84,6 +85,7 @@ async def _ensure_fechas_cols_desktop(db) -> None:
     if _FECHAS_COLS_DESKTOP_ENSURED:
         return
     try:
+        await db.execute(DDL_CONTROL_RECEPCION_PG)
         for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
             await db.execute(ddl_f)
         try:
@@ -171,8 +173,16 @@ async def get_desktop_dashboard(
         kpi_conds.append(
             f"(COALESCE(os.folio_os, '') ILIKE ${p_idx} OR COALESCE(os.cliente, '') ILIKE ${p_idx} "
             f"OR COALESCE(os.tecnico, '') ILIKE ${p_idx} OR COALESCE(os.ns, '') ILIKE ${p_idx} "
+            f"OR COALESCE(os.id_equipo::text, '') ILIKE ${p_idx} "
+            f"OR COALESCE(os.numero_cca, '') ILIKE ${p_idx} OR COALESCE(os.numero_dve, '') ILIKE ${p_idx} "
             f"OR COALESCE(os.marca, '') ILIKE ${p_idx} OR COALESCE(os.modelo, '') ILIKE ${p_idx} "
-            f"OR COALESCE(os.ubicacion, '') ILIKE ${p_idx})"
+            f"OR COALESCE(os.ubicacion, '') ILIKE ${p_idx} "
+            f"OR EXISTS ("
+            f"  SELECT 1 FROM control_recepcion cr "
+            f"  WHERE (cr.grupo_key = os.folio_os "
+            f"     OR (COALESCE(TRIM(os.id_lote), '') <> '' AND cr.grupo_key = os.id_lote)) "
+            f"    AND COALESCE(cr.factura_estatus, '') ILIKE ${p_idx}"
+            f"))"
         )
         kpi_params.append(pat)
         p_idx += 1
@@ -273,9 +283,17 @@ async def get_desktop_dashboard(
             f"OR COALESCE(tc.nombre_completo, os.tecnico, '') ILIKE ${t_idx} "
             f"OR COALESCE(os.ns, '') ILIKE ${t_idx} "
             f"OR COALESCE(os.id_equipo::text, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.numero_cca, '') ILIKE ${t_idx} "
+            f"OR COALESCE(os.numero_dve, '') ILIKE ${t_idx} "
             f"OR COALESCE(os.marca, '') ILIKE ${t_idx} "
             f"OR COALESCE(os.modelo, '') ILIKE ${t_idx} "
-            f"OR COALESCE(os.ubicacion, '') ILIKE ${t_idx})"
+            f"OR COALESCE(os.ubicacion, '') ILIKE ${t_idx} "
+            f"OR EXISTS ("
+            f"  SELECT 1 FROM control_recepcion cr "
+            f"  WHERE (cr.grupo_key = os.folio_os "
+            f"     OR (COALESCE(TRIM(os.id_lote), '') <> '' AND cr.grupo_key = os.id_lote)) "
+            f"    AND COALESCE(cr.factura_estatus, '') ILIKE ${t_idx}"
+            f"))"
         )
         tbl_params.append(pat)
         t_idx += 1
@@ -440,12 +458,43 @@ async def get_desktop_dashboard(
         except Exception as exc_desc:
             logger.debug("Consulta recepcion_descargas desktop omitida: %s", exc_desc)
 
+    facturas_map: dict[str, str] = {}
+    lookup_keys = sorted({
+        k_val
+        for r in rows_rec
+        for k_val in (
+            str(dict(r).get("folio_os") or "").strip(),
+            str(dict(r).get("id_lote") or "").strip(),
+        )
+        if k_val
+    })
+    if lookup_keys:
+        try:
+            cr_rows = await db.fetch(
+                """
+                SELECT grupo_key, COALESCE(factura_estatus, '') AS factura_estatus
+                FROM control_recepcion
+                WHERE grupo_key = ANY($1::text[])
+                """,
+                lookup_keys,
+            )
+            for cr_r in cr_rows or []:
+                crd = dict(cr_r)
+                gk = str(crd.get("grupo_key") or "").strip()
+                fv = str(crd.get("factura_estatus") or "").strip()
+                if gk and fv:
+                    facturas_map[gk] = fv
+                    facturas_map[gk.upper()] = fv
+        except Exception as exc_cr:
+            logger.debug("Consulta control_recepcion desktop omitida: %s", exc_cr)
+
     fechas_meta: dict[str, dict[str, Any]] = {}
     descargas_meta: dict[str, dict[str, Any]] = {}
     registros: list[dict[str, Any]] = []
     for r in rows_rec:
         rd = dict(r)
         fol_k = str(rd.get("folio_os") or "").strip()
+        lote_k = str(rd.get("id_lote") or "").strip()
         cre_eff = rd.get("creado_formato_at") or rd.get("fecha_str")
         fir_eff = rd.get("firmado_at")
         res_f = calcular_resumen_fechas(cre_eff, fir_eff)
@@ -454,6 +503,12 @@ async def get_desktop_dashboard(
         ult_desc_at = d_info.get("ultimo_descargado_at")
         ult_desc_por = d_info.get("ultimo_descargado_por")
         tot_desc = int(d_info.get("total_descargas") or 0)
+        fact_est = (
+            facturas_map.get(fol_k)
+            or facturas_map.get(fol_k.upper())
+            or (facturas_map.get(lote_k) or facturas_map.get(lote_k.upper()) if lote_k else "")
+            or ""
+        )
         meta_item = {
             "folio_os": fol_k,
             "creado_formato_at": res_f["creado_at"],
@@ -468,6 +523,7 @@ async def get_desktop_dashboard(
             "ultimo_descargado_at": ult_desc_at,
             "ultimo_descargado_por": ult_desc_por,
             "total_descargas": tot_desc,
+            "factura_estatus": fact_est,
         }
         if fol_k:
             fechas_meta[fol_k] = meta_item

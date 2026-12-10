@@ -2416,7 +2416,7 @@ class _SearchWorker(QThread):
             _asegurar_columnas_correo_bd_sync(conn)
             like_val = f"%{self.search_text}%"
             tec_clause = "AND os.id_tecnico = %s" if self.tec_id_filter is not None else ""
-            params_list = [like_val] * 10
+            params_list = [like_val] * 11
             if self.tec_id_filter is not None:
                 params_list.append(self.tec_id_filter)
 
@@ -2485,7 +2485,13 @@ class _SearchWorker(QThread):
                         COALESCE(os.ns, '')              ILIKE %s OR
                         COALESCE(os.id_equipo::text, '') ILIKE %s OR
                         COALESCE(os.numero_cca, '')      ILIKE %s OR
-                        COALESCE(os.numero_dve, '')      ILIKE %s
+                        COALESCE(os.numero_dve, '')      ILIKE %s OR
+                        EXISTS (
+                            SELECT 1 FROM control_recepcion cr
+                            WHERE (cr.grupo_key = os.folio_os
+                               OR (COALESCE(TRIM(os.id_lote), '') <> '' AND cr.grupo_key = os.id_lote))
+                              AND COALESCE(cr.factura_estatus, '') ILIKE %s
+                        )
                     )
                     {tec_clause}
                     ORDER BY os.folio_os DESC
@@ -2561,6 +2567,7 @@ class DashboardWidget(QWidget):
     # Col 7: Modalidad  Col 8: Estatus  Col 9: Sync
     # ACCIONES → sub-fila span completo (sin columna dedicada)
     _COL_CHK      = 0   # checkbox de selección múltiple
+    _COL_SEL      = _COL_CHK  # alias defensivo retrocompatible
     _COL_FOLIO    = 1
     _COL_FECHA    = 2
     _COL_CLIENTE  = 3
@@ -3639,7 +3646,7 @@ class DashboardWidget(QWidget):
             self._build_descarga_tooltip(meta_clean, bool(has_pdf), is_batch=is_batch),
         )
         row_bg_brush = QBrush(QColor(_P["dash_dl_row_bg"])) if fue_desc else QBrush()
-        for col_plain in (self._COL_SEL, self._COL_ACCIONES):
+        for col_plain in (self._COL_CHK, self._COL_ACCIONES):
             try:
                 item.setBackground(col_plain, row_bg_brush)
             except Exception:
@@ -8294,12 +8301,27 @@ class DashboardWidget(QWidget):
         _is_folio_prefix = any(term.startswith(p) for p in _FOLIO_PREFIXES)
         _folio_only = _is_numeric_search or _is_folio_prefix
 
+        def _factura_de_fila(r) -> str:
+            try:
+                fol_k = str(r[0] or "").strip()
+                if not fol_k:
+                    return ""
+                fm = getattr(self, "_fechas_meta", {}) or {}
+                meta = fm.get(fol_k) or fm.get(fol_k.upper()) or {}
+                val = str(meta.get("factura_estatus") or "").strip()
+                if val.upper() in ("", "PENDIENTE", "SIN FACTURA", "N/A", "NO APLICA"):
+                    return ""
+                return val
+            except Exception:
+                return ""
+
         def _row_matches_folio(r) -> bool:
             folio_s = str(r[0] or "").lower()
             rango_s = str(r[12] or "").lower() if len(r) > 12 and r[12] else ""
             cca_s = str(r[28] or "").lower() if len(r) > 28 and r[28] else ""
             dve_s = str(r[29] or "").lower() if len(r) > 29 and r[29] else ""
-            combined = f"{folio_s} {rango_s} {cca_s} {dve_s}"
+            fact_s = _factura_de_fila(r).lower()
+            combined = f"{folio_s} {rango_s} {cca_s} {dve_s} {fact_s}"
             return term in combined
 
         def _row_matches_general(r) -> bool:
@@ -8319,6 +8341,7 @@ class DashboardWidget(QWidget):
                 str(r[29] or "") if len(r) > 29 and r[29] else "",
                 str(r[31] or "") if len(r) > 31 and r[31] else "",
                 str(r[36] or "") if len(r) > 36 and r[36] else "",
+                _factura_de_fila(r),
             ]
             txt = " ".join(parts).lower()
             return all(w in txt for w in words)

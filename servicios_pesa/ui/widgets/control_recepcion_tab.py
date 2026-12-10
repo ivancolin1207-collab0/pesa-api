@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PyQt6.QtCore import (
+    QDate,
     QObject,
     QRect,
     QRectF,
@@ -28,13 +29,15 @@ from PyQt6.QtCore import (
     Qt,
     QThreadPool,
     QTimer,
+    QUrl,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QFileDialog,
     QFrame,
@@ -46,6 +49,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
@@ -59,6 +63,7 @@ from PyQt6.QtWidgets import (
 from services.control_recepcion_service import (
     ControlRecepcionDesktopRepo,
     calcular_kpis_control_recepcion,
+    exportar_buscador_facturas_xlsx,
     exportar_control_recepcion_xlsx,
     exportar_historial_descargas_xlsx,
     filtrar_filas_control_recepcion,
@@ -625,6 +630,96 @@ class _ExportHistorialExcelTask(QRunnable):
                 pass
         except Exception as exc:
             logger.exception("Error exportando Historial de Descargas a Excel")
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _FetchBuscarFacturasTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        factura: str,
+        cliente: str,
+        planta: str,
+        servicio: str,
+        folio: str,
+        desde: Optional[str],
+        hasta: Optional[str],
+        estado: str,
+        page: int,
+        limit: int = 35,
+    ):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._kwargs = {
+            "factura": factura,
+            "cliente": cliente,
+            "planta": planta,
+            "servicio": servicio,
+            "folio": folio,
+            "desde": desde,
+            "hasta": hasta,
+            "estado": estado,
+            "page": page,
+            "limit": limit,
+        }
+
+    def run(self) -> None:
+        try:
+            data = ControlRecepcionDesktopRepo.buscar_facturas(**self._kwargs)
+            try:
+                self.signals.finished.emit(data)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error buscando facturas en Control de Recepción")
+            try:
+                self.signals.error.emit(str(exc))
+            except RuntimeError:
+                pass
+
+
+class _ExportFacturasExcelTask(QRunnable):
+    def __init__(self, filter_kwargs: dict[str, Any], fallback_items: list[dict[str, Any]], output_path: str):
+        super().__init__()
+        self.signals = _WorkerSignals()
+        self._filters = dict(filter_kwargs or {})
+        self._fallback_items = list(fallback_items or [])
+        self._output_path = output_path
+
+    def run(self) -> None:
+        try:
+            from services.api_client import api_client
+
+            if api_client.should_use_api() and self._filters.get("allow_api", True):
+                raw_xlsx = ControlRecepcionDesktopRepo.descargar_excel_facturas(
+                    factura=self._filters.get("factura", ""),
+                    cliente=self._filters.get("cliente", ""),
+                    planta=self._filters.get("planta", ""),
+                    servicio=self._filters.get("servicio", ""),
+                    folio=self._filters.get("folio", ""),
+                    desde=self._filters.get("desde"),
+                    hasta=self._filters.get("hasta"),
+                    estado=self._filters.get("estado", "facturadas"),
+                )
+                out_p = Path(self._output_path)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(raw_xlsx)
+                out = str(out_p)
+            else:
+                out = exportar_buscador_facturas_xlsx(
+                    self._fallback_items,
+                    self._output_path,
+                    filtros_resumen=self._filters.get("resumen_str", ""),
+                )
+            try:
+                self.signals.finished.emit(out)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            logger.exception("Error exportando Buscador de Facturas a Excel")
             try:
                 self.signals.error.emit(str(exc))
             except RuntimeError:
@@ -2211,6 +2306,195 @@ class HistorialDescargasCellDelegate(QStyledItemDelegate):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Buscador de Facturas — Delegate Minimalista de 5 Columnas (54 px)
+# ══════════════════════════════════════════════════════════════════════════════
+_FACT_COL_FACTURA = 0
+_FACT_COL_CLIENTE = 1
+_FACT_COL_FOLIOS = 2
+_FACT_COL_SERVICIO = 3
+_FACT_COL_CERTBS = 4
+
+_FACT_HEADERS = [
+    "FACTURA",
+    "CLIENTE / PLANTA",
+    "FOLIOS",
+    "SERVICIO / RESP.",
+    "CERT. B&S",
+]
+_FACT_ROW_H = 54
+
+
+class BuscadorFacturasCellDelegate(QStyledItemDelegate):
+    """Delegate de dos niveles para las 5 columnas de Buscador de Facturas (Claro & Oscuro)."""
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(max(40, option.rect.width()), _FACT_ROW_H)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        from ui.theme import PALETTE as _P
+
+        if not painter.isActive():
+            return
+        it = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(it, dict):
+            it = index.sibling(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+        if not isinstance(it, dict):
+            super().paint(painter, option, index)
+            return
+
+        col = index.column()
+        row = index.row()
+        rect = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        fue_dl = bool(it.get("fue_descargado"))
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if selected:
+                bg = QColor(_P["surface_hover"])
+            elif hovered:
+                bg = QColor(_P["dl_row_hover"] if fue_dl else _P["surface_hover"])
+            elif fue_dl:
+                bg = QColor(_P["dl_row_bg"])
+            else:
+                bg = QColor(_P["surface"] if row % 2 == 0 else _P["surface_muted"])
+
+            painter.fillRect(rect, bg)
+            if selected and col == 0:
+                painter.fillRect(QRect(rect.left(), rect.top() + 3, 4, rect.height() - 6), QColor(_P["brand_accent"]))
+            elif fue_dl and col == 0:
+                painter.fillRect(QRect(rect.left(), rect.top() + 3, 3, rect.height() - 6), QColor(_P["dl_bar_accent"]))
+
+            painter.setPen(QColor(_P["border"]))
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+
+            r = rect.adjusted(10, 6, -10, -6)
+            f_main = QFont(option.font)
+            f_main.setPointSizeF(9.0)
+            f_main.setWeight(QFont.Weight.DemiBold)
+            f_sub = QFont(option.font)
+            f_sub.setPointSizeF(8.0)
+            f_sub.setWeight(QFont.Weight.Normal)
+            fm_main = QFontMetrics(f_main)
+            fm_sub = QFontMetrics(f_sub)
+
+            top_rect = QRect(r.left(), r.top() + 1, r.width(), 20)
+            bot_rect = QRect(r.left(), r.top() + 22, r.width(), 18)
+
+            if col == _FACT_COL_FACTURA:
+                tiene_f = bool(it.get("tiene_factura"))
+                f_txt = str(it.get("factura") or "Pendiente").strip() if tiene_f else "Sin factura"
+                f_fec = str(it.get("fecha_factura") or it.get("fecha_orden") or "—").strip()
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"] if tiene_f else _P["sem_amber_fg"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(f_txt, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(f"Fecha: {f_fec}", Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _FACT_COL_CLIENTE:
+                cli = str(it.get("cliente") or "—").strip()
+                pla = str(it.get("planta") or "Planta Principal").strip()
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(cli, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(pla, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _FACT_COL_FOLIOS:
+                f_res = str(it.get("folios_resumen") or "—").strip()
+                tot_o = int(it.get("total_ordenes") or 0)
+                pdfs_ok = int(it.get("pdfs_disponibles") or 0)
+                sub_f = f"{tot_o} orden(es) · {pdfs_ok}/{tot_o} PDF"
+                if fue_dl:
+                    sub_f += " · ✓ Desc."
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(f_res, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["dl_meta_fg"] if fue_dl else _P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(sub_f, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _FACT_COL_SERVICIO:
+                srv = str(it.get("servicio") or "Servicio").strip()
+                resp = str(it.get("responsable") or "Sin asignar").strip()
+                painter.setFont(f_main)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    top_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_main.elidedText(srv, Qt.TextElideMode.ElideRight, r.width()),
+                )
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    bot_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm_sub.elidedText(resp, Qt.TextElideMode.ElideRight, r.width()),
+                )
+
+            elif col == _FACT_COL_CERTBS:
+                cert = str(it.get("cert_bs_resumen") or "N/A").strip()
+                c_up = cert.upper()
+                if c_up == "N/A":
+                    painter.setFont(f_sub)
+                    painter.setPen(QColor(_P["sem_neutral_fg"]))
+                    painter.drawText(top_rect, Qt.AlignmentFlag.AlignCenter, "N/A")
+                else:
+                    if c_up == "PENDIENTE":
+                        p_bg, p_fg, lbl_c = QColor(_P["sem_blue_bg"]), QColor(_P["sem_blue_fg"]), "• Pendiente"
+                    else:
+                        p_bg, p_fg, lbl_c = QColor(_P["sem_green_bg"]), QColor(_P["sem_green_fg"]), f"✓ {cert}"
+                    f_p = QFont(option.font)
+                    f_p.setPointSizeF(8.0)
+                    f_p.setWeight(QFont.Weight.DemiBold)
+                    fm_p = QFontMetrics(f_p)
+                    el_c = fm_p.elidedText(lbl_c, Qt.TextElideMode.ElideRight, max(36, r.width() - 12))
+                    pw = min(r.width(), fm_p.horizontalAdvance(el_c) + 16)
+                    pill_r = QRectF(r.left() + (r.width() - pw) / 2.0, top_rect.top(), pw, 20)
+                    path = QPainterPath()
+                    path.addRoundedRect(pill_r, 6.0, 6.0)
+                    painter.fillPath(path, p_bg)
+                    painter.setFont(f_p)
+                    painter.setPen(p_fg)
+                    painter.drawText(pill_r.toRect(), Qt.AlignmentFlag.AlignCenter, el_c)
+
+                conf_txt = "OS Confirmada" if it.get("confirmada") else "Sin confirmar"
+                painter.setFont(f_sub)
+                painter.setPen(QColor(_P["sem_green_fg"] if it.get("confirmada") else _P["text_tertiary"]))
+                painter.drawText(bot_rect, Qt.AlignmentFlag.AlignCenter, conf_txt)
+        finally:
+            painter.restore()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # ControlRecepcionTab — Pestaña Principal
 # ══════════════════════════════════════════════════════════════════════════════
 class ControlRecepcionTab(QWidget):
@@ -2227,7 +2511,7 @@ class ControlRecepcionTab(QWidget):
         self.setProperty("canvas", True)
 
         self._pool = QThreadPool.globalInstance()
-        self._active_view: str = "seguimiento"  # seguimiento | historial
+        self._active_view: str = "seguimiento"  # seguimiento | historial | facturas
         self._all_filas: list[dict[str, Any]] = []
         self._filtered_filas: list[dict[str, Any]] = []
         self._preset_fecha: str = "mes"  # hoy | semana | mes | todo
@@ -2253,6 +2537,19 @@ class ControlRecepcionTab(QWidget):
         self._hist_fetch_seq: int = 0
         self._hist_swr_cache: dict[tuple[str, str, str, str, str, int], dict[str, Any]] = {}
 
+        # Estado de vista Buscador de Facturas
+        self._fact_items: list[dict[str, Any]] = []
+        self._fact_resumen: dict[str, Any] = {}
+        self._fact_clientes_catalog: list[dict[str, Any]] = []
+        self._fact_servicios_catalog: list[str] = []
+        self._fact_selected_key: str = ""
+        self._fact_page: int = 1
+        self._fact_total_pages: int = 1
+        self._fact_total: int = 0
+        self._fact_loading: bool = False
+        self._fact_fetch_seq: int = 0
+        self._fact_swr_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(300)
@@ -2262,6 +2559,11 @@ class ControlRecepcionTab(QWidget):
         self._hist_search_timer.setSingleShot(True)
         self._hist_search_timer.setInterval(300)
         self._hist_search_timer.timeout.connect(lambda: self.refresh_historial(page=1))
+
+        self._fact_search_timer = QTimer(self)
+        self._fact_search_timer.setSingleShot(True)
+        self._fact_search_timer.setInterval(300)
+        self._fact_search_timer.timeout.connect(lambda: self.refresh_facturas(page=1))
 
         self._build_ui()
         self.apply_theme()
@@ -2346,6 +2648,14 @@ class ControlRecepcionTab(QWidget):
         self._btn_view_hist.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_view_hist.clicked.connect(lambda: self._switch_view("historial"))
         sw_lay.addWidget(self._btn_view_hist)
+
+        self._btn_view_fact = QPushButton("Buscador de Facturas")
+        self._btn_view_fact.setCheckable(True)
+        self._btn_view_fact.setChecked(False)
+        self._btn_view_fact.setFixedHeight(30)
+        self._btn_view_fact.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_view_fact.clicked.connect(lambda: self._switch_view("facturas"))
+        sw_lay.addWidget(self._btn_view_fact)
 
         seg_row.addWidget(self._view_switch_frame)
         seg_row.addStretch(1)
@@ -2717,6 +3027,222 @@ class ControlRecepcionTab(QWidget):
 
         self._stacked.addWidget(self._page_historial)
 
+        # ══════════════════════════════════════════════════════════════════════
+        # Página 2: Buscador de Facturas (Master-Detail 60% / 40% + Cascada)
+        # ══════════════════════════════════════════════════════════════════════
+        self._page_facturas = QWidget()
+        f_lay = QVBoxLayout(self._page_facturas)
+        f_lay.setContentsMargins(0, 2, 0, 0)
+        f_lay.setSpacing(10)
+
+        f_cards_row = QHBoxLayout()
+        f_cards_row.setSpacing(12)
+        self._fact_cards: dict[str, _HistSummaryCard] = {
+            "facturas": _HistSummaryCard("Facturas Encontradas", accent_role="brand"),
+            "ordenes": _HistSummaryCard("Órdenes Amparadas", accent_role="blue"),
+            "clientes": _HistSummaryCard("Clientes", accent_role="amber"),
+            "pdf_listo": _HistSummaryCard("Con PDF Listo", accent_role="green"),
+        }
+        for c in self._fact_cards.values():
+            f_cards_row.addWidget(c, 1)
+        f_lay.addLayout(f_cards_row)
+
+        self._fact_filter_bar = QFrame()
+        self._fact_filter_bar.setObjectName("fact_rec_filter_bar")
+        ffb_lay = QVBoxLayout(self._fact_filter_bar)
+        ffb_lay.setContentsMargins(12, 8, 12, 8)
+        ffb_lay.setSpacing(8)
+
+        # Fila 1: No. Factura | Folio OS | Cliente (buscable) | Planta / Sucursal (cascada)
+        f_row1 = QHBoxLayout()
+        f_row1.setSpacing(8)
+
+        self._inp_fact_num = QLineEdit()
+        self._inp_fact_num.setFixedHeight(32)
+        self._inp_fact_num.setMinimumWidth(145)
+        self._inp_fact_num.setClearButtonEnabled(True)
+        self._inp_fact_num.setPlaceholderText("No. de Factura (ej. F-4821)...")
+        self._inp_fact_num.textChanged.connect(lambda _: self._fact_search_timer.start())
+        f_row1.addWidget(self._inp_fact_num, 2)
+
+        self._inp_fact_folio = QLineEdit()
+        self._inp_fact_folio.setFixedHeight(32)
+        self._inp_fact_folio.setMinimumWidth(135)
+        self._inp_fact_folio.setClearButtonEnabled(True)
+        self._inp_fact_folio.setPlaceholderText("Folio OS (ej. OS-26-...)...")
+        self._inp_fact_folio.textChanged.connect(lambda _: self._fact_search_timer.start())
+        f_row1.addWidget(self._inp_fact_folio, 2)
+
+        self._cmb_fact_cliente = QComboBox()
+        self._cmb_fact_cliente.setEditable(True)
+        self._cmb_fact_cliente.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._cmb_fact_cliente.setFixedHeight(32)
+        self._cmb_fact_cliente.setMinimumWidth(210)
+        if self._cmb_fact_cliente.lineEdit():
+            self._cmb_fact_cliente.lineEdit().setPlaceholderText("Cliente (todos)")
+        self._cmb_fact_cliente.addItem("Todos los clientes", "")
+        self._cmb_fact_cliente.currentIndexChanged.connect(self._on_fact_cliente_changed)
+        f_row1.addWidget(self._cmb_fact_cliente, 3)
+
+        self._cmb_fact_planta = QComboBox()
+        self._cmb_fact_planta.setFixedHeight(32)
+        self._cmb_fact_planta.setMinimumWidth(190)
+        self._cmb_fact_planta.addItem("Todas las plantas", "")
+        self._cmb_fact_planta.currentIndexChanged.connect(lambda: self.refresh_facturas(page=1))
+        f_row1.addWidget(self._cmb_fact_planta, 3)
+        ffb_lay.addLayout(f_row1)
+
+        # Fila 2: Tipo de Servicio | Estado | Rango de fechas | Limpiar filtros
+        f_row2 = QHBoxLayout()
+        f_row2.setSpacing(8)
+
+        self._cmb_fact_servicio = QComboBox()
+        self._cmb_fact_servicio.setFixedHeight(32)
+        self._cmb_fact_servicio.setMinimumWidth(175)
+        self._cmb_fact_servicio.addItem("Todos los servicios", "")
+        self._cmb_fact_servicio.currentIndexChanged.connect(lambda: self.refresh_facturas(page=1))
+        f_row2.addWidget(self._cmb_fact_servicio, 2)
+
+        self._cmb_fact_estado = QComboBox()
+        self._cmb_fact_estado.setFixedHeight(32)
+        self._cmb_fact_estado.setMinimumWidth(145)
+        self._cmb_fact_estado.addItem("Facturadas", "facturadas")
+        self._cmb_fact_estado.addItem("Sin factura", "sin_factura")
+        self._cmb_fact_estado.addItem("Todas", "todas")
+        self._cmb_fact_estado.currentIndexChanged.connect(lambda: self.refresh_facturas(page=1))
+        f_row2.addWidget(self._cmb_fact_estado, 1)
+
+        self._chk_fact_fechas = QCheckBox("Rango de fechas:")
+        self._chk_fact_fechas.setChecked(False)
+        self._chk_fact_fechas.toggled.connect(self._on_fact_fecha_toggle)
+        f_row2.addWidget(self._chk_fact_fechas)
+
+        self._de_fact_desde = QDateEdit()
+        self._de_fact_desde.setCalendarPopup(True)
+        self._de_fact_desde.setDisplayFormat("yyyy-MM-dd")
+        self._de_fact_desde.setDate(QDate.currentDate().addMonths(-1))
+        self._de_fact_desde.setFixedHeight(32)
+        self._de_fact_desde.setEnabled(False)
+        self._de_fact_desde.dateChanged.connect(lambda _: self._on_fact_date_changed())
+        f_row2.addWidget(self._de_fact_desde)
+
+        self._de_fact_hasta = QDateEdit()
+        self._de_fact_hasta.setCalendarPopup(True)
+        self._de_fact_hasta.setDisplayFormat("yyyy-MM-dd")
+        self._de_fact_hasta.setDate(QDate.currentDate())
+        self._de_fact_hasta.setFixedHeight(32)
+        self._de_fact_hasta.setEnabled(False)
+        self._de_fact_hasta.dateChanged.connect(lambda _: self._on_fact_date_changed())
+        f_row2.addWidget(self._de_fact_hasta)
+
+        f_row2.addStretch(1)
+
+        self._btn_fact_clear = QPushButton("Limpiar filtros")
+        self._btn_fact_clear.setProperty("variant", "secondary")
+        self._btn_fact_clear.setFixedHeight(32)
+        self._btn_fact_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_fact_clear.clicked.connect(self._on_clear_fact_filters)
+        f_row2.addWidget(self._btn_fact_clear)
+
+        ffb_lay.addLayout(f_row2)
+        f_lay.addWidget(self._fact_filter_bar)
+
+        # Workspace Split Master-Detail (60% Izquierda / 40% Derecha)
+        self._fact_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._fact_splitter.setChildrenCollapsible(False)
+        self._fact_splitter.setHandleWidth(8)
+
+        fact_left = QWidget()
+        fl_lay = QVBoxLayout(fact_left)
+        fl_lay.setContentsMargins(0, 0, 0, 0)
+        fl_lay.setSpacing(8)
+
+        self._fact_table_frame = QFrame()
+        self._fact_table_frame.setObjectName("fact_rec_table_frame")
+        ftf_lay = QVBoxLayout(self._fact_table_frame)
+        ftf_lay.setContentsMargins(1, 1, 1, 1)
+        ftf_lay.setSpacing(0)
+
+        self._fact_table = QTableWidget(0, len(_FACT_HEADERS))
+        self._fact_table.setHorizontalHeaderLabels(_FACT_HEADERS)
+        self._fact_table.verticalHeader().setVisible(False)
+        self._fact_table.verticalHeader().setDefaultSectionSize(_FACT_ROW_H)
+        self._fact_table.setAlternatingRowColors(False)
+        self._fact_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._fact_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._fact_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._fact_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._fact_table.setMouseTracking(True)
+        self._fact_table.setShowGrid(False)
+        self._fact_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._fact_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._fact_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._fact_table.horizontalHeader().setFixedHeight(34)
+        self._fact_table.horizontalHeader().setHighlightSections(False)
+        self._fact_delegate = BuscadorFacturasCellDelegate(self._fact_table)
+        self._fact_table.setItemDelegate(self._fact_delegate)
+        self._fact_table.itemSelectionChanged.connect(self._on_fact_selection_changed)
+        ftf_lay.addWidget(self._fact_table, 1)
+
+        self._lbl_fact_empty = QLabel("Sin facturas o grupos para los filtros seleccionados.")
+        self._lbl_fact_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_fact_empty.setFixedHeight(38)
+        self._lbl_fact_empty.setVisible(False)
+        ftf_lay.addWidget(self._lbl_fact_empty)
+        fl_lay.addWidget(self._fact_table_frame, 1)
+
+        f_pag = QHBoxLayout()
+        f_pag.setSpacing(10)
+        self._lbl_fact_pag_info = QLabel("0 registros")
+        self._lbl_fact_pag_info.setProperty("role", "muted")
+        f_pag.addWidget(self._lbl_fact_pag_info)
+        f_pag.addStretch(1)
+
+        self._btn_fact_prev = QPushButton("Anterior")
+        self._btn_fact_prev.setProperty("variant", "secondary")
+        self._btn_fact_prev.setFixedHeight(30)
+        self._btn_fact_prev.clicked.connect(self._on_fact_prev_page)
+        f_pag.addWidget(self._btn_fact_prev)
+
+        self._lbl_fact_page = QLabel("Página 1 de 1")
+        self._lbl_fact_page.setProperty("role", "fieldLabel")
+        f_pag.addWidget(self._lbl_fact_page)
+
+        self._btn_fact_next = QPushButton("Siguiente")
+        self._btn_fact_next.setProperty("variant", "secondary")
+        self._btn_fact_next.setFixedHeight(30)
+        self._btn_fact_next.clicked.connect(self._on_fact_next_page)
+        f_pag.addWidget(self._btn_fact_next)
+        fl_lay.addLayout(f_pag)
+
+        # Panel Derecho: Detalle de Factura + Órdenes vinculadas
+        self._fact_detail_frame = QFrame()
+        self._fact_detail_frame.setObjectName("fact_rec_detail_card")
+        self._fact_detail_frame.setMinimumWidth(330)
+        fd_outer = QVBoxLayout(self._fact_detail_frame)
+        fd_outer.setContentsMargins(0, 0, 0, 0)
+        fd_outer.setSpacing(0)
+
+        self._fact_detail_scroll = QScrollArea()
+        self._fact_detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._fact_detail_scroll.setWidgetResizable(True)
+        self._fact_detail_inner = QWidget()
+        self._fact_detail_lay = QVBoxLayout(self._fact_detail_inner)
+        self._fact_detail_lay.setContentsMargins(16, 14, 16, 16)
+        self._fact_detail_lay.setSpacing(12)
+        self._fact_detail_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._fact_detail_scroll.setWidget(self._fact_detail_inner)
+        fd_outer.addWidget(self._fact_detail_scroll, 1)
+
+        self._fact_splitter.addWidget(fact_left)
+        self._fact_splitter.addWidget(self._fact_detail_frame)
+        self._fact_splitter.setStretchFactor(0, 60)
+        self._fact_splitter.setStretchFactor(1, 40)
+        self._fact_splitter.setSizes([720, 480])
+        f_lay.addWidget(self._fact_splitter, 1)
+
+        self._stacked.addWidget(self._page_facturas)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._distribute_column_widths()
@@ -2775,6 +3301,31 @@ class ControlRecepcionTab(QWidget):
                     self._hist_table.setColumnWidth(ci, extra_w)
             hhdr.resizeSections()
 
+        if hasattr(self, "_fact_table"):
+            fhdr = self._fact_table.horizontalHeader()
+            f_vp_w = self._fact_table.viewport().width() if self._fact_table.viewport() else 600
+            f_min = {
+                _FACT_COL_FACTURA: 125,
+                _FACT_COL_CLIENTE: 185,
+                _FACT_COL_FOLIOS: 145,
+                _FACT_COL_SERVICIO: 140,
+                _FACT_COL_CERTBS: 112,
+            }
+            use_f_stretch = f_vp_w >= sum(f_min.values())
+            for ci in range(len(_FACT_HEADERS)):
+                if ci in (_FACT_COL_FACTURA, _FACT_COL_CERTBS):
+                    if fhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Fixed:
+                        fhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
+                    self._fact_table.setColumnWidth(ci, f_min[ci])
+                elif use_f_stretch and ci in (_FACT_COL_CLIENTE, _FACT_COL_FOLIOS):
+                    if fhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Stretch:
+                        fhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Stretch)
+                else:
+                    if fhdr.sectionResizeMode(ci) != QHeaderView.ResizeMode.Interactive:
+                        fhdr.setSectionResizeMode(ci, QHeaderView.ResizeMode.Interactive)
+                    self._fact_table.setColumnWidth(ci, f_min[ci])
+            fhdr.resizeSections()
+
     def apply_theme(self, is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
 
@@ -2789,7 +3340,10 @@ class ControlRecepcionTab(QWidget):
             for v_key, v_btn in (
                 ("seguimiento", self._btn_view_seg),
                 ("historial", self._btn_view_hist),
+                ("facturas", getattr(self, "_btn_view_fact", None)),
             ):
+                if v_btn is None:
+                    continue
                 active = (v_key == self._active_view)
                 if active:
                     v_btn.setStyleSheet(
@@ -2973,6 +3527,8 @@ class ControlRecepcionTab(QWidget):
             self._sync_active_kpi_badge()
         if hasattr(self, "_table"):
             self._table.viewport().update()
+        if hasattr(self, "_page_facturas"):
+            self._apply_facturas_theme(is_dark)
 
     # ── Rango de fecha y carga asíncrona ──────────────────────────────────────
     def _get_date_range(self) -> tuple[Optional[str], Optional[str]]:
@@ -3760,6 +4316,12 @@ class ControlRecepcionTab(QWidget):
 
     # ── Exportación Excel (.xlsx) ─────────────────────────────────────────────
     def _on_export_excel(self) -> None:
+        if self._active_view == "historial":
+            self._on_export_historial()
+            return
+        if self._active_view == "facturas":
+            self._on_export_facturas()
+            return
         filas_exp = self._filtered_filas or self._all_filas
         if not filas_exp:
             QMessageBox.information(self, "Sin registros", "No hay filas visibles para exportar a Excel.")
@@ -3813,19 +4375,30 @@ class ControlRecepcionTab(QWidget):
     def _on_header_refresh_clicked(self) -> None:
         if self._active_view == "historial":
             self.refresh_historial(force_network=True)
+        elif self._active_view == "facturas":
+            self.refresh_facturas(force_network=True)
         else:
             self.refresh()
 
     def _switch_view(self, view: str, *, auto_refresh: bool = True) -> None:
-        target = "historial" if view == "historial" else "seguimiento"
+        if view == "historial":
+            target, idx = "historial", 1
+        elif view == "facturas":
+            target, idx = "facturas", 2
+        else:
+            target, idx = "seguimiento", 0
         self._active_view = target
         self._btn_view_seg.setChecked(target == "seguimiento")
         self._btn_view_hist.setChecked(target == "historial")
-        self._stacked.setCurrentIndex(1 if target == "historial" else 0)
+        if hasattr(self, "_btn_view_fact"):
+            self._btn_view_fact.setChecked(target == "facturas")
+        self._stacked.setCurrentIndex(idx)
         self.apply_theme()
         self._distribute_column_widths()
         if target == "historial" and auto_refresh:
             self.refresh_historial()
+        elif target == "facturas" and auto_refresh:
+            self.refresh_facturas()
 
     def abrir_historial_para_fila(self, fila: dict[str, Any]) -> None:
         folios_list = [str(f).strip() for f in (fila.get("folios_lista") or []) if str(f).strip()]
@@ -4056,3 +4629,774 @@ class ControlRecepcionTab(QWidget):
         self._btn_hist_export.setEnabled(True)
         self._lbl_status.setText("Error exportando Bitácora")
         QMessageBox.critical(self, "Error al exportar", f"No se pudo generar el archivo .xlsx:\n{err}")
+
+    # ── Sub-vista Buscador de Facturas (Master-Detail + Cascada Cliente->Planta) ─
+    def _apply_facturas_theme(self, is_dark: bool = False) -> None:
+        from ui.theme import PALETTE as _P
+
+        if hasattr(self, "_fact_cards"):
+            for fcard in self._fact_cards.values():
+                fcard.apply_theme(is_dark)
+        if hasattr(self, "_fact_filter_bar"):
+            self._fact_filter_bar.setStyleSheet(
+                f"QFrame#fact_rec_filter_bar {{"
+                f" background-color: {_P['surface']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+        if hasattr(self, "_fact_table_frame"):
+            self._fact_table_frame.setStyleSheet(
+                f"QFrame#fact_rec_table_frame {{"
+                f" background-color: {_P['surface']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+            self._fact_table.setStyleSheet(
+                f"QTableWidget {{ background-color: {_P['surface']}; border: none; color: {_P['text_primary']}; }}"
+            )
+            self._fact_table.horizontalHeader().setStyleSheet(
+                f"QHeaderView::section {{"
+                f" background-color: {_P['surface_muted']};"
+                f" color: {_P['text_secondary']};"
+                f" border: none;"
+                f" border-bottom: 1px solid {_P['border']};"
+                f" font-size: 11px; font-weight: 600;"
+                f" padding: 0 8px;"
+                f"}}"
+            )
+            self._lbl_fact_empty.setStyleSheet(
+                f"color: {_P['text_secondary']}; font-size: 12px; background-color: {_P['surface']};"
+                f" border-top: 1px solid {_P['border']};"
+            )
+            self._fact_table.viewport().update()
+        if hasattr(self, "_fact_detail_frame"):
+            self._fact_detail_frame.setStyleSheet(
+                f"QFrame#fact_rec_detail_card {{"
+                f" background-color: {_P['surface']};"
+                f" border: 1px solid {_P['border']};"
+                f" border-radius: 12px;"
+                f"}}"
+            )
+            self._fact_detail_inner.setStyleSheet("background-color: transparent;")
+            self._render_fact_detail()
+
+    def _current_fact_cliente(self) -> str:
+        if not hasattr(self, "_cmb_fact_cliente"):
+            return ""
+        data = str(self._cmb_fact_cliente.currentData() or "").strip()
+        if data:
+            return data
+        txt = self._cmb_fact_cliente.currentText().strip()
+        if not txt or txt.lower() == "todos los clientes":
+            return ""
+        return txt
+
+    def _fact_item_key(self, it: dict[str, Any]) -> str:
+        return (
+            f"{str(it.get('factura') or '')}::{str(it.get('cliente') or '')}"
+            f"::{str(it.get('planta') or '')}::{str(it.get('grupo_key') or '')}"
+        )
+
+    def _fact_filter_kwargs(self, *, page: Optional[int] = None) -> dict[str, Any]:
+        desde_s = self._de_fact_desde.date().toString("yyyy-MM-dd") if self._chk_fact_fechas.isChecked() else None
+        hasta_s = self._de_fact_hasta.date().toString("yyyy-MM-dd") if self._chk_fact_fechas.isChecked() else None
+        return {
+            "factura": self._inp_fact_num.text().strip(),
+            "cliente": self._current_fact_cliente(),
+            "planta": str(self._cmb_fact_planta.currentData() or "").strip(),
+            "servicio": str(self._cmb_fact_servicio.currentData() or "").strip(),
+            "folio": self._inp_fact_folio.text().strip(),
+            "desde": desde_s,
+            "hasta": hasta_s,
+            "estado": str(self._cmb_fact_estado.currentData() or "facturadas").strip(),
+            "page": max(1, int(page if page is not None else self._fact_page)),
+            "limit": self.PAGE_SIZE,
+        }
+
+    def _sync_fact_plantas_combo(self, selected_cliente: str, *, preserve_planta: bool = False) -> None:
+        prev_pl = str(self._cmb_fact_planta.currentData() or "").strip() if preserve_planta else ""
+        plantas_set: set[str] = set()
+        cli_low = selected_cliente.strip().lower()
+        for c_entry in self._fact_clientes_catalog or []:
+            if not isinstance(c_entry, dict):
+                continue
+            cname = str(c_entry.get("nombre") or "").strip()
+            if cli_low and cli_low not in cname.lower():
+                continue
+            for pl in c_entry.get("plantas") or []:
+                ps = str(pl or "").strip()
+                if ps:
+                    plantas_set.add(ps)
+
+        self._cmb_fact_planta.blockSignals(True)
+        try:
+            self._cmb_fact_planta.clear()
+            self._cmb_fact_planta.addItem("Todas las plantas", "")
+            for pl in sorted(plantas_set, key=lambda s: s.lower()):
+                self._cmb_fact_planta.addItem(pl, pl)
+            if prev_pl:
+                idx = self._cmb_fact_planta.findData(prev_pl)
+                self._cmb_fact_planta.setCurrentIndex(idx if idx >= 0 else 0)
+            else:
+                self._cmb_fact_planta.setCurrentIndex(0)
+        finally:
+            self._cmb_fact_planta.blockSignals(False)
+
+    def _on_fact_cliente_changed(self) -> None:
+        sel_cli = self._current_fact_cliente()
+        self._sync_fact_plantas_combo(sel_cli, preserve_planta=False)
+        self.refresh_facturas(page=1)
+
+    def _on_fact_fecha_toggle(self, checked: bool) -> None:
+        self._de_fact_desde.setEnabled(bool(checked))
+        self._de_fact_hasta.setEnabled(bool(checked))
+        self.refresh_facturas(page=1)
+
+    def _on_fact_date_changed(self) -> None:
+        if self._chk_fact_fechas.isChecked():
+            self.refresh_facturas(page=1)
+
+    def _on_clear_fact_filters(self) -> None:
+        for w in (
+            self._inp_fact_num,
+            self._inp_fact_folio,
+            self._cmb_fact_cliente,
+            self._cmb_fact_planta,
+            self._cmb_fact_servicio,
+            self._cmb_fact_estado,
+            self._chk_fact_fechas,
+        ):
+            w.blockSignals(True)
+        try:
+            self._inp_fact_num.clear()
+            self._inp_fact_folio.clear()
+            self._cmb_fact_cliente.setCurrentIndex(0)
+            self._sync_fact_plantas_combo("", preserve_planta=False)
+            self._cmb_fact_servicio.setCurrentIndex(0)
+            self._cmb_fact_estado.setCurrentIndex(0)
+            self._chk_fact_fechas.setChecked(False)
+            self._de_fact_desde.setEnabled(False)
+            self._de_fact_hasta.setEnabled(False)
+        finally:
+            for w in (
+                self._inp_fact_num,
+                self._inp_fact_folio,
+                self._cmb_fact_cliente,
+                self._cmb_fact_planta,
+                self._cmb_fact_servicio,
+                self._cmb_fact_estado,
+                self._chk_fact_fechas,
+            ):
+                w.blockSignals(False)
+        self.refresh_facturas(page=1, force_network=True)
+
+    def _on_fact_prev_page(self) -> None:
+        if self._fact_page > 1:
+            self._fact_page -= 1
+            self.refresh_facturas(page=self._fact_page)
+
+    def _on_fact_next_page(self) -> None:
+        if self._fact_page < self._fact_total_pages:
+            self._fact_page += 1
+            self.refresh_facturas(page=self._fact_page)
+
+    def refresh_facturas(self, *, page: Optional[int] = None, force_network: bool = False) -> None:
+        if not hasattr(self, "_fact_table"):
+            return
+        kw = self._fact_filter_kwargs(page=page)
+        self._fact_page = kw["page"]
+        cache_key = (
+            kw["factura"], kw["cliente"], kw["planta"], kw["servicio"],
+            kw["folio"], kw["desde"], kw["hasta"], kw["estado"], kw["page"],
+        )
+        cached = self._fact_swr_cache.get(cache_key)
+        if isinstance(cached, dict) and not force_network:
+            self._apply_fact_payload(cached, status_prefix="Facturas en caché")
+
+        self._fact_fetch_seq += 1
+        seq = self._fact_fetch_seq
+        self._fact_loading = True
+        self._lbl_status.setText("Buscando facturas...")
+        task = _FetchBuscarFacturasTask(**kw)
+        task.signals.finished.connect(
+            lambda data, s=seq, ck=cache_key: self._on_fact_fetch_ok(data, seq=s, cache_key=ck)
+        )
+        task.signals.error.connect(lambda err, s=seq: self._on_fact_fetch_err(err, seq=s))
+        self._pool.start(task)
+
+    def _on_fact_fetch_ok(
+        self,
+        data: dict[str, Any],
+        *,
+        seq: int,
+        cache_key: tuple[Any, ...],
+    ) -> None:
+        if seq != self._fact_fetch_seq:
+            return
+        self._fact_loading = False
+        if isinstance(data, dict):
+            self._fact_swr_cache[cache_key] = data
+            self._apply_fact_payload(data)
+
+    def _on_fact_fetch_err(self, err: str, *, seq: int) -> None:
+        if seq != self._fact_fetch_seq:
+            return
+        self._fact_loading = False
+        raw = str(err or "Error desconocido").strip()
+        m_http = re.search(r"HTTP\s+(\d{3})", raw, flags=re.IGNORECASE)
+        short = f"HTTP {m_http.group(1)}" if m_http else raw.splitlines()[0][:55]
+        self._lbl_status.setText(f"Error buscador facturas ({short})")
+        self._lbl_status.setToolTip(raw)
+
+    def set_facturas_for_test(self, payload: dict[str, Any]) -> None:
+        """Permite inyectar resultados del Buscador de Facturas en PyQt6 Offscreen."""
+        self._apply_fact_payload(payload, status_prefix="Facturas (test)")
+
+    def _apply_fact_payload(self, data: dict[str, Any], *, status_prefix: Optional[str] = None) -> None:
+        items = list(data.get("items") or [])
+        res = dict(data.get("resumen") or {})
+        filt = dict(data.get("filtros_disponibles") or {})
+        self._fact_items = items
+        self._fact_resumen = res
+        self._fact_total = int(data.get("total") or len(items))
+        self._fact_page = max(1, int(data.get("page") or 1))
+        self._fact_total_pages = max(1, int(data.get("total_pages") or 1))
+
+        # 4 tarjetas resumen
+        tot_fact = int(res.get("total_facturas") or 0)
+        tot_ord = int(res.get("total_ordenes_amparadas") or 0)
+        tot_cli = int(res.get("clientes_distintos") or 0)
+        con_pdf = int(res.get("con_pdf_listo") or 0)
+        self._fact_cards["facturas"].set_data(f"{tot_fact:,}", "Agrupadas por factura y planta")
+        self._fact_cards["ordenes"].set_data(f"{tot_ord:,}", "OS / Remisiones amparadas")
+        self._fact_cards["clientes"].set_data(f"{tot_cli:,}", "Empresas distintas")
+        self._fact_cards["pdf_listo"].set_data(f"{con_pdf:,}", "Listas para descargar / ZIP")
+
+        # Repoblar catálogos Cliente -> Planta y Servicio conservando selección
+        clientes_cat = list(filt.get("clientes") or [])
+        servicios_cat = list(filt.get("servicios") or [])
+        if clientes_cat:
+            self._fact_clientes_catalog = clientes_cat
+            prev_cli = self._current_fact_cliente()
+            self._cmb_fact_cliente.blockSignals(True)
+            try:
+                self._cmb_fact_cliente.clear()
+                self._cmb_fact_cliente.addItem("Todos los clientes", "")
+                for c_obj in clientes_cat:
+                    cname = str((c_obj or {}).get("nombre") or "").strip()
+                    if cname:
+                        self._cmb_fact_cliente.addItem(cname, cname)
+                if prev_cli:
+                    idx = self._cmb_fact_cliente.findData(prev_cli)
+                    if idx >= 0:
+                        self._cmb_fact_cliente.setCurrentIndex(idx)
+                    else:
+                        self._cmb_fact_cliente.setEditText(prev_cli)
+                else:
+                    self._cmb_fact_cliente.setCurrentIndex(0)
+            finally:
+                self._cmb_fact_cliente.blockSignals(False)
+            self._sync_fact_plantas_combo(self._current_fact_cliente(), preserve_planta=True)
+
+        if servicios_cat:
+            self._fact_servicios_catalog = servicios_cat
+            prev_srv = str(self._cmb_fact_servicio.currentData() or "").strip()
+            self._cmb_fact_servicio.blockSignals(True)
+            try:
+                self._cmb_fact_servicio.clear()
+                self._cmb_fact_servicio.addItem("Todos los servicios", "")
+                for s_nom in servicios_cat:
+                    sn = str(s_nom or "").strip()
+                    if sn:
+                        self._cmb_fact_servicio.addItem(sn, sn)
+                idx = self._cmb_fact_servicio.findData(prev_srv)
+                self._cmb_fact_servicio.setCurrentIndex(idx if idx >= 0 else 0)
+            finally:
+                self._cmb_fact_servicio.blockSignals(False)
+
+        self._lbl_status.setText(f"{status_prefix or 'Buscador de Facturas'} · {self._fact_total} resultado(s)")
+        self._render_fact_table()
+
+    def _render_fact_table(self) -> None:
+        items = list(self._fact_items or [])
+        prev_key = self._fact_selected_key
+        row_to_select = 0 if items else -1
+
+        self._fact_table.blockSignals(True)
+        self._fact_table.setUpdatesEnabled(False)
+        try:
+            self._fact_table.setRowCount(len(items))
+            for r_idx, it in enumerate(items):
+                self._fact_table.setRowHeight(r_idx, _FACT_ROW_H)
+                if prev_key and self._fact_item_key(it) == prev_key:
+                    row_to_select = r_idx
+                tip = (
+                    f"Factura: {it.get('factura') or 'Pendiente'}\n"
+                    f"Cliente: {it.get('cliente') or '—'}\n"
+                    f"Planta: {it.get('planta') or '—'}\n"
+                    f"Folios ({it.get('total_ordenes') or 0}): {', '.join(it.get('folios_lista') or [])}\n"
+                    f"Servicio: {it.get('servicio') or '—'} · Resp: {it.get('responsable') or '—'}"
+                )
+                for col_i in range(len(_FACT_HEADERS)):
+                    cell_it = QTableWidgetItem("")
+                    cell_it.setData(Qt.ItemDataRole.UserRole, it)
+                    cell_it.setToolTip(tip)
+                    self._fact_table.setItem(r_idx, col_i, cell_it)
+        finally:
+            self._fact_table.setUpdatesEnabled(True)
+            self._fact_table.blockSignals(False)
+
+        self._lbl_fact_empty.setVisible(len(items) == 0)
+        self._lbl_fact_pag_info.setText(f"Mostrando {len(items)} de {self._fact_total} factura(s)/grupo(s)")
+        self._lbl_fact_page.setText(f"Página {self._fact_page} de {self._fact_total_pages}")
+        self._btn_fact_prev.setEnabled(self._fact_page > 1)
+        self._btn_fact_next.setEnabled(self._fact_page < self._fact_total_pages)
+
+        if row_to_select >= 0 and items:
+            self._fact_table.selectRow(row_to_select)
+            self._fact_selected_key = self._fact_item_key(items[row_to_select])
+            self._render_fact_detail(items[row_to_select])
+        else:
+            self._fact_selected_key = ""
+            self._render_fact_detail(None)
+        self._distribute_column_widths()
+        self._fact_table.viewport().update()
+
+    def _on_fact_selection_changed(self) -> None:
+        sel = self._fact_table.selectedItems()
+        if not sel:
+            return
+        row_idx = sel[0].row()
+        if 0 <= row_idx < len(self._fact_items):
+            it = self._fact_items[row_idx]
+            self._fact_selected_key = self._fact_item_key(it)
+            self._render_fact_detail(it)
+
+    @staticmethod
+    def _clear_layout_recursive(lay) -> None:
+        while lay.count():
+            child = lay.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+            elif child.layout() is not None:
+                ControlRecepcionTab._clear_layout_recursive(child.layout())
+
+    def _render_fact_detail(self, item: Optional[dict[str, Any]] = None) -> None:
+        from ui.theme import PALETTE as _P
+
+        if not hasattr(self, "_fact_detail_lay"):
+            return
+        if item is None and self._fact_items:
+            for cand in self._fact_items:
+                if self._fact_item_key(cand) == self._fact_selected_key:
+                    item = cand
+                    break
+            if item is None:
+                item = self._fact_items[0]
+
+        self._clear_layout_recursive(self._fact_detail_lay)
+        if not isinstance(item, dict):
+            lbl_empty = QLabel("Selecciona una factura de la tabla izquierda para ver sus órdenes vinculadas, certificados y descargas.")
+            lbl_empty.setWordWrap(True)
+            lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl_empty.setStyleSheet(f"color: {_P['text_secondary']}; font-size: 12.5px; padding: 36px 16px;")
+            self._fact_detail_lay.addWidget(lbl_empty)
+            return
+
+        # ── Encabezado de factura + CTA principal ─────────────────────────────
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+
+        tiene_f = bool(item.get("tiene_factura"))
+        fact_title = f"Factura {item.get('factura')}" if tiene_f else "Grupo sin factura asignada"
+        lbl_f = QLabel(fact_title)
+        lbl_f.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {_P['text_primary']};")
+        title_col.addWidget(lbl_f)
+
+        lbl_cli = QLabel(str(item.get("cliente") or "Sin cliente"))
+        lbl_cli.setWordWrap(True)
+        lbl_cli.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {_P['text_primary']};")
+        title_col.addWidget(lbl_cli)
+
+        lbl_pla = QLabel(f"Planta / Sucursal: {item.get('planta') or 'Planta Principal'}")
+        lbl_pla.setWordWrap(True)
+        lbl_pla.setStyleSheet(f"font-size: 12px; color: {_P['text_secondary']};")
+        title_col.addWidget(lbl_pla)
+        hdr_row.addLayout(title_col, 1)
+
+        pdfs_disp = int(item.get("pdfs_disponibles") or 0)
+        tot_ord = int(item.get("total_ordenes") or 0)
+        folios_det = [d for d in (item.get("folios_detalle") or []) if isinstance(d, dict)]
+        folios_con_pdf = [d for d in folios_det if d.get("tiene_pdf")]
+
+        btn_dl_all = QPushButton("Descargar Todo (.zip)" if len(folios_con_pdf) > 1 else "Descargar PDF")
+        btn_dl_all.setObjectName("btn_fact_download_all")
+        btn_dl_all.setFixedHeight(34)
+        btn_dl_all.setEnabled(len(folios_con_pdf) > 0)
+        btn_dl_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_dl_all.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['brand']}; color: #FFFFFF; border: none;"
+            f" border-radius: 8px; font-size: 12px; font-weight: 700; padding: 0 14px; }}"
+            f"QPushButton:hover {{ background-color: {_P['brand_hover']}; }}"
+            f"QPushButton:disabled {{ background-color: {_P['surface_muted']}; color: {_P['text_tertiary']}; }}"
+        )
+        btn_dl_all.clicked.connect(lambda _, x=item: self._on_fact_download_all(x))
+        hdr_row.addWidget(btn_dl_all, 0, Qt.AlignmentFlag.AlignTop)
+        self._fact_detail_lay.addLayout(hdr_row)
+
+        # Chips de estado rápidos
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        for ch_txt, bg_k, fg_k in (
+            (f"{tot_ord} orden(es)", "surface_muted", "text_primary"),
+            (f"{pdfs_disp}/{tot_ord} PDF(s)", "sem_green_bg" if pdfs_disp == tot_ord and tot_ord > 0 else "surface_muted", "sem_green_fg" if pdfs_disp == tot_ord and tot_ord > 0 else "text_secondary"),
+            ("Confirmada" if item.get("confirmada") else "Sin confirmar", "sem_green_bg" if item.get("confirmada") else "sem_amber_bg", "sem_green_fg" if item.get("confirmada") else "sem_amber_fg"),
+            (f"Cert. B&S: {item.get('cert_bs_resumen') or 'N/A'}", "sem_blue_bg" if str(item.get("cert_bs_resumen") or "").upper() == "PENDIENTE" else "surface_muted", "sem_blue_fg" if str(item.get("cert_bs_resumen") or "").upper() == "PENDIENTE" else "text_secondary"),
+        ):
+            chip = QLabel(ch_txt)
+            chip.setStyleSheet(
+                f"background-color: {_P[bg_k]}; color: {_P[fg_k]}; border: 1px solid {_P['border']};"
+                f" border-radius: 6px; font-size: 11px; font-weight: 600; padding: 3px 8px;"
+            )
+            chips_row.addWidget(chip)
+        chips_row.addStretch(1)
+        self._fact_detail_lay.addLayout(chips_row)
+
+        # Bloque de metadatos
+        meta_box = QFrame()
+        meta_box.setStyleSheet(
+            f"QFrame {{ background-color: {_P['surface_muted']}; border: 1px solid {_P['border']}; border-radius: 9px; }}"
+        )
+        mb_lay = QVBoxLayout(meta_box)
+        mb_lay.setContentsMargins(12, 10, 12, 10)
+        mb_lay.setSpacing(4)
+        dl_desc = (
+            f"{item.get('ultimo_descargado_at') or '—'} · Por: {item.get('ultimo_descargado_por') or 'Recepción'}"
+            if item.get("fue_descargado")
+            else "Sin descargas previas"
+        )
+        for m_lbl, m_val in (
+            ("Fecha de factura / ref.", str(item.get("fecha_factura") or item.get("fecha_orden") or "—")),
+            ("Servicio(s)", str(item.get("servicio") or "—")),
+            ("Responsable(s)", str(item.get("responsable") or "—")),
+            ("Última descarga", dl_desc),
+        ):
+            r_l = QLabel(f"<b>{m_lbl}:</b> {m_val}")
+            r_l.setWordWrap(True)
+            r_l.setStyleSheet(f"color: {_P['text_primary']}; font-size: 12px; background: transparent; border: none;")
+            mb_lay.addWidget(r_l)
+        self._fact_detail_lay.addWidget(meta_box)
+
+        lbl_sec = QLabel(f"Órdenes vinculadas ({len(folios_det)})")
+        lbl_sec.setStyleSheet(f"font-size: 12.5px; font-weight: 700; color: {_P['text_primary']}; margin-top: 2px;")
+        self._fact_detail_lay.addWidget(lbl_sec)
+
+        for det in folios_det:
+            fol = str(det.get("folio") or "").strip()
+            fue_d = bool(det.get("fue_descargado"))
+            has_p = bool(det.get("tiene_pdf"))
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{"
+                f" background-color: {_P['dl_row_bg'] if fue_d else _P['surface']};"
+                f" border: 1px solid {_P['dl_bar_accent'] if fue_d else _P['border']};"
+                f" border-radius: 9px;"
+                f"}}"
+            )
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(12, 10, 12, 10)
+            c_lay.setSpacing(6)
+
+            top_r = QHBoxLayout()
+            top_r.setSpacing(6)
+            lbl_fol = QLabel(fol)
+            lbl_fol.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {_P['text_primary']}; border: none; background: transparent;")
+            top_r.addWidget(lbl_fol)
+
+            id_inst = str(det.get("id_instrumento") or "").strip()
+            if id_inst:
+                tag_id = QLabel(f"ID: {id_inst}")
+                tag_id.setStyleSheet(
+                    f"background-color: {_P['sem_chip_digital_bg']}; color: {_P['sem_chip_digital_fg']};"
+                    f" border-radius: 5px; font-size: 10.5px; font-weight: 600; padding: 2px 6px; border: none;"
+                )
+                top_r.addWidget(tag_id)
+
+            cca_val = str(det.get("cca_anotado") or "").strip()
+            if cca_val:
+                tag_cca = QLabel(cca_val)
+                tag_cca.setStyleSheet(
+                    f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']};"
+                    f" border-radius: 5px; font-size: 10.5px; font-weight: 600; padding: 2px 6px; border: none;"
+                )
+                top_r.addWidget(tag_cca)
+
+            if fue_d:
+                tag_dl = QLabel("✓ Descargado")
+                tag_dl.setToolTip(
+                    f"Descargado: {det.get('ultimo_descargado_at') or '—'} · "
+                    f"Por: {det.get('ultimo_descargado_por') or 'Recepción'}"
+                )
+                tag_dl.setStyleSheet(
+                    f"background-color: {_P['dl_btn_bg']}; color: #FFFFFF;"
+                    f" border-radius: 5px; font-size: 10.5px; font-weight: 700; padding: 2px 7px; border: none;"
+                )
+                top_r.addWidget(tag_dl)
+            top_r.addStretch(1)
+            c_lay.addLayout(top_r)
+
+            cre_s = str(det.get("creado_at") or "—")
+            fir_s = str(det.get("firmado_at") or "Sin firmar")
+            lbl_meta = QLabel(
+                f"{det.get('tipo_servicio') or item.get('servicio') or 'Servicio'} · "
+                f"Creado: {cre_s} · Firmado: {fir_s}"
+            )
+            lbl_meta.setWordWrap(True)
+            lbl_meta.setStyleSheet(f"font-size: 11.5px; color: {_P['text_secondary']}; border: none; background: transparent;")
+            c_lay.addWidget(lbl_meta)
+
+            act_r = QHBoxLayout()
+            act_r.setSpacing(8)
+            btn_ver = QPushButton("Ver PDF")
+            btn_ver.setProperty("variant", "secondary")
+            btn_ver.setFixedHeight(28)
+            btn_ver.setEnabled(has_p)
+            btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_ver.clicked.connect(lambda _, d=det, it=item: self._on_fact_ver_pdf(d, it))
+            act_r.addWidget(btn_ver)
+
+            btn_dl = QPushButton("✓ Descargar otra vez" if fue_d else "Descargar")
+            btn_dl.setFixedHeight(28)
+            btn_dl.setEnabled(has_p)
+            btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+            if fue_d:
+                btn_dl.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['dl_btn_bg']}; color: {_P['dl_btn_fg']};"
+                    f" border: 1px solid {_P['dl_btn_border']}; border-radius: 7px; font-size: 11.5px; font-weight: 700; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ background-color: {_P['dl_btn_hover']}; }}"
+                )
+            else:
+                btn_dl.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']};"
+                    f" border: 1px solid {_P['border_strong']}; border-radius: 7px; font-size: 11.5px; font-weight: 600; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+                )
+            btn_dl.clicked.connect(lambda _, d=det, it=item: self._on_fact_download_one(d, it))
+            act_r.addWidget(btn_dl)
+            act_r.addStretch(1)
+            c_lay.addLayout(act_r)
+
+            self._fact_detail_lay.addWidget(card)
+
+    def _mark_fact_download(
+        self,
+        *,
+        folios: list[str],
+        descargado_at: str,
+        descargado_por: str,
+    ) -> None:
+        fset = {str(f or "").strip().upper() for f in folios if str(f or "").strip()}
+        for it in self._fact_items:
+            hit_it = False
+            for det in it.get("folios_detalle") or []:
+                if str(det.get("folio") or "").strip().upper() in fset:
+                    det["fue_descargado"] = True
+                    det["ultimo_descargado_at"] = descargado_at
+                    det["ultimo_descargado_por"] = descargado_por
+                    det["total_descargas"] = int(det.get("total_descargas") or 0) + 1
+                    hit_it = True
+            if hit_it:
+                it["fue_descargado"] = True
+                it["ultimo_descargado_at"] = descargado_at
+                it["ultimo_descargado_por"] = descargado_por
+                it["total_descargas"] = int(it.get("total_descargas") or 0) + 1
+        self._swr_cache.clear()
+        self._hist_swr_cache.clear()
+        self._fact_swr_cache.clear()
+        self._render_fact_table()
+        try:
+            self.descarga_registrada.emit({
+                "folios": list(folios),
+                "descargado_at": descargado_at,
+                "descargado_por": descargado_por,
+            })
+        except Exception:
+            pass
+
+    def _on_fact_download_all(self, item: dict[str, Any]) -> None:
+        folios_con_pdf = [d for d in (item.get("folios_detalle") or []) if d.get("tiene_pdf")]
+        if not folios_con_pdf:
+            return
+        if len(folios_con_pdf) == 1:
+            self._on_fact_download_one(folios_con_pdf[0], item)
+            return
+
+        folios_list = [str(d.get("folio") or "").strip() for d in folios_con_pdf if str(d.get("folio") or "").strip()]
+        from services.file_naming import construir_nombre_archivo_lote_zip
+        sug_zip = str(item.get("nombre_zip_sugerido") or "").strip() or construir_nombre_archivo_lote_zip(
+            folios_list, str(item.get("cliente") or ""), str(item.get("servicio") or ""),
+        )
+        if not sug_zip.lower().endswith(".zip"):
+            sug_zip += ".zip"
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Guardar Lote Comprimido ({item.get('factura') or 'Factura'})",
+            str(_get_last_download_dir() / sug_zip),
+            "Archivo ZIP (*.zip)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".zip"):
+            dest_path += ".zip"
+        _set_last_download_dir(dest_path)
+
+        self._lbl_status.setText(f"Empaquetando {len(folios_list)} PDF(s) en .zip...")
+        task = _DownloadZipTask(
+            folios_list,
+            str(item.get("grupo_key") or "").strip(),
+            str(item.get("cliente") or "").strip(),
+            self._current_user_name(),
+            self._current_user_role(),
+            servicio=str(item.get("servicio") or "").strip(),
+        )
+
+        def _ok(res: dict[str, Any], out_p=dest_path, fl=folios_list):
+            Path(out_p).write_bytes(res["bytes"])
+            meta = dict(res.get("meta") or {})
+            dl_at = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M"))
+            dl_por = str(meta.get("descargado_por") or self._current_user_name())
+            incl = list(meta.get("folios_incluidos") or fl)
+            self._lbl_status.setText(f"✓ Guardado {Path(out_p).name}")
+            self._mark_fact_download(folios=incl, descargado_at=dl_at, descargado_por=dl_por)
+
+        task.signals.finished.connect(_ok)
+        task.signals.error.connect(lambda err: self._on_fact_dl_err(err))
+        self._pool.start(task)
+
+    def _on_fact_download_one(self, det: dict[str, Any], item: dict[str, Any]) -> None:
+        folio = str(det.get("folio") or "").strip()
+        if not folio:
+            return
+        sug_name = str(det.get("nombre_archivo_sugerido") or "").strip() or f"{folio}.pdf"
+        if not sug_name.lower().endswith(".pdf"):
+            sug_name += ".pdf"
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Guardar PDF oficial ({folio})",
+            str(_get_last_download_dir() / sug_name),
+            "Documento PDF (*.pdf)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".pdf"):
+            dest_path += ".pdf"
+        _set_last_download_dir(dest_path)
+
+        self._lbl_status.setText(f"Descargando {folio}...")
+        task = _DownloadPdfTask(
+            folio,
+            str(det.get("grupo_key") or item.get("grupo_key") or folio),
+            self._current_user_name(),
+            self._current_user_role(),
+        )
+
+        def _ok(res: dict[str, Any], out_p=dest_path, fol=folio):
+            Path(out_p).write_bytes(res["bytes"])
+            meta = dict(res.get("meta") or {})
+            dl_at = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M"))
+            dl_por = str(meta.get("descargado_por") or self._current_user_name())
+            self._lbl_status.setText(f"✓ Guardado {Path(out_p).name}")
+            self._mark_fact_download(folios=[fol], descargado_at=dl_at, descargado_por=dl_por)
+
+        task.signals.finished.connect(_ok)
+        task.signals.error.connect(lambda err: self._on_fact_dl_err(err))
+        self._pool.start(task)
+
+    def _on_fact_ver_pdf(self, det: dict[str, Any], item: dict[str, Any]) -> None:
+        import os
+        import tempfile
+
+        folio = str(det.get("folio") or "").strip()
+        if not folio:
+            return
+        self._lbl_status.setText(f"Abriendo {folio}...")
+        task = _DownloadPdfTask(
+            folio,
+            str(det.get("grupo_key") or item.get("grupo_key") or folio),
+            self._current_user_name(),
+            self._current_user_role(),
+        )
+
+        def _ok(res: dict[str, Any], fol=folio):
+            fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_FACT_{fol}_", suffix=".pdf")
+            os.close(fd)
+            Path(tmp_path).write_bytes(res["bytes"])
+            QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
+            meta = dict(res.get("meta") or {})
+            dl_at = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M"))
+            dl_por = str(meta.get("descargado_por") or self._current_user_name())
+            self._lbl_status.setText(f"Abierto {fol}.pdf")
+            self._mark_fact_download(folios=[fol], descargado_at=dl_at, descargado_por=dl_por)
+
+        task.signals.finished.connect(_ok)
+        task.signals.error.connect(lambda err: self._on_fact_dl_err(err))
+        self._pool.start(task)
+
+    def _on_fact_dl_err(self, err: str) -> None:
+        self._lbl_status.setText("Error descargando archivo")
+        QMessageBox.warning(self, "Descarga", f"No se pudo completar la descarga:\n{err}")
+
+    def _on_export_facturas(self) -> None:
+        items_exp = list(self._fact_items or [])
+        if not items_exp:
+            QMessageBox.information(self, "Sin registros", "No hay facturas visibles para exportar a Excel.")
+            return
+
+        default_name = str(Path.home() / "Desktop" / f"Facturas_PESA_{date.today().isoformat()}.xlsx")
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exportar Buscador de Facturas a Excel",
+            default_name,
+            "Libro de Excel (*.xlsx)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".xlsx"):
+            dest_path += ".xlsx"
+
+        kw = self._fact_filter_kwargs(page=1)
+        kw["resumen_str"] = f"{self._fact_total} factura(s)/grupo(s)"
+        self._btn_export.setEnabled(False)
+        self._lbl_status.setText("Generando Excel de Facturas (.xlsx)...")
+        task = _ExportFacturasExcelTask(kw, items_exp, dest_path)
+
+        def _ok(out_path: str):
+            self._btn_export.setEnabled(True)
+            self._lbl_status.setText("Excel de Facturas exportado")
+            self._hist_swr_cache.clear()
+            reg_task = _RegisterExcelExportTask(
+                nombre_archivo=Path(out_path).name,
+                folios_resumen=f"Buscador Facturas ({len(items_exp)})",
+                cantidad_archivos=max(1, len(items_exp)),
+                updated_by=self._current_user_name(),
+                user_role=self._current_user_role(),
+            )
+            self._pool.start(reg_task)
+            QMessageBox.information(
+                self,
+                "Excel Exportado",
+                f"Archivo del Buscador de Facturas guardado en:\n\n{out_path}",
+            )
+
+        def _err(err: str):
+            self._btn_export.setEnabled(True)
+            self._lbl_status.setText("Error exportando Facturas")
+            QMessageBox.critical(self, "Error al exportar", f"No se pudo generar el Excel:\n{err}")
+
+        task.signals.finished.connect(_ok)
+        task.signals.error.connect(_err)
+        self._pool.start(task)

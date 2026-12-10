@@ -1142,6 +1142,7 @@ def _draw_grafica_error_linealidad(
     div_e: Any,
     e_en_unidad_carga: float,
     unidad_med: str,
+    usa_sustitucion: bool = False,
 ) -> float:
     """Dibuja gráfica vectorial nativa (reportlab.graphics.shapes) de Error de Linealidad vs ±EMT."""
     box_h = max(56.0, float(box_h))
@@ -1182,28 +1183,43 @@ def _draw_grafica_error_linealidad(
     # Leyenda horizontal compacta integrada arriba a la derecha (7.0 pt, sin solapamiento)
     leg_fs = 7.0
     leg_y = hdr_y + 7.7
-    lbl_fin = "Lectura final"
-    lbl_ini = "Lectura inicial"
     lbl_emt = "±EMT en servicio (NOM-010)"
-
-    w_fin = pdfmetrics.stringWidth(lbl_fin, FONT_REGULAR, leg_fs)
-    x_it3 = width - 8.0 - w_fin - 17.5
-    d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_lect_fin, strokeWidth=1.7))
-    d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.4))
-    d.add(String(x_it3 + 17.5, hdr_y + 5.0, lbl_fin, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
-
-    w_ini = pdfmetrics.stringWidth(lbl_ini, FONT_REGULAR, leg_fs)
-    x_it2 = x_it3 - 12.0 - w_ini - 17.5
-    d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
-    d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=0.95))
-    d.add(String(x_it2 + 17.5, hdr_y + 5.0, lbl_ini, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
-
-    w_emt = pdfmetrics.stringWidth(lbl_emt, FONT_REGULAR, leg_fs)
-    x_it1 = x_it2 - 12.0 - w_emt - 17.5
     title_end_x = 4.0 * mm + pdfmetrics.stringWidth(titulo_graf, FONT_BOLD, titulo_fs) + 10.0
-    if x_it1 >= title_end_x:
-        d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
-        d.add(String(x_it1 + 17.5, hdr_y + 5.0, lbl_emt, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+    if usa_sustitucion:
+        lbl_sust = "Error encontrado"
+        w_sust = pdfmetrics.stringWidth(lbl_sust, FONT_REGULAR, leg_fs)
+        x_it2 = width - 8.0 - w_sust - 17.5
+        d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_red, strokeWidth=1.7))
+        d.add(Circle(x_it2 + 7.0, leg_y, 2.3, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.4))
+        d.add(String(x_it2 + 17.5, hdr_y + 5.0, lbl_sust, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+        w_emt = pdfmetrics.stringWidth(lbl_emt, FONT_REGULAR, leg_fs)
+        x_it1 = x_it2 - 12.0 - w_emt - 17.5
+        if x_it1 >= title_end_x:
+            d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
+            d.add(String(x_it1 + 17.5, hdr_y + 5.0, lbl_emt, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+    else:
+        lbl_fin = "Lectura final"
+        lbl_ini = "Lectura inicial"
+
+        w_fin = pdfmetrics.stringWidth(lbl_fin, FONT_REGULAR, leg_fs)
+        x_it3 = width - 8.0 - w_fin - 17.5
+        d.add(Line(x_it3, leg_y, x_it3 + 14.0, leg_y, strokeColor=col_lect_fin, strokeWidth=1.7))
+        d.add(Circle(x_it3 + 7.0, leg_y, 2.3, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.4))
+        d.add(String(x_it3 + 17.5, hdr_y + 5.0, lbl_fin, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+        w_ini = pdfmetrics.stringWidth(lbl_ini, FONT_REGULAR, leg_fs)
+        x_it2 = x_it3 - 12.0 - w_ini - 17.5
+        d.add(Line(x_it2, leg_y, x_it2 + 14.0, leg_y, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
+        d.add(Rect(x_it2 + 4.8, leg_y - 2.2, 4.4, 4.4, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=0.95))
+        d.add(String(x_it2 + 17.5, hdr_y + 5.0, lbl_ini, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
+
+        w_emt = pdfmetrics.stringWidth(lbl_emt, FONT_REGULAR, leg_fs)
+        x_it1 = x_it2 - 12.0 - w_emt - 17.5
+        if x_it1 >= title_end_x:
+            d.add(Line(x_it1, leg_y, x_it1 + 14.0, leg_y, strokeColor=col_emt_line, strokeWidth=0.9, strokeDashArray=[3, 2]))
+            d.add(String(x_it1 + 17.5, hdr_y + 5.0, lbl_emt, fontName=FONT_REGULAR, fontSize=leg_fs, fillColor=col_lbl))
 
     u_lbl = _clean_pdf_txt(unidad_med or "kg", "kg")
     e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
@@ -1228,11 +1244,16 @@ def _draw_grafica_error_linealidad(
         d.add(Rect(px0, py0, pw, ph, fillColor=colors.white, strokeColor=col_axis, strokeWidth=0.6))
         d.add(Line(px0, mid_y, px1, mid_y, strokeColor=col_zero, strokeWidth=0.7, strokeDashArray=[3, 2]))
         d.add(String(px0 - 5.0, mid_y - 2.3, _fmt_d(0.0, div_e, sep_miles=False), fontName=FONT_REGULAR, fontSize=6.8, fillColor=col_lbl, textAnchor="end"))
+        empty_msg = (
+            "Capture puntos de cargas de sustitución para visualizar la gráfica de prueba de linealidad."
+            if usa_sustitucion
+            else "Capture puntos de linealidad para visualizar la gráfica de prueba de linealidad."
+        )
         d.add(
             String(
                 px0 + pw / 2.0,
                 mid_y + 4.5,
-                "Capture puntos de linealidad para visualizar la gráfica de prueba de linealidad.",
+                empty_msg,
                 fontName=FONT_REGULAR,
                 fontSize=7.5,
                 fillColor=TEXT_LABEL,
@@ -1242,27 +1263,41 @@ def _draw_grafica_error_linealidad(
         renderPDF.draw(d, c, x, y - box_h)
         return y - box_h
 
-    # Extraer series Antes / Después ordenadas por carga
+    # Extraer series (sustitución única vs Antes/Después) ordenadas por carga
     ordered = sorted(pts_valid, key=lambda r: float(_parse_real_num(r.get("carga_conocida")) or 0.0))
     pts_ini: List[Tuple[float, float]] = []
     pts_fin: List[Tuple[float, float]] = []
+    pts_sust: List[Tuple[float, float]] = []
     for pt in ordered:
         xv = float(_parse_real_num(pt.get("carga_conocida")) or 0.0)
         ei = _parse_real_num(pt.get("error_inicial"))
         ef = _parse_real_num(pt.get("error_final"))
-        if ei is not None:
-            pts_ini.append((xv, ei))
-        if ef is not None:
-            pts_fin.append((xv, ef))
+        es_raw = ef if ef is not None else (ei if ei is not None else _parse_real_num(pt.get("error")))
+        if usa_sustitucion:
+            if es_raw is not None:
+                pts_sust.append((xv, es_raw))
+        else:
+            if ei is not None:
+                pts_ini.append((xv, ei))
+            if ef is not None:
+                pts_fin.append((xv, ef))
 
     emt_segs = _build_emt_step_segments(clase, e_load, x_max)
     max_emt = max((seg[2] for seg in emt_segs), default=e_load)
-    escala = calcular_escala_y_por_division(
-        e_load,
-        max_emt,
-        [v for _, v in pts_ini],
-        [v for _, v in pts_fin],
-    )
+    if usa_sustitucion:
+        escala = calcular_escala_y_por_division(
+            e_load,
+            max_emt,
+            [],
+            [v for _, v in pts_sust],
+        )
+    else:
+        escala = calcular_escala_y_por_division(
+            e_load,
+            max_emt,
+            [v for _, v in pts_ini],
+            [v for _, v in pts_fin],
+        )
     y_max = float(escala["y_max"])
     ticks = list(escala["ticks"])
     n_pasos = int(escala["n_pasos"])
@@ -1398,83 +1433,92 @@ def _draw_grafica_error_linealidad(
                 )
                 last_lbl_x = xx
 
-    # 3. Serie Lectura Inicial (Antes, Rojo #C8102E): polilínea recortada al marco + cuadrados huecos / indicadores ▲▼
-    if len(pts_ini) >= 2:
-        ini_flat = [coord for xv, yv in pts_ini for coord in (_mx(xv), _my(yv))]
-        d.add(PolyLine(ini_flat, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
+    if usa_sustitucion:
+        # Serie única Error encontrado (Cargas de sustitución): polilínea sólida rojo #C8102E + círculos rellenos
+        if len(pts_sust) >= 2:
+            sust_flat = [coord for xv, yv in pts_sust for coord in (_mx(xv), _my(yv))]
+            d.add(PolyLine(sust_flat, strokeColor=col_red, strokeWidth=1.7))
+        for xv, yv in pts_sust:
+            cx_p, cy_p = _mx(xv), _my(yv)
+            d.add(Circle(cx_p, cy_p, 2.7, fillColor=col_red, strokeColor=colors.white, strokeWidth=0.45))
+    else:
+        # 3. Serie Lectura Inicial (Antes, Rojo #C8102E): polilínea recortada al marco + cuadrados huecos / indicadores ▲▼
+        if len(pts_ini) >= 2:
+            ini_flat = [coord for xv, yv in pts_ini for coord in (_mx(xv), _my(yv))]
+            d.add(PolyLine(ini_flat, strokeColor=col_lect_ini, strokeWidth=1.3, strokeDashArray=[4, 2]))
 
-    placed_top: List[Tuple[float, float]] = []
-    placed_bot: List[Tuple[float, float]] = []
-    for xv, yv in pts_ini:
-        cx_p = _mx(xv)
-        if not modo_pico_acotado or abs(yv) <= y_max + 1e-12:
-            cy_p = _my(yv)
-            d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=1.0))
-        else:
-            is_up = yv > 0.0
-            tip_y = (py1 - 0.6) if is_up else (py0 + 0.6)
-            _add_vector_triangle(
-                d,
-                cx_p,
-                tip_y,
-                up=is_up,
-                half_w=3.2,
-                height=4.8,
-                fill_color=col_lect_ini,
-                stroke_color=colors.white,
-                stroke_width=0.45,
-            )
-            peak_lbl = _fmt_tick_y(yv, div_e, signed=True)
-            lbl_w = pdfmetrics.stringWidth(peak_lbl, FONT_BOLD, 6.4)
-            lx = max(px0 + lbl_w / 2.0 + 3.0, min(px1 - lbl_w / 2.0 - 3.0, cx_p))
-
-            target_list = placed_top if is_up else placed_bot
-            # Si otro rótulo cercano en nivel 0 colisiona horizontalmente, escalonar al nivel 1
-            collide_l0 = any(
-                lvl == 0 and abs(lx - px_prev) < (lbl_w + pw_prev) / 2.0 + 5.5
-                for px_prev, pw_prev, lvl in target_list
-            )
-            lvl = 1 if collide_l0 else 0
-            target_list.append((lx, lbl_w, lvl))
-
-            if is_up:
-                ly = (py1 - 13.5) if lvl == 0 else (py1 - 22.8)
+        placed_top: List[Tuple[float, float]] = []
+        placed_bot: List[Tuple[float, float]] = []
+        for xv, yv in pts_ini:
+            cx_p = _mx(xv)
+            if not modo_pico_acotado or abs(yv) <= y_max + 1e-12:
+                cy_p = _my(yv)
+                d.add(Rect(cx_p - 2.9, cy_p - 2.9, 5.8, 5.8, fillColor=colors.white, strokeColor=col_lect_ini, strokeWidth=1.0))
             else:
-                ly = (py0 + 8.0) if lvl == 0 else (py0 + 17.2)
-
-            d.add(
-                Rect(
-                    lx - lbl_w / 2.0 - 2.2,
-                    ly - 1.5,
-                    lbl_w + 4.4,
-                    8.4,
-                    fillColor=colors.white,
-                    strokeColor=col_axis,
-                    strokeWidth=0.35,
+                is_up = yv > 0.0
+                tip_y = (py1 - 0.6) if is_up else (py0 + 0.6)
+                _add_vector_triangle(
+                    d,
+                    cx_p,
+                    tip_y,
+                    up=is_up,
+                    half_w=3.2,
+                    height=4.8,
+                    fill_color=col_lect_ini,
+                    stroke_color=colors.white,
+                    stroke_width=0.45,
                 )
-            )
-            d.add(
-                String(
-                    lx,
-                    ly,
-                    peak_lbl,
-                    fontName=FONT_BOLD,
-                    fontSize=6.4,
-                    fillColor=col_lect_ini,
-                    textAnchor="middle",
-                )
-            )
+                peak_lbl = _fmt_tick_y(yv, div_e, signed=True)
+                lbl_w = pdfmetrics.stringWidth(peak_lbl, FONT_BOLD, 6.4)
+                lx = max(px0 + lbl_w / 2.0 + 3.0, min(px1 - lbl_w / 2.0 - 3.0, cx_p))
 
-    # 4. Serie Lectura Final (Después, Verde #16A34A): polilínea sólida + círculos rellenos siempre visibles encima
-    if len(pts_fin) >= 2:
-        fin_flat = [coord for xv, yv in pts_fin for coord in (_mx(xv), _my(yv))]
-        d.add(PolyLine(fin_flat, strokeColor=col_lect_fin, strokeWidth=1.7))
-    for xv, yv in pts_fin:
-        cx_p, cy_p = _mx(xv), _my(yv)
-        d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.45))
+                target_list = placed_top if is_up else placed_bot
+                # Si otro rótulo cercano en nivel 0 colisiona horizontalmente, escalonar al nivel 1
+                collide_l0 = any(
+                    lvl == 0 and abs(lx - px_prev) < (lbl_w + pw_prev) / 2.0 + 5.5
+                    for px_prev, pw_prev, lvl in target_list
+                )
+                lvl = 1 if collide_l0 else 0
+                target_list.append((lx, lbl_w, lvl))
+
+                if is_up:
+                    ly = (py1 - 13.5) if lvl == 0 else (py1 - 22.8)
+                else:
+                    ly = (py0 + 8.0) if lvl == 0 else (py0 + 17.2)
+
+                d.add(
+                    Rect(
+                        lx - lbl_w / 2.0 - 2.2,
+                        ly - 1.5,
+                        lbl_w + 4.4,
+                        8.4,
+                        fillColor=colors.white,
+                        strokeColor=col_axis,
+                        strokeWidth=0.35,
+                    )
+                )
+                d.add(
+                    String(
+                        lx,
+                        ly,
+                        peak_lbl,
+                        fontName=FONT_BOLD,
+                        fontSize=6.4,
+                        fillColor=col_lect_ini,
+                        textAnchor="middle",
+                    )
+                )
+
+        # 4. Serie Lectura Final (Después, Verde #16A34A): polilínea sólida + círculos rellenos siempre visibles encima
+        if len(pts_fin) >= 2:
+            fin_flat = [coord for xv, yv in pts_fin for coord in (_mx(xv), _my(yv))]
+            d.add(PolyLine(fin_flat, strokeColor=col_lect_fin, strokeWidth=1.7))
+        for xv, yv in pts_fin:
+            cx_p, cy_p = _mx(xv), _my(yv)
+            d.add(Circle(cx_p, cy_p, 2.6, fillColor=col_lect_fin, strokeColor=colors.white, strokeWidth=0.45))
 
     # 5. Nota discreta cuando existe acotación de picos iniciales extremos
-    if modo_pico_acotado:
+    if not usa_sustitucion and modo_pico_acotado:
         note_fs = 6.5
         t_pre = f"Escala ajustada a d = {d_fmt} {u_lbl} ("
         t_mid = "/"
@@ -1538,6 +1582,12 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         unidad_division=unidad_med,
     )
     puntos = eval_res["puntos"]
+    usa_sust = (
+        bool(datos.get("aplica_cargas_sustitucion"))
+        or bool(datos.get("aplica_enlaces_sustitucion"))
+        or bool(datos.get("usa_sustitucion"))
+        or any(bool(p.get("es_sustitucion")) for p in puntos)
+    )
 
     est_raw = str(datos.get("estado") or "").strip().upper()
     tiene_firma_rev = bool(str(datos.get("reviso_firma_b64") or "").strip())
@@ -1814,6 +1864,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         div_e=div_e,
         e_en_unidad_carga=float(nom_info.get("e_en_unidad_carga") or _parse_real_num(div_e) or 1.0),
         unidad_med=unidad_med,
+        usa_sustitucion=usa_sust,
     )
 
     # Sección 5: Firmas abiertas minimalistas (SIN contornos ni textos duplicados)
@@ -1989,7 +2040,6 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     exc_pts, exc_stats = _evaluar_lista_subprueba(
         exc_raw if aplica_exc else [], clase, div_e, unidad_med, es_repetibilidad=False
     )
-    usa_sust = bool(datos.get("aplica_cargas_sustitucion")) or any(bool(p.get("es_sustitucion")) for p in puntos)
 
     # Precalcular altura real de Observaciones y calcular altura de filas conservando 7.5/7.8 pt
     footer_top_limit = 18.5 * mm
@@ -2242,6 +2292,11 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             sust_rows: List[List[Tuple[str, Any, str]]] = []
             for idx_s, pt in enumerate(puntos[:18], start=1):
                 emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+                err_cell_s = (
+                    pt.get("error_final")
+                    if pt.get("error_final") is not None
+                    else (pt.get("error_inicial") if pt.get("error_inicial") is not None else pt.get("error"))
+                )
                 sust_rows.append([
                     (str(pt.get("punto") or idx_s), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
@@ -2249,7 +2304,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                     (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_d(pt.get("regreso"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(err_cell_s, div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
                 ])
             y = _draw_table_block(
@@ -2298,16 +2353,39 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Barra resumen global homogénea con Secciones 6 y 7
     y -= 2.5
+    if usa_sust:
+        err_mags_sust = [
+            abs(v)
+            for v in (
+                _parse_real_num(
+                    pt.get("error_final")
+                    if pt.get("error_final") is not None
+                    else (pt.get("error_inicial") if pt.get("error_inicial") is not None else pt.get("error"))
+                )
+                for pt in puntos
+            )
+            if v is not None
+        ]
+        max_err_sust = max(
+            err_mags_sust,
+            default=float(eval_res.get("max_error_final") or eval_res.get("max_error_inicial") or 0.0),
+        )
+        lin_summary_items = [
+            ("Error máximo encontrado", _fmt_d(max_err_sust, div_e, unidad_med)),
+            ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
+        ]
+    else:
+        lin_summary_items = [
+            ("Error máx. inicial (antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med)),
+            ("Error máx. final (después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med)),
+            ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
+        ]
     y = _draw_summary_bar(
         c,
         margin,
         y,
         usable_w,
-        [
-            ("Error máx. inicial (antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med)),
-            ("Error máx. final (después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med)),
-            ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
-        ],
+        lin_summary_items,
         pad_v=5.0,
         pad_h=8.0,
         after_gap=6.5,

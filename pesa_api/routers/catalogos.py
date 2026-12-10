@@ -1205,7 +1205,13 @@ async def get_ordenes(
             f"OR COALESCE(os.id_equipo::text, '') ILIKE ${iq} "
             f"OR COALESCE(os.numero_cca, '') ILIKE ${iq} "
             f"OR COALESCE(os.numero_dve, '') ILIKE ${iq} "
-            f"OR COALESCE(os.datos_tecnicos_json, '') ILIKE ${iq}"
+            f"OR COALESCE(os.datos_tecnicos_json, '') ILIKE ${iq} "
+            f"OR EXISTS ("
+            f"  SELECT 1 FROM control_recepcion cr "
+            f"  WHERE (cr.grupo_key = os.folio_os "
+            f"     OR (COALESCE(TRIM(os.id_lote), '') <> '' AND cr.grupo_key = os.id_lote)) "
+            f"    AND COALESCE(cr.factura_estatus, '') ILIKE ${iq}"
+            f")"
             f")"
         )
     else:

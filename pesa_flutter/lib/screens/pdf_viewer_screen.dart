@@ -5,27 +5,66 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import '../services/pdf_storage_service.dart';
+import '../widgets/zoomable_pdf_preview.dart';
 
 class PdfViewerScreen extends StatelessWidget {
   final String? pdfPath;
   final Uint8List? pdfBytes;
   final String folio;
+  final PdfPageRasterizer? pageRasterizer;
 
   const PdfViewerScreen({
     super.key,
     this.pdfPath,
     this.pdfBytes,
     required this.folio,
+    this.pageRasterizer,
   });
+
+  Future<Uint8List?> _resolvePdfBytes() async {
+    if (pdfBytes != null) return pdfBytes;
+    if (pdfPath != null) {
+      final f = File(pdfPath!);
+      if (await f.exists()) {
+        return await f.readAsBytes();
+      }
+    }
+    return null;
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFF1D1D1F),
+      backgroundColor: const Color(0xFF121214),
       appBar: AppBar(
-        backgroundColor: const Color(0xFF1D1D1F),
+        backgroundColor: const Color(0xFF1C1C1E),
         foregroundColor: Colors.white,
+        title: Text(
+          folio.trim().isEmpty ? 'Vista PDF' : folio.trim(),
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
+          IconButton(
+            tooltip: 'Compartir PDF',
+            icon: const Icon(Icons.share_outlined, size: 20),
+            onPressed: () async {
+              final bytes = await _resolvePdfBytes();
+              if (bytes != null) {
+                await Printing.sharePdf(bytes: bytes, filename: '$folio.pdf');
+              }
+            },
+          ),
+          IconButton(
+            tooltip: 'Imprimir',
+            icon: const Icon(Icons.print_outlined, size: 20),
+            onPressed: () async {
+              final bytes = await _resolvePdfBytes();
+              if (bytes != null) {
+                await Printing.layoutPdf(onLayout: (_) async => bytes, name: '$folio.pdf');
+              }
+            },
+          ),
           Padding(
             padding: const EdgeInsets.only(right: 12.0),
             child: ElevatedButton.icon(
@@ -53,28 +92,21 @@ class PdfViewerScreen extends StatelessWidget {
         ],
       ),
       body: pdfBytes != null
-          ? PdfPreview(
-              build: (format) async => pdfBytes!,
-              canChangeOrientation: false,
-              canChangePageFormat: false,
-              canDebug: false,
-              allowPrinting: true,
-              allowSharing: true,
-              pdfFileName: '$folio.pdf',
-              loadingWidget: const Center(
-                child: CircularProgressIndicator(color: Colors.white),
-              ),
-              scrollViewDecoration: const BoxDecoration(
-                color: Color(0xFF2C2C2E),
-              ),
+          ? ZoomablePdfPreview(
+              pdfBytes: pdfBytes!,
+              backgroundColor: const Color(0xFF121214),
+              toolbarSurfaceColor: const Color(0xEB1C1C1E),
+              toolbarBorderColor: const Color(0xFF38383A),
+              toolbarForegroundColor: Colors.white,
+              pageRasterizer: pageRasterizer,
             )
-          : FutureBuilder<bool>(
-              future: pdfPath != null ? File(pdfPath!).exists() : Future.value(false),
+          : FutureBuilder<Uint8List?>(
+              future: _resolvePdfBytes(),
               builder: (context, snapshot) {
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(child: CircularProgressIndicator(color: Colors.white));
                 }
-                if (snapshot.hasError || snapshot.data != true || pdfPath == null) {
+                if (snapshot.hasError || snapshot.data == null) {
                   return Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -102,20 +134,13 @@ class PdfViewerScreen extends StatelessWidget {
                   );
                 }
 
-                return PdfPreview(
-                  build: (format) async => await File(pdfPath!).readAsBytes(),
-                  canChangeOrientation: false,
-                  canChangePageFormat: false,
-                  canDebug: false,
-                  allowPrinting: true,
-                  allowSharing: true,
-                  pdfFileName: '$folio.pdf',
-                  loadingWidget: const Center(
-                    child: CircularProgressIndicator(color: Colors.white),
-                  ),
-                  scrollViewDecoration: const BoxDecoration(
-                    color: Color(0xFF2C2C2E),
-                  ),
+                return ZoomablePdfPreview(
+                  pdfBytes: snapshot.data!,
+                  backgroundColor: const Color(0xFF121214),
+                  toolbarSurfaceColor: const Color(0xEB1C1C1E),
+                  toolbarBorderColor: const Color(0xFF38383A),
+                  toolbarForegroundColor: Colors.white,
+                  pageRasterizer: pageRasterizer,
                 );
               },
             ),

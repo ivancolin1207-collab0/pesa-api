@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QObject, QRect, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QRect, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -2645,6 +2645,8 @@ class InformesAjusteTab(QWidget):
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(True)
         self.preview_scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.preview_scroll.viewport().installEventFilter(self)
+        self.preview_scroll.setToolTip("Usa Ctrl + Rueda del ratón o los botones +/- para hacer zoom.")
 
         self.preview_canvas = QWidget()
         self.preview_canvas.setObjectName("pdf_preview_canvas")
@@ -4783,18 +4785,46 @@ class InformesAjusteTab(QWidget):
                 sh.clear()
                 sh.setVisible(False)
 
+    def _sync_zoom_label(self) -> None:
+        if hasattr(self, "btn_zoom_100") and self.btn_zoom_100 is not None:
+            if getattr(self, "_fit_width", True):
+                self.btn_zoom_100.setText("100%")
+            else:
+                pct = max(40, int(round(self._preview_scale / 1.45 * 100)))
+                self.btn_zoom_100.setText(f"{pct}%")
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            hasattr(self, "preview_scroll")
+            and self.preview_scroll is not None
+            and obj is self.preview_scroll.viewport()
+            and event.type() == QEvent.Type.Wheel
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            delta = event.angleDelta().y()
+            if delta != 0:
+                if getattr(self, "_fit_width", True):
+                    self._preview_scale = 1.45
+                self._cambiar_zoom(0.15 if delta > 0 else -0.15)
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
+
     def _cambiar_zoom(self, delta: float) -> None:
         self._fit_width = False
-        self._preview_scale = max(0.7, min(2.4, self._preview_scale + delta))
+        self._preview_scale = max(0.65, min(3.2, self._preview_scale + delta))
+        self._sync_zoom_label()
         self._render_preview_pixmaps()
 
     def _zoom_100(self) -> None:
         self._fit_width = False
         self._preview_scale = 1.45
+        self._sync_zoom_label()
         self._render_preview_pixmaps()
 
     def _zoom_ajustar_ancho(self) -> None:
         self._fit_width = True
+        self._sync_zoom_label()
         self._render_preview_pixmaps()
 
     def _guardar_informe(self, enviar_a_revision: bool = False) -> Optional[Dict[str, Any]]:

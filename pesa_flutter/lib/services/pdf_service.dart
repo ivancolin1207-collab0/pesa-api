@@ -1386,11 +1386,8 @@ class PdfService {
       return r['error'] != null ? _toNum(r['error']) : null;
     }
 
-    double maxErrIni = 0;
-    double maxErrFin = 0;
     double maxErr = 0;
-    bool hasIniSust = false;
-    bool hasRegSust = false;
+    bool hasAnyErr = false;
     for (final r in display) {
       final p = _toNum(r['pesas']);
       final a = _toNum(r['agua']);
@@ -1402,23 +1399,20 @@ class PdfService {
       }
       final ind = _toNum(r['indicacion'] ?? r['lectura_inicial']);
       final reg = _toNum(r['regreso'] ?? r['lectura_final']);
-      if (ind != null && ap != null) {
-        hasIniSust = true;
-        final eIni = double.parse((ind - ap).toStringAsFixed(6)).abs();
-        if (eIni > maxErrIni) maxErrIni = eIni;
-      }
-      if (reg != null && a != null) {
-        hasRegSust = true;
-        final eFin = double.parse((reg - a).toStringAsFixed(6)).abs();
-        if (eFin > maxErrFin) maxErrFin = eFin;
-      }
       final err = calcFilaError(r);
-      if (err != null && err.abs() > maxErr) {
-        maxErr = err.abs();
+      if (err != null) {
+        hasAnyErr = true;
+        if (err.abs() > maxErr) maxErr = err.abs();
+      } else if (ind != null && ap != null) {
+        hasAnyErr = true;
+        final eIni = double.parse((ind - ap).toStringAsFixed(6)).abs();
+        if (eIni > maxErr) maxErr = eIni;
+      } else if (reg != null && a != null) {
+        hasAnyErr = true;
+        final eReg = double.parse((reg - a).toStringAsFixed(6)).abs();
+        if (eReg > maxErr) maxErr = eReg;
       }
     }
-    final double showIniSust = hasIniSust ? maxErrIni : maxErr;
-    final double showFinSust = hasRegSust ? maxErrFin : maxErr;
 
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
@@ -1498,10 +1492,9 @@ class PdfService {
             ),
           );
         }),
-        _errMaxDualRow(
-          formatoMilesEspacio(_fmtDec(showIniSust, dec)),
-          formatoMilesEspacio(_fmtDec(showFinSust, dec)),
-          enBlanco: esFisico && maxErr == 0 && !hasIniSust && !hasRegSust,
+        _errMaxRow(
+          'ERROR MÁXIMO ENCONTRADO:',
+          (esFisico && !hasAnyErr) ? '' : formatoMilesEspacio(_fmtDec(maxErr, dec)),
         ),
       ],
     );

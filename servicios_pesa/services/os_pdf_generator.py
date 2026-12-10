@@ -2603,19 +2603,55 @@ class OsPdfGenerator:
             self._draw_col_lines(c, x, y, row_h, col_w)
             y -= row_h
 
-        # Fila base dual: ERROR MÁX. INICIAL | ERROR MÁX. FINAL
+        # Fila base única para sustitución: ERROR MÁXIMO ENCONTRADO (sin Inicial ni Final)
         d_dec_sust = self._get_decimals((_od or {}).get("div_minima") or (_od or {}).get("division_minima"))
         _is_fisico_sust = not self._es_digital(_od)
-        self._draw_dual_error_footer(
+        all_errors_sust = list(errors) or list(errors_ini_sust) or list(errors_fin_sust)
+        self._draw_single_error_footer(
             c, x, y, w, row_h,
-            errors_ini_sust if errors_ini_sust else errors,
-            errors_fin_sust if errors_fin_sust else errors,
+            "ERROR MÁXIMO ENCONTRADO:",
+            all_errors_sust,
             d_dec_sust,
-            _is_fisico_sust,
+            _is_fisico_sust and not all_errors_sust,
             bg_color=_WHITE,
         )
         y -= row_h
         return y
+
+    def _draw_single_error_footer(
+        self,
+        c,
+        x: float,
+        y: float,
+        w: float,
+        footer_h: float,
+        label: str,
+        errors_list: list,
+        d_dec: int,
+        is_fisico: bool,
+        bg_color=_WHITE,
+    ) -> None:
+        """Dibuja una sola fila compacta a todo el ancho con ERROR MÁXIMO ENCONTRADO."""
+        y_bot = y - footer_h
+        text_y = y_bot + max(2.2, footer_h * 0.28)
+        font_sz = 5.6 if w < 220 else 6.0
+
+        c.setFillColor(bg_color)
+        c.rect(x, y_bot, w, footer_h, fill=1, stroke=1)
+        c.setStrokeColor(_TBL_BORDER)
+        c.setLineWidth(0.35)
+
+        val_txt = ""
+        if not is_fisico:
+            val_txt = self._fmt(max(errors_list), d_dec) if errors_list else self._fmt(0, d_dec)
+
+        c.setFillColor(_BLACK)
+        c.setFont("Helvetica-Bold", font_sz)
+        c.drawString(x + 4, text_y, label)
+        if val_txt:
+            c.setFillColor(_RED)
+            c.setFont("Helvetica-Bold", font_sz + 0.5)
+            c.drawRightString(x + w - 4, text_y, val_txt)
 
     def _draw_dual_error_footer(
         self,

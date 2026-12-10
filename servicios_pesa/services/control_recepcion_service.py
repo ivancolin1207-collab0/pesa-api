@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import unicodedata
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
@@ -1483,6 +1484,551 @@ def exportar_control_recepcion_xlsx(filas: list[dict[str, Any]], output_path: st
     return str(out)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Buscador de Facturas — Agrupación, Cascada Cliente->Planta y Exportación XLSX
+# ══════════════════════════════════════════════════════════════════════════════
+_NO_FACTURA_TOKENS = frozenset({"", "PENDIENTE", "SIN FACTURA", "SIN FACTURAR", "N/A", "NA", "NO APLICA", "-"})
+
+
+def _resolver_planta_orden(row: dict[str, Any]) -> str:
+    """Resuelve el nombre limpio de Planta / Sucursal de una orden."""
+    for key in ("planta", "sucursal_nombre", "nombre_sucursal", "sucursal", "sucursal_direccion", "ubicacion", "cliente_direccion"):
+        val = str(row.get(key) or "").strip()
+        if val and val.lower() not in ("none", "null", "-", "sin asignar", "n/a"):
+            return val
+    return "Planta Principal"
+
+
+def _es_factura_asignada(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    return _norm_txt(s).upper() not in _NO_FACTURA_TOKENS and s.upper() not in _NO_FACTURA_TOKENS
+
+
+def _formatear_resumen_folios_facturas(folios: list[str]) -> str:
+    limpios = sorted(
+        {str(f or "").strip() for f in folios if str(f or "").strip()},
+        key=lambda f: (_extraer_consecutivo_num(f), f.upper()),
+    )
+    if not limpios:
+        return "—"
+    if len(limpios) == 1:
+        return limpios[0]
+    if len(limpios) == 2:
+        return f"{limpios[0]}, {limpios[1]}"
+    return f"{limpios[0]} a {limpios[-1]} ({len(limpios)})"
+
+
+def construir_busqueda_facturas(
+    ordenes_rows: list[dict[str, Any]],
+    overrides_by_key: Optional[dict[str, dict[str, Any]]] = None,
+    *,
+    descargas_by_folio: Optional[dict[str, dict[str, Any]]] = None,
+    descargas_by_grupo: Optional[dict[str, dict[str, Any]]] = None,
+    factura: str = "",
+    cliente_id: Optional[int] = None,
+    cliente: str = "",
+    planta: str = "",
+    servicio: str = "",
+    folio: str = "",
+    desde: Any = None,
+    hasta: Any = None,
+    estado: str = "facturadas",
+    page: int = 1,
+    limit: int = 35,
+    hoy_ref: Optional[date] = None,
+) -> dict[str, Any]:
+    """
+    Construye el resultado agrupado del Buscador de Facturas con filtros en cascada:
+      - `filtros_disponibles`: clientes con lista real de plantas + servicios únicos.
+      - `resumen`: métricas reales (`total_facturas`, `total_ordenes_amparadas`, `clientes_distintos`, `con_pdf_listo`).
+      - `items`: agrupados por `(factura, cliente, planta)` cuando tienen factura o por grupo si `sin_factura`.
+    """
+    from services.file_naming import (
+        construir_nombre_archivo_lote_zip,
+        construir_nombre_archivo_pdf,
+        extraer_cca_anotado,
+        extraer_id_instrumento,
+    )
+
+    overrides = overrides_by_key or {}
+    d_fol_map = {str(k).strip().upper(): v for k, v in (descargas_by_folio or {}).items() if k and isinstance(v, dict)}
+    d_grp_map = {str(k).strip().upper(): v for k, v in (descargas_by_grupo or {}).items() if k and isinstance(v, dict)}
+
+    # 1) Deduplicar órdenes y excluir entrenamiento/eliminadas
+    dedup_by_folio: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for raw_r in ordenes_rows or []:
+        if not isinstance(raw_r, dict):
+            continue
+        fol = str(raw_r.get("folio_os") or raw_r.get("folio") or "").strip()
+        if not fol or _es_orden_entrenamiento(raw_r):
+            continue
+        est_chk = f"{raw_r.get('estado') or ''} {raw_r.get('estatus') or ''}".upper()
+        if "ELIMINAD" in est_chk:
+            continue
+        fk = fol.upper()
+        prev = dedup_by_folio.get(fk)
+        if prev is None:
+            dedup_by_folio[fk] = raw_r
+        else:
+            prev_score = (int(bool(prev.get("tiene_pdf") or prev.get("tiene_adjunto"))), int(prev.get("id") or 0))
+            cur_score = (int(bool(raw_r.get("tiene_pdf") or raw_r.get("tiene_adjunto"))), int(raw_r.get("id") or 0))
+            if cur_score > prev_score:
+                dedup_by_folio[fk] = raw_r
+
+    # 2) Enriquecer cada orden con override, planta, descarga y metadatos de cascada
+    cliente_plantas_map: dict[str, set[str]] = {}
+    servicios_set: set[str] = set()
+    enriched_orders: list[dict[str, Any]] = []
+
+    for x in dedup_by_folio.values():
+        fol_x = str(x.get("folio_os") or x.get("folio") or "").strip()
+        id_lote = str(x.get("id_lote") or "").strip()
+        if id_lote.lower() in ("none", "null", "0"):
+            id_lote = ""
+        gkey = id_lote if id_lote else fol_x
+        ov = overrides.get(fol_x) or (overrides.get(id_lote) if id_lote else None) or overrides.get(gkey) or {}
+
+        empresa = str(x.get("empresa") or x.get("cliente") or x.get("razon_social") or "Sin cliente").strip()
+        planta_x = _resolver_planta_orden(x)
+        srv_raw = str(x.get("tipo_servicio") or "").strip()
+        srv_lbl = formatear_tipo_servicio_recepcion(srv_raw, fol_x)
+
+        if empresa:
+            cliente_plantas_map.setdefault(empresa, set()).add(planta_x)
+        if srv_lbl:
+            servicios_set.add(srv_lbl)
+
+        factura_val = normalizar_factura_estatus(ov.get("factura_estatus") or x.get("factura_estatus"))
+        tiene_factura = _es_factura_asignada(factura_val)
+        cert_bs_guardado = ov.get("certificado_bs") or x.get("certificado_bs")
+        if cert_bs_guardado is not None and str(cert_bs_guardado).strip():
+            cert_bs_val = calcular_certificado_bs(
+                cert_bs_guardado,
+                srv_raw,
+                fol_x,
+                x.get("numero_cca") or "",
+                x.get("numero_dve") or "",
+            )
+        else:
+            cert_bs_val = (
+                "PENDIENTE"
+                if requiere_certificado_bs(srv_raw, fol_x, x.get("numero_cca") or "", x.get("numero_dve") or "")
+                else "N/A"
+            )
+
+        rec_meta = {"certificado_bs": cert_bs_val if cert_bs_val not in ("PENDIENTE", "N/A") else (ov.get("certificado_bs") or "")}
+        fecha_orden_iso = normalizar_fecha_iso(x.get("fecha") or x.get("creado_formato_at"))
+        fecha_fact_dt = parsear_timestamp_mexico_naive(ov.get("updated_at")) if tiene_factura else None
+        fecha_fact_iso = fecha_fact_dt.date().isoformat() if fecha_fact_dt is not None else ""
+
+        enriched_orders.append({
+            **x,
+            "_fol": fol_x,
+            "_id_lote": id_lote,
+            "_gkey": gkey,
+            "_ov": ov,
+            "_empresa": empresa,
+            "_planta": planta_x,
+            "_srv_raw": srv_raw,
+            "_srv_lbl": srv_lbl,
+            "_factura": factura_val if tiene_factura else "PENDIENTE",
+            "_tiene_factura": tiene_factura,
+            "_fecha_factura": fecha_fact_iso,
+            "_fecha_orden": fecha_orden_iso,
+            "_cert_bs": cert_bs_val,
+            "_rec_meta": rec_meta,
+            "_confirmada": bool(ov.get("confirmacion_os")),
+        })
+
+    filtros_clientes = [
+        {"nombre": cli_name, "plantas": sorted(pl_set, key=lambda s: s.lower())}
+        for cli_name, pl_set in sorted(cliente_plantas_map.items(), key=lambda kv: kv[0].lower())
+    ]
+    filtros_servicios = sorted(servicios_set, key=lambda s: s.lower())
+
+    # 3) Filtrar órdenes
+    est_norm = _norm_txt(estado) or "facturadas"
+    if est_norm in ("sin_factura", "sin factura", "pendientes", "pendiente"):
+        est_norm = "sin_factura"
+    elif est_norm in ("todas", "todos", "all"):
+        est_norm = "todas"
+    else:
+        est_norm = "facturadas"
+
+    q_fact = _norm_txt(factura)
+    q_cli = _norm_txt(cliente)
+    q_pla = _norm_txt(planta)
+    q_srv = _norm_txt(servicio)
+    q_fol = _norm_txt(folio)
+    desde_iso = normalizar_fecha_iso(desde) if desde else ""
+    hasta_iso = normalizar_fecha_iso(hasta) if hasta else ""
+
+    cid_filter: Optional[int] = None
+    if cliente_id is not None and str(cliente_id).strip().isdigit():
+        cid_filter = int(str(cliente_id).strip())
+
+    # 4) Agrupar ANTES o DESPUÉS?
+    # Nota: los filtros de orden (`estado`, `factura`, `cliente`, `planta`, `servicio`, `folio`, `desde`, `hasta`)
+    # aplican por grupo para que si un lote comparte factura, conservar todos los folios amparados cuando busca por 1 folio o por servicio!
+    # Primero agrupamos todas las órdenes válidas por (factura, cliente, planta) (si tiene_factura) o (gkey, cliente, planta) (si no).
+    grupos_raw: OrderedDict[tuple[str, str, str], list[dict[str, Any]]] = OrderedDict()
+    for ord_e in enriched_orders:
+        if ord_e["_tiene_factura"]:
+            key_t = (ord_e["_factura"].upper(), ord_e["_empresa"].lower(), ord_e["_planta"].lower())
+        else:
+            key_t = (f"__NOFACT__::{ord_e['_gkey'].upper()}", ord_e["_empresa"].lower(), ord_e["_planta"].lower())
+        grupos_raw.setdefault(key_t, []).append(ord_e)
+
+    items_all: list[dict[str, Any]] = []
+    for key_t, grp_list in grupos_raw.items():
+        grp_sorted = sorted(
+            grp_list,
+            key=lambda it: (_extraer_consecutivo_num(it["_fol"]), it["_fol"].upper()),
+        )
+        rep = grp_sorted[0]
+        tiene_f = bool(rep["_tiene_factura"])
+        if est_norm == "facturadas" and not tiene_f:
+            continue
+        if est_norm == "sin_factura" and tiene_f:
+            continue
+
+        fact_txt = rep["_factura"]
+        emp_txt = rep["_empresa"]
+        pla_txt = rep["_planta"]
+
+        if q_fact and q_fact not in _norm_txt(fact_txt):
+            continue
+        if cid_filter is not None:
+            if not any(int(it.get("id_cliente") or -1) == cid_filter for it in grp_sorted):
+                continue
+        if q_cli and q_cli not in _norm_txt(emp_txt):
+            continue
+        if q_pla and q_pla not in _norm_txt(pla_txt):
+            continue
+
+        servicios_grp: list[str] = []
+        responsables_grp: list[str] = []
+        for it in grp_sorted:
+            if it["_srv_lbl"] and it["_srv_lbl"] not in servicios_grp:
+                servicios_grp.append(it["_srv_lbl"])
+            r_nom = str(it.get("responsable") or it.get("tecnico") or "").strip()
+            if r_nom and r_nom not in responsables_grp:
+                responsables_grp.append(r_nom)
+        srv_resumen = " / ".join(servicios_grp) if servicios_grp else "Servicio"
+        resp_resumen = ", ".join(responsables_grp) if responsables_grp else "Sin asignar"
+
+        if q_srv and not any(q_srv in _norm_txt(s) for s in servicios_grp + [srv_resumen]):
+            continue
+        if q_fol and not any(q_fol in _norm_txt(it["_fol"]) or q_fol in _norm_txt(it["_id_lote"]) for it in grp_sorted):
+            continue
+
+        fechas_f = [it["_fecha_factura"] for it in grp_sorted if it["_fecha_factura"]]
+        fechas_o = [it["_fecha_orden"] for it in grp_sorted if it["_fecha_orden"]]
+        fecha_factura_grp = max(fechas_f) if fechas_f else ""
+        fecha_orden_grp = max(fechas_o) if fechas_o else ""
+        fecha_ref = fecha_factura_grp or fecha_orden_grp
+
+        if desde_iso or hasta_iso:
+            cands_fecha = [f for f in (fecha_factura_grp, fecha_orden_grp) if f]
+            if not cands_fecha:
+                continue
+            ok_date = any(
+                (not desde_iso or cf >= desde_iso) and (not hasta_iso or cf <= hasta_iso)
+                for cf in cands_fecha
+            )
+            if not ok_date:
+                continue
+
+        folios_lista = [it["_fol"] for it in grp_sorted]
+        es_lote_grp = len(folios_lista) > 1 or any(bool(it["_id_lote"]) for it in grp_sorted)
+        folios_det: list[dict[str, Any]] = []
+        desc_cands: list[tuple[datetime, str]] = []
+
+        g_cand_keys = {it["_gkey"].upper() for it in grp_sorted if it.get("_gkey")}
+        tot_desc_sum = 0
+        for it in grp_sorted:
+            fol_x = it["_fol"]
+            tiene_pdf_x = _orden_tiene_escaneo_o_pdf(it)
+            cre_raw_x = it.get("creado_formato_at") or it.get("created_at") or it.get("fecha")
+            fir_raw_x = it.get("firmado_at")
+            res_x = calcular_resumen_fechas(cre_raw_x, fir_raw_x, hoy_ref=hoy_ref)
+            d_rec = d_fol_map.get(fol_x.upper()) or {}
+            u_desc_at = formatear_timestamp_mx(d_rec.get("ultimo_descargado_at"))
+            u_desc_por = str(d_rec.get("ultimo_descargado_por") or "").strip()
+            tot_desc_x = int(d_rec.get("total_descargas") or 0)
+            tot_desc_sum += tot_desc_x
+            if u_desc_at:
+                dt_d = parsear_timestamp_mexico_naive(u_desc_at)
+                if dt_d is not None:
+                    desc_cands.append((dt_d, u_desc_por))
+
+            id_inst_x = extraer_id_instrumento(it)
+            cca_x = extraer_cca_anotado(it, it["_rec_meta"], es_lote=es_lote_grp)
+            nom_pdf_x = construir_nombre_archivo_pdf(
+                {
+                    **it,
+                    "folio_os": fol_x,
+                    "empresa": emp_txt,
+                    "tipo_servicio": it["_srv_lbl"] or it["_srv_raw"],
+                    "id_instrumento": id_inst_x or it.get("id_instrumento") or it.get("id_equipo") or "",
+                },
+                it["_rec_meta"],
+                es_lote=es_lote_grp,
+            )
+            est_x = str(it.get("estatus") or it.get("estado") or "").strip() or ("Cerrado" if _es_orden_cerrada(it) else "Asignada")
+            folios_det.append({
+                "folio": fol_x,
+                "grupo_key": it["_gkey"],
+                "id_instrumento": id_inst_x,
+                "tipo_servicio": it["_srv_lbl"] or it["_srv_raw"],
+                "responsable": str(it.get("responsable") or it.get("tecnico") or "").strip(),
+                "cca_anotado": cca_x,
+                "cert_bs": it["_cert_bs"],
+                "nombre_archivo_sugerido": nom_pdf_x,
+                "tiene_pdf": tiene_pdf_x,
+                "estado": est_x,
+                "creado_at": res_x["creado_at"],
+                "firmado_at": res_x["firmado_at"],
+                "fue_descargado": bool(u_desc_at or tot_desc_x > 0),
+                "ultimo_descargado_at": u_desc_at,
+                "ultimo_descargado_por": u_desc_por,
+                "total_descargas": tot_desc_x,
+            })
+
+        g_tot_max = tot_desc_sum
+        for gk_u in g_cand_keys:
+            gd = d_grp_map.get(gk_u) or {}
+            if gd.get("ultimo_descargado_at"):
+                dt_g = parsear_timestamp_mexico_naive(gd.get("ultimo_descargado_at"))
+                if dt_g is not None:
+                    desc_cands.append((dt_g, str(gd.get("ultimo_descargado_por") or "").strip()))
+            g_tot_max = max(g_tot_max, int(gd.get("total_descargas") or 0))
+
+        if desc_cands:
+            desc_cands.sort(key=lambda t: t[0], reverse=True)
+            grp_desc_at = desc_cands[0][0].strftime("%Y-%m-%d %H:%M")
+            grp_desc_por = desc_cands[0][1]
+        else:
+            grp_desc_at = None
+            grp_desc_por = ""
+
+        pdfs_disp = sum(1 for d in folios_det if d["tiene_pdf"])
+        certs_non_na = [it["_cert_bs"] for it in grp_sorted if str(it["_cert_bs"] or "").upper() not in ("", "N/A")]
+        if any(str(c).upper() == "PENDIENTE" for c in certs_non_na):
+            cert_bs_resumen = "PENDIENTE"
+        elif certs_non_na:
+            uniq_certs = []
+            for c_v in certs_non_na:
+                if c_v not in uniq_certs:
+                    uniq_certs.append(c_v)
+            cert_bs_resumen = ", ".join(uniq_certs[:2]) + ("…" if len(uniq_certs) > 2 else "")
+        else:
+            cert_bs_resumen = "N/A"
+
+        confirmada_grp = all(it["_confirmada"] for it in grp_sorted)
+        nombre_zip = construir_nombre_archivo_lote_zip(
+            folios_lista,
+            emp_txt,
+            srv_resumen,
+            ccas=[d.get("cca_anotado") for d in folios_det] if folios_det else None,
+        )
+        max_id = max((int(it.get("id") or 0) for it in grp_sorted), default=0)
+
+        items_all.append({
+            "grupo_key": rep["_gkey"],
+            "factura": fact_txt,
+            "tiene_factura": tiene_f,
+            "fecha_factura": fecha_factura_grp,
+            "fecha_orden": fecha_orden_grp,
+            "fecha_ref": fecha_ref,
+            "cliente": emp_txt,
+            "planta": pla_txt,
+            "servicio": srv_resumen,
+            "responsable": resp_resumen,
+            "total_ordenes": len(folios_det),
+            "pdfs_disponibles": pdfs_disp,
+            "folios_resumen": _formatear_resumen_folios_facturas(folios_lista),
+            "folios_lista": folios_lista,
+            "folios_detalle": folios_det,
+            "cert_bs_resumen": cert_bs_resumen,
+            "confirmada": confirmada_grp,
+            "nombre_zip_sugerido": nombre_zip,
+            "fue_descargado": bool(grp_desc_at or g_tot_max > 0),
+            "ultimo_descargado_at": grp_desc_at,
+            "ultimo_descargado_por": grp_desc_por,
+            "total_descargas": g_tot_max,
+            "_sort_id": max_id,
+        })
+
+    items_all.sort(
+        key=lambda it: (
+            str(it.get("fecha_ref") or ""),
+            int(it.get("_sort_id") or 0),
+            str(it.get("factura") or "").upper(),
+        ),
+        reverse=True,
+    )
+    for it in items_all:
+        it.pop("_sort_id", None)
+
+    resumen = {
+        "total_facturas": len(items_all),
+        "total_facturas_distintas": len({str(it["factura"]).upper() for it in items_all if it.get("tiene_factura")}),
+        "total_ordenes_amparadas": sum(int(it.get("total_ordenes") or 0) for it in items_all),
+        "clientes_distintos": len({str(it.get("cliente") or "").lower() for it in items_all if it.get("cliente")}),
+        "con_pdf_listo": sum(1 for it in items_all if int(it.get("pdfs_disponibles") or 0) > 0),
+    }
+
+    p_size = max(1, min(int(limit or 35), 200))
+    total_items = len(items_all)
+    total_pages = max(1, (total_items + p_size - 1) // p_size)
+    p_cur = max(1, min(int(page or 1), total_pages))
+    start = (p_cur - 1) * p_size
+    items_page = items_all[start:start + p_size]
+
+    return {
+        "ok": True,
+        "estado": est_norm,
+        "total": total_items,
+        "page": p_cur,
+        "limit": p_size,
+        "total_pages": total_pages,
+        "resumen": resumen,
+        "filtros_disponibles": {
+            "clientes": filtros_clientes,
+            "servicios": filtros_servicios,
+        },
+        "items": items_page,
+    }
+
+
+def exportar_buscador_facturas_xlsx(
+    items: list[dict[str, Any]],
+    output_path: str | Path,
+    filtros_resumen: str = "",
+) -> str:
+    """Exporta resultados del Buscador de Facturas a un libro Excel (.xlsx) corporativo."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError("Se requiere openpyxl para exportar el Buscador de Facturas.") from exc
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Buscador de Facturas"
+    ws.views.sheetView[0].showGridLines = True
+
+    thin = Side(border_style="thin", color="D1D5DB")
+    brd = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.merge_cells("A1:K1")
+    ws["A1"] = "BÁSCULAS PESA · BUSCADOR DE FACTURAS Y ÓRDENES AMPARADAS"
+    ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws["A1"].fill = PatternFill("solid", fgColor="1F2937")
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    sub_txt = f"Exportado: {now_mexico_naive().strftime('%Y-%m-%d %H:%M')} · {len(items)} grupo(s)"
+    if filtros_resumen:
+        sub_txt += f" · Filtros: {filtros_resumen}"
+    ws.merge_cells("A2:K2")
+    ws["A2"] = sub_txt
+    ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="4B5563")
+    ws["A2"].fill = PatternFill("solid", fgColor="F3F4F6")
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 20
+
+    headers = [
+        "FACTURA",
+        "FECHA FACTURA",
+        "CLIENTE",
+        "PLANTA / SUCURSAL",
+        "FOLIOS AMPARADOS",
+        "TOTAL ÓRDENES",
+        "SERVICIO",
+        "RESPONSABLE",
+        "CERT. B&S",
+        "CONFIRMADA OS",
+        "DESCARGA",
+    ]
+    row_hdr = 4
+    ws.row_dimensions[row_hdr].height = 24
+    for col_i, h_txt in enumerate(headers, start=1):
+        c = ws.cell(row=row_hdr, column=col_i, value=h_txt)
+        c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="C8102E")
+        c.border = brd
+        c.alignment = Alignment(horizontal="center" if col_i in (1, 2, 6, 9, 10, 11) else "left", vertical="center")
+
+    fill_alt = PatternFill("solid", fgColor="F9FAFB")
+    fill_ok = PatternFill("solid", fgColor="DCFCE7")
+    fill_pend = PatternFill("solid", fgColor="FEF3C7")
+
+    for idx, it in enumerate(items or [], start=1):
+        r_i = row_hdr + idx
+        folios_str = ", ".join(it.get("folios_lista") or []) or str(it.get("folios_resumen") or "—")
+        dl_txt = (
+            f"✓ {it.get('ultimo_descargado_at') or 'Descargado'}"
+            if it.get("fue_descargado")
+            else ("Sin descargar" if int(it.get("pdfs_disponibles") or 0) > 0 else "Sin PDF")
+        )
+        vals = [
+            str(it.get("factura") or "PENDIENTE"),
+            str(it.get("fecha_factura") or it.get("fecha_orden") or "—"),
+            str(it.get("cliente") or ""),
+            str(it.get("planta") or ""),
+            folios_str,
+            int(it.get("total_ordenes") or 0),
+            str(it.get("servicio") or ""),
+            str(it.get("responsable") or ""),
+            str(it.get("cert_bs_resumen") or "N/A"),
+            "Sí" if it.get("confirmada") else "No",
+            dl_txt,
+        ]
+        for col_i, v in enumerate(vals, start=1):
+            c = ws.cell(row=r_i, column=col_i, value=v)
+            c.font = Font(name="Calibri", size=10, bold=(col_i == 1), color="111827")
+            c.border = brd
+            c.alignment = Alignment(
+                horizontal="center" if col_i in (1, 2, 6, 9, 10, 11) else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+            if idx % 2 == 0:
+                c.fill = fill_alt
+            if col_i == 11 and it.get("fue_descargado"):
+                c.fill = fill_ok
+            elif col_i == 1 and not it.get("tiene_factura"):
+                c.fill = fill_pend
+        ws.row_dimensions[r_i].height = 24
+
+    widths = [18, 15, 32, 28, 34, 14, 22, 22, 18, 15, 22]
+    for col_i, w_val in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col_i)].width = w_val
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out))
+    return str(out)
+
+
+def exportar_buscador_facturas_xlsx_bytes(
+    items: list[dict[str, Any]],
+    filtros_resumen: str = "",
+) -> bytes:
+    """Genera el Excel (.xlsx) del Buscador de Facturas en memoria."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_xlsx = Path(tmpdir) / "buscador_facturas.xlsx"
+        exportar_buscador_facturas_xlsx(items, tmp_xlsx, filtros_resumen=filtros_resumen)
+        return tmp_xlsx.read_bytes()
+
+
 def exportar_control_recepcion_xlsx_bytes(filas: list[dict[str, Any]]) -> bytes:
     """Genera el libro .xlsx en memoria (mediante archivo temporal aislado) para descarga vía API."""
     import tempfile
@@ -1843,7 +2389,6 @@ def exportar_historial_descargas_xlsx(items: list[dict[str, Any]], output_path: 
     wb.save(str(out))
     return str(out)
 
-
 # ── Repositorio síncrono PostgreSQL / API (Windows PyQt6 en QThreadPool) ─────
 _SQL_ORDENES_CONTROL_PG = """
 SELECT sub.id,
@@ -1926,51 +2471,72 @@ class ControlRecepcionDesktopRepo:
 
     _ddl_done: bool = False
     _backfill_done: bool = False
+    _ddl_lock = threading.Lock()
 
     @classmethod
     def asegurar_tabla(cls, conn) -> None:
         if cls._ddl_done and cls._backfill_done:
             return
-        with conn.cursor() as cur:
-            if not cls._ddl_done:
-                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
-                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
-                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
-                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
-                cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
-                cur.execute(DDL_CONTROL_RECEPCION_PG)
-                cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)
-                cur.execute(DDL_RECEPCION_DESCARGAS_PG)
-                cur.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
-                cur.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
-                for ddl_m in DDL_RECEPCION_DESCARGAS_MIGRATE_PG:
-                    cur.execute(ddl_m)
-                for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
-                    cur.execute(ddl_f)
-                cls._ddl_done = True
-            if not cls._backfill_done:
-                try:
-                    cur.execute("SAVEPOINT sp_backfill_creado")
-                    cur.execute(SQL_BACKFILL_CREADO_PG)
-                    cur.execute("RELEASE SAVEPOINT sp_backfill_creado")
-                except Exception:
-                    cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_creado")
-                    cur.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
-                try:
-                    cur.execute(SQL_BACKFILL_FIRMADO_PG)
-                except Exception as exc_bf:
-                    logger.debug("Backfill firmado_at omitido en desktop: %s", exc_bf)
-                try:
-                    cur.execute("SAVEPOINT sp_backfill_desc")
-                    cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
-                    cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
-                    cur.execute("RELEASE SAVEPOINT sp_backfill_desc")
-                except Exception as exc_bd:
-                    cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_desc")
-                    logger.debug("Backfill recepcion_descargas omitido en desktop: %s", exc_bd)
-                cls._backfill_done = True
-        conn.commit()
+        with cls._ddl_lock:
+            if cls._ddl_done and cls._backfill_done:
+                return
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            with conn.cursor() as cur:
+                if not cls._ddl_done:
+                    cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_entrenamiento BOOLEAN DEFAULT FALSE")
+                    cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada TEXT")
+                    cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_por TEXT")
+                    cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_no_utilizada_fecha TIMESTAMP")
+                    cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS aviso_no_utilizada_enviado BOOLEAN DEFAULT FALSE")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_ordenes_entrenamiento ON ordenes_servicio(es_entrenamiento, fecha DESC)")
+                    cur.execute(DDL_CONTROL_RECEPCION_PG)
+                    cur.execute(DDL_CONTROL_RECEPCION_IDX_PG)
+                    cur.execute(DDL_RECEPCION_DESCARGAS_PG)
+                    cur.execute(DDL_RECEPCION_DESCARGAS_IDX_FOLIO_PG)
+                    cur.execute(DDL_RECEPCION_DESCARGAS_IDX_GRUPO_PG)
+                    for ddl_m in DDL_RECEPCION_DESCARGAS_MIGRATE_PG:
+                        cur.execute(ddl_m)
+                    for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
+                        cur.execute(ddl_f)
+                    conn.commit()
+                    cls._ddl_done = True
+                if not cls._backfill_done:
+                    try:
+                        cur.execute("SAVEPOINT sp_backfill_creado")
+                        cur.execute(SQL_BACKFILL_CREADO_PG)
+                        cur.execute("RELEASE SAVEPOINT sp_backfill_creado")
+                    except Exception:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_creado")
+                            cur.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
+                        except Exception:
+                            conn.rollback()
+                    try:
+                        cur.execute("SAVEPOINT sp_backfill_fir")
+                        cur.execute(SQL_BACKFILL_FIRMADO_PG)
+                        cur.execute("RELEASE SAVEPOINT sp_backfill_fir")
+                    except Exception as exc_bf:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_fir")
+                        except Exception:
+                            conn.rollback()
+                        logger.debug("Backfill firmado_at omitido en desktop: %s", exc_bf)
+                    try:
+                        cur.execute("SAVEPOINT sp_backfill_desc")
+                        cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
+                        cur.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
+                        cur.execute("RELEASE SAVEPOINT sp_backfill_desc")
+                    except Exception as exc_bd:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT sp_backfill_desc")
+                        except Exception:
+                            conn.rollback()
+                        logger.debug("Backfill recepcion_descargas omitido en desktop: %s", exc_bd)
+                    cls._backfill_done = True
+            conn.commit()
 
     @classmethod
     def fetch_control(
@@ -2915,3 +3481,242 @@ class ControlRecepcionDesktopRepo:
             }
         finally:
             db_pool.release_connection(conn)
+
+    @classmethod
+    def buscar_facturas(
+        cls,
+        *,
+        factura: str = "",
+        cliente_id: Optional[int] = None,
+        cliente: str = "",
+        planta: str = "",
+        servicio: str = "",
+        folio: str = "",
+        desde: Optional[str] = None,
+        hasta: Optional[str] = None,
+        estado: str = "facturadas",
+        page: int = 1,
+        limit: int = 35,
+    ) -> dict[str, Any]:
+        """Consulta agrupada del Buscador de Facturas 100% vía API Render (fallback PG local)."""
+        from services.api_client import api_client
+
+        params: dict[str, Any] = {
+            "factura": str(factura or "").strip(),
+            "cliente": str(cliente or "").strip(),
+            "planta": str(planta or "").strip(),
+            "servicio": str(servicio or "").strip(),
+            "folio": str(folio or "").strip(),
+            "estado": str(estado or "facturadas").strip().lower(),
+            "page": max(1, int(page or 1)),
+            "limit": max(1, min(int(limit or 35), 200)),
+        }
+        if cliente_id is not None:
+            params["cliente_id"] = int(cliente_id)
+        if desde:
+            params["desde"] = str(desde).strip()[:10]
+        if hasta:
+            params["hasta"] = str(hasta).strip()[:10]
+
+        if api_client.should_use_api():
+            resp = api_client.get(
+                "/api/recepcion/buscar-facturas",
+                params=params,
+                timeout=(10.0, 35.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error buscando facturas'}")
+            return dict(resp.json() or {})
+
+        from database.connection import db_pool
+
+        conn = db_pool.get_connection()
+        try:
+            cls.asegurar_tabla(conn)
+            sql_fact = """
+            SELECT sub.*
+            FROM (
+                SELECT DISTINCT ON (os.folio_os)
+                    os.id,
+                    os.folio_os,
+                    os.fecha,
+                    COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
+                    COALESCE(os.creado_por, '') AS creado_por,
+                    os.firmado_at::text AS firmado_at,
+                    os.id_lote,
+                    os.modalidad,
+                    os.estado,
+                    COALESCE(os.estatus, os.estado) AS estatus,
+                    COALESCE(os.pendiente_firma, FALSE) AS pendiente_firma,
+                    COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
+                    os.id_tecnico,
+                    os.id_cliente,
+                    os.sucursal_id,
+                    COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
+                    COALESCE(
+                        cl.razon_social,
+                        CASE WHEN os.folio_os ILIKE 'OSOCC-%%'
+                             THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
+                             ELSE 'Sin cliente' END
+                    ) AS empresa,
+                    COALESCE(suc.nombre_sucursal, '') AS sucursal_nombre,
+                    COALESCE(suc.direccion, '') AS sucursal_direccion,
+                    COALESCE(cl.direccion, '') AS cliente_direccion,
+                    COALESCE(os.ubicacion, '') AS ubicacion,
+                    COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
+                    COALESCE(os.id_equipo, '') AS id_equipo,
+                    COALESCE(os.modelo, '') AS modelo,
+                    os.datos_tecnicos_json,
+                    COALESCE(os.numero_cca, '') AS numero_cca,
+                    COALESCE(os.numero_dve, '') AS numero_dve,
+                    (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)
+                     OR os.pdf_b64 IS NOT NULL OR os.pdf_base64 IS NOT NULL) AS tiene_pdf,
+                    EXISTS(SELECT 1 FROM adjuntos_os adj WHERE adj.id_os = os.id) AS tiene_adjunto,
+                    os.pdf_path,
+                    os.pdf_url
+                FROM ordenes_servicio os
+                LEFT JOIN (SELECT DISTINCT ON (id) id, razon_social, direccion FROM cat_clientes ORDER BY id) cl ON os.id_cliente = cl.id
+                LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_sucursal, direccion FROM cliente_sucursales ORDER BY id) suc ON os.sucursal_id = suc.id
+                LEFT JOIN (SELECT DISTINCT ON (id) id, nombre_completo FROM cat_tecnicos ORDER BY id) tc ON os.id_tecnico = tc.id
+                LEFT JOIN (SELECT DISTINCT ON (id) id, nombre FROM cat_tipo_servicio ORDER BY id) ts ON os.id_tipo_servicio = ts.id
+                WHERE COALESCE(os.es_entrenamiento, FALSE) = FALSE
+                  AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'
+                  AND (os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+                  AND (os.estatus IS NULL OR UPPER(TRIM(os.estatus)) NOT IN ('ELIMINADO', 'ELIMINADA'))
+                ORDER BY os.folio_os, os.id DESC
+            ) sub
+            ORDER BY sub.fecha DESC NULLS LAST, sub.id DESC
+            LIMIT 3000
+            """
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT grupo_key, factura_estatus, certificado_bs, confirmacion_os,
+                           confirmacion_os_por, confirmacion_os_fecha::text AS confirmacion_os_fecha,
+                           check_escaneada_manual, notas_recepcion,
+                           updated_at::text AS updated_at, updated_by
+                    FROM control_recepcion
+                    """
+                )
+                ov_cols = [d[0] for d in cur.description]
+                overrides = {
+                    str(d_ov["grupo_key"]): d_ov
+                    for d_ov in (dict(zip(ov_cols, r)) for r in cur.fetchall())
+                    if d_ov.get("grupo_key")
+                }
+
+                desc_fol: dict[str, dict[str, Any]] = {}
+                cur.execute(
+                    """
+                    SELECT UPPER(TRIM(folio)) AS k,
+                           MAX(descargado_at)::text AS ultimo_descargado_at,
+                           (ARRAY_AGG(descargado_por ORDER BY descargado_at DESC, id DESC))[1] AS ultimo_descargado_por,
+                           COUNT(*)::int AS total_descargas
+                    FROM recepcion_descargas
+                    WHERE COALESCE(TRIM(folio), '') <> ''
+                      AND UPPER(COALESCE(tipo_descarga, 'PDF')) <> 'EXCEL'
+                    GROUP BY UPPER(TRIM(folio))
+                    """
+                )
+                for rk, u_at, u_por, tot_d in cur.fetchall() or []:
+                    if rk:
+                        desc_fol[str(rk)] = {
+                            "ultimo_descargado_at": u_at,
+                            "ultimo_descargado_por": u_por or "",
+                            "total_descargas": int(tot_d or 0),
+                        }
+
+                cur.execute(sql_fact)
+                cols_o = [d[0] for d in cur.description]
+                ordenes_rows = [dict(zip(cols_o, r)) for r in cur.fetchall()]
+
+            return construir_busqueda_facturas(
+                ordenes_rows,
+                overrides,
+                descargas_by_folio=desc_fol,
+                factura=factura,
+                cliente_id=cliente_id,
+                cliente=cliente,
+                planta=planta,
+                servicio=servicio,
+                folio=folio,
+                desde=desde,
+                hasta=hasta,
+                estado=estado,
+                page=page,
+                limit=limit,
+            )
+        finally:
+            db_pool.release_connection(conn)
+
+    @classmethod
+    def descargar_excel_facturas(
+        cls,
+        *,
+        factura: str = "",
+        cliente_id: Optional[int] = None,
+        cliente: str = "",
+        planta: str = "",
+        servicio: str = "",
+        folio: str = "",
+        desde: Optional[str] = None,
+        hasta: Optional[str] = None,
+        estado: str = "facturadas",
+    ) -> bytes:
+        """Descarga Excel (.xlsx) del Buscador de Facturas desde API Render o genera local."""
+        from services.api_client import api_client
+
+        if api_client.should_use_api():
+            params: dict[str, Any] = {
+                "factura": str(factura or "").strip(),
+                "cliente": str(cliente or "").strip(),
+                "planta": str(planta or "").strip(),
+                "servicio": str(servicio or "").strip(),
+                "folio": str(folio or "").strip(),
+                "estado": str(estado or "facturadas").strip().lower(),
+            }
+            if cliente_id is not None:
+                params["cliente_id"] = int(cliente_id)
+            if desde:
+                params["desde"] = str(desde).strip()[:10]
+            if hasta:
+                params["hasta"] = str(hasta).strip()[:10]
+            resp = api_client.get(
+                "/api/recepcion/buscar-facturas/exportar-excel",
+                params=params,
+                timeout=(10.0, 45.0),
+            )
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code != 200:
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")[:240]
+                if code == 403:
+                    raise PermissionError(f"HTTP 403: {detail or 'Acceso denegado.'}")
+                raise RuntimeError(f"HTTP {code}: {detail or 'Error exportando facturas a Excel'}")
+            return bytes(getattr(resp, "content", b"") or b"")
+
+        res = cls.buscar_facturas(
+            factura=factura,
+            cliente_id=cliente_id,
+            cliente=cliente,
+            planta=planta,
+            servicio=servicio,
+            folio=folio,
+            desde=desde,
+            hasta=hasta,
+            estado=estado,
+            page=1,
+            limit=200,
+        )
+        return exportar_buscador_facturas_xlsx_bytes(list(res.get("items") or []))

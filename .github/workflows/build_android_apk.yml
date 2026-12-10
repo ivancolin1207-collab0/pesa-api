@@ -44,21 +44,21 @@ jobs:
             echo "::error::$(tail -n 20 /tmp/apk_build.log | tr '\r\n' ' ')"
             exit 1
           fi
-          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.14+177.apk
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.15+178.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Servicios_PESA_Tablet_v4.3.14+177
-          path: pesa_flutter/build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.14+177.apk
+          name: Servicios_PESA_Tablet_v4.3.15+178
+          path: pesa_flutter/build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.15+178.apk
           if-no-files-found: error
 
       - name: Publish Android Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: android-v4.3.14
-          name: "Servicios PESA Tablet v4.3.14+177"
+          tag_name: android-v4.3.15
+          name: "Servicios PESA Tablet v4.3.15+178"
           prerelease: false
           make_latest: true
           files: |
-            pesa_flutter/build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.14+177.apk
+            pesa_flutter/build/app/outputs/flutter-apk/Servicios_PESA_Tablet_v4.3.15+178.apk
