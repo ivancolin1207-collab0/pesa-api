@@ -23,7 +23,7 @@ from pesa_api.core.config  import settings
 from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
-    usuarios_router, errores_router, admin_router, control_recepcion,
+    usuarios_router, errores_router, admin_router, admin_alertas_router, control_recepcion,
     informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
     kpi_global_router, desktop_router,
 )
@@ -79,6 +79,11 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_destino TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_cc TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_envio_correo TIMESTAMPTZ",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_at TIMESTAMPTZ",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_a TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_canal TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_nota TEXT",
+                "CREATE INDEX IF NOT EXISTS idx_os_pendientes_envio_admin ON ordenes_servicio (firmado_at DESC, updated_at DESC) WHERE COALESCE(correo_enviado, FALSE) = FALSE AND COALESCE(es_entrenamiento, FALSE) = FALSE",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cancelada_por TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP",
@@ -320,6 +325,11 @@ async def lifespan(app: FastAPI):
                     await conn.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
                 except Exception as _bf_desc_err:
                     logger.debug("Backfill recepcion_descargas omitido: %s", _bf_desc_err)
+                try:
+                    from services.admin_alertas_service import SQL_BACKFILL_ENVIADO_CLIENTE_PG
+                    await conn.execute(SQL_BACKFILL_ENVIADO_CLIENTE_PG)
+                except Exception as _bf_env_err:
+                    logger.debug("Backfill enviado_cliente omitido: %s", _bf_env_err)
             except Exception as _bf_err:
                 logger.warning("⚠️  Backfill fechas creación/firma en lifespan omitido: %s", _bf_err)
             # v4.2.0: Tablas autónomas de Básculas y Celdas por Cliente
@@ -436,6 +446,8 @@ app.include_router(errores_router.router,   prefix="/api/v1/errores-tecnicos", t
 # ── Administración y mantenimiento de datos (solo admin) ──────────────
 app.include_router(admin_router.router,      prefix="/api/v1/admin",          tags=["Administración"])
 app.include_router(admin_router.router,      prefix="/api/admin",             tags=["Administración Legacy"])
+app.include_router(admin_alertas_router.router, prefix="/api/v1/admin/alertas", tags=["Alertas Envío Admin V1"])
+app.include_router(admin_alertas_router.router, prefix="/api/admin/alertas",    tags=["Alertas Envío Admin"])
 # ── Control de Recepción (exclusivo ADMIN y RECEPCION — v4.1.0) ────────
 app.include_router(control_recepcion.router, prefix="/api/recepcion",         tags=["Control de Recepción"])
 app.include_router(control_recepcion.router, prefix="/api/v1/recepcion",      tags=["Control de Recepción V1"])

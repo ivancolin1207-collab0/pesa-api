@@ -305,5 +305,92 @@ class ApiClient:
             logger.debug("verify_session sin conexión o timeout: %s", exc)
             return ("network_error", None)
 
+    # ── Alertas ADMIN: OS Concluidas sin Enviar ────────────────────────────────
+
+    def get_admin_alertas_os_sin_enviar(
+        self,
+        *,
+        dias_ventana: int = 30,
+        minutos_gracia: int = 30,
+        tecnico: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "dias_ventana": int(dias_ventana),
+            "minutos_gracia": int(minutos_gracia),
+        }
+        if str(tecnico or "").strip():
+            params["tecnico"] = str(tecnico).strip()
+        resp = self.get(
+            "/api/admin/alertas/os-sin-enviar",
+            params=params,
+            timeout=timeout,
+            retries=1,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = (resp.text or "")[:240]
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail or 'Error consultando alertas de envío'}")
+
+    def enviar_admin_alertas_os(
+        self,
+        *,
+        folios: list[str],
+        para: str,
+        cc_adicional: str = "",
+        asunto: str = "",
+        mensaje: str = "",
+        timeout: tuple[float, float] = (12.0, 60.0),
+    ) -> dict[str, Any]:
+        resp = self.post(
+            "/api/admin/alertas/os-sin-enviar/enviar",
+            json_body={
+                "folios": list(folios),
+                "para": str(para or "").strip(),
+                "cc_adicional": str(cc_adicional or "").strip(),
+                "asunto": str(asunto or "").strip(),
+                "mensaje": str(mensaje or "").strip(),
+            },
+            timeout=timeout,
+            retries=0,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = (resp.text or "")[:240]
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail or 'Error enviando correo pendiente'}")
+
+    def marcar_externo_admin_alertas_os(
+        self,
+        *,
+        folios: list[str],
+        nota: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ) -> dict[str, Any]:
+        resp = self.post(
+            "/api/admin/alertas/os-sin-enviar/marcar-externo",
+            json_body={
+                "folios": list(folios),
+                "nota": str(nota or "").strip(),
+            },
+            timeout=timeout,
+            retries=1,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = (resp.text or "")[:240]
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail or 'Error marcando envío externo'}")
+
 
 api_client = ApiClient()

@@ -152,6 +152,18 @@ def _extract_role_tokens(rol_o_user: Any) -> tuple[str, list[str]]:
         elif isinstance(roles_raw, (list, tuple, set)):
             raw_list.extend(str(x) for x in roles_raw if x)
         return username, [_norm_txt(r) for r in raw_list if _norm_txt(r)]
+    if not isinstance(rol_o_user, (str, list, tuple, set)):
+        username = str(getattr(rol_o_user, "username", "") or getattr(rol_o_user, "usuario", "") or "").strip().lower()
+        raw_list = []
+        for attr in ("role", "rol"):
+            v = getattr(rol_o_user, attr, None)
+            if v:
+                raw_list.append(str(v))
+        roles_attr = getattr(rol_o_user, "roles", None)
+        if isinstance(roles_attr, (list, tuple, set)):
+            raw_list.extend(str(x) for x in roles_attr if x)
+        if username or raw_list:
+            return username, [_norm_txt(r) for r in raw_list if _norm_txt(r)]
     if isinstance(rol_o_user, (list, tuple, set)):
         return "", [_norm_txt(r) for r in rol_o_user if _norm_txt(r)]
     tok = _norm_txt(rol_o_user)

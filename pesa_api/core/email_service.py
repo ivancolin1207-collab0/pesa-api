@@ -90,6 +90,10 @@ async def _ensure_email_columns(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_destino TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_cc TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_envio_correo TIMESTAMPTZ",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_at TIMESTAMPTZ",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_a TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_canal TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_nota TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cca_dve_pdf_checked BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cancelada_por TEXT",
@@ -178,6 +182,17 @@ async def _ensure_email_columns(conn) -> None:
             SET correo_cliente = correo_destino
             WHERE correo_destino IS NOT NULL AND correo_destino LIKE '%@%'
               AND (correo_cliente IS NULL OR TRIM(correo_cliente) = '')
+            """
+        )
+        await conn.execute(
+            """
+            UPDATE ordenes_servicio os
+            SET enviado_cliente_at = COALESCE(os.enviado_cliente_at, os.fecha_envio_correo, os.fecha_envio_email),
+                enviado_cliente_a = COALESCE(NULLIF(TRIM(os.enviado_cliente_a), ''), NULLIF(TRIM(os.correo_destino), ''), NULLIF(TRIM(os.correo_cliente), '')),
+                enviado_cliente_canal = COALESCE(NULLIF(TRIM(os.enviado_cliente_canal), ''), 'TABLET')
+            WHERE COALESCE(os.correo_enviado, os.email_enviado, FALSE) = TRUE
+              AND os.enviado_cliente_at IS NULL
+              AND COALESCE(os.fecha_envio_correo, os.fecha_envio_email) IS NOT NULL
             """
         )
     except Exception:
@@ -1475,6 +1490,7 @@ async def enviar_email_orden(
     motivos_no_utilizadas: Optional[Dict[str, str]] = None,
     folios_no_utilizadas: Optional[List[str]] = None,
     usuario_nombre: Optional[str] = None,
+    canal: str = "TABLET",
 ) -> Dict[str, Any]:
     """
     Envía por correo el PDF de una orden (o lote de 1 hasta N documentos terminados).
@@ -2003,16 +2019,19 @@ async def enviar_email_orden(
                 await conn.execute(
                     """
                     UPDATE ordenes_servicio
-                    SET email_enviado      = TRUE,
-                        correo_enviado     = TRUE,
-                        correo_cliente     = $2,
-                        correo_destino     = $2,
-                        correo_cc          = $3,
-                        fecha_envio_email  = $4,
-                        fecha_envio_correo = $4,
-                        sin_correo_cliente = $5,
-                        motivo_sin_correo  = COALESCE(NULLIF($6, ''), motivo_sin_correo),
-                        updated_at         = NOW()
+                    SET email_enviado         = TRUE,
+                        correo_enviado        = TRUE,
+                        correo_cliente        = $2,
+                        correo_destino        = $2,
+                        correo_cc             = $3,
+                        fecha_envio_email     = $4,
+                        fecha_envio_correo    = $4,
+                        enviado_cliente_at    = $4,
+                        enviado_cliente_a     = $2,
+                        enviado_cliente_canal = COALESCE(NULLIF(TRIM($7), ''), 'TABLET'),
+                        sin_correo_cliente    = $5,
+                        motivo_sin_correo     = COALESCE(NULLIF($6, ''), motivo_sin_correo),
+                        updated_at            = NOW()
                     WHERE folio_os = ANY($1::text[])
                     """,
                     folios_lote,
@@ -2021,6 +2040,7 @@ async def enviar_email_orden(
                     now_mx,
                     es_solo_recepcion_lote,
                     motivo_sin_lote,
+                    str(canal or "TABLET").strip().upper(),
                 )
                 if not es_entrenamiento_lote and not es_solo_recepcion_lote and "@" in destino_bd:
                     try:
@@ -2218,16 +2238,19 @@ async def enviar_email_orden(
             await conn.execute(
                 """
                 UPDATE ordenes_servicio
-                SET email_enviado      = TRUE,
-                    correo_enviado     = TRUE,
-                    correo_cliente     = $2,
-                    correo_destino     = $2,
-                    correo_cc          = $3,
-                    fecha_envio_email  = $4,
-                    fecha_envio_correo = $4,
-                    sin_correo_cliente = $5,
-                    motivo_sin_correo  = COALESCE(NULLIF($6, ''), motivo_sin_correo),
-                    updated_at         = NOW()
+                SET email_enviado         = TRUE,
+                    correo_enviado        = TRUE,
+                    correo_cliente        = $2,
+                    correo_destino        = $2,
+                    correo_cc             = $3,
+                    fecha_envio_email     = $4,
+                    fecha_envio_correo    = $4,
+                    enviado_cliente_at    = $4,
+                    enviado_cliente_a     = $2,
+                    enviado_cliente_canal = COALESCE(NULLIF(TRIM($7), ''), 'TABLET'),
+                    sin_correo_cliente    = $5,
+                    motivo_sin_correo     = COALESCE(NULLIF($6, ''), motivo_sin_correo),
+                    updated_at            = NOW()
                 WHERE id = $1
                 """,
                 actual_id,
@@ -2236,6 +2259,7 @@ async def enviar_email_orden(
                 now_mx,
                 es_solo_recepcion_ind,
                 motivo_sin_ind,
+                str(canal or "TABLET").strip().upper(),
             )
             if not es_entrenamiento_ind and not es_solo_recepcion_ind and "@" in destino_ind_bd:
                 try:

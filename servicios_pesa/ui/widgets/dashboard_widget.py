@@ -97,6 +97,10 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_destino TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS correo_cc TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_envio_correo TIMESTAMPTZ",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_at TIMESTAMPTZ",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_a TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_canal TEXT",
+        "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS enviado_cliente_nota TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cca_dve_pdf_checked BOOLEAN DEFAULT FALSE",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT",
         "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cancelada_por TEXT",
@@ -2537,9 +2541,11 @@ class DashboardWidget(QWidget):
     lp_selected             = pyqtSignal(int)
     goto_escaneos             = pyqtSignal(str)
     solicitar_nuevo_formato   = pyqtSignal(str)
-    solicitar_informe_ajuste  = pyqtSignal(str)
-    navegar_a                 = pyqtSignal(str)
-    descarga_registrada       = pyqtSignal(dict)
+    solicitar_informe_ajuste     = pyqtSignal(str)
+    navegar_a                    = pyqtSignal(str)
+    descarga_registrada          = pyqtSignal(dict)
+    alertas_envio_refrescar      = pyqtSignal()
+    solicitar_centro_alertas_envio = pyqtSignal()
 
     # ── Estilos de botones de acción — heredados del QSS global Apple Light / Dark ──
     _BTN_PDF_STYLE = ""
@@ -2615,6 +2621,7 @@ class DashboardWidget(QWidget):
         self._sync_in_progress_api: bool = False
         self._last_conn_online: Optional[bool] = None
         self._last_conn_label: str = ""
+        self._last_alertas_banner_payload: Optional[dict] = None
 
         self._build_ui()
         # Primera carga: incluir filtros (load_filters=True)
@@ -2684,6 +2691,9 @@ class DashboardWidget(QWidget):
             card.clicked.connect(self._on_kpi_card_clicked)
             kpi_row.addWidget(card)
         self._inner_lay.addLayout(kpi_row)
+
+        # 2b. Banner compacto exclusivo ADMIN: OS concluidas sin enviar al cliente
+        self._inner_lay.addWidget(self._build_admin_alertas_banner())
 
         # 3. Barra de filtros unificada
         self._inner_lay.addWidget(self._build_filter_bar())
@@ -2892,10 +2902,120 @@ class DashboardWidget(QWidget):
         try:
             from auth.session_context import es_admin, session
             if session and session.is_authenticated:
-                return es_admin(session)
+                return bool(session.has_role("admin") or es_admin(session))
+            return False
+        except Exception:
+            return False
+
+    def _build_admin_alertas_banner(self) -> QFrame:
+        """Banner compacto Apple/Linear (solo visible para ADMIN cuando hay pendientes ≥30 min)."""
+        banner = QFrame()
+        banner.setObjectName("admin_alertas_banner")
+        banner.setProperty("pesa_skip_qss_adapt", True)
+        banner.setVisible(False)
+
+        lay = QHBoxLayout(banner)
+        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setSpacing(10)
+
+        self._alertas_banner_dot = QLabel("")
+        self._alertas_banner_dot.setProperty("pesa_skip_qss_adapt", True)
+        self._alertas_banner_dot.setFixedSize(8, 8)
+        lay.addWidget(self._alertas_banner_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._lbl_alertas_banner = QLabel("")
+        self._lbl_alertas_banner.setProperty("pesa_skip_qss_adapt", True)
+        self._lbl_alertas_banner.setWordWrap(False)
+        lay.addWidget(self._lbl_alertas_banner, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_alertas_banner = QPushButton("Ver pendientes")
+        self._btn_alertas_banner.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_alertas_banner.setFixedHeight(28)
+        self._btn_alertas_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_alertas_banner.clicked.connect(self._abrir_centro_alertas_envio)
+        lay.addWidget(self._btn_alertas_banner, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._admin_alertas_banner = banner
+        return banner
+
+    def _abrir_centro_alertas_envio(self) -> None:
+        if not self._usuario_es_admin_dash():
+            return
+        self.solicitar_centro_alertas_envio.emit()
+
+    def actualizar_banner_alertas_envio(self, payload: Optional[dict]) -> None:
+        """Actualiza y estiliza el banner compacto de OS concluidas sin enviar (solo ADMIN)."""
+        self._last_alertas_banner_payload = dict(payload or {})
+        banner = getattr(self, "_admin_alertas_banner", None)
+        if banner is None:
+            return
+        if not self._usuario_es_admin_dash():
+            banner.setVisible(False)
+            return
+
+        resumen = self._last_alertas_banner_payload.get("resumen") or {}
+        items = list(self._last_alertas_banner_payload.get("items") or [])
+        total_grupos = int(resumen.get("total_pendientes_grupos") or len(items))
+        total_os = int(resumen.get("total_os_sin_enviar") or 0)
+        criticas = int(resumen.get("criticas_24h") or 0)
+
+        if total_grupos <= 0:
+            banner.setVisible(False)
+            return
+
+        is_dark = False
+        try:
+            from ui.theme import theme_manager as _tm_d
+            is_dark = bool(getattr(_tm_d, "is_dark", False))
         except Exception:
             pass
-        return True
+
+        if criticas > 0:
+            if is_dark:
+                bg, brd, fg, dot = "#2D1418", "#7F1D1D", "#FCA5A5", "#F87171"
+            else:
+                bg, brd, fg, dot = "#FEF2F2", "#FECACA", "#991B1B", "#C8102E"
+            btn_css = (
+                "QPushButton { background-color: #C8102E; color: #FFFFFF; border: none;"
+                " border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #A60D26; }"
+            )
+            txt = (
+                f"Pendientes de envío al cliente: {total_grupos} grupo(s) / {total_os} OS"
+                f" · {criticas} crítica(s) con ≥24 h de atraso."
+            )
+        else:
+            if is_dark:
+                bg, brd, fg, dot = "#2D2411", "#78350F", "#FDE68A", "#FBBF24"
+                btn_css = (
+                    "QPushButton { background-color: #3B2F13; color: #FDE68A; border: 1px solid #F59E0B;"
+                    " border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }"
+                    "QPushButton:hover { background-color: #4A3A18; }"
+                )
+            else:
+                bg, brd, fg, dot = "#FFFBEB", "#FDE68A", "#92400E", "#D97706"
+                btn_css = (
+                    "QPushButton { background-color: #FFFFFF; color: #92400E; border: 1px solid #F59E0B;"
+                    " border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }"
+                    "QPushButton:hover { background-color: #FEF3C7; }"
+                )
+            txt = (
+                f"Pendientes de envío al cliente: {total_grupos} grupo(s) / {total_os} OS"
+                " concluidas hace ≥30 min."
+            )
+
+        banner.setStyleSheet(
+            f"QFrame#admin_alertas_banner {{ background-color: {bg}; border: 1px solid {brd}; border-radius: 10px; }}"
+        )
+        self._alertas_banner_dot.setStyleSheet(
+            f"background-color: {dot}; border-radius: 4px; border: none;"
+        )
+        self._lbl_alertas_banner.setText(txt)
+        self._lbl_alertas_banner.setStyleSheet(
+            f"color: {fg}; font-size: 12.5px; font-weight: 600; background: transparent; border: none;"
+        )
+        self._btn_alertas_banner.setStyleSheet(btn_css)
+        banner.setVisible(True)
 
     def _build_entrenamiento_bar(self) -> Optional[QFrame]:
         """Control segmentado discreto exclusivo para Admin: Operación | Entrenamiento (N)."""
@@ -2956,6 +3076,8 @@ class DashboardWidget(QWidget):
     def apply_theme(self, _is_dark: bool = False) -> None:
         self._style_entrenamiento_seg()
         self._refrescar_badges_descarga_en_tabla()
+        if isinstance(getattr(self, "_last_alertas_banner_payload", None), dict):
+            self.actualizar_banner_alertas_envio(self._last_alertas_banner_payload)
 
     def _style_entrenamiento_seg(self) -> None:
         if not hasattr(self, "_btn_seg_operacion"):
@@ -6848,6 +6970,7 @@ class DashboardWidget(QWidget):
                             break
                 self._recalcular_alturas_filas()
 
+            self.alertas_envio_refrescar.emit()
             if _show_toast:
                 _show_toast(self, f"Correo enviado ({folio}) a {correo_dest}.", level="success")
             else:
@@ -6905,6 +7028,7 @@ class DashboardWidget(QWidget):
                                 btn.setToolTip(f"{info_vivo}\n(Clic para reenviar)")
                 self._recalcular_alturas_filas()
 
+            self.alertas_envio_refrescar.emit()
             if _show_toast:
                 _show_toast(self, f"Lote {lote_id} enviado a {correo_dest}.", level="success")
             else:
@@ -7563,6 +7687,9 @@ class DashboardWidget(QWidget):
             cc_val = str(cc or "").strip() or "recepcion@basculaspesa.com.mx"
             conn = _db_pool.get_connection()
             _asegurar_columnas_correo_bd_sync(conn)
+            env_at = now_mx if enviado else None
+            env_a = correo_clean if enviado else ""
+            env_canal = "PC_ADMIN" if enviado else None
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -7574,10 +7701,16 @@ class DashboardWidget(QWidget):
                         correo_enviado = %s,
                         fecha_envio_email = %s,
                         fecha_envio_correo = %s,
+                        enviado_cliente_at = %s,
+                        enviado_cliente_a = COALESCE(NULLIF(%s, ''), enviado_cliente_a, correo_destino, correo_cliente),
+                        enviado_cliente_canal = %s,
                         updated_at = NOW()
                     WHERE folio_os = %s
                     """,
-                    (correo_clean, correo_clean, cc_val, enviado, enviado, now_mx, now_mx, folio)
+                    (
+                        correo_clean, correo_clean, cc_val, enviado, enviado,
+                        now_mx, now_mx, env_at, env_a, env_canal, folio,
+                    )
                 )
                 if correo_clean:
                     cur.execute(
@@ -7608,6 +7741,9 @@ class DashboardWidget(QWidget):
             cc_val = str(cc or "").strip() or "recepcion@basculaspesa.com.mx"
             conn = _db_pool.get_connection()
             _asegurar_columnas_correo_bd_sync(conn)
+            env_at = now_mx if enviado else None
+            env_a = correo_clean if enviado else ""
+            env_canal = "PC_ADMIN" if enviado else None
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -7619,10 +7755,16 @@ class DashboardWidget(QWidget):
                         correo_enviado = %s,
                         fecha_envio_email = %s,
                         fecha_envio_correo = %s,
+                        enviado_cliente_at = %s,
+                        enviado_cliente_a = COALESCE(NULLIF(%s, ''), enviado_cliente_a, correo_destino, correo_cliente),
+                        enviado_cliente_canal = %s,
                         updated_at = NOW()
                     WHERE folio_os = ANY(%s) OR id_lote = %s
                     """,
-                    (correo_clean, correo_clean, cc_val, enviado, enviado, now_mx, now_mx, all_folios, lote_id)
+                    (
+                        correo_clean, correo_clean, cc_val, enviado, enviado,
+                        now_mx, now_mx, env_at, env_a, env_canal, all_folios, lote_id,
+                    )
                 )
                 if correo_clean and all_folios:
                     cur.execute(

@@ -60,6 +60,8 @@ all_hidden = sorted(list(set(
         'services.kpi_global_service',
         'kpi_global_pdf',
         'services.entrenamiento_utils',
+        'services.admin_alertas_service',
+        'ui.dialogs.admin_alertas_dialog',
         'services.tipo_servicio_rules',
         'services.http_client',
         'services.api_client',

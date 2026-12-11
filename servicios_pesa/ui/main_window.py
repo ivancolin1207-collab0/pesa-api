@@ -25,12 +25,12 @@ import time
 from typing import Optional
 
 from PyQt6.QtCore    import QObject, QRunnable, Qt, QThreadPool, QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QPointF, QRectF, pyqtSignal
-from PyQt6.QtGui     import QFont, QColor, QPainter, QPen, QPainterPath
+from PyQt6.QtGui     import QFont, QColor, QPainter, QPen, QPainterPath, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QPushButton, QLabel, QStackedWidget, QStatusBar,
     QFrame, QMessageBox, QSizePolicy, QScrollArea,
-    QApplication, QTabWidget,
+    QApplication, QTabWidget, QSystemTrayIcon,
 )
 
 from config import APP_NAME, APP_VERSION, WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT
@@ -212,6 +212,20 @@ class VectorNavIcon(QWidget):
             dl(p, 15.5, 6.5, 14.0, 11.2)
             dl(p, 15.5, 6.5, 17.0, 11.2)
             p.drawArc(QRectF(13.5, 10.0, 4.0, 2.5), int(180 * 16), int(180 * 16))
+        elif k == "bell":
+            # Campana minimalista vectorial (Apple/Linear)
+            path = QPainterPath()
+            path.moveTo(5.0, 13.5)
+            path.lineTo(15.0, 13.5)
+            path.lineTo(13.8, 11.4)
+            path.lineTo(13.8, 8.2)
+            path.cubicTo(13.8, 5.7, 12.2, 4.2, 10.0, 4.2)
+            path.cubicTo(7.8, 4.2, 6.2, 5.7, 6.2, 8.2)
+            path.lineTo(6.2, 11.4)
+            path.closeSubpath()
+            p.drawPath(path)
+            dl(p, 10.0, 2.8, 10.0, 4.0)
+            p.drawArc(QRectF(8.2, 13.4, 3.6, 2.4), int(180 * 16), int(180 * 16))
         else:
             p.drawRoundedRect(QRectF(4.0, 4.0, 12.0, 12.0), 2.0, 2.0)
         p.end()
@@ -474,6 +488,7 @@ class ConnectionIndicator(QWidget):
 class _MainBgSignals(QObject):
     conn_checked = pyqtSignal(int, object, str, str)
     session_checked = pyqtSignal(str, object)
+    admin_alertas_loaded = pyqtSignal(int, object, str)
 
 
 class _ConnCheckWorker(QRunnable):
@@ -541,6 +556,136 @@ class _VerifySessionWorker(QRunnable):
             pass
 
 
+def _build_pesa_tray_icon() -> QIcon:
+    """Genera un ícono nítido de Básculas PESA en memoria para QSystemTrayIcon."""
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#C8102E"))
+    p.drawRoundedRect(QRectF(1.0, 1.0, 30.0, 30.0), 7.0, 7.0)
+    p.setPen(QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawLine(QPointF(16.0, 7.0), QPointF(16.0, 23.0))
+    p.drawLine(QPointF(10.0, 24.0), QPointF(22.0, 24.0))
+    p.drawLine(QPointF(7.5, 11.0), QPointF(24.5, 11.0))
+    p.drawLine(QPointF(8.5, 11.0), QPointF(6.5, 17.0))
+    p.drawLine(QPointF(8.5, 11.0), QPointF(10.5, 17.0))
+    p.drawLine(QPointF(23.5, 11.0), QPointF(21.5, 17.0))
+    p.drawLine(QPointF(23.5, 11.0), QPointF(25.5, 17.0))
+    p.end()
+    return QIcon(pix)
+
+
+class _AdminAlertasBellButton(QPushButton):
+    """Botón discreto Apple/Linear con campana vectorial y badge rojo (#C8102E) de OS sin enviar."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__("", parent)
+        self.setObjectName("btn_admin_alertas_bell")
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self.setFixedHeight(30)
+        self.setFixedWidth(36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Sin OS concluidas pendientes de envío")
+
+        self._count = 0
+        self._total_os = 0
+        self._criticas = 0
+        self._is_dark = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(7, 2, 7, 2)
+        lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._icon = VectorNavIcon("bell", "#1D1D1F", self)
+        lay.addWidget(self._icon)
+
+        self._badge = QLabel("0", self)
+        self._badge.setObjectName("admin_alertas_badge")
+        self._badge.setProperty("pesa_skip_qss_adapt", True)
+        self._badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._badge.setFixedHeight(17)
+        self._badge.setMinimumWidth(18)
+        self._badge.setVisible(False)
+        lay.addWidget(self._badge)
+
+        self.apply_theme(False)
+
+    @property
+    def badge_count(self) -> int:
+        return self._count
+
+    def set_count(self, count_grupos: int, total_os: int = 0, criticas: int = 0) -> None:
+        self._count = max(0, int(count_grupos or 0))
+        self._total_os = max(0, int(total_os or 0))
+        self._criticas = max(0, int(criticas or 0))
+        if self._count > 0:
+            txt = "99+" if self._count > 99 else str(self._count)
+            self._badge.setText(txt)
+            self._badge.setVisible(True)
+            self._badge.adjustSize()
+            bw = max(18, self._badge.sizeHint().width() + 2)
+            self.setFixedWidth(36 + bw)
+            crit_hint = f" · {self._criticas} críticas (≥24 h)" if self._criticas > 0 else ""
+            self.setToolTip(
+                f"OS concluidas sin enviar: {self._count} pendiente(s) ({self._total_os} OS{crit_hint}). Clic para abrir."
+            )
+        else:
+            self._badge.setText("0")
+            self._badge.setVisible(False)
+            self.setFixedWidth(36)
+            self.setToolTip("Sin OS concluidas pendientes de envío por correo")
+        self.apply_theme(self._is_dark)
+
+    def apply_theme(self, is_dark: bool = False) -> None:
+        self._is_dark = bool(is_dark)
+        if self._is_dark:
+            bg = "#2A181C" if self._count > 0 else "#2C2C2E"
+            brd = "#7F1D1D" if self._count > 0 else "#3A3A3C"
+            hov = "#3A1F25" if self._count > 0 else "#3A3A3C"
+            ico = "#FCA5A5" if self._count > 0 else "#F5F5F7"
+        else:
+            bg = "#FEF2F2" if self._count > 0 else "#F8FAFC"
+            brd = "#FECACA" if self._count > 0 else "#E2E8F0"
+            hov = "#FEE2E2" if self._count > 0 else "#F1F5F9"
+            ico = "#C8102E" if self._count > 0 else "#1D1D1F"
+        self._icon.set_color(ico)
+        self.setStyleSheet(
+            f"QPushButton#btn_admin_alertas_bell {{"
+            f" background-color: {bg}; border: 1px solid {brd}; border-radius: 8px; padding: 0; }}"
+            f"QPushButton#btn_admin_alertas_bell:hover {{ background-color: {hov}; border-color: #C8102E; }}"
+            f"QPushButton#btn_admin_alertas_bell QLabel#admin_alertas_badge {{"
+            f" background-color: #C8102E; color: #FFFFFF; border: none;"
+            f" border-radius: 8px; padding: 0 5px; font-size: 10.5px; font-weight: 700; }}"
+        )
+
+
+class _AdminAlertasWorker(QRunnable):
+    """Consulta en QThreadPool las OS concluidas sin enviar al cliente (Exclusivo ADMIN)."""
+
+    def __init__(self, gen_id: int, bridge: _MainBgSignals) -> None:
+        super().__init__()
+        self._gen_id = gen_id
+        self._bridge = bridge
+
+    def run(self) -> None:
+        payload = None
+        err = ""
+        try:
+            from ui.dialogs.admin_alertas_dialog import _fetch_alertas_payload_sync
+            payload = _fetch_alertas_payload_sync(dias_ventana=30, minutos_gracia=30, tecnico="")
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+        try:
+            self._bridge.admin_alertas_loaded.emit(self._gen_id, payload, err)
+        except RuntimeError:
+            pass
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # MainWindow — Ventana principal Apple-style con RBAC
 # ══════════════════════════════════════════════════════════════════════════════
@@ -565,14 +710,25 @@ class MainWindow(QMainWindow):
         self._db_initialized = False
         self._conn_busy = False
         self._conn_gen = 0
+        self._alertas_busy = False
+        self._alertas_gen = 0
+        self._last_admin_alertas_payload: Optional[dict] = None
+        self._notified_alerta_keys: set[str] = set()
+        self._tray_icon: Optional[QSystemTrayIcon] = None
         self._closing = False
         self._bg_signals = _MainBgSignals(self)
         self._bg_signals.conn_checked.connect(self._on_conn_bg_done)
         self._bg_signals.session_checked.connect(self._on_session_verify_done)
+        self._bg_signals.admin_alertas_loaded.connect(self._on_admin_alertas_bg_done)
+
+        self._alertas_timer = QTimer(self)
+        self._alertas_timer.setInterval(180_000)
+        self._alertas_timer.timeout.connect(self._poll_admin_alertas_bg)
 
         self._setup_window()
         self._setup_ui()
         self._setup_statusbar()
+        self._setup_tray_icon()
         self._start_conn_monitor()
 
         try:
@@ -932,6 +1088,8 @@ class MainWindow(QMainWindow):
             """)
         if hasattr(self, "_header_conn_badge") and self._header_conn_badge is not None:
             self._header_conn_badge.update()
+        if hasattr(self, "_btn_alertas_bell") and self._btn_alertas_bell is not None:
+            self._btn_alertas_bell.apply_theme(is_dark)
         if self.statusBar() is not None:
             self.statusBar().setStyleSheet(f"""
                 QStatusBar {{
@@ -1041,6 +1199,12 @@ class MainWindow(QMainWindow):
         except Exception:
             self._header_conn_badge = None
 
+        # Campana discreta de OS concluidas sin enviar (Exclusivo ADMIN)
+        self._btn_alertas_bell = _AdminAlertasBellButton(header)
+        self._btn_alertas_bell.setVisible(False)
+        self._btn_alertas_bell.clicked.connect(self.abrir_centro_alertas_envio)
+        lay.addWidget(self._btn_alertas_bell, 0, Qt.AlignmentFlag.AlignVCenter)
+
         # Indicador de rol discreto
         self._header_role_chip = QLabel("")
         self._header_role_chip.setFixedHeight(28)
@@ -1139,6 +1303,8 @@ class MainWindow(QMainWindow):
                 can_create = "lote" in allowed
                 self._btn_header_nuevo.setVisible(can_create and self._current_key not in ("dashboard", "lote"))
 
+        self._sync_admin_alertas_rbac()
+
         # Paso 4: log para trazabilidad
         try:
             role_label = {
@@ -1227,6 +1393,19 @@ class MainWindow(QMainWindow):
                     w.navegar_a.connect(self._navigate)
                 if hasattr(w, "descarga_registrada"):
                     w.descarga_registrada.connect(lambda info: self._broadcast_descarga_registrada(info, source="dashboard"))
+                if hasattr(w, "alertas_envio_refrescar"):
+                    w.alertas_envio_refrescar.connect(self.refrescar_alertas_admin_bg)
+                if hasattr(w, "solicitar_centro_alertas_envio"):
+                    w.solicitar_centro_alertas_envio.connect(self.abrir_centro_alertas_envio)
+                if (
+                    self._es_usuario_admin_actual()
+                    and isinstance(self._last_admin_alertas_payload, dict)
+                    and hasattr(w, "actualizar_banner_alertas_envio")
+                ):
+                    try:
+                        w.actualizar_banner_alertas_envio(self._last_admin_alertas_payload)
+                    except Exception:
+                        pass
                 return w
 
             elif key == "mi_firma":
@@ -1672,7 +1851,217 @@ class MainWindow(QMainWindow):
             logger.warning("Token persistido rechazado con HTTP 401/403; solicitando nuevo login.")
             self._expirar_sesion_a_login()
 
+    # ── Alertas Admin: OS Concluidas sin Enviar (100% QThreadPool + RBAC) ──────
+
+    @staticmethod
+    def _es_usuario_admin_actual() -> bool:
+        if not _HAS_SESSION or _session is None or not _session.is_authenticated:
+            return False
+        try:
+            if _session.has_role("admin"):
+                return True
+            from auth.session_context import es_admin
+            return bool(es_admin(_session))
+        except Exception:
+            return str(getattr(_session, "role", "") or "").strip().lower() in (
+                "admin", "administrador", "superadmin", "jefe", "gerente", "gerencia", "direccion"
+            )
+
+    def _setup_tray_icon(self) -> None:
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self._tray_icon = None
+                return
+            icon = _build_pesa_tray_icon()
+            tray = QSystemTrayIcon(icon, self)
+            tray.setToolTip("Servicios PESA — Alertas Administrativas")
+            tray.messageClicked.connect(self._on_tray_alert_clicked)
+            tray.show()
+            self._tray_icon = tray
+        except Exception as exc:
+            logger.debug("QSystemTrayIcon no disponible: %s", exc)
+            self._tray_icon = None
+
+    def _detener_y_limpiar_alertas_admin(self, limpiar_notificados: bool = False) -> None:
+        try:
+            if hasattr(self, "_alertas_timer") and self._alertas_timer is not None:
+                self._alertas_timer.stop()
+        except Exception:
+            pass
+        self._alertas_busy = False
+        self._alertas_gen += 1
+        self._last_admin_alertas_payload = None
+        if limpiar_notificados and hasattr(self, "_notified_alerta_keys"):
+            self._notified_alerta_keys.clear()
+        if hasattr(self, "_btn_alertas_bell") and self._btn_alertas_bell is not None:
+            self._btn_alertas_bell.set_count(0, 0, 0)
+            self._btn_alertas_bell.setVisible(False)
+        dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
+        if dash is not None and hasattr(dash, "actualizar_banner_alertas_envio"):
+            try:
+                dash.actualizar_banner_alertas_envio({"resumen": {"total_pendientes_grupos": 0}, "items": []})
+            except Exception:
+                pass
+
+    def _sync_admin_alertas_rbac(self) -> None:
+        is_adm = self._es_usuario_admin_actual()
+        if not is_adm:
+            self._detener_y_limpiar_alertas_admin(limpiar_notificados=True)
+            return
+        if hasattr(self, "_btn_alertas_bell") and self._btn_alertas_bell is not None:
+            self._btn_alertas_bell.setVisible(True)
+        if hasattr(self, "_alertas_timer") and self._alertas_timer is not None:
+            if not self._alertas_timer.isActive():
+                self._alertas_timer.start()
+        QTimer.singleShot(3000, self._poll_admin_alertas_bg)
+
+    def refrescar_alertas_admin_bg(self) -> None:
+        if getattr(self, "_closing", False) or not self._es_usuario_admin_actual():
+            return
+        self._alertas_busy = False
+        self._poll_admin_alertas_bg()
+
+    def _poll_admin_alertas_bg(self) -> None:
+        if getattr(self, "_closing", False) or self._alertas_busy or not self._es_usuario_admin_actual():
+            return
+        self._alertas_busy = True
+        self._alertas_gen += 1
+        QThreadPool.globalInstance().start(_AdminAlertasWorker(self._alertas_gen, self._bg_signals))
+
+    def _on_admin_alertas_bg_done(self, gen_id: int, payload: object, err: str) -> None:
+        self._alertas_busy = False
+        if gen_id != getattr(self, "_alertas_gen", 0) or getattr(self, "_closing", False):
+            return
+        if not self._es_usuario_admin_actual():
+            self._detener_y_limpiar_alertas_admin(limpiar_notificados=True)
+            return
+        if err or not isinstance(payload, dict):
+            logger.debug("Sondeo alertas admin sin resultado: %s", err)
+            return
+
+        self._last_admin_alertas_payload = payload
+        resumen = payload.get("resumen") or {}
+        items = list(payload.get("items") or [])
+        total_grupos = int(resumen.get("total_pendientes_grupos") or len(items))
+        total_os = int(resumen.get("total_os_sin_enviar") or 0)
+        criticas = int(resumen.get("criticas_24h") or 0)
+
+        if hasattr(self, "_btn_alertas_bell") and self._btn_alertas_bell is not None:
+            self._btn_alertas_bell.setVisible(True)
+            self._btn_alertas_bell.set_count(total_grupos, total_os, criticas)
+
+        dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
+        if dash is not None and hasattr(dash, "actualizar_banner_alertas_envio"):
+            try:
+                dash.actualizar_banner_alertas_envio(payload)
+            except Exception as exc_dash:
+                logger.debug("Banner alertas dashboard omitido: %s", exc_dash)
+
+        nuevos: list[dict] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            mins = int(it.get("minutos_espera") or 0)
+            if mins < 30:
+                continue
+            k = str(it.get("key") or it.get("folios_resumen") or "").strip()
+            if k and k not in self._notified_alerta_keys:
+                self._notified_alerta_keys.add(k)
+                nuevos.append(it)
+
+        if nuevos:
+            self._emitir_notificacion_nativa_alertas(nuevos, total_grupos, total_os, criticas)
+
+    def _emitir_notificacion_nativa_alertas(
+        self,
+        nuevos: list[dict],
+        total_grupos: int,
+        total_os: int,
+        criticas: int,
+    ) -> None:
+        if not self._es_usuario_admin_actual() or not nuevos:
+            return
+        tray = getattr(self, "_tray_icon", None)
+        if tray is None or not tray.isVisible():
+            return
+        try:
+            if len(nuevos) == 1:
+                it0 = nuevos[0]
+                body = (
+                    f"{it0.get('folios_resumen') or 'OS'} ({it0.get('cliente') or 'Cliente'})"
+                    f" — {it0.get('tiempo_espera_texto') or 'Pendiente de envío'}.\n"
+                    "Haz clic aquí para abrir y enviar al cliente."
+                )
+            else:
+                resumen_fols = ", ".join(str(x.get("folios_resumen") or "") for x in nuevos[:3] if x.get("folios_resumen"))
+                extra = f" y {len(nuevos) - 3} más" if len(nuevos) > 3 else ""
+                body = (
+                    f"{len(nuevos)} nuevo(s) pendiente(s) de envío ({resumen_fols}{extra}).\n"
+                    f"Total acumulado: {total_grupos} pendiente(s) ({total_os} OS)."
+                )
+            icon_msg = (
+                QSystemTrayIcon.MessageIcon.Warning
+                if criticas > 0
+                else QSystemTrayIcon.MessageIcon.Information
+            )
+            tray.showMessage("PESA — OS Concluidas sin Enviar", body, icon_msg, 9000)
+        except Exception as exc_tray:
+            logger.debug("No se pudo mostrar notificación nativa: %s", exc_tray)
+
+    def _on_tray_alert_clicked(self) -> None:
+        if not self._es_usuario_admin_actual():
+            return
+        try:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        self.abrir_centro_alertas_envio()
+
+    def _on_alertas_dialog_updated(self, data: object) -> None:
+        if not isinstance(data, dict) or not self._es_usuario_admin_actual():
+            return
+        filtros = data.get("filtros") or {}
+        if (
+            int(filtros.get("dias_ventana", 30)) == 30
+            and int(filtros.get("minutos_gracia", 30)) == 30
+            and not str(filtros.get("tecnico") or "").strip()
+        ):
+            prev_os = int(((self._last_admin_alertas_payload or {}).get("resumen") or {}).get("total_os_sin_enviar") or 0)
+            new_os = int((data.get("resumen") or {}).get("total_os_sin_enviar") or 0)
+            self._last_admin_alertas_payload = data
+            resumen = data.get("resumen") or {}
+            items = list(data.get("items") or [])
+            total_grupos = int(resumen.get("total_pendientes_grupos") or len(items))
+            criticas = int(resumen.get("criticas_24h") or 0)
+            if hasattr(self, "_btn_alertas_bell") and self._btn_alertas_bell is not None:
+                self._btn_alertas_bell.setVisible(True)
+                self._btn_alertas_bell.set_count(total_grupos, new_os, criticas)
+            dash = self._pages.get("dashboard") if hasattr(self, "_pages") else None
+            if dash is not None and hasattr(dash, "actualizar_banner_alertas_envio"):
+                try:
+                    dash.actualizar_banner_alertas_envio(data)
+                except Exception:
+                    pass
+            if new_os < prev_os and dash is not None and hasattr(dash, "refresh"):
+                try:
+                    dash.refresh(force=True)
+                except Exception:
+                    pass
+
+    def abrir_centro_alertas_envio(self) -> None:
+        if not self._es_usuario_admin_actual():
+            return
+        from ui.dialogs.admin_alertas_dialog import AdminAlertasEnvioDialog
+
+        dlg = AdminAlertasEnvioDialog(initial_payload=self._last_admin_alertas_payload, parent=self)
+        dlg.alertas_actualizadas.connect(self._on_alertas_dialog_updated)
+        dlg.exec()
+        self.refrescar_alertas_admin_bg()
+
     def _limpiar_caches_memoria(self) -> None:
+        self._detener_y_limpiar_alertas_admin(limpiar_notificados=True)
         try:
             from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
             GLOBAL_PDF_RENDER_CACHE.clear()
@@ -1772,6 +2161,16 @@ class MainWindow(QMainWindow):
         try:
             if hasattr(self, "_conn_timer") and self._conn_timer is not None:
                 self._conn_timer.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_alertas_timer") and self._alertas_timer is not None:
+                self._alertas_timer.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_tray_icon") and self._tray_icon is not None:
+                self._tray_icon.hide()
         except Exception:
             pass
         try:
