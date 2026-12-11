@@ -85,6 +85,114 @@ class PdfService {
   static const _white    = PdfColors.white;
   static const _black    = PdfColors.black;
 
+  static bool _flagSustActivo(dynamic v) =>
+      v == true ||
+      v == 1 ||
+      const {'1', 'TRUE', 'SI', 'SÍ'}.contains(v?.toString().trim().toUpperCase() ?? '');
+
+  static bool _valSustPresente(dynamic v) {
+    if (v == null || v is bool) return false;
+    final s = v.toString().trim().toLowerCase();
+    return s.isNotEmpty && s != '-' && s != 'none' && s != 'null' && s != 'n/a';
+  }
+
+  static bool _filasTienenSustitucion(dynamic rows) {
+    if (rows is! List) return false;
+    for (final raw in rows) {
+      if (raw is! Map) continue;
+      for (final k in const [
+        'agua',
+        'agua_kg',
+        'agua_pesas',
+        'agua_pesas_kg',
+        'carga_sustitucion',
+        'peso_sustitucion',
+        'regreso',
+        'regreso_kg',
+      ]) {
+        if (_valSustPresente(raw[k])) return true;
+      }
+      final hasPesas = _valSustPresente(raw['pesas']) || _valSustPresente(raw['pesas_kg']);
+      if (hasPesas &&
+          (_valSustPresente(raw['indicacion']) ||
+              _valSustPresente(raw['agua']) ||
+              _valSustPresente(raw['agua_kg']) ||
+              _valSustPresente(raw['agua_pesas']) ||
+              _valSustPresente(raw['regreso']))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Detector unificado de Linealidad por Cargas / Enlaces de Sustitución.
+  /// JAMÁS infiere por Tanque / Silo, Tolva, Grúa ni `aplica_excentricidad == false`.
+  static bool esLinealidadSustitucion(
+    Map<String, dynamic> osData, [
+    List<Map<String, dynamic>>? exacRows,
+  ]) {
+    Map<String, dynamic> dtj = const <String, dynamic>{};
+    final rawDtj = osData['datos_tecnicos_json'];
+    if (rawDtj is Map) {
+      dtj = Map<String, dynamic>.from(rawDtj);
+    } else if (rawDtj is String && rawDtj.trim().isNotEmpty) {
+      try {
+        final parsed = jsonDecode(rawDtj);
+        if (parsed is Map) {
+          dtj = Map<String, dynamic>.from(parsed);
+        }
+      } catch (_) {}
+    }
+
+    if (exacRows != null && _filasTienenSustitucion(exacRows)) {
+      return true;
+    }
+    for (final src in [osData, dtj]) {
+      for (final k in const [
+        'exactitud',
+        'linealidad',
+        'cargas_sustitucion',
+        'exactitud_sustitucion',
+        'enlaces_sustitucion',
+        'sustitucion',
+        'puntos_exactitud',
+      ]) {
+        if (_filasTienenSustitucion(src[k])) return true;
+      }
+    }
+
+    for (final k in const [
+      'aplica_cargas_sustitucion',
+      'aplica_enlaces_sustitucion',
+      'aplica_sustitucion',
+      'usa_sustitucion',
+      'es_sustitucion',
+      'modo_sustitucion',
+      'enlaces_sustitucion',
+      'cargas_sustitucion',
+      'es_enlace_sustitucion',
+    ]) {
+      if (_flagSustActivo(osData[k]) || _flagSustActivo(dtj[k])) {
+        return true;
+      }
+    }
+
+    for (final src in [osData, dtj]) {
+      for (final tk in const [
+        'tipo_linealidad',
+        'tipo_exactitud',
+        'formato_linealidad',
+        'modo_linealidad',
+      ]) {
+        final tv = (src[tk]?.toString() ?? '').trim().toLowerCase();
+        if (tv.contains('sustituc') || tv.contains('enlace')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // ── API pública ───────────────────────────────────────────────────────────
   Future<String> generarPdfFinal({
     required Map<String, dynamic> osData,
@@ -646,22 +754,7 @@ class PdfService {
     required int divMin,
     required String geo,
   }) {
-    // Evaluación ESTRICTA: la tabla de Cargas / Enlaces de Sustitución (PESAS / AGUA / AGUA + PESAS)
-    // se renderiza ÚNICAMENTE cuando la bandera explícita aplica_cargas_sustitucion o
-    // aplica_enlaces_sustitucion es true (1). JAMÁS se infiere por Tanque / Silo, Tolva, Grúa
-    // ni por aplica_excentricidad == false.
-    bool flagActivo(dynamic v) =>
-        v == true ||
-        v == 1 ||
-        const {'1', 'TRUE', 'SI', 'SÍ'}.contains(v?.toString().trim().toUpperCase() ?? '');
-    final bool tieneBanderasPrimarias =
-        osData['aplica_cargas_sustitucion'] != null ||
-        osData['aplica_enlaces_sustitucion'] != null;
-    final bool usarCargasSustitucion = tieneBanderasPrimarias
-        ? (flagActivo(osData['aplica_cargas_sustitucion']) ||
-            flagActivo(osData['aplica_enlaces_sustitucion']))
-        : (flagActivo(osData['aplica_sustitucion']) ||
-            flagActivo(osData['usa_sustitucion']));
+    final bool usarCargasSustitucion = PdfService.esLinealidadSustitucion(osData, exacRows);
 
     if (usarCargasSustitucion) {
       final sustitutosRaw = osData['sustitutos'] ?? osData['elementos_sustitucion'];
@@ -1330,10 +1423,10 @@ class PdfService {
 
     // Renglones con datos capturados por el técnico
     final puntosValidos = rows.where((p) {
-      final pesas = p['pesas']?.toString().trim() ?? '';
-      final agua  = p['agua']?.toString().trim() ?? '';
+      final pesas = (p['pesas'] ?? p['pesas_kg'])?.toString().trim() ?? '';
+      final agua  = (p['agua'] ?? p['agua_kg'] ?? p['carga_sustitucion'] ?? p['peso_sustitucion'])?.toString().trim() ?? '';
       final ind   = (p['indicacion'] ?? p['lectura_inicial'])?.toString().trim() ?? '';
-      final reg   = (p['regreso'] ?? p['lectura_final'])?.toString().trim() ?? '';
+      final reg   = (p['regreso'] ?? p['regreso_kg'] ?? p['lectura_final'])?.toString().trim() ?? '';
       return pesas.isNotEmpty || agua.isNotEmpty || ind.isNotEmpty || reg.isNotEmpty;
     }).toList();
 
@@ -1365,16 +1458,16 @@ class PdfService {
     final headers = ['N', 'PESAS', 'AGUA', 'AGUA + PESAS', 'INDICACIÓN', 'REGRESO', 'ERROR'];
 
     double? calcFilaError(Map<String, dynamic> r) {
-      final p = _toNum(r['pesas']);
-      final a = _toNum(r['agua']);
-      double? ap = _toNum(r['agua_pesas']);
+      final p = _toNum(r['pesas'] ?? r['pesas_kg']);
+      final a = _toNum(r['agua'] ?? r['agua_kg'] ?? r['carga_sustitucion'] ?? r['peso_sustitucion']);
+      double? ap = _toNum(r['agua_pesas'] ?? r['agua_pesas_kg']);
       if (p != null && a != null) {
         ap = p + a;
       } else if (ap == null && (p != null || a != null)) {
         ap = (p ?? 0) + (a ?? 0);
       }
       final ind = _toNum(r['indicacion'] ?? r['lectura_inicial']);
-      final reg = _toNum(r['regreso'] ?? r['lectura_final']);
+      final reg = _toNum(r['regreso'] ?? r['regreso_kg'] ?? r['lectura_final']);
       final calc = calcularErrorSustitucion(
         pesas: p,
         agua: a,
@@ -1389,16 +1482,16 @@ class PdfService {
     double maxErr = 0;
     bool hasAnyErr = false;
     for (final r in display) {
-      final p = _toNum(r['pesas']);
-      final a = _toNum(r['agua']);
-      double? ap = _toNum(r['agua_pesas']);
+      final p = _toNum(r['pesas'] ?? r['pesas_kg']);
+      final a = _toNum(r['agua'] ?? r['agua_kg'] ?? r['carga_sustitucion'] ?? r['peso_sustitucion']);
+      double? ap = _toNum(r['agua_pesas'] ?? r['agua_pesas_kg']);
       if (p != null && a != null) {
         ap = p + a;
       } else if (ap == null && (p != null || a != null)) {
         ap = (p ?? 0) + (a ?? 0);
       }
       final ind = _toNum(r['indicacion'] ?? r['lectura_inicial']);
-      final reg = _toNum(r['regreso'] ?? r['lectura_final']);
+      final reg = _toNum(r['regreso'] ?? r['regreso_kg'] ?? r['lectura_final']);
       final err = calcFilaError(r);
       if (err != null) {
         hasAnyErr = true;
@@ -1429,16 +1522,16 @@ class PdfService {
           final idx = e.key;
           final r = e.value;
           final n = '${idx + 1}';
-          final p = _toNum(r['pesas']);
-          final a = _toNum(r['agua']);
-          double? ap = _toNum(r['agua_pesas']);
+          final p = _toNum(r['pesas'] ?? r['pesas_kg']);
+          final a = _toNum(r['agua'] ?? r['agua_kg'] ?? r['carga_sustitucion'] ?? r['peso_sustitucion']);
+          double? ap = _toNum(r['agua_pesas'] ?? r['agua_pesas_kg']);
           if (p != null && a != null) {
             ap = p + a;
           } else if (ap == null && (p != null || a != null)) {
             ap = (p ?? 0) + (a ?? 0);
           }
           final ind = _toNum(r['indicacion'] ?? r['lectura_inicial']);
-          final reg = _toNum(r['regreso'] ?? r['lectura_final']);
+          final reg = _toNum(r['regreso'] ?? r['regreso_kg'] ?? r['lectura_final']);
           final err = calcFilaError(r);
 
           final bool hasData = p != null || a != null || ind != null || reg != null || ap != null;

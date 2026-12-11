@@ -38,6 +38,7 @@ from pesa_api.core.data_safety import (
     es_estado_cerrado_o_firmado,
     recuperar_respaldo_desde_boveda,
     regenerar_pdf_en_memoria_solo_lectura,
+    resolver_pdf_os_digital_vigente,
 )
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
@@ -384,6 +385,7 @@ async def download_pdf(
             """
             SELECT o.*,
                    t.nombre_completo AS tecnico_nombre,
+                   COALESCE(NULLIF(TRIM(to_jsonb(t)->>'firma_base64'), ''), NULLIF(TRIM(to_jsonb(t)->>'firma_digital'), ''), '') AS tecnico_firma_catalogo,
                    c.razon_social AS cliente_razon,
                    cs.direccion AS sucursal_direccion
             FROM ordenes_servicio o
@@ -428,12 +430,19 @@ async def download_pdf(
         try:
             pdf_bytes = base64.b64decode(str(pdf_b64).strip())
             if pdf_bytes[:4] == b"%PDF":
+                pdf_bytes, src_lbl = await resolver_pdf_os_digital_vigente(
+                    db,
+                    row_dict,
+                    pdf_bytes,
+                    actual_folio=actual_folio,
+                    force_regenerate=bool(force_regenerate or force),
+                )
                 return Response(
                     content=pdf_bytes,
                     media_type="application/pdf",
                     headers={
                         "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
-                        "X-PDF-Source": "database",
+                        "X-PDF-Source": ("database" if src_lbl == "cached" else src_lbl),
                         **_no_cache,
                     },
                 )
@@ -446,12 +455,20 @@ async def download_pdf(
         try:
             vault_bytes = base64.b64decode(str(vault_backup["pdf_b64"]).strip())
             if vault_bytes[:4] == b"%PDF":
+                vault_bytes, src_lbl = await resolver_pdf_os_digital_vigente(
+                    db,
+                    row_dict,
+                    vault_bytes,
+                    actual_folio=actual_folio,
+                    vault_backup=vault_backup,
+                    force_regenerate=bool(force_regenerate or force),
+                )
                 return Response(
                     content=vault_bytes,
                     media_type="application/pdf",
                     headers={
                         "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
-                        "X-PDF-Source": "vault",
+                        "X-PDF-Source": ("vault" if src_lbl == "cached" else src_lbl),
                         **_no_cache,
                     },
                 )
@@ -495,20 +512,36 @@ async def download_pdf(
                 pass
         return True
 
-    bd_path = row_dict.get("pdf_path")
-    if bd_path and _disco_fresco(Path(bd_path)):
-        return FileResponse(path=bd_path, media_type="application/pdf",
-                            filename=f"{actual_folio}.pdf", headers=_no_cache)
-
-    if _disco_fresco(candidate):
-        return FileResponse(path=str(candidate), media_type="application/pdf",
-                            filename=f"{actual_folio}.pdf", headers=_no_cache)
-
-    pdf_url = row_dict.get("pdf_url") or ""
-    if pdf_url.startswith("/uploads/"):
-        local_path = Path(upload_dir) / Path(pdf_url).name
-        if _disco_fresco(local_path):
-            return FileResponse(path=str(local_path), media_type="application/pdf",
+    for _disk_cand in (
+        Path(bd_path) if bd_path else None,
+        candidate,
+        (Path(upload_dir) / Path(pdf_url).name) if pdf_url.startswith("/uploads/") else None,
+    ):
+        if _disk_cand is not None and _disco_fresco(_disk_cand):
+            try:
+                _disk_bytes = _disk_cand.read_bytes()
+                if _disk_bytes[:4] == b"%PDF":
+                    _disk_res, _disk_src = await resolver_pdf_os_digital_vigente(
+                        db,
+                        row_dict,
+                        _disk_bytes,
+                        actual_folio=actual_folio,
+                        vault_backup=vault_backup,
+                        force_regenerate=bool(force_regenerate or force),
+                    )
+                    if _disk_src == "regenerated-readonly-template" and _disk_res:
+                        return Response(
+                            content=_disk_res,
+                            media_type="application/pdf",
+                            headers={
+                                "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                                "X-PDF-Source": _disk_src,
+                                **_no_cache,
+                            },
+                        )
+            except Exception:
+                pass
+            return FileResponse(path=str(_disk_cand), media_type="application/pdf",
                                 filename=f"{actual_folio}.pdf", headers=_no_cache)
 
     # Estrategia 4 (solo lectura en memoria): si el archivo efímero desapareció del disco

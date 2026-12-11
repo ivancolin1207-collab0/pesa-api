@@ -355,24 +355,123 @@ def _es_tanque(os_data: dict) -> bool:
     return "tanque" in tipo
 
 
-def _es_modo_sustitucion(os_data: dict) -> bool:
-    """
-    Tabla de Cargas / Enlaces de Sustitución (PESAS | AGUA | AGUA + PESAS)
-    ÚNICAMENTE cuando la bandera explícita `aplica_cargas_sustitucion` o
-    `aplica_enlaces_sustitucion` es verdadera.
-    JAMÁS se infiere automáticamente por Tanque / Silo, Tolva, Grúa ni por
-    `aplica_excentricidad == False`.
-    """
-    if not os_data:
+def _parse_dtj_dict(os_data: Optional[dict]) -> dict:
+    """Extrae datos_tecnicos_json como dict sin mutar os_data."""
+    if not isinstance(os_data, dict):
+        return {}
+    raw = os_data.get("datos_tecnicos_json")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            import json
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _val_sust_presente(val) -> bool:
+    if val is None or isinstance(val, bool):
         return False
-    prim_cargas = os_data.get("aplica_cargas_sustitucion")
-    prim_enlaces = os_data.get("aplica_enlaces_sustitucion")
-    if prim_cargas is not None or prim_enlaces is not None:
-        return _flag_sustitucion_estricto(prim_cargas) or _flag_sustitucion_estricto(prim_enlaces)
-    raw = os_data.get("aplica_sustitucion")
-    if raw is None:
-        raw = os_data.get("usa_sustitucion")
-    return _flag_sustitucion_estricto(raw)
+    s = str(val).strip().lower()
+    return s not in ("", "-", "none", "null", "n/a")
+
+
+def _fila_tiene_sustitucion(rows) -> bool:
+    """True si alguna fila de linealidad contiene columnas/datos propios de sustitución."""
+    if not isinstance(rows, (list, tuple)):
+        return False
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        for k in (
+            "agua",
+            "agua_kg",
+            "agua_pesas",
+            "agua_pesas_kg",
+            "carga_sustitucion",
+            "peso_sustitucion",
+            "regreso",
+            "regreso_kg",
+        ):
+            if _val_sust_presente(r.get(k)):
+                return True
+        if (_val_sust_presente(r.get("pesas")) or _val_sust_presente(r.get("pesas_kg"))) and (
+            _val_sust_presente(r.get("indicacion"))
+            or _val_sust_presente(r.get("agua"))
+            or _val_sust_presente(r.get("agua_kg"))
+            or _val_sust_presente(r.get("agua_pesas"))
+            or _val_sust_presente(r.get("regreso"))
+        ):
+            return True
+    return False
+
+
+def es_linealidad_sustitucion(os_data: Optional[dict], exactitud_rows: Optional[list] = None) -> bool:
+    """
+    Detecta si la prueba de Linealidad corresponde a Cargas / Enlaces de Sustitución
+    (PESAS | AGUA | AGUA + PESAS | INDICACIÓN | REGRESO | ERROR).
+    Evalúa filas capturadas, banderas explícitas (top-level y datos_tecnicos_json)
+    y tipo de tabla/formato de linealidad.
+    JAMÁS se infiere únicamente por Tanque / Silo, Tolva, Grúa ni aplica_excentricidad == False.
+    """
+    if not isinstance(os_data, dict):
+        return _fila_tiene_sustitucion(exactitud_rows)
+
+    dtj = _parse_dtj_dict(os_data)
+
+    # 1. Evidencia directa en filas capturadas
+    cand_rows = []
+    if exactitud_rows is not None:
+        cand_rows.append(exactitud_rows)
+    for src in (os_data, dtj):
+        for k in (
+            "exactitud",
+            "linealidad",
+            "cargas_sustitucion",
+            "exactitud_sustitucion",
+            "enlaces_sustitucion",
+            "sustitucion",
+            "puntos_exactitud",
+        ):
+            val = src.get(k)
+            if isinstance(val, (list, tuple)):
+                cand_rows.append(val)
+    for rows in cand_rows:
+        if _fila_tiene_sustitucion(rows):
+            return True
+
+    # 2. Banderas explícitas (primarias y alias) en os_data y dtj
+    for k in (
+        "aplica_cargas_sustitucion",
+        "aplica_enlaces_sustitucion",
+        "aplica_sustitucion",
+        "usa_sustitucion",
+        "es_sustitucion",
+        "modo_sustitucion",
+        "enlaces_sustitucion",
+        "cargas_sustitucion",
+        "es_enlace_sustitucion",
+    ):
+        if _flag_sustitucion_estricto(os_data.get(k)) or _flag_sustitucion_estricto(dtj.get(k)):
+            return True
+
+    # 3. Tipo/formato explícito de tabla de linealidad
+    for src in (os_data, dtj):
+        for tk in ("tipo_linealidad", "tipo_exactitud", "formato_linealidad", "modo_linealidad"):
+            tv = str(src.get(tk) or "").strip().lower()
+            if "sustituc" in tv or "enlace" in tv:
+                return True
+
+    return False
+
+
+def _es_modo_sustitucion(os_data: Optional[dict], exactitud_rows: Optional[list] = None) -> bool:
+    """Compatibilidad: delega al detector unificado `es_linealidad_sustitucion`."""
+    return es_linealidad_sustitucion(os_data, exactitud_rows=exactitud_rows)
 
 def _es_servicio_calibracion(os_data: dict) -> bool:
     """
@@ -1260,7 +1359,7 @@ class OsPdfGenerator:
         tipo_no = _inferir_tipo_no_aplica(os_data) if not _motivo_directo else _inferir_tipo_no_aplica({**os_data, "motivo_no_excentricidad": _motivo_directo})
 
         tipo_inst = str(os_data.get("tipo_instrumento") or os_data.get("tipo_equipo") or "").lower()
-        es_sust = _es_modo_sustitucion(os_data)
+        es_sust = es_linealidad_sustitucion(os_data, exactitud_rows=exac)
         if es_sust:
             aplica_exc = False
             if "tanque" in tipo_inst and not _motivo_directo:
@@ -2160,7 +2259,7 @@ class OsPdfGenerator:
 
     def _draw_exactitud_table(self, c, x, y, w, data, os_data=None) -> float:
         # ── Modo especial: Calibración por Enlaces de Sustitución ──────────────────────
-        if os_data and _es_modo_sustitucion(os_data):
+        if es_linealidad_sustitucion(os_data, exactitud_rows=data):
             return self._draw_exactitud_enlaces(c, x, y, w, data, os_data)
         # ── Modo estándar ─────────────────────────────────────────────
 
@@ -2430,10 +2529,26 @@ class OsPdfGenerator:
         for r in (data or []):
             if not isinstance(r, dict):
                 continue
-            pesas_raw      = r.get("pesas")
-            agua_raw       = r.get("agua")
+            pesas_raw      = r.get("pesas") if r.get("pesas") is not None else r.get("pesas_kg")
+            agua_raw       = (
+                r.get("agua")
+                if r.get("agua") is not None
+                else (
+                    r.get("agua_kg")
+                    if r.get("agua_kg") is not None
+                    else (
+                        r.get("carga_sustitucion")
+                        if r.get("carga_sustitucion") is not None
+                        else r.get("peso_sustitucion")
+                    )
+                )
+            )
             indicacion_raw = r.get("indicacion") if r.get("indicacion") is not None else r.get("lectura_inicial")
-            regreso_raw    = r.get("regreso") if r.get("regreso") is not None else r.get("lectura_final")
+            regreso_raw    = (
+                r.get("regreso")
+                if r.get("regreso") is not None
+                else (r.get("regreso_kg") if r.get("regreso_kg") is not None else r.get("lectura_final"))
+            )
             if (
                 (pesas_raw is not None and str(pesas_raw).strip() != "") or
                 (agua_raw is not None and str(agua_raw).strip() != "") or
@@ -2527,11 +2642,27 @@ class OsPdfGenerator:
             c.setFillColor(bg)
             c.rect(x, y - row_h, w, row_h, fill=1, stroke=1)
             
-            pesas_raw      = row.get("pesas")
-            agua_raw       = row.get("agua")
-            agua_pesas_raw = row.get("agua_pesas")
+            pesas_raw      = row.get("pesas") if row.get("pesas") is not None else row.get("pesas_kg")
+            agua_raw       = (
+                row.get("agua")
+                if row.get("agua") is not None
+                else (
+                    row.get("agua_kg")
+                    if row.get("agua_kg") is not None
+                    else (
+                        row.get("carga_sustitucion")
+                        if row.get("carga_sustitucion") is not None
+                        else row.get("peso_sustitucion")
+                    )
+                )
+            )
+            agua_pesas_raw = row.get("agua_pesas") if row.get("agua_pesas") is not None else row.get("agua_pesas_kg")
             indicacion_raw = row.get("indicacion") if row.get("indicacion") is not None else row.get("lectura_inicial")
-            regreso_raw    = row.get("regreso") if row.get("regreso") is not None else row.get("lectura_final")
+            regreso_raw    = (
+                row.get("regreso")
+                if row.get("regreso") is not None
+                else (row.get("regreso_kg") if row.get("regreso_kg") is not None else row.get("lectura_final"))
+            )
             error_raw      = row.get("error")
 
             has_pesas = pesas_raw is not None and str(pesas_raw).strip() != ""
@@ -3188,9 +3319,13 @@ class OsPdfGenerator:
 
     @staticmethod
     def _get_decimals(div_minima) -> int:
-        if not div_minima: return 0
-        s = str(div_minima).strip()
-        if '.' in s: return len(s.split('.')[1].rstrip('0'))
+        if not div_minima:
+            return 0
+        s = str(div_minima).strip().replace(',', '.')
+        m = re.search(r'(\d+(?:\.\d+)?)', s)
+        num_s = m.group(1) if m else s
+        if '.' in num_s:
+            return len(num_s.split('.')[1].rstrip('0'))
         return 0
 
     @staticmethod

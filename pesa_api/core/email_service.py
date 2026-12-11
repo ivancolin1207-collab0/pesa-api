@@ -17,6 +17,7 @@ import smtplib
 from typing import Optional, Union, List, Dict, Any, Set
 
 from pesa_api.core.config import settings
+from pesa_api.core.data_safety import resolver_pdf_os_digital_vigente
 
 logger = logging.getLogger("pesa_api.email")
 
@@ -1759,6 +1760,15 @@ async def enviar_email_orden(
                 pdf_bytes = _cargar_pdf_bytes(r, f_i) if (_es_finalizada(r) or forzar) else None
                 if not pdf_bytes and _es_finalizada(r):
                     pdf_bytes = _cargar_pdf_bytes(r, f_i)
+                if pdf_bytes:
+                    try:
+                        pdf_vig, _ = await resolver_pdf_os_digital_vigente(
+                            conn, dict(r), pdf_bytes, actual_folio=f_i
+                        )
+                        if pdf_vig:
+                            pdf_bytes = pdf_vig
+                    except Exception:
+                        pass
                 if pdf_bytes and (_es_finalizada(r) or r.get("has_pdf")):
                     adjuntos_procesados.add(f_i)
                     ordenes_validas.append((r, pdf_bytes))
@@ -2118,6 +2128,15 @@ async def enviar_email_orden(
 
         # Extraer PDF VIGENTE (archivo más reciente en disco → pdf_b64)
         content_pdf = _cargar_pdf_bytes(row, folio)
+        if content_pdf:
+            try:
+                content_vig, _ = await resolver_pdf_os_digital_vigente(
+                    conn, dict(row), content_pdf, actual_folio=str(folio or "")
+                )
+                if content_vig:
+                    content_pdf = content_vig
+            except Exception:
+                pass
 
         if not content_pdf:
             return {"ok": False, "motivo": f"No se encontró el PDF para la orden {folio}"}

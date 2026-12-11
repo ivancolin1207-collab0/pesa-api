@@ -556,7 +556,7 @@ class _EnlacesSustitucionTableState extends State<EnlacesSustitucionTable> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  // Footer dual: Error Máximo Inicial y Final
+                  // Footer único para sustitución: ERROR MÁXIMO ENCONTRADO (sin Inicial ni Final)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     decoration: BoxDecoration(
@@ -564,50 +564,23 @@ class _EnlacesSustitucionTableState extends State<EnlacesSustitucionTable> {
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(color: c.border),
                     ),
-                    child: Builder(builder: (context) {
-                      double? maxIniS;
-                      double? maxFinS;
-                      for (int i = 0; i < _pesasCtrls.length; i++) {
-                        final p = _parseDouble(_pesasCtrls[i].text);
-                        final a = _parseDouble(_aguaCtrls[i].text);
-                        final ap = (p != null && a != null) ? (p + a) : _parseDouble(_aguaPesasCtrls[i].text);
-                        final ind = _parseDouble(_indicacionCtrls[i].text);
-                        final reg = _parseDouble(_regresoCtrls[i].text);
-                        if (ind != null && ap != null) {
-                          final e = (ind - ap).abs();
-                          if (maxIniS == null || e > maxIniS) maxIniS = e;
-                        }
-                        if (reg != null && a != null) {
-                          final e = (reg - a).abs();
-                          if (maxFinS == null || e > maxFinS) maxFinS = e;
-                        }
-                      }
-                      final iniTxt = formatoMilesEspacio(formatearErrorSinCeros(maxIniS ?? maxErr));
-                      final finTxt = formatoMilesEspacio(formatearErrorSinCeros(maxFinS ?? maxErr));
-                      return Row(
-                        children: [
-                          Expanded(
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: c.textPrimary)),
-                                Text(iniTxt, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: (maxIniS ?? maxErr) > 0 ? c.brandAccent : c.dotGreen)),
-                              ],
-                            ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'ERROR MÁXIMO ENCONTRADO:',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: c.textPrimary),
+                        ),
+                        Text(
+                          maxErrStr,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w900,
+                            color: maxErr > 0 ? c.brandAccent : c.dotGreen,
                           ),
-                          Container(width: 1, height: 18, margin: const EdgeInsets.symmetric(horizontal: 10), color: c.border),
-                          Expanded(
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: c.textPrimary)),
-                                Text(finTxt, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: (maxFinS ?? maxErr) > 0 ? c.brandAccent : c.dotGreen)),
-                              ],
-                            ),
-                          ),
-                        ],
-                      );
-                    }),
+                        ),
+                      ],
+                    ),
                   ),
                   if (widget.footer != null) ...[const SizedBox(height: 20), widget.footer!],
                 ],

@@ -535,11 +535,23 @@ def evaluar_mediciones_nom010(
         row = dict(p)
         carga = _to_float(row.get("carga_conocida"))
         if carga is None:
-            carga = _to_float(row.get("pesas")) or 0.0
-        agua = _to_float(row.get("agua"))
-        agua_pesas = _to_float(row.get("agua_pesas"))
-        regreso = _to_float(row.get("regreso"))
-        es_sust = bool(row.get("es_sustitucion")) or (agua is not None and regreso is not None)
+            carga = _to_float(row.get("pesas") if row.get("pesas") is not None else row.get("pesas_kg")) or 0.0
+        agua = _to_float(
+            row.get("agua")
+            if row.get("agua") is not None
+            else (
+                row.get("agua_kg")
+                if row.get("agua_kg") is not None
+                else (
+                    row.get("carga_sustitucion")
+                    if row.get("carga_sustitucion") is not None
+                    else row.get("peso_sustitucion")
+                )
+            )
+        )
+        agua_pesas = _to_float(row.get("agua_pesas") if row.get("agua_pesas") is not None else row.get("agua_pesas_kg"))
+        regreso = _to_float(row.get("regreso") if row.get("regreso") is not None else row.get("regreso_kg"))
+        es_sust = bool(row.get("es_sustitucion")) or (agua is not None) or (agua_pesas is not None) or (regreso is not None)
 
         carga_ref = (agua_pesas if (es_sust and agua_pesas is not None) else carga) or 0.0
         ind_ini = _to_float(row.get("indicacion_inicial"))
@@ -548,6 +560,8 @@ def evaluar_mediciones_nom010(
             ind_ini = _to_float(row.get("l_inicial"))
         if ind_fin is None:
             ind_fin = _to_float(row.get("l_final"))
+        if ind_fin is None and es_sust:
+            ind_fin = _to_float(row.get("indicacion") if row.get("indicacion") is not None else row.get("lectura_final"))
 
         err_ini = _to_float(row.get("error_inicial"))
         if err_ini is None and ind_ini is not None:
@@ -561,7 +575,7 @@ def evaluar_mediciones_nom010(
         err_fin = _to_float(row.get("error_final"))
         if err_fin is None and ind_fin is not None:
             if es_sust and calcular_error_sustitucion is not None:
-                pesas_v = _to_float(row.get("pesas"))
+                pesas_v = _to_float(row.get("pesas") if row.get("pesas") is not None else row.get("pesas_kg"))
                 if pesas_v is None:
                     pesas_v = carga
                 err_fin = calcular_error_sustitucion(
@@ -582,6 +596,8 @@ def evaluar_mediciones_nom010(
                     err_fin = float((d_fin - d_cref).quantize(Decimal("0.000001")))
                 else:
                     err_fin = round(ind_fin - carga_ref, 6)
+        if err_fin is None:
+            err_fin = _to_float(row.get("error"))
 
         emt_info = calcular_emt_servicio(
             clase=clase,

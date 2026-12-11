@@ -21,8 +21,11 @@ import copy
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
+import unicodedata
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 
@@ -441,6 +444,80 @@ def _decode_pdf_b64(raw_b64: Any) -> Optional[bytes]:
     return None
 
 
+def es_orden_fisica_escaneada(row_dict: Optional[dict[str, Any]], *, desde_adjunto: bool = False) -> bool:
+    """
+    True si la orden corresponde a un formato físico / impreso / escaneado.
+    Los escaneos físicos jamás deben regenerarse ni alterarse en descarga.
+    """
+    if desde_adjunto:
+        return True
+    if not isinstance(row_dict, dict):
+        return False
+    dtj = _try_parse_json(row_dict.get("datos_tecnicos_json")) or {}
+    for src in (row_dict, dtj):
+        if not isinstance(src, dict):
+            continue
+        for k in ("es_fisica", "es_formato_fisico", "es_impresion_en_blanco"):
+            val = src.get(k)
+            if val is True or val == 1 or str(val).strip().lower() in ("1", "true", "si", "sí"):
+                return True
+        mod_raw = str(src.get("modalidad") or "").strip()
+        if mod_raw:
+            mod_norm = unicodedata.normalize("NFKD", mod_raw).encode("ascii", "ignore").decode().strip().lower()
+            if mod_norm in ("fisico", "impresion", "blanco", "calca", "escaneado", "escaneo", "papel") or mod_norm.startswith("fisic") or mod_norm.startswith("escan"):
+                return True
+    return False
+
+
+def _extract_pdf_text_lightweight(pdf_bytes: bytes) -> str:
+    """Extrae texto legible de bytes PDF (PyMuPDF si disponible, fallback zlib)."""
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            return "\n".join(page.get_text("text") or "" for page in doc)
+        finally:
+            doc.close()
+    except Exception:
+        pass
+
+    chunks: list[str] = []
+    for m in re.finditer(rb"stream\r?\n([\s\S]*?)\r?\nendstream", pdf_bytes):
+        raw_chunk = m.group(1)
+        try:
+            text_chunk = zlib.decompress(raw_chunk).decode("latin-1", errors="ignore")
+        except Exception:
+            text_chunk = raw_chunk.decode("latin-1", errors="ignore")
+        for lit in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", text_chunk):
+            chunks.append(lit.group(1))
+    return " ".join(chunks)
+
+
+def pdf_tiene_pie_sustitucion_obsoleto(pdf_bytes: Optional[bytes]) -> bool:
+    """
+    Detecta PDFs digitales de sustitución generados con plantillas viejas donde
+    la tabla `AGUA + PESAS` todavía imprimía `ERROR MÁX. INICIAL` / `ERROR MÁX. FINAL`
+    en lugar de únicamente `ERROR MÁXIMO ENCONTRADO:`.
+    """
+    if not pdf_bytes or not isinstance(pdf_bytes, (bytes, bytearray)):
+        return False
+    raw = bytes(pdf_bytes)
+    if not raw.startswith(b"%PDF"):
+        return False
+
+    txt = _extract_pdf_text_lightweight(raw)
+    if not txt:
+        return False
+    txt_up = re.sub(r"\s+", " ", txt).upper()
+
+    if "AGUA + PESAS" not in txt_up and "AGUA+PESAS" not in txt_up:
+        return False
+
+    has_single = ("ERROR MÁXIMO ENCONTRADO" in txt_up) or ("ERROR MAXIMO ENCONTRADO" in txt_up)
+    n_ini = txt_up.count("ERROR MÁX. INICIAL") + txt_up.count("ERROR MAX. INICIAL")
+    return (not has_single) or (n_ini >= 2)
+
+
 def _build_os_data_for_regen(
     os_row: dict[str, Any],
     vault_backup: Optional[dict[str, Any]] = None,
@@ -470,6 +547,30 @@ def _build_os_data_for_regen(
     exac: list[Any] = []
     dtj = _try_parse_json(merged.get("datos_tecnicos_json"))
     if isinstance(dtj, dict):
+        for bool_k in (
+            "aplica_cargas_sustitucion",
+            "aplica_enlaces_sustitucion",
+            "aplica_sustitucion",
+            "usa_sustitucion",
+            "es_sustitucion",
+            "modo_sustitucion",
+            "enlaces_sustitucion",
+            "cargas_sustitucion",
+            "es_enlace_sustitucion",
+            "aplica_excentricidad",
+            "aplica_sustituto",
+            "usa_sustituto",
+            "tiene_sustituto",
+            "servicio_j",
+            "servicio_i",
+            "servicio_a",
+            "j_inicial",
+            "i_inspeccion",
+            "a_ajuste",
+        ):
+            if merged.get(bool_k) is None and dtj.get(bool_k) is not None:
+                merged[bool_k] = dtj[bool_k]
+
         for key in (
             "partidas",
             "celdas",
@@ -486,6 +587,7 @@ def _build_os_data_for_regen(
             "capacidad_maxima",
             "division_minima",
             "tipo_instrumento",
+            "tipo_instrumento_otro",
             "marca",
             "modelo",
             "ns",
@@ -495,15 +597,53 @@ def _build_os_data_for_regen(
             "modelo_indicador",
             "ns_indicador",
             "marca_indicador",
+            "num_enlaces_sustitucion",
+            "num_enlaces",
+            "sustitutos",
+            "elementos_sustitucion",
+            "peso_sustituto",
+            "geometria_plataforma",
+            "geometria_excentricidad",
+            "clase_exactitud",
+            "tipo_servicio",
+            "tipo_servicio_nombre",
+            "valor_repetibilidad",
+            "carga_excentricidad",
+            "funcionamiento",
+            "puntos_apoyo",
+            "modalidad",
+            "fecha_servicio",
+            "fecha",
+            "nombre_ing",
+            "puesto_ing",
+            "nombre_cliente_firma",
+            "puesto_cliente_firma",
+            "firma_cliente_nombre",
+            "tecnico_nombre",
+            "tipo_linealidad",
+            "tipo_exactitud",
+            "formato_linealidad",
+            "modo_linealidad",
         ):
-            if not clean_non_empty_str(merged.get(key)) and dtj.get(key) not in (None, "", []):
+            if merged.get(key) in (None, "", []) and dtj.get(key) not in (None, "", []):
                 merged[key] = dtj[key]
         if isinstance(dtj.get("repetibilidad"), list):
             rep = list(dtj["repetibilidad"])
         if isinstance(dtj.get("excentricidad"), list):
             exc = list(dtj["excentricidad"])
-        if isinstance(dtj.get("exactitud"), list) or isinstance(dtj.get("linealidad"), list):
-            exac = list(dtj.get("exactitud") or dtj.get("linealidad") or [])
+        for ex_k in (
+            "exactitud_sustitucion",
+            "cargas_sustitucion",
+            "sustitucion",
+            "enlaces_sustitucion",
+            "exactitud",
+            "linealidad",
+            "puntos_exactitud",
+        ):
+            cand_ex = dtj.get(ex_k)
+            if isinstance(cand_ex, list) and cand_ex:
+                exac = list(cand_ex)
+                break
         if not clean_non_empty_b64(merged.get("firma_cliente")) and clean_non_empty_b64(dtj.get("firma_cliente_b64") or dtj.get("firma_cliente")):
             fc = clean_non_empty_b64(dtj.get("firma_cliente_b64") or dtj.get("firma_cliente"))
             merged["firma_cliente"] = fc
@@ -513,10 +653,28 @@ def _build_os_data_for_regen(
             merged["firma_tecnico"] = ft
             merged["firma_tecnico_b64"] = ft
 
+    if not clean_non_empty_b64(merged.get("firma_tecnico")) and not clean_non_empty_b64(merged.get("firma_tecnico_b64")):
+        ft_cat = clean_non_empty_b64(merged.get("tecnico_firma_catalogo"))
+        if ft_cat:
+            merged["firma_tecnico"] = ft_cat
+            merged["firma_tecnico_b64"] = ft_cat
+
     if not clean_non_empty_str(merged.get("cliente")) and clean_non_empty_str(merged.get("cliente_razon")):
         merged["cliente"] = merged["cliente_razon"]
     if not clean_non_empty_str(merged.get("direccion")) and clean_non_empty_str(merged.get("sucursal_direccion")):
         merged["direccion"] = merged["sucursal_direccion"]
+    if not clean_non_empty_str(merged.get("sucursal")) and clean_non_empty_str(merged.get("sucursal_direccion")):
+        merged["sucursal"] = merged["sucursal_direccion"]
+    if not clean_non_empty_str(merged.get("tipo_servicio")) and clean_non_empty_str(merged.get("tipo_servicio_nombre")):
+        merged["tipo_servicio"] = merged["tipo_servicio_nombre"]
+    if not clean_non_empty_str(merged.get("tipo_instrumento")) and clean_non_empty_str(merged.get("tipo_instrumento_nombre")):
+        merged["tipo_instrumento"] = merged["tipo_instrumento_nombre"]
+    if not clean_non_empty_str(merged.get("nombre_ing")) and clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre")):
+        nom_c = clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre"))
+        merged["nombre_ing"] = nom_c
+        merged["firma_cliente_nombre"] = nom_c
+    if not clean_non_empty_str(merged.get("puesto_ing")) and clean_non_empty_str(merged.get("puesto_cliente_firma")):
+        merged["puesto_ing"] = merged["puesto_cliente_firma"]
     if merged.get("div_minima") in (None, "") and merged.get("division_minima") not in (None, ""):
         merged["div_minima"] = merged["division_minima"]
     if merged.get("alcance_max") in (None, "") and merged.get("capacidad_maxima") not in (None, ""):
@@ -532,28 +690,39 @@ def regenerar_pdf_en_memoria_solo_lectura(
     exc: Optional[list[Any]] = None,
     exac: Optional[list[Any]] = None,
     vault_backup: Optional[dict[str, Any]] = None,
+    ignorar_pdf_cacheado: bool = False,
 ) -> Optional[bytes]:
     """
     Reconstruye los bytes de un PDF en un directorio temporal en memoria SIN ejecutar
-    ningún UPDATE/INSERT en la BD. Prioriza `pdf_b64` (fila o bóveda) y, si falta,
-    regenera con los generadores oficiales de ReportLab usando los datos + firmas.
+    ningún UPDATE/INSERT en la BD. Prioriza `pdf_b64` (fila o bóveda) salvo que
+    `ignorar_pdf_cacheado=True` y regenera con los generadores oficiales de ReportLab
+    conservando las firmas intactas.
     """
     if not isinstance(os_row, dict):
         return None
 
-    for candidate_b64 in (
-        os_row.get("pdf_b64"),
-        os_row.get("pdf_base64"),
-        (vault_backup or {}).get("pdf_b64"),
-    ):
-        raw = _decode_pdf_b64(candidate_b64)
-        if raw:
-            return raw
+    if not ignorar_pdf_cacheado:
+        for candidate_b64 in (
+            os_row.get("pdf_b64"),
+            os_row.get("pdf_base64"),
+            (vault_backup or {}).get("pdf_b64"),
+        ):
+            raw = _decode_pdf_b64(candidate_b64)
+            if raw:
+                return raw
 
     merged, dt_rep, dt_exc, dt_exac = _build_os_data_for_regen(os_row, vault_backup=vault_backup)
     rep_use = list(rep) if rep else dt_rep
     exc_use = list(exc) if exc else dt_exc
-    exac_use = list(exac) if exac else dt_exac
+    try:
+        from services.os_pdf_generator import _fila_tiene_sustitucion
+    except Exception:
+        def _fila_tiene_sustitucion(rows): return False  # type: ignore
+
+    if dt_exac and (_fila_tiene_sustitucion(dt_exac) and not _fila_tiene_sustitucion(exac)):
+        exac_use = list(dt_exac)
+    else:
+        exac_use = list(exac) if exac else dt_exac
 
     folio = clean_non_empty_str(merged.get("folio_os") or merged.get("folio")) or "OS-SIN-FOLIO"
     folio_up = folio.upper()
@@ -563,6 +732,9 @@ def regenerar_pdf_en_memoria_solo_lectura(
         or clean_non_empty_b64(merged.get("firma_tecnico") or merged.get("firma_tecnico_b64"))
         or es_estado_cerrado_o_firmado(merged.get("estado"), merged.get("estatus"), None, merged.get("firmado_at"))
     )
+
+    if not merged.get("modalidad") and tiene_firmas and not es_orden_fisica_escaneada(merged):
+        merged["modalidad"] = "Digital"
 
     with tempfile.TemporaryDirectory(prefix="pesa_ro_pdf_") as tmpdir:
         out_path = os.path.join(tmpdir, f"{folio}.pdf")
@@ -608,3 +780,156 @@ def regenerar_pdf_en_memoria_solo_lectura(
         except Exception as exc_gen:
             logger.warning("[PDF READONLY] Error regenerando %s en memoria: %s", folio, exc_gen, exc_info=True)
     return None
+
+
+async def resolver_pdf_os_digital_vigente(
+    db: Any,
+    row_dict: dict[str, Any],
+    pdf_bytes_actual: Optional[bytes],
+    *,
+    actual_folio: Optional[str] = None,
+    vault_backup: Optional[dict[str, Any]] = None,
+    desde_adjunto: bool = False,
+    force_regenerate: bool = False,
+) -> tuple[Optional[bytes], str]:
+    """
+    Devuelve los bytes vigentes del PDF en 100% SOLO LECTURA (sin escribir en PostgreSQL):
+      - Si es orden física / escaneada: devuelve `pdf_bytes_actual` intacto (`physical-original`).
+      - Si es orden OS digital cuyo PDF guardado corresponde a plantilla vieja de sustitución
+        (con `ERROR MÁX. INICIAL` / `ERROR MÁX. FINAL` debajo de `AGUA + PESAS`), regenera en
+        memoria con la plantilla vigente (`ERROR MÁXIMO ENCONTRADO:`) conservando 100% las firmas
+        del técnico y del cliente desde PostgreSQL + bóveda + catálogo de técnicos.
+    """
+    folio = clean_non_empty_str(actual_folio or row_dict.get("folio_os") or row_dict.get("folio")) or ""
+    if es_orden_fisica_escaneada(row_dict, desde_adjunto=desde_adjunto):
+        return pdf_bytes_actual, "physical-original"
+
+    folio_up = folio.upper()
+    if not folio_up.startswith("OS-") or folio_up.startswith("OSOCC-") or folio_up.startswith("OSOB-"):
+        return pdf_bytes_actual, "cached"
+
+    try:
+        from services.os_pdf_generator import es_linealidad_sustitucion
+    except Exception:
+        def es_linealidad_sustitucion(_d, exactitud_rows=None): return False  # type: ignore
+
+    obs_sust = pdf_tiene_pie_sustitucion_obsoleto(pdf_bytes_actual)
+    es_sust_row = es_linealidad_sustitucion(row_dict)
+    has_single_ok = False
+    if pdf_bytes_actual and es_sust_row and not obs_sust:
+        txt_chk = re.sub(r"\s+", " ", _extract_pdf_text_lightweight(bytes(pdf_bytes_actual))).upper()
+        has_single_ok = ("ERROR MÁXIMO ENCONTRADO" in txt_chk) or ("ERROR MAXIMO ENCONTRADO" in txt_chk)
+
+    necesita_regen = bool(
+        force_regenerate
+        or pdf_bytes_actual is None
+        or obs_sust
+        or (es_sust_row and not has_single_ok)
+    )
+    if not necesita_regen:
+        return pdf_bytes_actual, "cached"
+
+    full_dict = dict(row_dict or {})
+    os_id = full_dict.get("id")
+    if db is not None and (os_id is not None or folio):
+        full_row = None
+        try:
+            if os_id is not None:
+                full_row = await db.fetchrow(
+                    """
+                    SELECT o.*,
+                           t.nombre_completo AS tecnico_nombre,
+                           COALESCE(NULLIF(TRIM(to_jsonb(t)->>'firma_base64'), ''), NULLIF(TRIM(to_jsonb(t)->>'firma_digital'), ''), '') AS tecnico_firma_catalogo,
+                           c.razon_social AS cliente_razon,
+                           cs.direccion AS sucursal_direccion,
+                           ts.nombre AS tipo_servicio_nombre,
+                           ti.nombre AS tipo_instrumento_nombre
+                    FROM ordenes_servicio o
+                    LEFT JOIN cat_tecnicos t ON o.id_tecnico = t.id
+                    LEFT JOIN cat_clientes c ON o.id_cliente = c.id
+                    LEFT JOIN cliente_sucursales cs ON o.sucursal_id = cs.id
+                    LEFT JOIN cat_tipo_servicio ts ON o.id_tipo_servicio = ts.id
+                    LEFT JOIN cat_tipo_instrumento ti ON o.id_tipo_instrumento = ti.id
+                    WHERE o.id = $1
+                    """,
+                    os_id,
+                )
+            elif folio:
+                full_row = await db.fetchrow(
+                    """
+                    SELECT o.*,
+                           t.nombre_completo AS tecnico_nombre,
+                           COALESCE(NULLIF(TRIM(to_jsonb(t)->>'firma_base64'), ''), NULLIF(TRIM(to_jsonb(t)->>'firma_digital'), ''), '') AS tecnico_firma_catalogo,
+                           c.razon_social AS cliente_razon,
+                           cs.direccion AS sucursal_direccion,
+                           ts.nombre AS tipo_servicio_nombre,
+                           ti.nombre AS tipo_instrumento_nombre
+                    FROM ordenes_servicio o
+                    LEFT JOIN cat_tecnicos t ON o.id_tecnico = t.id
+                    LEFT JOIN cat_clientes c ON o.id_cliente = c.id
+                    LEFT JOIN cliente_sucursales cs ON o.sucursal_id = cs.id
+                    LEFT JOIN cat_tipo_servicio ts ON o.id_tipo_servicio = ts.id
+                    LEFT JOIN cat_tipo_instrumento ti ON o.id_tipo_instrumento = ti.id
+                    WHERE UPPER(TRIM(o.folio_os)) = UPPER(TRIM($1))
+                    LIMIT 1
+                    """,
+                    folio,
+                )
+        except Exception:
+            try:
+                if os_id is not None:
+                    full_row = await db.fetchrow("SELECT * FROM ordenes_servicio WHERE id = $1", os_id)
+                elif folio:
+                    full_row = await db.fetchrow(
+                        "SELECT * FROM ordenes_servicio WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1)) LIMIT 1",
+                        folio,
+                    )
+            except Exception:
+                full_row = None
+
+        if full_row is not None:
+            for k, v in dict(full_row).items():
+                if v not in (None, ""):
+                    full_dict[k] = v
+                elif k not in full_dict:
+                    full_dict[k] = v
+            os_id = full_dict.get("id") or os_id
+
+    if es_orden_fisica_escaneada(full_dict, desde_adjunto=desde_adjunto):
+        return pdf_bytes_actual, "physical-original"
+
+    vb = vault_backup
+    if vb is None and db is not None and (os_id is not None or folio):
+        vb = await recuperar_respaldo_desde_boveda(db, folio, os_id)
+
+    rep_ro, exc_ro, exac_ro = [], [], []
+    if db is not None and os_id is not None:
+        try:
+            rep_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_repetibilidad WHERE id_os = $1 ORDER BY posicion_id", os_id)]
+            exc_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id", os_id)]
+            exac_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_exactitud WHERE id_os = $1 ORDER BY punto_id", os_id)]
+        except Exception:
+            pass
+
+    merged_chk, dt_rep_chk, _dt_exc_chk, dt_exac_chk = _build_os_data_for_regen(full_dict, vault_backup=vb)
+    tiene_mediciones = bool(rep_ro or exac_ro or dt_rep_chk or dt_exac_chk)
+    if pdf_bytes_actual and not tiene_mediciones:
+        return pdf_bytes_actual, "cached-no-structured-rows"
+
+    if pdf_bytes_actual and not force_regenerate:
+        # Confirmar que realmente es sustitución antes de reemplazar PDF digital existente
+        if not (obs_sust or es_linealidad_sustitucion(merged_chk, dt_exac_chk or exac_ro)):
+            return pdf_bytes_actual, "cached"
+
+    regen_bytes = regenerar_pdf_en_memoria_solo_lectura(
+        full_dict,
+        rep=rep_ro,
+        exc=exc_ro,
+        exac=exac_ro,
+        vault_backup=vb,
+        ignorar_pdf_cacheado=True,
+    )
+    if regen_bytes and regen_bytes.startswith(b"%PDF") and len(regen_bytes) > 1000:
+        logger.info("[PDF READONLY] PDF digital %s regenerado en memoria con plantilla vigente (%d bytes)", folio, len(regen_bytes))
+        return regen_bytes, "regenerated-readonly-template"
+    return pdf_bytes_actual, "cached-fallback"

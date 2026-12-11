@@ -36,6 +36,24 @@ from nom010_engine import (
     evaluar_mediciones_nom010,
     formatear_lectura_d,
 )
+try:
+    from services.os_pdf_generator import es_linealidad_sustitucion
+except Exception:  # pragma: no cover - fallback aislado
+    def es_linealidad_sustitucion(os_data: Optional[Dict[str, Any]], exactitud_rows: Optional[List[Dict[str, Any]]] = None) -> bool:
+        d = os_data or {}
+        if any(bool(d.get(k)) for k in (
+            "aplica_cargas_sustitucion", "aplica_enlaces_sustitucion", "aplica_sustitucion",
+            "usa_sustitucion", "es_sustitucion", "modo_sustitucion", "enlaces_sustitucion",
+            "cargas_sustitucion", "es_enlace_sustitucion",
+        )):
+            return True
+        return any(
+            isinstance(r, dict) and any(
+                r.get(k) not in (None, "", "-")
+                for k in ("agua", "agua_kg", "agua_pesas", "agua_pesas_kg", "carga_sustitucion", "peso_sustitucion", "regreso", "regreso_kg")
+            )
+            for r in (exactitud_rows or [])
+        )
 
 # Colores corporativos estrictamente claros (blindado contra Dark Mode)
 PESA_RED = colors.HexColor("#C8102E")
@@ -983,10 +1001,19 @@ def filtrar_puntos_linealidad_medidos(puntos: List[Dict[str, Any]]) -> List[Dict
             continue
         p = dict(raw)
         carga = _parse_real_num(p.get("carga_conocida") if p.get("carga_conocida") is not None else p.get("carga"))
-        pesas = _parse_real_num(p.get("pesas"))
-        agua = _parse_real_num(p.get("agua"))
-        agua_pesas = _parse_real_num(p.get("agua_pesas"))
-        regreso = _parse_real_num(p.get("regreso"))
+        pesas = _parse_real_num(p.get("pesas") if p.get("pesas") is not None else p.get("pesas_kg"))
+        agua = _parse_real_num(
+            p.get("agua")
+            if p.get("agua") is not None
+            else (
+                p.get("agua_kg")
+                if p.get("agua_kg") is not None
+                else (p.get("carga_sustitucion") if p.get("carga_sustitucion") is not None else p.get("peso_sustitucion"))
+            )
+        )
+        agua_pesas = _parse_real_num(p.get("agua_pesas") if p.get("agua_pesas") is not None else p.get("agua_pesas_kg"))
+        regreso = _parse_real_num(p.get("regreso") if p.get("regreso") is not None else p.get("regreso_kg"))
+        err_sust = _parse_real_num(p.get("error"))
         ind_ini = _parse_real_num(
             p.get("indicacion_inicial")
             if p.get("indicacion_inicial") is not None
@@ -995,17 +1022,32 @@ def filtrar_puntos_linealidad_medidos(puntos: List[Dict[str, Any]]) -> List[Dict
         ind_fin = _parse_real_num(
             p.get("indicacion_final")
             if p.get("indicacion_final") is not None
-            else (p.get("l_final") if p.get("l_final") is not None else p.get("lectura_final"))
+            else (
+                p.get("l_final")
+                if p.get("l_final") is not None
+                else (p.get("lectura_final") if p.get("lectura_final") is not None else p.get("indicacion"))
+            )
         )
 
         es_sust = bool(p.get("es_sustitucion")) or (
             agua is not None or agua_pesas is not None or regreso is not None
         )
         if es_sust:
+            if p.get("agua") is None and agua is not None:
+                p["agua"] = agua
+            if p.get("pesas") is None and pesas is not None:
+                p["pesas"] = pesas
+            if p.get("agua_pesas") is None and agua_pesas is not None:
+                p["agua_pesas"] = agua_pesas
+            if p.get("regreso") is None and regreso is not None:
+                p["regreso"] = regreso
+            if p.get("indicacion_final") is None and ind_fin is not None:
+                p["indicacion_final"] = ind_fin
             valido = (
                 any(v is not None and v > 0 for v in (pesas, agua, agua_pesas, carga))
                 or ind_fin is not None
                 or regreso is not None
+                or err_sust is not None
             )
         else:
             valido = (carga is not None and carga > 0) or (ind_ini is not None) or (ind_fin is not None)
@@ -1582,11 +1624,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         unidad_division=unidad_med,
     )
     puntos = eval_res["puntos"]
-    usa_sust = (
-        bool(datos.get("aplica_cargas_sustitucion"))
-        or bool(datos.get("aplica_enlaces_sustitucion"))
-        or bool(datos.get("usa_sustitucion"))
-        or any(bool(p.get("es_sustitucion")) for p in puntos)
+    usa_sust = es_linealidad_sustitucion(datos, mediciones_raw) or any(
+        bool(p.get("es_sustitucion")) for p in puntos
     )
 
     est_raw = str(datos.get("estado") or "").strip().upper()
@@ -2295,7 +2334,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                 err_cell_s = (
                     pt.get("error_final")
                     if pt.get("error_final") is not None
-                    else (pt.get("error_inicial") if pt.get("error_inicial") is not None else pt.get("error"))
+                    else (pt.get("error") if pt.get("error") is not None else pt.get("error_inicial"))
                 )
                 sust_rows.append([
                     (str(pt.get("punto") or idx_s), FONT_TABLE_CELL[2], FONT_REGULAR),
@@ -2354,18 +2393,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     # Barra resumen global homogénea con Secciones 6 y 7
     y -= 2.5
     if usa_sust:
-        err_mags_sust = [
-            abs(v)
-            for v in (
-                _parse_real_num(
-                    pt.get("error_final")
-                    if pt.get("error_final") is not None
-                    else (pt.get("error_inicial") if pt.get("error_inicial") is not None else pt.get("error"))
+        err_mags_sust: List[float] = []
+        for pt in puntos:
+            err_pt = _parse_real_num(pt.get("error_final"))
+            if err_pt is None:
+                err_pt = _parse_real_num(
+                    pt.get("error") if pt.get("error") is not None else pt.get("error_inicial")
                 )
-                for pt in puntos
-            )
-            if v is not None
-        ]
+            if err_pt is not None:
+                err_mags_sust.append(abs(err_pt))
         max_err_sust = max(
             err_mags_sust,
             default=float(eval_res.get("max_error_final") or eval_res.get("max_error_inicial") or 0.0),

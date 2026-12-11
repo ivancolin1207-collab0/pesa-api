@@ -12,6 +12,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
+from pesa_api.core.data_safety import es_estado_cerrado_o_firmado, resolver_pdf_os_digital_vigente
 from pesa_api.core.database import get_db
 from pesa_api.core.security import require_roles
 
@@ -218,7 +219,9 @@ async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
 
     row = await db.fetchrow(
         """
-        SELECT id, folio_os, COALESCE(pdf_b64, pdf_base64, '') AS b64, COALESCE(pdf_path, '') AS pdf_path
+        SELECT id, folio_os, estado, estatus, modalidad, datos_tecnicos_json,
+               id_tecnico, id_cliente, sucursal_id,
+               COALESCE(pdf_b64, pdf_base64, '') AS b64, COALESCE(pdf_path, '') AS pdf_path
         FROM ordenes_servicio
         WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1))
         LIMIT 1
@@ -227,18 +230,27 @@ async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
     )
     if not row:
         raise HTTPException(status_code=404, detail=f"Orden '{fol_clean}' no encontrada.")
-    b64 = str(row.get("b64") or "").strip()
+    row_d = dict(row)
+    actual_fol = str(row_d.get("folio_os") or fol_clean)
+    b64 = str(row_d.get("b64") or "").strip()
     if b64:
         raw = base64.b64decode(b64.split(",", 1)[-1].strip())
         if raw.startswith(b"%PDF"):
-            return raw
+            raw_vig, _ = await resolver_pdf_os_digital_vigente(db, row_d, raw, actual_folio=actual_fol)
+            return raw_vig or raw
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
-    for candidate in (Path(str(row.get("pdf_path") or "")), Path(upload_dir) / f"{row['folio_os']}.pdf"):
+    for candidate in (Path(str(row_d.get("pdf_path") or "")), Path(upload_dir) / f"{actual_fol}.pdf"):
         if str(candidate) and candidate.is_file():
             raw = candidate.read_bytes()
             if raw.startswith(b"%PDF"):
-                return raw
+                raw_vig, _ = await resolver_pdf_os_digital_vigente(db, row_d, raw, actual_folio=actual_fol)
+                return raw_vig or raw
+
+    if es_estado_cerrado_o_firmado(row_d.get("estado"), row_d.get("estatus")):
+        regen_ro, _ = await resolver_pdf_os_digital_vigente(db, row_d, None, actual_folio=actual_fol)
+        if regen_ro and regen_ro.startswith(b"%PDF"):
+            return regen_ro
 
     raise HTTPException(status_code=404, detail=f"PDF aún no disponible para '{fol_clean}'.")
 

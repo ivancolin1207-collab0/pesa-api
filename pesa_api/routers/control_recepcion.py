@@ -77,6 +77,7 @@ from pesa_api.core.data_safety import (
     es_estado_cerrado_o_firmado,
     recuperar_respaldo_desde_boveda,
     regenerar_pdf_en_memoria_solo_lectura,
+    resolver_pdf_os_digital_vigente,
 )
 
 logger = logging.getLogger("pesa_api.control_recepcion")
@@ -589,7 +590,7 @@ async def _resolver_pdf_y_meta_folio(
         return None, None, {}, {}
     row = await db.fetchrow(
         """
-        SELECT id, folio_os, estado, estatus, pdf_b64, pdf_base64, pdf_path, pdf_url,
+        SELECT id, folio_os, estado, estatus, modalidad, pdf_b64, pdf_base64, pdf_path, pdf_url,
                id_lote, id_cliente, id_tipo_servicio, ubicacion,
                id_equipo, modelo, tipo_servicio, numero_cca, datos_tecnicos_json
         FROM ordenes_servicio
@@ -655,6 +656,7 @@ async def _resolver_pdf_y_meta_folio(
             pass
 
     pdf_bytes: Optional[bytes] = None
+    desde_adjunto = False
     for b64_key in ("pdf_b64", "pdf_base64"):
         raw_b64 = r.get(b64_key)
         if raw_b64:
@@ -713,11 +715,13 @@ async def _resolver_pdf_y_meta_folio(
                         data_a = ap.read_bytes()
                         if data_a[:4] == b"%PDF":
                             pdf_bytes = data_a
+                            desde_adjunto = True
                             break
                         if ap.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
                             conv = _imagen_a_pdf_bytes(data_a)
                             if conv:
                                 pdf_bytes = conv
+                                desde_adjunto = True
                                 break
         except Exception:
             pass
@@ -757,6 +761,20 @@ async def _resolver_pdf_y_meta_folio(
                 )
         except Exception as exc_rec_ro:
             logger.debug("[RECEPCION PDF READONLY] No se pudo regenerar en memoria %s: %s", actual_folio, exc_rec_ro)
+
+    if pdf_bytes:
+        try:
+            pdf_upd, _ = await resolver_pdf_os_digital_vigente(
+                db,
+                r,
+                pdf_bytes,
+                actual_folio=actual_folio,
+                desde_adjunto=desde_adjunto,
+            )
+            if pdf_upd:
+                pdf_bytes = pdf_upd
+        except Exception as exc_vig:
+            logger.debug("[RECEPCION PDF READONLY] No se pudo verificar plantilla vigente %s: %s", actual_folio, exc_vig)
 
     return actual_folio, pdf_bytes, r, recep_meta
 
