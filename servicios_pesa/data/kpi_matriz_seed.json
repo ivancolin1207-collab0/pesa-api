@@ -1,7 +1,7 @@
 {
   "version": 1,
   "fuente": "Matriz de Competencias y KPIs por Puesto - Básculas PESA.xlsx",
-  "generado_at": "2026-12-14T11:12:37",
+  "generado_at": "2026-12-14T14:35:03",
   "escala_niveles": [
     {
       "nivel": 1,
@@ -240,7 +240,7 @@
     {
       "codigo": "AUXILIAR_DE_CALIBRACION",
       "nombre": "Auxiliar de Calibración",
-      "area": "Servicio",
+      "area": "Calibración",
       "reporta_a": "Jefe de Servicio",
       "nivel_riesgo": "Alto",
       "descripcion": "RH-BP-01 Rev. 00 · Reporta a: Jefe de Servicio · Riesgo: Alto",
@@ -456,7 +456,7 @@
     {
       "codigo": "INSPECTOR_Y_TEC_CALIBRACION",
       "nombre": "Inspector y Téc. Calibración",
-      "area": "Servicio",
+      "area": "Calibración",
       "reporta_a": "Jefe de Servicio",
       "nivel_riesgo": "Alto",
       "descripcion": "RH-BP-01 Rev. 00 · Reporta a: Jefe de Servicio · Riesgo: Alto",
@@ -2625,7 +2625,7 @@
     {
       "codigo": "PROGRAMADOR",
       "nombre": "Programador",
-      "area": "Operaciones",
+      "area": "Sistemas / Programación",
       "reporta_a": "Gerencia de Operaciones",
       "nivel_riesgo": "Medio",
       "descripcion": "RH-BP-01 Rev. 00 · Reporta a: Gerencia de Operaciones · Riesgo: Medio",
@@ -2868,7 +2868,7 @@
     {
       "codigo": "TECNICO_DE_PROGRAMACION",
       "nombre": "Técnico de Programación",
-      "area": "Operaciones",
+      "area": "Sistemas / Programación",
       "reporta_a": "Programador",
       "nivel_riesgo": "Medio",
       "descripcion": "RH-BP-01 Rev. 00 · Reporta a: Programador · Riesgo: Medio",

@@ -72,6 +72,17 @@ def _limpiar_texto_campo(raw: Any) -> str:
     return s
 
 
+def _normalizar_rama_puesto(nombre_puesto: str, area_excel: Any) -> str:
+    """Devuelve la Rama organizacional coherente del puesto."""
+    area_limpia = _limpiar_area_resumen(area_excel)
+    p_low = normalizar_nombre_clave(nombre_puesto)
+    if "program" in p_low and (not area_limpia or normalizar_nombre_clave(area_limpia) in ("operaciones", "general")):
+        return "Sistemas / Programación"
+    if "calibrac" in p_low and (not area_limpia or normalizar_nombre_clave(area_limpia) in ("servicio", "general")):
+        return "Calibración"
+    return area_limpia or "General"
+
+
 def _locate_seed_json() -> Path:
     candidates: List[Path] = []
     if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
@@ -184,7 +195,7 @@ def parsear_matriz_excel(source: Union[str, Path, bytes]) -> Dict[str, Any]:
         sheet_order += 1
         r_meta = resumen_puestos.get(normalizar_nombre_clave(sname), {})
 
-        area = r_meta.get("area") or _limpiar_area_resumen(ws.cell(4, 9).value)
+        area = _normalizar_rama_puesto(sname, r_meta.get("area") or ws.cell(4, 9).value)
         reporta_a = r_meta.get("reporta_a") or _limpiar_texto_campo(ws.cell(5, 4).value)
         nivel_riesgo = r_meta.get("nivel_riesgo") or _limpiar_texto_campo(ws.cell(5, 9).value)
         doc_cod = str(ws.cell(4, 4).value or "").strip()
@@ -798,6 +809,7 @@ def calcular_tablero_multi_puesto(
             "nombre": nombre,
             "puesto_legacy": str(emp.get("puesto") or ""),
             "usuario_id": emp.get("usuario_id"),
+            "puestos_confirmados_admin": bool(emp.get("puestos_confirmados_admin", False)),
             "puestos_asignados": puestos_detalle,
             "cobertura_puestos": {"evaluados": n_eval, "asignados": n_asig},
             "promedio_consolidado": prom_con,
@@ -933,9 +945,13 @@ def construir_estado_colaborador(
         })
 
     n_eval = sum(1 for x in puestos_estado if x["estado"] == "EVALUADO")
+    colab_out = dict(colaborador)
+    confirmado_admin = bool(colab_out.get("puestos_confirmados_admin", False))
+    colab_out["puestos_confirmados_admin"] = confirmado_admin
     return {
         "ok": True,
-        "personal": dict(colaborador),
+        "personal": colab_out,
+        "puestos_confirmados_admin": confirmado_admin,
         "periodo": str(periodo or ""),
         "cobertura": {"evaluados": n_eval, "asignados": len(puestos_estado)},
         "puestos": puestos_estado,
@@ -947,6 +963,7 @@ def construir_estado_colaborador(
 # ---------------------------------------------------------------------------
 
 DDL_MATRIZ_PG: Tuple[str, ...] = (
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS puestos_confirmados_admin BOOLEAN NOT NULL DEFAULT FALSE",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_puestos (
         id            SERIAL PRIMARY KEY,
@@ -1061,6 +1078,7 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         nombre_completo TEXT NOT NULL,
         puesto TEXT NOT NULL DEFAULT '',
         usuario_id INTEGER,
+        puestos_confirmados_admin INTEGER NOT NULL DEFAULT 0,
         activo INTEGER NOT NULL DEFAULT 1,
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
     )
@@ -1292,11 +1310,16 @@ async def importar_matriz_desde_parsed_async(
 
 
 async def backfill_personal_puestos_async(db) -> int:
-    """Asigna su puesto inicial en `kpi_personal_puestos` a personal que aún no tenga ninguno."""
+    """Asigna su puesto inicial en `kpi_personal_puestos` únicamente a personal aún no confirmado por Admin."""
     puestos = [dict(r) for r in await db.fetch("SELECT id, nombre, activo FROM kpi_matriz_puestos ORDER BY orden, id")]
     if not puestos:
         return 0
-    personal = [dict(r) for r in await db.fetch("SELECT id, puesto, activo FROM kpi_global_personal")]
+    personal = [
+        dict(r)
+        for r in await db.fetch(
+            "SELECT id, puesto, COALESCE(puestos_confirmados_admin, FALSE) AS puestos_confirmados_admin, activo FROM kpi_global_personal"
+        )
+    ]
     ya_asignados = {
         int(r["personal_id"])
         for r in await db.fetch("SELECT DISTINCT personal_id FROM kpi_personal_puestos")
@@ -1305,7 +1328,7 @@ async def backfill_personal_puestos_async(db) -> int:
     creados = 0
     for emp in personal:
         eid = int(emp["id"])
-        if eid in ya_asignados:
+        if bool(emp.get("puestos_confirmados_admin")) or eid in ya_asignados:
             continue
         match = mapear_puesto_legacy_a_matriz(str(emp.get("puesto") or ""), puestos)
         if match is None:
@@ -1320,6 +1343,15 @@ async def backfill_personal_puestos_async(db) -> int:
         )
         creados += 1
     return creados
+
+
+async def _normalizar_ramas_puestos_existentes_async(db) -> None:
+    await db.execute(
+        "UPDATE kpi_matriz_puestos SET area = 'Sistemas / Programación' WHERE LOWER(nombre) LIKE '%program%' AND area = 'Operaciones'"
+    )
+    await db.execute(
+        "UPDATE kpi_matriz_puestos SET area = 'Calibración' WHERE LOWER(nombre) LIKE '%calibraci%' AND area = 'Servicio'"
+    )
 
 
 _MATRIX_SEED_DONE_PG_ASYNC = False
@@ -1341,6 +1373,7 @@ async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False)
         stats.update(await importar_matriz_desde_parsed_async(db, seed, actualizar_existentes=(n_puestos == 0 or force_reseed)))
         _MATRIX_SEED_DONE_PG_ASYNC = True
 
+    await _normalizar_ramas_puestos_existentes_async(db)
     stats["backfill_personal"] = await backfill_personal_puestos_async(db)
     return stats
 
@@ -1494,15 +1527,15 @@ def _backfill_personal_cursor(cur, dialect: str = "pg") -> int:
     puestos = [{"id": r[0], "nombre": r[1], "activo": bool(r[2])} for r in cur.fetchall()]
     if not puestos:
         return 0
-    cur.execute("SELECT id, puesto, activo FROM kpi_global_personal")
-    personal = [{"id": r[0], "puesto": r[1], "activo": bool(r[2])} for r in cur.fetchall()]
+    cur.execute("SELECT id, puesto, COALESCE(puestos_confirmados_admin, 0), activo FROM kpi_global_personal")
+    personal = [{"id": r[0], "puesto": r[1], "puestos_confirmados_admin": bool(r[2]), "activo": bool(r[3])} for r in cur.fetchall()]
     cur.execute("SELECT DISTINCT personal_id FROM kpi_personal_puestos")
     ya = {int(r[0]) for r in cur.fetchall()}
 
     added = 0
     for emp in personal:
         eid = int(emp["id"])
-        if eid in ya:
+        if bool(emp.get("puestos_confirmados_admin")) or eid in ya:
             continue
         match = mapear_puesto_legacy_a_matriz(str(emp.get("puesto") or ""), puestos)
         if match is None:
@@ -1528,6 +1561,15 @@ def _backfill_personal_cursor(cur, dialect: str = "pg") -> int:
     return added
 
 
+def _normalizar_ramas_puestos_existentes_cursor(cur) -> None:
+    cur.execute(
+        "UPDATE kpi_matriz_puestos SET area = 'Sistemas / Programación' WHERE LOWER(nombre) LIKE '%program%' AND area = 'Operaciones'"
+    )
+    cur.execute(
+        "UPDATE kpi_matriz_puestos SET area = 'Calibración' WHERE LOWER(nombre) LIKE '%calibraci%' AND area = 'Servicio'"
+    )
+
+
 def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
     """DDL idempotente + seed para PostgreSQL psycopg2."""
     asegurar_tablas_kpi_global_sync(conn)
@@ -1541,6 +1583,7 @@ def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
         if n_p == 0:
             seed = cargar_seed_matriz()
             stats = _importar_matriz_desde_parsed_cursor(cur, seed, dialect="pg", actualizar_existentes=False)
+        _normalizar_ramas_puestos_existentes_cursor(cur)
         stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="pg")
     conn.commit()
     return stats
@@ -1551,12 +1594,17 @@ def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[st
     cur = conn.cursor()
     for ddl in DDL_MATRIZ_SQLITE:
         cur.execute(ddl)
+    cur.execute("PRAGMA table_info(kpi_global_personal)")
+    cols_per = {str(r[1]).lower() for r in cur.fetchall()}
+    if "puestos_confirmados_admin" not in cols_per:
+        cur.execute("ALTER TABLE kpi_global_personal ADD COLUMN puestos_confirmados_admin INTEGER NOT NULL DEFAULT 0")
     cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
     n_p = int(cur.fetchone()[0] or 0)
     stats: Dict[str, Any] = {"puestos": n_p, "ramas": 0, "criterios": 0}
     if n_p == 0:
         data = dict(seed_dict) if seed_dict is not None else cargar_seed_matriz()
         stats = _importar_matriz_desde_parsed_cursor(cur, data, dialect="sqlite", actualizar_existentes=False)
+    _normalizar_ramas_puestos_existentes_cursor(cur)
     stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="sqlite")
     conn.commit()
     return stats
@@ -1686,6 +1734,20 @@ class KpiMatrizDesktopRepo:
         api = self._get_api()
         resp = api.guardar_personal_kpi_matriz(payload, personal_id=personal_id)
         if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def actualizar_puestos_personal(
+        self,
+        personal_id: int,
+        payload: Dict[str, Any],
+        *,
+        periodo: str = "",
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.actualizar_puestos_personal_kpi_matriz(int(personal_id), payload, periodo=periodo)
+        if resp.status_code == 200:
             return resp.json()
         self._raise_api_error(resp)
         return {}

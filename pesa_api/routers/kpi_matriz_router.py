@@ -205,16 +205,19 @@ async def _cargar_estructura_matriz_async(db, current_user: Optional[dict] = Non
     for p in puestos:
         p["ramas"] = ramas_by_puesto.get(int(p["id"]), [])
 
-    personal = [
-        dict(r)
-        for r in await db.fetch(
-            """
-            SELECT id, area_id, codigo_empleado, nombre_completo, puesto, usuario_id, activo
-            FROM kpi_global_personal
-            ORDER BY nombre_completo ASC
-            """
-        )
-    ]
+    personal = []
+    for r in await db.fetch(
+        """
+        SELECT id, area_id, codigo_empleado, nombre_completo, puesto, usuario_id,
+               COALESCE(puestos_confirmados_admin, FALSE) AS puestos_confirmados_admin,
+               activo
+        FROM kpi_global_personal
+        ORDER BY nombre_completo ASC
+        """
+    ):
+        ed = dict(r)
+        ed["puestos_confirmados_admin"] = bool(ed.get("puestos_confirmados_admin", False))
+        personal.append(ed)
     asignaciones = [
         dict(r)
         for r in await db.fetch(
@@ -375,6 +378,7 @@ async def _sincronizar_asignaciones_puestos_async(
     puesto_principal_id: Optional[int] = None,
     pesos_por_puesto: Optional[Dict[str, float]] = None,
     asignaciones: Optional[List[PuestoAsignacionItem]] = None,
+    confirmar_admin: bool = True,
 ) -> Optional[str]:
     """Reemplaza asignaciones activas N:M para `personal_id` sin tocar historial evaluado."""
     items: List[Dict[str, Any]] = []
@@ -426,6 +430,9 @@ async def _sincronizar_asignaciones_puestos_async(
             now_dt,
         )
 
+    if confirmar_admin:
+        await db.execute("UPDATE kpi_global_personal SET puestos_confirmados_admin = TRUE WHERE id = $1", int(personal_id))
+
     if items:
         prin_id = next((x["puesto_id"] for x in items if x["es_principal"]), items[0]["puesto_id"])
         prow = await db.fetchrow("SELECT nombre FROM kpi_matriz_puestos WHERE id = $1", int(prin_id))
@@ -433,7 +440,55 @@ async def _sincronizar_asignaciones_puestos_async(
             p_nom = str(prow["nombre"])
             await db.execute("UPDATE kpi_global_personal SET puesto = $1 WHERE id = $2", p_nom, int(personal_id))
             return p_nom
+    else:
+        await db.execute("UPDATE kpi_global_personal SET puesto = '' WHERE id = $1", int(personal_id))
     return None
+
+
+async def _actualizar_puestos_personal_impl(
+    personal_id: int,
+    body: PersonalPuestosBody,
+    periodo: str,
+    db,
+    current_user: dict,
+) -> Dict[str, Any]:
+    await asegurar_y_sembrar_kpi_matriz_async(db)
+    eid = int(personal_id)
+    ex = await db.fetchrow("SELECT id FROM kpi_global_personal WHERE id = $1", eid)
+    if not ex:
+        raise HTTPException(status_code=404, detail="Colaborador no encontrado.")
+    await _sincronizar_asignaciones_puestos_async(
+        db,
+        eid,
+        puestos_ids=body.puestos_ids,
+        puesto_principal_id=body.puesto_principal_id,
+        pesos_por_puesto=body.pesos_por_puesto,
+        asignaciones=body.asignaciones,
+        confirmar_admin=True,
+    )
+    est = await _cargar_estructura_matriz_async(db, current_user)
+    colab_actualizado = next((p for p in est["personal"] if int(p["id"]) == eid), None) or {}
+    per_eff = str(periodo or "").strip() or (
+        est["periodos_disponibles"][0] if est["periodos_disponibles"] else ahora_mexico_naive().strftime("%Y-%m")
+    )
+    evals, det_by_eval = await _cargar_evaluaciones_matriz_async(db, periodo=per_eff, personal_id=eid)
+    estado_colab = construir_estado_colaborador(
+        colaborador=colab_actualizado,
+        asignaciones=est["asignaciones"],
+        puestos_completos=est["puestos"],
+        evaluaciones_periodo=evals,
+        detalles_by_eval=det_by_eval,
+        periodo=per_eff,
+    )
+    return {
+        "ok": True,
+        "id": eid,
+        "puestos_confirmados_admin": True,
+        "colaborador": colab_actualizado,
+        "puestos_asignados": list(colab_actualizado.get("puestos_asignados") or []),
+        "estado_colaborador": estado_colab,
+        "matriz": est,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +515,17 @@ async def get_kpi_matriz_personal(
         "puestos": data["puestos"],
         "usuarios_pesa": data["usuarios_pesa"],
     }
+
+
+@router.put("/personal/{personal_id}/puestos", summary="Confirmar y guardar puestos multi-rama de un colaborador (Solo ADMIN)")
+async def router_actualizar_puestos_personal(
+    personal_id: int,
+    body: PersonalPuestosBody,
+    periodo: str = Query(""),
+    db=Depends(get_db),
+    current_user: dict = _ADMIN_ONLY,
+):
+    return await _actualizar_puestos_personal_impl(personal_id, body, periodo, db, current_user)
 
 
 @router.get("/tablero", summary="Tablero y ranking consolidado multi-puesto")
@@ -1136,6 +1202,7 @@ async def admin_crear_personal_matriz(
             puesto_principal_id=body.puesto_principal_id,
             pesos_por_puesto=body.pesos_por_puesto,
             asignaciones=body.asignaciones,
+            confirmar_admin=True,
         )
     return {"ok": True, "id": pid, "matriz": await _cargar_estructura_matriz_async(db, current_user)}
 
@@ -1180,6 +1247,7 @@ async def admin_editar_personal_matriz(
             puesto_principal_id=body.puesto_principal_id,
             pesos_por_puesto=body.pesos_por_puesto,
             asignaciones=body.asignaciones,
+            confirmar_admin=True,
         )
     return {"ok": True, "id": eid, "matriz": await _cargar_estructura_matriz_async(db, current_user)}
 
@@ -1188,23 +1256,11 @@ async def admin_editar_personal_matriz(
 async def admin_actualizar_puestos_personal(
     personal_id: int,
     body: PersonalPuestosBody,
+    periodo: str = Query(""),
     db=Depends(get_db),
     current_user: dict = _ADMIN_ONLY,
 ):
-    await asegurar_y_sembrar_kpi_matriz_async(db)
-    eid = int(personal_id)
-    ex = await db.fetchrow("SELECT id FROM kpi_global_personal WHERE id = $1", eid)
-    if not ex:
-        raise HTTPException(status_code=404, detail="Colaborador no encontrado.")
-    await _sincronizar_asignaciones_puestos_async(
-        db,
-        eid,
-        puestos_ids=body.puestos_ids,
-        puesto_principal_id=body.puesto_principal_id,
-        pesos_por_puesto=body.pesos_por_puesto,
-        asignaciones=body.asignaciones,
-    )
-    return {"ok": True, "id": eid, "matriz": await _cargar_estructura_matriz_async(db, current_user)}
+    return await _actualizar_puestos_personal_impl(personal_id, body, periodo, db, current_user)
 
 
 @admin_router.delete("/personal/{personal_id}", summary="Eliminar o desactivar colaborador (Solo ADMIN)")

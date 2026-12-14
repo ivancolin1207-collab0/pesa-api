@@ -78,6 +78,294 @@ def _lbl_field(texto: str) -> QLabel:
     return lbl
 
 
+RAMAS_PUESTO_SUGERIDAS: tuple[str, ...] = (
+    "Servicio",
+    "Calibración",
+    "Sistemas / Programación",
+    "Operaciones",
+    "Administración",
+    "Comercial",
+    "Dirección",
+)
+
+
+class _PuestoCardCheck(QFrame):
+    """Tarjeta seleccionable en 2 columnas para AsignarPuestosRamasDialog."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+
+class AsignarPuestosRamasDialog(QDialog):
+    """Modal limpio agrupado por Ramas para definir 1, 2, 3+ puestos de un colaborador."""
+
+    def __init__(
+        self,
+        *,
+        colaborador: Dict[str, Any],
+        puestos: Sequence[Dict[str, Any]],
+        submit_label: str = "Guardar Puestos y Continuar a Evaluar",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._colab = dict(colaborador or {})
+        self._puestos = [dict(p) for p in (puestos or []) if p.get("activo", True)]
+        self._submit_label = str(submit_label or "Guardar Puestos y Continuar a Evaluar").strip()
+        self._payload: Optional[Dict[str, Any]] = None
+        self._controls: Dict[int, Dict[str, Any]] = {}
+
+        nom = str(self._colab.get("nombre_completo") or self._colab.get("nombre") or "Colaborador").strip()
+        self.setWindowTitle(f"Asignar Puestos y Ramas — {nom}")
+        self.setMinimumSize(660, 520)
+        self.resize(760, 600)
+        self.setModal(True)
+        self._build_ui(nom)
+        self.setStyleSheet(_base_dialog_css())
+
+    @property
+    def resultado_payload(self) -> Optional[Dict[str, Any]]:
+        return self._payload
+
+    def _build_ui(self, colab_nombre: str) -> None:
+        is_dark, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        elev = p.get("surface_elevated", "#F8FAFC")
+        tp = p.get("text_primary", "#1D1D1F")
+        ts = p.get("text_secondary", "#6E6E73")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        hdr = QLabel(f"Definir Puestos y Ramas · {colab_nombre}")
+        hdr.setStyleSheet(f"color: {tp}; font-size: 17px; font-weight: 700;")
+        root.addWidget(hdr)
+
+        sub = QLabel(
+            "Marca los puestos reales que desempeña este colaborador en cada rama. "
+            "Cada puesto se evaluará por separado con sus propios KPIs, Habilidades y Conocimientos."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"color: {ts}; font-size: 12px;")
+        root.addWidget(sub)
+
+        # Resumen en vivo superior
+        res_box = QFrame()
+        res_box.setStyleSheet(
+            f"QFrame {{ background: {'#1F242D' if is_dark else '#F8FAFC'};"
+            f" border: 1px solid {brd}; border-radius: 9px; }}"
+        )
+        rl_top = QHBoxLayout(res_box)
+        rl_top.setContentsMargins(12, 9, 12, 9)
+        self._lbl_resumen = QLabel("Sin puestos seleccionados")
+        self._lbl_resumen.setWordWrap(True)
+        self._lbl_resumen.setStyleSheet(f"color: {tp}; font-size: 12.5px; font-weight: 600; border: none;")
+        rl_top.addWidget(self._lbl_resumen, 1)
+        root.addWidget(res_box)
+
+        # Mapa de puestos actualmente asignados
+        assigned_map: Dict[int, Dict[str, Any]] = {}
+        for a in (self._colab.get("puestos_asignados") or []):
+            if a.get("puesto_id") is not None:
+                assigned_map[int(a["puesto_id"])] = dict(a)
+
+        by_area: Dict[str, List[Dict[str, Any]]] = {}
+        for ps in self._puestos:
+            ar = str(ps.get("area") or "General").strip() or "General"
+            by_area.setdefault(ar, []).append(ps)
+
+        ordered_areas: List[str] = [a for a in RAMAS_PUESTO_SUGERIDAS if a in by_area]
+        for a in sorted(by_area.keys()):
+            if a not in ordered_areas:
+                ordered_areas.append(a)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_w = QWidget()
+        scroll_lay = QVBoxLayout(scroll_w)
+        scroll_lay.setContentsMargins(2, 2, 8, 4)
+        scroll_lay.setSpacing(12)
+
+        for area_nom in ordered_areas:
+            ps_list = by_area[area_nom]
+            grp = QWidget()
+            gl = QVBoxLayout(grp)
+            gl.setContentsMargins(0, 0, 0, 0)
+            gl.setSpacing(6)
+
+            hdr_a = QLabel(f"  RAMA: {area_nom.upper()} ({len(ps_list)})")
+            hdr_a.setFixedHeight(26)
+            hdr_a.setStyleSheet(
+                f"background: {'#2C2C2E' if is_dark else '#F1F5F9'}; color: {ts};"
+                " border-radius: 6px; font-size: 10.5px; font-weight: 700; padding-left: 6px;"
+            )
+            gl.addWidget(hdr_a)
+
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(8)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+
+            for idx_p, ps in enumerate(ps_list):
+                pid = int(ps["id"])
+                ex_asig = assigned_map.get(pid)
+                ramas_p = [r for r in (ps.get("ramas") or []) if r.get("activo", True)]
+                n_crit = sum(len([c for c in (r.get("criterios") or []) if c.get("activo", True)]) for r in ramas_p)
+
+                card = _PuestoCardCheck()
+                card_l = QVBoxLayout(card)
+                card_l.setContentsMargins(12, 10, 12, 10)
+                card_l.setSpacing(4)
+
+                top_c = QHBoxLayout()
+                top_c.setSpacing(6)
+                chk = QCheckBox(str(ps.get("nombre") or ""))
+                chk.setChecked(ex_asig is not None)
+                chk.setStyleSheet(f"color: {tp}; font-size: 12.5px; font-weight: 700; background: transparent;")
+                top_c.addWidget(chk, 1)
+
+                rb_prin = QRadioButton("★ Principal")
+                rb_prin.setAutoExclusive(False)
+                rb_prin.setChecked(bool(ex_asig and ex_asig.get("es_principal")))
+                rb_prin.setEnabled(chk.isChecked())
+                rb_prin.setStyleSheet(f"color: {ts}; font-size: 11px; font-weight: 600; background: transparent;")
+                top_c.addWidget(rb_prin)
+                card_l.addLayout(top_c)
+
+                lbl_sub = QLabel(f"{len(ramas_p)} rubros · {n_crit} criterios")
+                lbl_sub.setStyleSheet(f"color: {ts}; font-size: 11px; border: none; padding-left: 22px;")
+                card_l.addWidget(lbl_sub)
+
+                self._controls[pid] = {
+                    "card": card,
+                    "chk": chk,
+                    "rb": rb_prin,
+                    "nombre": str(ps.get("nombre") or ""),
+                    "area": area_nom,
+                    "peso": float(ex_asig.get("peso_en_perfil") or 0.0) if ex_asig else 0.0,
+                }
+
+                def _on_chk_toggled(checked: bool, this_pid: int = pid) -> None:
+                    ctrl = self._controls[this_pid]
+                    ctrl["rb"].setEnabled(checked)
+                    if not checked:
+                        ctrl["rb"].setChecked(False)
+                    self._refresh_estado(preferred_pid=this_pid if checked else None)
+
+                def _on_rb_clicked(_checked: bool = False, this_pid: int = pid) -> None:
+                    for k_pid, ctrl in self._controls.items():
+                        ctrl["rb"].setChecked(k_pid == this_pid and ctrl["chk"].isChecked())
+                    self._refresh_estado()
+
+                chk.toggled.connect(_on_chk_toggled)
+                rb_prin.clicked.connect(_on_rb_clicked)
+                card.mousePressEvent = lambda ev, cb=chk: cb.toggle() if ev.button() == Qt.MouseButton.LeftButton else None
+
+                grid.addWidget(card, idx_p // 2, idx_p % 2)
+
+            gl.addLayout(grid)
+            scroll_lay.addWidget(grp)
+
+        scroll_lay.addStretch()
+        scroll.setWidget(scroll_w)
+        root.addWidget(scroll, 1)
+
+        self._refresh_estado()
+
+        # Botonera inferior
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setFixedHeight(36)
+        btn_cancel.setStyleSheet(
+            f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 8px; padding: 0 16px; font-weight: 600; }}"
+        )
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_save = QPushButton(self._submit_label)
+        btn_save.setFixedHeight(36)
+        btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_save.setStyleSheet(
+            "QPushButton { background: #C8102E; color: #FFFFFF; border: none;"
+            " border-radius: 8px; padding: 0 18px; font-size: 12.5px; font-weight: 700; }"
+            "QPushButton:hover { background: #A60D26; }"
+        )
+        btn_save.clicked.connect(self._on_accept)
+
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        root.addLayout(btns)
+
+    def _refresh_estado(self, preferred_pid: Optional[int] = None) -> None:
+        is_dark, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        sel_bg = "#20242E" if is_dark else "#FFFFFF"
+        unsel_bg = "#161B22" if is_dark else surface
+
+        checked_pids = [pid for pid, ctrl in self._controls.items() if ctrl["chk"].isChecked()]
+        if checked_pids and not any(self._controls[pid]["rb"].isChecked() for pid in checked_pids):
+            first_pid = preferred_pid if preferred_pid in checked_pids else checked_pids[0]
+            self._controls[first_pid]["rb"].setChecked(True)
+
+        ramas_sel: List[str] = []
+        nombres_sel: List[str] = []
+        for pid, ctrl in self._controls.items():
+            is_chk = ctrl["chk"].isChecked()
+            if is_chk:
+                if ctrl["area"] not in ramas_sel:
+                    ramas_sel.append(ctrl["area"])
+                nombres_sel.append(ctrl["nombre"])
+                ctrl["card"].setStyleSheet(
+                    f"QFrame {{ background: {sel_bg}; border: 2px solid #C8102E; border-radius: 9px; }}"
+                )
+            else:
+                ctrl["card"].setStyleSheet(
+                    f"QFrame {{ background: {unsel_bg}; border: 1px solid {brd}; border-radius: 9px; }}"
+                )
+
+        n_p = len(nombres_sel)
+        n_r = len(ramas_sel)
+        if n_p == 0:
+            self._lbl_resumen.setText("Sin puestos seleccionados (guarda vacío para dejarlo sin puestos asignados)")
+        else:
+            p_txt = "puesto" if n_p == 1 else "puestos"
+            r_txt = "rama" if n_r == 1 else "ramas"
+            self._lbl_resumen.setText(f"{n_p} {p_txt} seleccionado{'s' if n_p != 1 else ''} en {n_r} {r_txt}: {', '.join(nombres_sel)}")
+
+    def _on_accept(self) -> None:
+        asignaciones: List[Dict[str, Any]] = []
+        puestos_ids: List[int] = []
+        prin_id: Optional[int] = None
+        for pid, ctrl in self._controls.items():
+            if not ctrl["chk"].isChecked():
+                continue
+            puestos_ids.append(pid)
+            es_p = bool(ctrl["rb"].isChecked())
+            if es_p:
+                prin_id = pid
+            asignaciones.append({
+                "puesto_id": pid,
+                "es_principal": es_p,
+                "peso_en_perfil": float(ctrl.get("peso") or 0.0),
+            })
+        if puestos_ids and prin_id is None:
+            asignaciones[0]["es_principal"] = True
+            prin_id = puestos_ids[0]
+
+        self._payload = {
+            "puestos_ids": puestos_ids,
+            "puesto_principal_id": prin_id,
+            "asignaciones": asignaciones,
+        }
+        self.accept()
+
+
 class PersonalPuestosDialog(QDialog):
     """Modal para crear/editar colaborador y marcar 1, 2, 3+ puestos asignados con pesos opcionales."""
 
@@ -355,9 +643,17 @@ class PuestoDialog(QDialog):
         self._inp_nombre = QLineEdit(str((self._item or {}).get("nombre") or ""))
         grid.addWidget(self._inp_nombre, 1, 0)
 
-        grid.addWidget(_lbl_field("Área"), 0, 1)
-        self._inp_area = QLineEdit(str((self._item or {}).get("area") or "Servicio"))
-        grid.addWidget(self._inp_area, 1, 1)
+        grid.addWidget(_lbl_field("Rama / Área *"), 0, 1)
+        self._cmb_area = QComboBox()
+        self._cmb_area.setEditable(True)
+        cur_area = str((self._item or {}).get("area") or "Servicio").strip() or "Servicio"
+        areas_opts = list(RAMAS_PUESTO_SUGERIDAS)
+        if cur_area and cur_area not in areas_opts:
+            areas_opts.append(cur_area)
+        for a_opt in areas_opts:
+            self._cmb_area.addItem(a_opt)
+        self._cmb_area.setCurrentText(cur_area)
+        grid.addWidget(self._cmb_area, 1, 1)
 
         grid.addWidget(_lbl_field("Reporta a"), 2, 0)
         self._inp_reporta = QLineEdit(str((self._item or {}).get("reporta_a") or ""))
@@ -421,7 +717,7 @@ class PuestoDialog(QDialog):
         self._payload = {
             "codigo": (self._item or {}).get("codigo"),
             "nombre": nom,
-            "area": self._inp_area.text().strip() or "General",
+            "area": self._cmb_area.currentText().strip() or "General",
             "reporta_a": self._inp_reporta.text().strip(),
             "nivel_riesgo": str(self._cmb_riesgo.currentData() or ""),
             "descripcion": self._inp_desc.text().strip(),

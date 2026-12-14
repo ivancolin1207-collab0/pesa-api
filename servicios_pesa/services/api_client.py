@@ -479,6 +479,23 @@ class ApiClient:
             return self.put(f"/api/admin/kpi-global/personal/{int(personal_id)}", json_body=payload, timeout=timeout, retries=0)
         return self.post("/api/admin/kpi-global/personal", json_body=payload, timeout=timeout, retries=0)
 
+    def actualizar_puestos_personal_kpi_matriz(
+        self,
+        personal_id: int,
+        payload: dict[str, Any],
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params = {"periodo": str(periodo).strip()} if str(periodo or "").strip() else None
+        return self.put(
+            f"/api/kpi-global/personal/{int(personal_id)}/puestos",
+            params=params,
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
     def eliminar_personal_kpi_matriz(self, personal_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
         return self.delete(f"/api/admin/kpi-global/personal/{int(personal_id)}", timeout=timeout, retries=0)
 
