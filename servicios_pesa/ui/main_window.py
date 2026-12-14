@@ -1431,15 +1431,15 @@ class MainWindow(QMainWindow):
                 return KpiCalidadTab()
 
             elif key == "kpi_global":
-                if not (
+                _acceso_kpi = bool(
                     _HAS_SESSION
                     and _session
                     and (
                         _session.has_role("admin")
-                        or _session.has_role("logistica")
-                        or _session.has_role("recepcion")
+                        or getattr(_session, "tiene_acceso_kpi_global", False)
                     )
-                ):
+                )
+                if not _acceso_kpi:
                     logger.warning("Intento no autorizado de abrir KPI Global.")
                     return None
                 from ui.widgets.kpi_global_tab import KpiGlobalTab
@@ -1829,6 +1829,11 @@ class MainWindow(QMainWindow):
                             dash.refresh(force=True)
                     eff_tok = _session.jwt_token or new_tok or str((self._restored_session or {}).get("token") or "")
                     roles_upd = [payload.get("rol") or payload.get("role") or _session.role]
+                    acceso_kpi = bool(payload.get("tiene_acceso_kpi_global", False) or _session.has_role("admin"))
+                    if hasattr(_session, "set_acceso_kpi_global"):
+                        _session.set_acceso_kpi_global(acceso_kpi)
+                    if hasattr(self, "aplicar_permisos_rol"):
+                        self.aplicar_permisos_rol()
                     save_session(
                         token=eff_tok,
                         refresh_token=str(_session.refresh_token or ""),
@@ -1841,6 +1846,7 @@ class MainWindow(QMainWindow):
                             "rol": roles_upd[0],
                             "roles": roles_upd,
                             "id_tecnico": payload.get("id_tecnico") or _session.id_tecnico,
+                            "tiene_acceso_kpi_global": acceso_kpi,
                         },
                     )
             except Exception as exc:

@@ -957,3 +957,515 @@ class CriterioRubricaDialog(QDialog):
             "activo": True,
         }
         self.accept()
+
+
+# ---------------------------------------------------------------------------
+# Gestión de Métricas / Medidores por Colaborador y Puesto (Sprint 21+)
+# ---------------------------------------------------------------------------
+
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QHeaderView,
+    QRadioButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
+
+
+class _MetricasWorkerSignals(QObject):
+    finished = pyqtSignal(str, object)  # ("loaded" | "mutated" | "error", payload)
+
+
+class _MetricasAsyncWorker(QRunnable):
+    def __init__(self, signals: _MetricasWorkerSignals, mode: str, fn) -> None:
+        super().__init__()
+        self._signals = signals
+        self._mode = mode
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self._signals.finished.emit(self._mode, res)
+        except Exception as exc:
+            try:
+                self._signals.finished.emit("error", str(exc))
+            except RuntimeError:
+                pass
+
+
+class MedidorFormDialog(QDialog):
+    """Formulario modal para crear o editar un medidor/criterio individual o de puesto."""
+
+    def __init__(
+        self,
+        *,
+        colaborador_nombre: str,
+        puesto_nombre: str,
+        ramas: List[Dict[str, Any]],
+        is_admin: bool = False,
+        criterio: Optional[Dict[str, Any]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._colab_nom = str(colaborador_nombre or "Colaborador")
+        self._puesto_nom = str(puesto_nombre or "Puesto")
+        self._ramas = list(ramas or [])
+        self._is_admin = bool(is_admin)
+        self._item = dict(criterio) if criterio else None
+        self._payload: Optional[Dict[str, Any]] = None
+
+        self.setWindowTitle("Editar Métrica / Medidor" if self._item else "Agregar Medidor / Criterio")
+        self.setMinimumSize(640, 560)
+        self.resize(700, 620)
+        self.setModal(True)
+        self._build_ui()
+        self.setStyleSheet(_base_dialog_css())
+
+    @property
+    def resultado_payload(self) -> Optional[Dict[str, Any]]:
+        return self._payload
+
+    def _build_ui(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        surface_alt = p.get("surface_alt", "#F9FAFB")
+        muted = p.get("text_muted", "#6B7280")
+
+        rub: Dict[str, Any] = {}
+        if self._item:
+            raw_r = self._item.get("rubrica") or self._item.get("rubrica_json")
+            if isinstance(raw_r, dict):
+                rub = dict(raw_r)
+            elif isinstance(raw_r, str) and raw_r.strip().startswith("{"):
+                try:
+                    rub = json.loads(raw_r)
+                except Exception:
+                    rub = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(10)
+
+        lbl_t = QLabel("Editar Medidor" if self._item else "Nuevo Medidor / Criterio")
+        lbl_t.setStyleSheet("font-size: 16px; font-weight: 700;")
+        root.addWidget(lbl_t)
+
+        lbl_sub = QLabel(f"{self._colab_nom} · {self._puesto_nom}")
+        lbl_sub.setStyleSheet(f"font-size: 12px; color: {muted};")
+        root.addWidget(lbl_sub)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sw = QWidget()
+        sl = QVBoxLayout(sw)
+        sl.setContentsMargins(2, 2, 6, 2)
+        sl.setSpacing(10)
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+
+        grid.addWidget(_lbl_field("Bloque / Rama *"), 0, 0)
+        self._cmb_rama = QComboBox()
+        for rm in self._ramas:
+            if rm.get("id") is not None:
+                self._cmb_rama.addItem(str(rm.get("nombre") or "Rama"), int(rm["id"]))
+        if self._item and self._item.get("rama_id") is not None:
+            idx_r = self._cmb_rama.findData(int(self._item["rama_id"]))
+            if idx_r >= 0:
+                self._cmb_rama.setCurrentIndex(idx_r)
+        grid.addWidget(self._cmb_rama, 1, 0)
+
+        grid.addWidget(_lbl_field("Nivel Requerido (NR 1–5) *"), 0, 1)
+        self._sp_nr = QDoubleSpinBox()
+        self._sp_nr.setRange(1.0, 5.0)
+        self._sp_nr.setDecimals(1)
+        self._sp_nr.setSingleStep(0.5)
+        nr_def = float(self._item["nivel_requerido"]) if (self._item and self._item.get("nivel_requerido") is not None) else 4.0
+        self._sp_nr.setValue(nr_def)
+        grid.addWidget(self._sp_nr, 1, 1)
+
+        grid.addWidget(_lbl_field("Nombre del Medidor / Criterio *"), 2, 0, 1, 2)
+        self._inp_nombre = QLineEdit(str((self._item or {}).get("nombre") or ""))
+        self._inp_nombre.setPlaceholderText("Ej. Cumplimiento semanal de calibraciones sin reprogramación")
+        grid.addWidget(self._inp_nombre, 3, 0, 1, 2)
+
+        grid.addWidget(_lbl_field("Meta / Unidad de referencia"), 4, 0)
+        meta_init = str((self._item or {}).get("meta_referencia") or rub.get("meta") or "")
+        self._inp_meta = QLineEdit(meta_init)
+        self._inp_meta.setPlaceholderText("Ej. >= 95% en tiempo y forma")
+        grid.addWidget(self._inp_meta, 5, 0)
+
+        grid.addWidget(_lbl_field("Ponderación / Peso % (0 = equitativo)"), 4, 1)
+        self._sp_peso = QDoubleSpinBox()
+        self._sp_peso.setRange(0.0, 100.0)
+        self._sp_peso.setDecimals(1)
+        self._sp_peso.setValue(float((self._item or {}).get("peso_criterio") or 0.0))
+        grid.addWidget(self._sp_peso, 5, 1)
+        sl.addLayout(grid)
+
+        # Selector de alcance: Individual vs Todo el Puesto
+        scope_box = QFrame()
+        scope_box.setStyleSheet(f"QFrame {{ background: {surface_alt}; border: 1px solid {brd}; border-radius: 10px; }}")
+        sbl = QVBoxLayout(scope_box)
+        sbl.setContentsMargins(12, 10, 12, 10)
+        sbl.setSpacing(6)
+        sbl.addWidget(_lbl_field("Alcance del Medidor"))
+        self._bg_alcance = QButtonGroup(self)
+        self._rb_colab = QRadioButton(f"Solo para {self._colab_nom} (personalizado)")
+        self._rb_colab.setChecked(True)
+        self._rb_puesto = QRadioButton(f"Para todos en el puesto {self._puesto_nom} (matriz base)")
+        es_priv = bool((self._item or {}).get("es_privado_colaborador", False))
+        if not self._is_admin or (self._item is not None and es_priv):
+            self._rb_puesto.setEnabled(False)
+            self._rb_puesto.setToolTip(
+                "Medidor exclusivo del colaborador" if es_priv else "Solo el Administrador puede modificar la matriz global del puesto."
+            )
+        self._bg_alcance.addButton(self._rb_colab)
+        self._bg_alcance.addButton(self._rb_puesto)
+        sbl.addWidget(self._rb_colab)
+        sbl.addWidget(self._rb_puesto)
+        sl.addWidget(scope_box)
+
+        rub_hdr = QHBoxLayout()
+        rub_hdr.addWidget(_lbl_field("Guía de Evaluación (Niveles 1 a 5)"))
+        rub_hdr.addStretch()
+        btn_auto = QPushButton("Autocompletar niveles estándar")
+        btn_auto.setFixedHeight(26)
+        btn_auto.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 6px; padding: 0 10px; font-size: 11px; }}")
+        btn_auto.clicked.connect(self._autocompletar_niveles)
+        rub_hdr.addWidget(btn_auto)
+        sl.addLayout(rub_hdr)
+
+        self._rub_inputs: Dict[str, QPlainTextEdit] = {}
+        titles = {
+            "1": "Nivel 1 (Deficiente)",
+            "2": "Nivel 2 (Básico)",
+            "3": "Nivel 3 (Competente)",
+            "4": "Nivel 4 (Sobresaliente)",
+            "5": "Nivel 5 (Experto)",
+        }
+        for k in ("1", "2", "3", "4", "5"):
+            sl.addWidget(_lbl_field(titles[k]))
+            ed = QPlainTextEdit(str(rub.get(k) or ""))
+            ed.setFixedHeight(44)
+            sl.addWidget(ed)
+            self._rub_inputs[k] = ed
+
+        scroll.setWidget(sw)
+        root.addWidget(scroll, 1)
+        self._orig_rub = rub
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_c = QPushButton("Cancelar")
+        btn_c.setFixedHeight(34)
+        btn_c.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 8px; padding: 0 16px; }}")
+        btn_c.clicked.connect(self.reject)
+        btn_s = QPushButton("Guardar Medidor")
+        btn_s.setFixedHeight(34)
+        btn_s.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 18px; font-weight: 700; }")
+        btn_s.clicked.connect(self._on_accept)
+        btns.addWidget(btn_c)
+        btns.addWidget(btn_s)
+        root.addLayout(btns)
+
+    def _autocompletar_niveles(self) -> None:
+        nr = int(round(float(self._sp_nr.value())))
+        meta_txt = self._inp_meta.text().strip()
+        suf = f" ({meta_txt})" if meta_txt else ""
+        defaults = {
+            "1": "Incumplimiento frecuente; requiere supervisión constante.",
+            "2": "Cumplimiento parcial con retrasos o desviaciones frecuentes.",
+            "3": f"Cumple los mínimos aceptables en actividades rutinarias{suf}.",
+            "4": f"Cumple consistentemente el estándar requerido (NR {nr}){suf}.",
+            "5": f"Supera la meta con excelencia, autonomía y cero errores{suf}.",
+        }
+        for k, txt in defaults.items():
+            if not self._rub_inputs[k].toPlainText().strip():
+                self._rub_inputs[k].setPlainText(txt)
+
+    def _on_accept(self) -> None:
+        nom = self._inp_nombre.text().strip()
+        if not nom:
+            QMessageBox.warning(self, "Campo requerido", "Captura el nombre del medidor o criterio.")
+            return
+        rama_id = self._cmb_rama.currentData()
+        if rama_id is None:
+            QMessageBox.warning(self, "Campo requerido", "Selecciona la rama del medidor.")
+            return
+
+        rub_out = dict(self._orig_rub)
+        for k, ed in self._rub_inputs.items():
+            rub_out[k] = ed.toPlainText().strip()
+        meta_val = self._inp_meta.text().strip()
+        rub_out["meta"] = meta_val or f"NR: {float(self._sp_nr.value()):g}"
+        rub_out["nr"] = float(self._sp_nr.value())
+        alcance = "PUESTO" if (self._is_admin and self._rb_puesto.isChecked()) else "COLABORADOR"
+
+        self._payload = {
+            "rama_id": int(rama_id),
+            "nombre": nom,
+            "nivel_requerido": float(self._sp_nr.value()),
+            "peso_criterio": float(self._sp_peso.value()),
+            "meta_referencia": meta_val,
+            "rubrica_json": rub_out,
+            "alcance": alcance,
+        }
+        self.accept()
+
+
+class GestionarMetricasDialog(QDialog):
+    """Modal para ver, crear, editar y ocultar/reactivar medidores de un colaborador en un puesto."""
+
+    def __init__(
+        self,
+        repo: Any,
+        personal_id: int,
+        colaborador_nombre: str,
+        puesto_id: int,
+        puesto_nombre: str,
+        *,
+        is_admin: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._repo = repo
+        self._personal_id = int(personal_id)
+        self._colab_nom = str(colaborador_nombre or "Colaborador")
+        self._puesto_id = int(puesto_id)
+        self._puesto_nom = str(puesto_nombre or "Puesto")
+        self._is_admin = bool(is_admin)
+        self._ramas_gestion: List[Dict[str, Any]] = []
+        self._hubo_cambios = False
+        self._signals = _MetricasWorkerSignals(self)
+        self._signals.finished.connect(self._on_worker_done)
+
+        self.setWindowTitle(f"Gestionar Métricas y Medidores — {self._colab_nom}")
+        self.setMinimumSize(820, 560)
+        self.resize(900, 620)
+        self.setModal(True)
+        self._build_ui()
+        self.setStyleSheet(_base_dialog_css())
+        self.cargar_metricas()
+
+    @property
+    def hubo_cambios(self) -> bool:
+        return bool(self._hubo_cambios)
+
+    def _build_ui(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        surface_alt = p.get("surface_alt", "#F9FAFB")
+        muted = p.get("text_muted", "#6B7280")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(10)
+
+        top = QHBoxLayout()
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        lbl_t = QLabel(f"Métricas y Medidores — {self._colab_nom}")
+        lbl_t.setStyleSheet("font-size: 16px; font-weight: 700;")
+        tcol.addWidget(lbl_t)
+        self._lbl_sub = QLabel(f"Puesto: {self._puesto_nom} · Agrega o personaliza criterios sin dañar la matriz base")
+        self._lbl_sub.setStyleSheet(f"font-size: 12px; color: {muted};")
+        tcol.addWidget(self._lbl_sub)
+        top.addLayout(tcol, 1)
+
+        self._btn_add = QPushButton("+ Agregar Medidor")
+        self._btn_add.setFixedHeight(34)
+        self._btn_add.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 14px; font-weight: 700; }")
+        self._btn_add.clicked.connect(self._abrir_nuevo)
+        top.addWidget(self._btn_add)
+        root.addLayout(top)
+
+        self._lbl_status = QLabel("Cargando medidores...")
+        self._lbl_status.setStyleSheet(f"font-size: 12px; color: {muted}; padding: 4px 8px; background: {surface_alt}; border: 1px solid {brd}; border-radius: 6px;")
+        root.addWidget(self._lbl_status)
+
+        self._tree = QTreeWidget()
+        self._tree.setColumnCount(5)
+        self._tree.setHeaderLabels(["MEDIDOR / CRITERIO", "NR", "META / REFERENCIA", "ESTADO / ALCANCE", "ACCIONES"])
+        self._tree.setRootIsDecorated(True)
+        self._tree.setAlternatingRowColors(True)
+        self._tree.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        hdr = self._tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self._tree.setColumnWidth(1, 56)
+        self._tree.setColumnWidth(2, 175)
+        self._tree.setColumnWidth(3, 145)
+        self._tree.setColumnWidth(4, 210)
+        root.addWidget(self._tree, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        btn_close = QPushButton("Cerrar")
+        btn_close.setFixedHeight(34)
+        btn_close.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 8px; padding: 0 18px; }}")
+        btn_close.clicked.connect(self.accept)
+        foot.addWidget(btn_close)
+        root.addLayout(foot)
+
+    def _run_bg(self, mode: str, fn) -> None:
+        self._lbl_status.setText("Sincronizando con servidor...")
+        QThreadPool.globalInstance().start(_MetricasAsyncWorker(self._signals, mode, fn))
+
+    def cargar_metricas(self) -> None:
+        def _do():
+            return self._repo.listar_metricas(self._personal_id, self._puesto_id)
+        self._run_bg("loaded", _do)
+
+    def _on_worker_done(self, mode: str, payload: object) -> None:
+        if mode == "error":
+            self._lbl_status.setText(f"Error: {payload}")
+            QMessageBox.warning(self, "Error en Métricas", str(payload))
+            return
+        if isinstance(payload, dict):
+            self._ramas_gestion = list(payload.get("ramas_gestion") or payload.get("ramas") or [])
+            if mode == "mutated":
+                self._hubo_cambios = True
+            self._poblar_arbol()
+
+    def _poblar_arbol(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        muted = p.get("text_muted", "#6B7280")
+
+        self._tree.clear()
+        tot_act = 0
+        tot_pers = 0
+        tot_ocultos = 0
+
+        for rm in self._ramas_gestion:
+            crits = list(rm.get("criterios") or [])
+            top_item = QTreeWidgetItem([f"{rm.get('nombre', 'Rama')} ({len(crits)})", "", "", "", ""])
+            f_b = top_item.font(0)
+            f_b.setBold(True)
+            top_item.setFont(0, f_b)
+            self._tree.addTopLevelItem(top_item)
+
+            for c in crits:
+                es_priv = bool(c.get("es_privado_colaborador"))
+                oculto = bool(c.get("oculto_colaborador"))
+                activo = bool(c.get("activo_efectivo", True))
+                if activo:
+                    tot_act += 1
+                if es_priv or c.get("tiene_override"):
+                    tot_pers += 1
+                if oculto:
+                    tot_ocultos += 1
+
+                if oculto:
+                    est_txt = "Oculto (colaborador)"
+                elif es_priv:
+                    est_txt = "Personalizado"
+                elif c.get("tiene_override"):
+                    est_txt = "Ajustado (colaborador)"
+                else:
+                    est_txt = "Base del puesto"
+
+                row_it = QTreeWidgetItem([
+                    str(c.get("nombre") or ""),
+                    f"{float(c.get('nivel_requerido') or 4.0):g}",
+                    str(c.get("meta_referencia") or (c.get("rubrica") or {}).get("meta") or "—"),
+                    est_txt,
+                    "",
+                ])
+                if oculto:
+                    for col_i in range(4):
+                        row_it.setForeground(col_i, Qt.GlobalColor.gray)
+                top_item.addChild(row_it)
+
+                act_w = QWidget()
+                act_l = QHBoxLayout(act_w)
+                act_l.setContentsMargins(4, 2, 4, 2)
+                act_l.setSpacing(6)
+
+                btn_ed = QPushButton("Editar")
+                btn_ed.setFixedHeight(24)
+                btn_ed.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 6px; padding: 0 8px; font-size: 11px; }}")
+                btn_ed.clicked.connect(lambda _, crit=dict(c): self._editar_criterio(crit))
+                act_l.addWidget(btn_ed)
+
+                if oculto:
+                    btn_tog = QPushButton("Reactivar")
+                    btn_tog.setFixedHeight(24)
+                    btn_tog.setStyleSheet("QPushButton { background: #16A34A; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 8px; font-size: 11px; font-weight: 600; }")
+                    btn_tog.clicked.connect(lambda _, cid=int(c["id"]), priv=es_priv: self._reactivar_criterio(cid, priv))
+                    act_l.addWidget(btn_tog)
+                else:
+                    lbl_del = "Eliminar" if es_priv else "Ocultar"
+                    btn_del = QPushButton(lbl_del)
+                    btn_del.setFixedHeight(24)
+                    btn_del.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; color: #C8102E; border-radius: 6px; padding: 0 8px; font-size: 11px; }}")
+                    btn_del.clicked.connect(lambda _, crit=dict(c): self._quitar_criterio(crit))
+                    act_l.addWidget(btn_del)
+
+                act_l.addStretch()
+                self._tree.setItemWidget(row_it, 4, act_w)
+
+            top_item.setExpanded(True)
+
+        self._lbl_status.setText(
+            f"Medidores activos: {tot_act}  ·  Personalizados/ajustados: {tot_pers}  ·  Ocultos: {tot_ocultos}"
+        )
+        self._lbl_status.setStyleSheet(f"font-size: 12px; color: {muted}; padding: 4px 8px; border: 1px solid {brd}; border-radius: 6px;")
+
+    def _abrir_nuevo(self) -> None:
+        if not self._ramas_gestion:
+            QMessageBox.information(self, "Sin ramas", "Este puesto aún no tiene ramas configuradas.")
+            return
+        dlg = MedidorFormDialog(
+            colaborador_nombre=self._colab_nom,
+            puesto_nombre=self._puesto_nom,
+            ramas=self._ramas_gestion,
+            is_admin=self._is_admin,
+            criterio=None,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            payload = dlg.resultado_payload
+            self._run_bg("mutated", lambda: self._repo.crear_kpi_metrica(self._personal_id, self._puesto_id, payload) if hasattr(self._repo, "crear_kpi_metrica") else self._repo.crear_metrica(self._personal_id, self._puesto_id, payload))
+
+    def _editar_criterio(self, crit: Dict[str, Any]) -> None:
+        dlg = MedidorFormDialog(
+            colaborador_nombre=self._colab_nom,
+            puesto_nombre=self._puesto_nom,
+            ramas=self._ramas_gestion,
+            is_admin=self._is_admin,
+            criterio=crit,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            payload = dlg.resultado_payload
+            cid = int(crit["id"])
+            self._run_bg("mutated", lambda: self._repo.editar_metrica(self._personal_id, self._puesto_id, cid, payload))
+
+    def _reactivar_criterio(self, criterio_id: int, es_privado: bool) -> None:
+        payload = {"activo": True, "alcance": "COLABORADOR"}
+        self._run_bg("mutated", lambda: self._repo.editar_metrica(self._personal_id, self._puesto_id, int(criterio_id), payload))
+
+    def _quitar_criterio(self, crit: Dict[str, Any]) -> None:
+        cid = int(crit["id"])
+        es_priv = bool(crit.get("es_privado_colaborador"))
+        if es_priv:
+            resp = QMessageBox.question(
+                self,
+                "Eliminar Medidor Personalizado",
+                f"¿Eliminar el medidor '{crit.get('nombre', '')}' para {self._colab_nom}?\n(Si tiene historial evaluado se desactivará sin perder registros.)",
+            )
+            if resp != QMessageBox.StandardButton.Yes:
+                return
+        self._run_bg("mutated", lambda: self._repo.eliminar_metrica(self._personal_id, self._puesto_id, cid, alcance="COLABORADOR"))

@@ -102,16 +102,18 @@ def puede_revisar_informe(rol_o_user) -> bool:
 
 
 def puede_acceder_kpi_global(rol_o_user) -> bool:
-    """Únicamente ADMIN, LOGÍSTICA y RECEPCIÓN tienen acceso al módulo KPI Global."""
+    """ADMIN siempre accede; otros roles SOLO si tienen delegación activa (`tiene_acceso_kpi_global`)."""
+    if hasattr(rol_o_user, "has_role"):
+        if rol_o_user.has_role("admin"):
+            return True
+        return bool(getattr(rol_o_user, "tiene_acceso_kpi_global", False))
     if isinstance(rol_o_user, dict):
-        roles_list = rol_o_user.get("roles")
-        if isinstance(roles_list, (list, tuple, set)):
-            if any(normalize_role(str(r or "")) in ("admin", "logistica", "recepcion") for r in roles_list):
-                return True
-        rol = str(rol_o_user.get("rol") or rol_o_user.get("role") or "")
-    else:
-        rol = str(rol_o_user or "")
-    return normalize_role(rol) in ("admin", "logistica", "recepcion")
+        if es_admin(rol_o_user):
+            return True
+        if "tiene_acceso_kpi_global" in rol_o_user:
+            return bool(rol_o_user.get("tiene_acceso_kpi_global"))
+        return False
+    return normalize_role(str(rol_o_user or "")) == "admin"
 
 
 def puede_gestionar_patrones(rol_o_user) -> bool:
@@ -211,7 +213,7 @@ _ROLE_NAV: dict[str, list[str]] = {
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
-        "dashboard", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos",
     ],
     "servicio": [
@@ -226,7 +228,7 @@ _ROLE_NAV: dict[str, list[str]] = {
         "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "control_recepcion", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
 }
 
@@ -262,10 +264,11 @@ class SessionContext:
         self._nombre_completo: str                = ""
         self._roles:           list[str]          = []   # roles internos normalizados
         self._id_tecnico:      Optional[int]      = None
-        self._jwt_token:       Optional[str]      = None
-        self._refresh_token:   Optional[str]      = None
-        self._logged_in_at:    Optional[datetime] = None
-        self._permissions:     set[str]           = set()
+        self._jwt_token:               Optional[str]      = None
+        self._refresh_token:           Optional[str]      = None
+        self._logged_in_at:            Optional[datetime] = None
+        self._permissions:             set[str]           = set()
+        self._tiene_acceso_kpi_global: bool               = False
 
     # ── Setters / Auth ────────────────────────────────────────────────────────
 
@@ -279,6 +282,7 @@ class SessionContext:
         id_tecnico:      Optional[int]               = None,
         jwt_token:       Optional[str]               = None,
         refresh_token:   Optional[str]               = None,
+        tiene_acceso_kpi_global: Optional[bool]      = None,
     ) -> None:
         """
         Inicializa la sesión tras login exitoso.
@@ -329,6 +333,17 @@ class SessionContext:
         self._permissions = set()
         for r in self._roles:
             self._permissions |= _ROLE_PERMISSIONS.get(r, set())
+        self._tiene_acceso_kpi_global = bool(
+            self.has_role("admin")
+            or (bool(tiene_acceso_kpi_global) if tiene_acceso_kpi_global is not None else False)
+        )
+
+    def set_acceso_kpi_global(self, tiene_acceso: bool) -> None:
+        self._tiene_acceso_kpi_global = bool(self.has_role("admin") or tiene_acceso)
+
+    @property
+    def tiene_acceso_kpi_global(self) -> bool:
+        return bool(self.has_role("admin") or self._tiene_acceso_kpi_global)
 
     def logout(self) -> None:
         """Cierra la sesión y borra todos los datos del contexto."""
@@ -440,6 +455,15 @@ class SessionContext:
                 if item not in seen:
                     seen.add(item)
                     result.append(item)
+        if self.tiene_acceso_kpi_global and "kpi_global" not in seen:
+            seen.add("kpi_global")
+            if "control_recepcion" in result:
+                idx = result.index("control_recepcion") + 1
+            elif "dashboard" in result:
+                idx = result.index("dashboard") + 1
+            else:
+                idx = len(result)
+            result.insert(idx, "kpi_global")
         return result
 
     def __repr__(self) -> str:

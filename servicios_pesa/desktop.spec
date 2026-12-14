@@ -75,6 +75,7 @@ all_hidden = sorted(list(set(
         'ui.widgets.kpi_calidad_tab',
         'ui.tabs.kpi_calidad_tab',
         'ui.widgets.kpi_global_tab',
+    'ui.widgets.organigrama_canvas',
         'ui.tabs.kpi_global_tab',
         'ui.widgets.basculas_celdas_tab',
         'ui.widgets.patrones_pesas_tab',

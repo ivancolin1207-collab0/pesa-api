@@ -27,6 +27,7 @@ from PyQt6.QtCore import QDate, QObject, QRectF, QRunnable, Qt, QThreadPool, pyq
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -63,11 +64,13 @@ from services.ui_perf import SwrCache
 from ui.dialogs.kpi_matriz_dialogs import (
     AsignarPuestosRamasDialog,
     CriterioRubricaDialog,
+    GestionarMetricasDialog,
     PersonalPuestosDialog,
     PuestoDialog,
     RamaDialog,
 )
 from ui.theme import PALETTE, show_toast, theme_manager
+from ui.widgets.organigrama_canvas import OrganigramaTabWidget
 
 logger = logging.getLogger("ui.kpi_global_tab")
 
@@ -251,7 +254,7 @@ class _KpiSummaryCard(QFrame):
         lay.setSpacing(12)
 
         self._accent = QFrame()
-        self._accent.setFixedWidth(4)
+        self._accent.setFixedWidth(3)
         lay.addWidget(self._accent)
 
         body = QVBoxLayout()
@@ -510,6 +513,11 @@ class KpiGlobalTab(QWidget):
         self._puestos_by_id: Dict[int, Dict[str, Any]] = {}
         self._personal: List[Dict[str, Any]] = []
         self._usuarios_pesa: List[Dict[str, Any]] = []
+        self._delegaciones_data: Dict[str, Any] = {}
+        self._delegaciones_by_uid: Dict[int, Dict[int, Dict[str, bool]]] = {}
+        self._selected_eval_uid: Optional[int] = None
+        self._del_checkboxes: Dict[int, tuple[QCheckBox, QCheckBox, QCheckBox]] = {}
+        self._mi_alcance: Dict[str, Any] = {}
         self._periodos: List[str] = []
         self._areas: List[str] = []
 
@@ -638,21 +646,68 @@ class KpiGlobalTab(QWidget):
         self._tab_tablero = self._build_tab_tablero()
         self._tab_evaluar = self._build_tab_evaluar()
         self._tab_historial = self._build_tab_historial()
+        self._tab_organigrama = OrganigramaTabWidget(self._repo, parent=self)
+        self._tab_organigrama.evaluar_solicitado.connect(lambda pid, poid: self._ir_a_evaluar(pid, poid if poid > 0 else None))
+        self._tab_organigrama.ver_tablero_solicitado.connect(self._ir_a_tablero_colaborador)
+        self._tab_organigrama.delegaciones_sincronizadas.connect(self._on_delegaciones_actualizadas)
         self._tab_matriz = self._build_tab_matriz_admin()
 
         self._tabs.addTab(self._tab_tablero, "Tablero y Ranking")
         self._tabs.addTab(self._tab_evaluar, "Evaluar Personal")
         self._tabs.addTab(self._tab_historial, "Historial de Evaluaciones")
+        self._tabs.addTab(self._tab_organigrama, "Organigrama")
         self._tabs.addTab(self._tab_matriz, "Matriz, Puestos y Personal")
 
         root.addWidget(self._tabs, 1)
         self._sync_rbac_tabs()
 
+    def _can_edit_perfiles_for(self, personal_id: Optional[int]) -> bool:
+        if self._is_admin_user():
+            return True
+        if personal_id is None:
+            return False
+        emp = next((p for p in self._personal if int(p["id"]) == int(personal_id)), None) or {}
+        perm = emp.get("mi_permiso") or {}
+        if perm:
+            return bool(perm.get("puede_asignar_perfiles", False))
+        for it in (self._mi_alcance.get("evaluados_permitidos") or []):
+            if int(it.get("evaluado_personal_id") or -1) == int(personal_id):
+                return bool(it.get("puede_asignar_perfiles", False))
+        return False
+
+    def _can_edit_metricas_for(self, personal_id: Optional[int]) -> bool:
+        if self._is_admin_user():
+            return True
+        if personal_id is None:
+            return False
+        emp = next((p for p in self._personal if int(p["id"]) == int(personal_id)), None) or {}
+        perm = emp.get("mi_permiso") or {}
+        if perm:
+            return bool(perm.get("puede_editar_metricas", False))
+        for it in (self._mi_alcance.get("evaluados_permitidos") or []):
+            if int(it.get("evaluado_personal_id") or -1) == int(personal_id):
+                return bool(it.get("puede_editar_metricas", False))
+        return False
+
+    def _can_eval_for(self, personal_id: Optional[int]) -> bool:
+        if self._is_admin_user():
+            return True
+        if personal_id is None:
+            return False
+        emp = next((p for p in self._personal if int(p["id"]) == int(personal_id)), None) or {}
+        perm = emp.get("mi_permiso") or {}
+        if perm:
+            return bool(perm.get("puede_evaluar", False))
+        for it in (self._mi_alcance.get("evaluados_permitidos") or []):
+            if int(it.get("evaluado_personal_id") or -1) == int(personal_id):
+                return bool(it.get("puede_evaluar", False))
+        return False
+
     def _sync_rbac_tabs(self) -> None:
         is_adm = self._is_admin_user()
         if hasattr(self, "_tabs"):
-            self._tabs.setTabVisible(3, is_adm)
-            if not is_adm and self._tabs.currentIndex() == 3:
+            self._tabs.setTabVisible(4, is_adm)
+            if not is_adm and self._tabs.currentIndex() == 4:
                 self._tabs.setCurrentIndex(0)
         if hasattr(self, "_btn_exp_pdf"):
             can_access = True
@@ -662,12 +717,17 @@ class KpiGlobalTab(QWidget):
             except Exception:
                 pass
             self._btn_new_eval.setVisible(can_access)
+        eid_cur = self._cmb_e_colab.currentData() if hasattr(self, "_cmb_e_colab") else None
+        can_perf = self._can_edit_perfiles_for(eid_cur)
+        can_met = self._can_edit_metricas_for(eid_cur)
         if hasattr(self, "_btn_definir_puestos"):
-            self._btn_definir_puestos.setVisible(is_adm)
+            self._btn_definir_puestos.setVisible(can_perf)
+        if hasattr(self, "_btn_eval_metricas"):
+            self._btn_eval_metricas.setVisible(can_met and self._eval_puesto_id is not None)
         if hasattr(self, "_btn_warn_definir"):
-            self._btn_warn_definir.setVisible(is_adm)
+            self._btn_warn_definir.setVisible(can_perf)
         if hasattr(self, "_btn_empty_definir"):
-            self._btn_empty_definir.setVisible(is_adm)
+            self._btn_empty_definir.setVisible(can_perf)
         if self._estado_colab is not None:
             self._render_eval_puesto_pills()
             self._recalcular_live_eval()
@@ -741,7 +801,7 @@ class KpiGlobalTab(QWidget):
         # Tabla izquierda
         self._tbl_ranking = QTableWidget(0, 7)
         self._tbl_ranking.setHorizontalHeaderLabels([
-            "#", "COLABORADOR", "PUESTOS ASIGNADOS", "COBERTURA", "PROM. GLOBAL", "% CUMPL.", "ESTADO",
+            "#", "COLABORADOR", "PUESTOS ASIGNADOS", "COBERTURA", "PROMEDIO", "CUMPL. %", "ESTADO",
         ])
         self._tbl_ranking.verticalHeader().setVisible(False)
         self._tbl_ranking.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -749,26 +809,31 @@ class KpiGlobalTab(QWidget):
         self._tbl_ranking.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._tbl_ranking.setShowGrid(False)
         self._tbl_ranking.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._tbl_ranking.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._tbl_ranking.itemSelectionChanged.connect(self._on_ranking_selection_changed)
 
         hh = self._tbl_ranking.horizontalHeader()
+        hh.setMinimumSectionSize(42)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self._tbl_ranking.setColumnWidth(0, 38)
-        self._tbl_ranking.setColumnWidth(1, 185)
-        self._tbl_ranking.setColumnWidth(3, 76)
-        self._tbl_ranking.setColumnWidth(4, 92)
-        self._tbl_ranking.setColumnWidth(5, 86)
+        self._tbl_ranking.setColumnWidth(0, 42)
+        self._tbl_ranking.setColumnWidth(1, 255)
+        self._tbl_ranking.setColumnWidth(2, 220)
+        self._tbl_ranking.setColumnWidth(3, 122)
+        self._tbl_ranking.setColumnWidth(4, 112)
+        self._tbl_ranking.setColumnWidth(5, 106)
         self._tbl_ranking.setColumnWidth(6, 114)
 
         # Panel derecho (Detail en QScrollArea)
         self._detail_card = QFrame()
         self._detail_card.setObjectName("kg_detail_card")
+        self._detail_card.setMinimumWidth(380)
+        self._detail_card.setMaximumWidth(560)
         dc_lay = QVBoxLayout(self._detail_card)
         dc_lay.setContentsMargins(0, 0, 0, 0)
         dc_lay.setSpacing(0)
@@ -865,6 +930,11 @@ class KpiGlobalTab(QWidget):
         self._lbl_paso1_badge.setProperty("pesa_skip_qss_adapt", True)
         self._lbl_paso1_badge.setFixedHeight(24)
 
+        self._btn_eval_metricas = QPushButton("⚙ Métricas / + Medidor")
+        self._btn_eval_metricas.setFixedHeight(32)
+        self._btn_eval_metricas.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_eval_metricas.clicked.connect(self._on_eval_gestionar_metricas)
+
         self._btn_definir_puestos = QPushButton("✎ Definir / Editar Puestos")
         self._btn_definir_puestos.setFixedHeight(32)
         self._btn_definir_puestos.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -873,6 +943,7 @@ class KpiGlobalTab(QWidget):
         paso1_hdr.addWidget(self._lbl_paso1_title)
         paso1_hdr.addWidget(self._lbl_paso1_badge)
         paso1_hdr.addStretch(1)
+        paso1_hdr.addWidget(self._btn_eval_metricas)
         paso1_hdr.addWidget(self._btn_definir_puestos)
         ctx_lay.addLayout(paso1_hdr)
 
@@ -1358,13 +1429,119 @@ class KpiGlobalTab(QWidget):
 
         self._subtabs_admin.addTab(sub1, "Personal y Puestos Asignados")
         self._subtabs_admin.addTab(sub2, "Puestos, Ramas y Criterios (Matriz)")
+        self._subtabs_admin.addTab(self._build_subtab_delegaciones(), "Permisos de Evaluación (Delegación)")
         lay.addWidget(self._subtabs_admin, 1)
         return w
+
+    def _build_subtab_delegaciones(self) -> QWidget:
+        sub3 = QWidget()
+        s3_lay = QVBoxLayout(sub3)
+        s3_lay.setContentsMargins(0, 10, 0, 0)
+        s3_lay.setSpacing(10)
+
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+        self._lbl_del_info = QLabel("Asigna qué usuarios pueden evaluar, definir puestos o personalizar medidores por cada colaborador.")
+        self._lbl_del_info.setWordWrap(True)
+        self._btn_del_reload = QPushButton("Actualizar Delegaciones")
+        self._btn_del_reload.setFixedHeight(32)
+        self._btn_del_reload.clicked.connect(self._cargar_delegaciones_async)
+        self._btn_del_save = QPushButton("Guardar Permisos del Evaluador")
+        self._btn_del_save.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_del_save.setFixedHeight(34)
+        self._btn_del_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_del_save.clicked.connect(self._on_guardar_delegaciones_evaluador)
+        top_bar.addWidget(self._lbl_del_info, 1)
+        top_bar.addWidget(self._btn_del_reload)
+        top_bar.addWidget(self._btn_del_save)
+        s3_lay.addLayout(top_bar)
+
+        self._lbl_del_sin_cuenta = QLabel("")
+        self._lbl_del_sin_cuenta.setWordWrap(True)
+        self._lbl_del_sin_cuenta.setVisible(False)
+        s3_lay.addWidget(self._lbl_del_sin_cuenta)
+
+        sp = QSplitter(Qt.Orientation.Horizontal)
+        sp.setChildrenCollapsible(False)
+
+        left_w = QWidget()
+        ll = QVBoxLayout(left_w)
+        ll.setContentsMargins(0, 0, 4, 0)
+        ll.setSpacing(6)
+        ll.addWidget(QLabel("1. Selecciona cuenta Evaluadora:"))
+        self._tbl_adm_evaluadores = QTableWidget(0, 4)
+        self._tbl_adm_evaluadores.setHorizontalHeaderLabels(["EVALUADOR", "USUARIO", "ROL", "DELEGADOS"])
+        self._tbl_adm_evaluadores.verticalHeader().setVisible(False)
+        self._tbl_adm_evaluadores.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl_adm_evaluadores.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._tbl_adm_evaluadores.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl_adm_evaluadores.setShowGrid(False)
+        self._tbl_adm_evaluadores.itemSelectionChanged.connect(self._on_deleg_evaluador_selected)
+        hhe = self._tbl_adm_evaluadores.horizontalHeader()
+        hhe.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hhe.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hhe.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hhe.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self._tbl_adm_evaluadores.setColumnWidth(1, 110)
+        self._tbl_adm_evaluadores.setColumnWidth(2, 95)
+        self._tbl_adm_evaluadores.setColumnWidth(3, 86)
+        ll.addWidget(self._tbl_adm_evaluadores, 1)
+        sp.addWidget(left_w)
+
+        right_w = QWidget()
+        rl = QVBoxLayout(right_w)
+        rl.setContentsMargins(4, 0, 0, 0)
+        rl.setSpacing(6)
+        self._lbl_del_evaluador = QLabel("2. Colaboradores autorizados para evaluar:")
+        self._lbl_del_evaluador.setStyleSheet("font-size: 13px; font-weight: 700;")
+        rl.addWidget(self._lbl_del_evaluador)
+
+        filt_r = QHBoxLayout()
+        self._inp_del_buscar = QLineEdit()
+        self._inp_del_buscar.setFixedHeight(30)
+        self._inp_del_buscar.setPlaceholderText("Filtrar colaborador...")
+        self._inp_del_buscar.textChanged.connect(lambda _t: self._render_delegaciones_permisos_tabla())
+        b_all = QPushButton("Marcar todos")
+        b_all.setFixedHeight(30)
+        b_all.clicked.connect(lambda: self._toggle_todos_delegados(True))
+        b_none = QPushButton("Desmarcar todos")
+        b_none.setFixedHeight(30)
+        b_none.clicked.connect(lambda: self._toggle_todos_delegados(False))
+        filt_r.addWidget(self._inp_del_buscar, 1)
+        filt_r.addWidget(b_all)
+        filt_r.addWidget(b_none)
+        rl.addLayout(filt_r)
+
+        self._tbl_adm_delegados = QTableWidget(0, 4)
+        self._tbl_adm_delegados.setHorizontalHeaderLabels(["COLABORADOR A CARGO", "EVALUAR", "PERFILES", "MÉTRICAS"])
+        self._tbl_adm_delegados.verticalHeader().setVisible(False)
+        self._tbl_adm_delegados.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._tbl_adm_delegados.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl_adm_delegados.setShowGrid(False)
+        hhd = self._tbl_adm_delegados.horizontalHeader()
+        hhd.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hhd.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hhd.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hhd.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self._tbl_adm_delegados.setColumnWidth(1, 84)
+        self._tbl_adm_delegados.setColumnWidth(2, 84)
+        self._tbl_adm_delegados.setColumnWidth(3, 88)
+        rl.addWidget(self._tbl_adm_delegados, 1)
+        sp.addWidget(right_w)
+        sp.setStretchFactor(0, 38)
+        sp.setStretchFactor(1, 62)
+        s3_lay.addWidget(sp, 1)
+        return sub3
 
     # ── Carga asíncrona y handlers ────────────────────────────────────────────
 
     def recargar_todo(self) -> None:
+        self._run_bg("mi_alcance", self._repo.obtener_mi_alcance)
         self._run_bg("matriz", self._repo.obtener_matriz)
+
+    def _cargar_delegaciones_async(self) -> None:
+        if self._is_admin_user():
+            self._run_bg("delegaciones", self._repo.listar_delegaciones)
 
     def _cargar_tablero_async(self) -> None:
         per = str(self._cmb_t_periodo.currentData() or "")
@@ -1404,8 +1581,12 @@ class KpiGlobalTab(QWidget):
         elif idx == 2:
             self._cargar_historial_async()
         elif idx == 3:
+            per = str(self._cmb_t_periodo.currentData() or "")
+            self._tab_organigrama.cargar(periodo=per, force=True)
+        elif idx == 4:
             self._render_admin_personal()
             self._render_admin_matriz_puesto()
+            self._cargar_delegaciones_async()
 
     def _on_worker_done(self, tag: str, seq: int, res: object, err: str) -> None:
         if seq != self._seq.get(tag, 0):
@@ -1415,7 +1596,7 @@ class KpiGlobalTab(QWidget):
             if tag == "guardar_eval":
                 self._btn_e_save.setEnabled(True)
                 self._btn_e_save_next.setEnabled(True)
-            if tag in ("guardar_eval", "eliminar_eval", "admin_save", "save_puestos", "importar_excel", "export_pdf", "export_excel"):
+            if tag in ("guardar_eval", "eliminar_eval", "admin_save", "save_puestos", "save_delegaciones", "importar_excel", "export_pdf", "export_excel"):
                 QMessageBox.warning(self, "KPI Global", err)
             else:
                 try:
@@ -1424,7 +1605,20 @@ class KpiGlobalTab(QWidget):
                     pass
             return
 
-        if tag == "matriz" and isinstance(res, dict):
+        if tag == "mi_alcance" and isinstance(res, dict):
+            self._mi_alcance = res
+            self._sync_rbac_tabs()
+        elif tag == "delegaciones" and isinstance(res, dict):
+            self._apply_delegaciones_data(res)
+        elif tag == "save_delegaciones" and isinstance(res, dict):
+            self._cargar_delegaciones_async()
+            self._swr.invalidate(drop_data=True)
+            self._cargar_tablero_async()
+            try:
+                show_toast(self, "Permisos de delegación guardados correctamente.", level="success")
+            except Exception:
+                pass
+        elif tag == "matriz" and isinstance(res, dict):
             self._apply_matriz_data(res)
             self._cargar_tablero_async()
             self._cargar_estado_colab_async()
@@ -1612,9 +1806,11 @@ class KpiGlobalTab(QWidget):
             f"{int(cob.get('colaboradores_evaluados') or 0)} de {int(cob.get('total_colaboradores') or 0)} colaboradores evaluados",
             c["green"] if n_as_p > 0 and n_ev_p >= n_as_p else c["amber"],
         )
+        mv = float(sem.get("meta_verde") or 100.0)
+        ma = float(sem.get("meta_amarillo") or 85.0)
         self._card_sem.set_data(
             f"{int(sem.get('verde') or 0)}V · {int(sem.get('amarillo') or 0)}A · {int(sem.get('rojo') or 0)}R",
-            f"Meta >=100% · Pendientes: {int(sem.get('pendientes') or 0)}",
+            f"Verde ≥ {mv:g}% · Amarillo ≥ {ma:g}% · Pendientes: {int(sem.get('pendientes') or 0)}",
             c["red"] if int(sem.get("rojo") or 0) > 0 else (c["amber"] if int(sem.get("amarillo") or 0) > 0 else c["green"]),
         )
 
@@ -1723,6 +1919,7 @@ class KpiGlobalTab(QWidget):
                 self._tbl_ranking.setCellWidget(r_idx, 6, w6)
         finally:
             self._tbl_ranking.setUpdatesEnabled(True)
+        self._ajustar_columnas_tablero()
 
         if ranking:
             target_idx = 0
@@ -1756,6 +1953,53 @@ class KpiGlobalTab(QWidget):
         self._selected_detail_puesto_id = puesto_id
         self._render_detail_panel()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._ajustar_columnas_tablero()
+
+    def _ajustar_columnas_tablero(self) -> None:
+        if not hasattr(self, "_tbl_ranking"):
+            return
+        hh = self._tbl_ranking.horizontalHeader()
+        fm_h = hh.fontMetrics()
+        def _need(col_i: int, base_w: int, pad: int = 20) -> int:
+            it = self._tbl_ranking.horizontalHeaderItem(col_i)
+            txt = it.text() if it is not None else ""
+            return max(base_w, fm_h.horizontalAdvance(txt) + pad)
+
+        w0 = _need(0, 42, 16)
+        w1 = max(_need(1, 245, 24), self._tbl_ranking.columnWidth(1))
+        w2_min = _need(2, 220, 24)
+        w3 = _need(3, 118, 20)
+        w4 = _need(4, 108, 20)
+        w5 = _need(5, 102, 20)
+        w6 = _need(6, 112, 20)
+
+        self._tbl_ranking.setColumnWidth(0, w0)
+        self._tbl_ranking.setColumnWidth(1, w1)
+        self._tbl_ranking.setColumnWidth(3, w3)
+        self._tbl_ranking.setColumnWidth(4, w4)
+        self._tbl_ranking.setColumnWidth(5, w5)
+        self._tbl_ranking.setColumnWidth(6, w6)
+
+        vp_w = self._tbl_ranking.viewport().width()
+        fixed_sum = w0 + w1 + w3 + w4 + w5 + w6
+        avail = (vp_w - fixed_sum) if vp_w > 0 else w2_min
+        if avail >= w2_min and vp_w > 0:
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        else:
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            self._tbl_ranking.setColumnWidth(2, w2_min)
+
+    @staticmethod
+    def _iniciales_nombre(nombre: str) -> str:
+        parts = [p for p in str(nombre or "").strip().split() if p]
+        if not parts:
+            return "PE"
+        if len(parts) == 1:
+            return parts[0][:2].upper()
+        return (parts[0][0] + parts[1][0]).upper()
+
     def _render_detail_panel(self) -> None:
         _clear_layout(self._detail_root_lay)
         c = _theme_colors()
@@ -1769,9 +2013,30 @@ class KpiGlobalTab(QWidget):
             self._detail_root_lay.addStretch()
             return
 
-        # Cabecera colaborador + anillo
+        eid = int(row["personal_id"])
+        puestos_det = list(row.get("puestos_asignados") or [])
+        active_pd: Optional[Dict[str, Any]] = None
+        if self._selected_detail_puesto_id is not None:
+            active_pd = next((x for x in puestos_det if int(x["puesto_id"]) == int(self._selected_detail_puesto_id)), None)
+
+        can_perf = self._can_edit_perfiles_for(eid)
+        can_met = self._can_edit_metricas_for(eid)
+        can_eval = self._can_eval_for(eid)
+
+        # Cabecera enriquecida: Avatar iniciales + Nombre + Evaluadores + Anillo
         top_box = QHBoxLayout()
-        top_box.setSpacing(12)
+        top_box.setSpacing(10)
+
+        av_lbl = QLabel(self._iniciales_nombre(str(row.get("nombre") or "")))
+        av_lbl.setProperty("pesa_skip_qss_adapt", True)
+        av_lbl.setFixedSize(38, 38)
+        av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        av_lbl.setStyleSheet(
+            f"background: {c['elevated']}; color: {c['tp']}; border: 1px solid {c['border']};"
+            " border-radius: 19px; font-size: 13px; font-weight: 700;"
+        )
+        top_box.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
         info_col = QVBoxLayout()
         info_col.setSpacing(3)
         lbl_nom = QLabel(str(row.get("nombre") or ""))
@@ -1784,17 +2049,17 @@ class KpiGlobalTab(QWidget):
         lbl_cob.setStyleSheet(f"color: {c['ts']}; font-size: 12px;")
         info_col.addWidget(lbl_cob)
 
+        evals_del = list(row.get("evaluadores_asignados") or [])
+        evals_names = ", ".join(str(d.get("evaluador_nombre") or "") for d in evals_del if d.get("evaluador_nombre"))
+        lbl_evals = QLabel(f"Evaluadores: {evals_names}" if evals_names else "Evaluadores: Solo Administrador")
+        lbl_evals.setWordWrap(True)
+        lbl_evals.setStyleSheet(f"color: {c['ts']}; font-size: 11px;")
+        info_col.addWidget(lbl_evals)
+
         if not bool(row.get("puestos_confirmados_admin", False)):
-            lbl_unconf = QLabel("⚠ Puestos sugeridos · Pendiente confirmación por Admin")
+            lbl_unconf = QLabel("⚠ Puestos sugeridos · Pendiente confirmación")
             lbl_unconf.setStyleSheet(f"color: {c['amber_fg']}; font-size: 11px; font-weight: 700;")
             info_col.addWidget(lbl_unconf)
-            if self._is_admin_user():
-                emp_obj = next((p for p in self._personal if int(p["id"]) == int(row["personal_id"])), None)
-                btn_def_d = QPushButton("✎ Definir puestos")
-                btn_def_d.setFixedHeight(26)
-                btn_def_d.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_def_d.clicked.connect(lambda _=False, eo=emp_obj: self._on_definir_puestos_colaborador(eo))
-                info_col.addWidget(btn_def_d, 0, Qt.AlignmentFlag.AlignLeft)
 
         qpdf = row.get("calidad_pdf_porcentaje")
         if qpdf is not None:
@@ -1802,12 +2067,7 @@ class KpiGlobalTab(QWidget):
             lbl_pdf.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 600;")
             info_col.addWidget(lbl_pdf)
 
-        puestos_det = list(row.get("puestos_asignados") or [])
-        active_pd: Optional[Dict[str, Any]] = None
-        if self._selected_detail_puesto_id is not None:
-            active_pd = next((x for x in puestos_det if int(x["puesto_id"]) == int(self._selected_detail_puesto_id)), None)
-
-        ring = _ComplianceRingWidget(96, self._detail_card)
+        ring = _ComplianceRingWidget(92, self._detail_card)
         if active_pd is not None:
             if active_pd.get("estado") == "EVALUADO":
                 ring.set_value(
@@ -1828,6 +2088,39 @@ class KpiGlobalTab(QWidget):
         top_box.addLayout(info_col, 1)
         top_box.addWidget(ring)
         self._detail_root_lay.addLayout(top_box)
+
+        # Fila de acciones limpias
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        target_puesto_id = (
+            int(active_pd["puesto_id"])
+            if active_pd is not None
+            else (int(puestos_det[0]["puesto_id"]) if puestos_det else None)
+        )
+        if can_perf:
+            emp_obj = next((p for p in self._personal if int(p["id"]) == eid), None)
+            btn_def_d = QPushButton("✎ Definir Puestos")
+            btn_def_d.setFixedHeight(28)
+            btn_def_d.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_def_d.clicked.connect(lambda _=False, eo=emp_obj: self._on_definir_puestos_colaborador(eo))
+            act_row.addWidget(btn_def_d)
+        if can_met and target_puesto_id is not None:
+            btn_met_d = QPushButton("⚙ Editar Métricas")
+            btn_met_d.setFixedHeight(28)
+            btn_met_d.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_met_d.clicked.connect(lambda _=False, x_eid=eid, x_pid=target_puesto_id: self._abrir_gestionar_metricas(x_eid, x_pid))
+            act_row.addWidget(btn_met_d)
+        act_row.addStretch()
+        if can_eval and target_puesto_id is not None:
+            btn_ev_top = QPushButton("Evaluar ahora")
+            btn_ev_top.setProperty("pesa_skip_qss_adapt", True)
+            btn_ev_top.setFixedHeight(28)
+            btn_ev_top.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_ev_top.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }")
+            btn_ev_top.clicked.connect(lambda _=False, x_eid=eid, x_pid=target_puesto_id: self._ir_a_evaluar(x_eid, x_pid))
+            act_row.addWidget(btn_ev_top)
+        if act_row.count() > 1:
+            self._detail_root_lay.addLayout(act_row)
 
         # Pills selectoras sobrias (sin relleno rojo sólido): Consolidado | Puesto 1 | Puesto 2...
         pills_row = QHBoxLayout()
@@ -1866,8 +2159,29 @@ class KpiGlobalTab(QWidget):
         pills_row.addStretch()
         self._detail_root_lay.addLayout(pills_row)
 
+        def _add_criterios_preview(parent_lay: QVBoxLayout, pd_obj: Dict[str, Any], x_pid: int) -> None:
+            cres = pd_obj.get("criterios_resumen") or {}
+            nk = int(cres.get("kpis") or 0)
+            nh = int(cres.get("habilidades") or 0)
+            nc = int(cres.get("conocimientos") or 0)
+            npers = int(cres.get("personalizados") or 0)
+            if nk + nh + nc <= 0:
+                return
+            meta_txt = f"KPIs: {nk}  ·  Habilidades: {nh}  ·  Conocimientos: {nc}"
+            if npers > 0:
+                meta_txt += f"  ·  ★ {npers} personalizados"
+            lbl_m = QLabel(meta_txt)
+            lbl_m.setWordWrap(True)
+            lbl_m.setStyleSheet(f"color: {c['ts']}; font-size: 11px; font-weight: 600; border: none;")
+            parent_lay.addWidget(lbl_m)
+            for tk in (cres.get("top_kpis") or [])[:4]:
+                tag = " · Personalizado" if tk.get("es_personalizado") else ""
+                row_k = QLabel(f"• {tk.get('nombre', '')}  (NR {float(tk.get('nivel_requerido') or 4):g}{tag})")
+                row_k.setWordWrap(True)
+                row_k.setStyleSheet(f"color: {c['tp']}; font-size: 11px; border: none; padding-left: 4px;")
+                parent_lay.addWidget(row_k)
+
         # Contenido según vista Consolidado vs Puesto específico
-        eid = int(row["personal_id"])
         if active_pd is None:
             if not puestos_det:
                 lbl_np = QLabel("Este colaborador aún no tiene puestos asignados en la Matriz.")
@@ -1881,7 +2195,7 @@ class KpiGlobalTab(QWidget):
                 card.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 9px; }}")
                 cl = QVBoxLayout(card)
                 cl.setContentsMargins(12, 10, 12, 10)
-                cl.setSpacing(6)
+                cl.setSpacing(5)
 
                 h_r = QHBoxLayout()
                 lbl_pt = QLabel(f"{pd.get('puesto_nombre')}  ({pd.get('area')})")
@@ -1894,23 +2208,31 @@ class KpiGlobalTab(QWidget):
                     st_l.setStyleSheet(f"background: {sbg}; color: {sfg}; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 700; border: none;")
                     h_r.addWidget(st_l)
                     cl.addLayout(h_r)
-                    rm_parts = [f"{rm.get('nombre')}: {float(rm.get('promedio') or 0):.2f}" for rm in (pd.get("ramas_desglose") or [])]
+                    rm_parts = [f"{rm.get('nombre')}: {float(rm.get('promedio') or 0):.2f}" for rm in (pd.get('ramas_desglose') or [])]
                     lbl_rms = QLabel("  |  ".join(rm_parts) or "Evaluado")
                     lbl_rms.setWordWrap(True)
                     lbl_rms.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
                     cl.addWidget(lbl_rms)
+                    _add_criterios_preview(cl, pd, pid)
                 else:
-                    btn_ev = QPushButton("Evaluar")
-                    btn_ev.setProperty("pesa_skip_qss_adapt", True)
-                    btn_ev.setFixedHeight(26)
-                    btn_ev.setCursor(Qt.CursorShape.PointingHandCursor)
-                    btn_ev.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 10px; font-size: 11px; font-weight: 700; }")
-                    btn_ev.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
-                    h_r.addWidget(btn_ev)
+                    if can_met:
+                        b_met = QPushButton("⚙ Métricas")
+                        b_met.setFixedHeight(25)
+                        b_met.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._abrir_gestionar_metricas(x_eid, x_pid))
+                        h_r.addWidget(b_met)
+                    if can_eval:
+                        btn_ev = QPushButton("Evaluar")
+                        btn_ev.setProperty("pesa_skip_qss_adapt", True)
+                        btn_ev.setFixedHeight(25)
+                        btn_ev.setCursor(Qt.CursorShape.PointingHandCursor)
+                        btn_ev.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 10px; font-size: 11px; font-weight: 700; }")
+                        btn_ev.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                        h_r.addWidget(btn_ev)
                     cl.addLayout(h_r)
                     lbl_pd = QLabel("Pendiente de evaluación en este periodo")
-                    lbl_pd.setStyleSheet(f"color: {c['amber_fg']}; font-size: 11px; border: none;")
+                    lbl_pd.setStyleSheet(f"color: {c['amber_fg']}; font-size: 11px; font-weight: 600; border: none;")
                     cl.addWidget(lbl_pd)
+                    _add_criterios_preview(cl, pd, pid)
                 self._detail_root_lay.addWidget(card)
         else:
             pid = int(active_pd["puesto_id"])
@@ -1919,25 +2241,32 @@ class KpiGlobalTab(QWidget):
                 box.setProperty("pesa_skip_qss_adapt", True)
                 box.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 10px; }}")
                 bl = QVBoxLayout(box)
-                bl.setContentsMargins(16, 18, 16, 18)
+                bl.setContentsMargins(14, 14, 14, 14)
                 bl.setSpacing(8)
                 t1 = QLabel(f"'{active_pd.get('puesto_nombre')}' pendiente en este periodo")
                 t1.setStyleSheet(f"color: {c['tp']}; font-size: 13px; font-weight: 700; border: none;")
-                t2 = QLabel("Sus ramas (Desempeño, Habilidades, Conocimientos) se evalúan por separado respecto a otros puestos asignados.")
-                t2.setWordWrap(True)
-                t2.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; border: none;")
-                btn_go = QPushButton("Evaluar este puesto ahora")
-                btn_go.setProperty("pesa_skip_qss_adapt", True)
-                btn_go.setFixedHeight(34)
-                btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_go.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 700; }")
-                btn_go.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
                 bl.addWidget(t1)
-                bl.addWidget(t2)
-                bl.addWidget(btn_go, 0, Qt.AlignmentFlag.AlignLeft)
+                _add_criterios_preview(bl, active_pd, pid)
+                btn_row = QHBoxLayout()
+                btn_row.setSpacing(8)
+                if can_met:
+                    btn_mg = QPushButton("+ Agregar Medidor / Gestionar Métricas")
+                    btn_mg.setFixedHeight(32)
+                    btn_mg.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_mg.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._abrir_gestionar_metricas(x_eid, x_pid))
+                    btn_row.addWidget(btn_mg)
+                if can_eval:
+                    btn_go = QPushButton("Evaluar este puesto ahora")
+                    btn_go.setProperty("pesa_skip_qss_adapt", True)
+                    btn_go.setFixedHeight(32)
+                    btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_go.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 700; }")
+                    btn_go.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                    btn_row.addWidget(btn_go)
+                btn_row.addStretch()
+                bl.addLayout(btn_row)
                 self._detail_root_lay.addWidget(box)
             else:
-                # Tarjetas por rama + tabla de criterios vs NR
                 for rm in active_pd.get("ramas_desglose") or []:
                     rm_f = QFrame()
                     rm_f.setProperty("pesa_skip_qss_adapt", True)
@@ -1989,11 +2318,21 @@ class KpiGlobalTab(QWidget):
                         tbl_d.setItem(i_d, 3, it_g)
                     self._detail_root_lay.addWidget(tbl_d)
 
-                btn_ed = QPushButton("Editar Evaluación de este Puesto")
-                btn_ed.setFixedHeight(32)
-                btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_ed.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
-                self._detail_root_lay.addWidget(btn_ed, 0, Qt.AlignmentFlag.AlignRight)
+                ed_row = QHBoxLayout()
+                ed_row.addStretch()
+                if can_met:
+                    btn_mg2 = QPushButton("⚙ Métricas / + Medidor")
+                    btn_mg2.setFixedHeight(32)
+                    btn_mg2.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_mg2.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._abrir_gestionar_metricas(x_eid, x_pid))
+                    ed_row.addWidget(btn_mg2)
+                if can_eval:
+                    btn_ed = QPushButton("Editar Evaluación de este Puesto")
+                    btn_ed.setFixedHeight(32)
+                    btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_ed.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                    ed_row.addWidget(btn_ed)
+                self._detail_root_lay.addLayout(ed_row)
 
         self._detail_root_lay.addStretch()
 
@@ -2021,15 +2360,234 @@ class KpiGlobalTab(QWidget):
         if len(txt) == 7 and txt[4] == "-":
             self._cargar_estado_colab_async()
 
-    def _on_definir_puestos_colaborador(self, emp_override: Optional[Dict[str, Any]] = None) -> None:
-        if not self._is_admin_user():
+    def _ir_a_tablero_colaborador(self, personal_id: int) -> None:
+        self._tabs.setCurrentIndex(0)
+        for r_i in range(self._tbl_ranking.rowCount()):
+            it0 = self._tbl_ranking.item(r_i, 0)
+            row_d = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
+            if isinstance(row_d, dict) and int(row_d.get("personal_id") or -1) == int(personal_id):
+                self._tbl_ranking.selectRow(r_i)
+                self._selected_ranking_row = row_d
+                self._selected_detail_puesto_id = None
+                self._render_detail_panel()
+                return
+
+    def _on_delegaciones_actualizadas(self) -> None:
+        self._swr.invalidate(drop_data=True)
+        self.recargar_todo()
+        if self._is_admin_user():
+            self._cargar_delegaciones_async()
+
+    def _on_eval_gestionar_metricas(self) -> None:
+        eid = self._cmb_e_colab.currentData()
+        pid = self._eval_puesto_id
+        if eid is not None and pid is not None:
+            self._abrir_gestionar_metricas(int(eid), int(pid))
+
+    def _abrir_gestionar_metricas(self, personal_id: int, puesto_id: Optional[int] = None) -> None:
+        if not self._can_edit_metricas_for(personal_id):
+            QMessageBox.warning(self, "Permiso requerido", "No tienes permiso para editar métricas de este colaborador.")
             return
+        emp = next((p for p in self._personal if int(p["id"]) == int(personal_id)), None) or {}
+        colab_nom = str(emp.get("nombre_completo") or "Colaborador")
+        pid = puesto_id
+        if pid is None:
+            asigs = list(emp.get("puestos_asignados") or [])
+            if asigs:
+                pid = int(asigs[0]["puesto_id"])
+        if pid is None:
+            QMessageBox.information(self, "Sin puesto asignado", "Primero define al menos un puesto para este colaborador.")
+            return
+        p_obj = self._puestos_by_id.get(int(pid)) or {}
+        puesto_nom = str(p_obj.get("nombre") or "Puesto")
+
+        dlg = GestionarMetricasDialog(
+            self._repo,
+            int(personal_id),
+            colab_nom,
+            int(pid),
+            puesto_nom,
+            is_admin=self._is_admin_user(),
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.hubo_cambios:
+            self._swr.invalidate(drop_data=True)
+            self._run_bg("matriz", self._repo.obtener_matriz)
+            if self._tabs.currentIndex() == 1:
+                self._cargar_estado_colab_async()
+
+    def _apply_delegaciones_data(self, data: Dict[str, Any]) -> None:
+        self._delegaciones_data = dict(data or {})
+        self._delegaciones_by_uid = {}
+        evaluadores = list(data.get("evaluadores") or [])
+        for ev in evaluadores:
+            uid = int(ev["usuario_id"])
+            m: Dict[int, Dict[str, bool]] = {}
+            for d in (ev.get("delegaciones") or []):
+                m[int(d["evaluado_personal_id"])] = {
+                    "puede_evaluar": bool(d.get("puede_evaluar", True)),
+                    "puede_asignar_perfiles": bool(d.get("puede_asignar_perfiles", True)),
+                    "puede_editar_metricas": bool(d.get("puede_editar_metricas", True)),
+                }
+            self._delegaciones_by_uid[uid] = m
+
+        sin_cta = list(data.get("colaboradores_sin_usuario") or [])
+        if hasattr(self, "_lbl_del_sin_cuenta"):
+            if sin_cta:
+                noms = ", ".join(str(x.get("nombre_completo") or "") for x in sin_cta[:6])
+                extra = f" (+{len(sin_cta) - 6} más)" if len(sin_cta) > 6 else ""
+                self._lbl_del_sin_cuenta.setText(
+                    f"⚠ Colaboradores sin cuenta de usuario PESA vinculada (no pueden recibir sesión hasta vincularlos en Personal): {noms}{extra}"
+                )
+                self._lbl_del_sin_cuenta.setVisible(True)
+            else:
+                self._lbl_del_sin_cuenta.setVisible(False)
+
+        if not hasattr(self, "_tbl_adm_evaluadores"):
+            return
+        self._tbl_adm_evaluadores.setUpdatesEnabled(False)
+        try:
+            self._tbl_adm_evaluadores.setRowCount(len(evaluadores))
+            for r_i, ev in enumerate(evaluadores):
+                self._tbl_adm_evaluadores.setRowHeight(r_i, 36)
+                it_n = QTableWidgetItem(str(ev.get("nombre_completo") or ""))
+                it_n.setData(Qt.ItemDataRole.UserRole, ev)
+                self._tbl_adm_evaluadores.setItem(r_i, 0, it_n)
+                self._tbl_adm_evaluadores.setItem(r_i, 1, QTableWidgetItem(str(ev.get("usuario") or "")))
+                rol_t = str(ev.get("rol") or "") + (" ★" if ev.get("es_admin") else "")
+                self._tbl_adm_evaluadores.setItem(r_i, 2, QTableWidgetItem(rol_t))
+                it_cnt = QTableWidgetItem("Total" if ev.get("es_admin") else str(int(ev.get("total_delegados") or 0)))
+                it_cnt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_adm_evaluadores.setItem(r_i, 3, it_cnt)
+        finally:
+            self._tbl_adm_evaluadores.setUpdatesEnabled(True)
+
+        if evaluadores:
+            target = 0
+            if self._selected_eval_uid is not None:
+                for i, ev in enumerate(evaluadores):
+                    if int(ev["usuario_id"]) == int(self._selected_eval_uid):
+                        target = i
+                        break
+            self._tbl_adm_evaluadores.selectRow(target)
+            self._selected_eval_uid = int(evaluadores[target]["usuario_id"])
+            self._render_delegaciones_permisos_tabla()
+        else:
+            self._selected_eval_uid = None
+            self._render_delegaciones_permisos_tabla()
+
+    def _on_deleg_evaluador_selected(self) -> None:
+        sel = self._tbl_adm_evaluadores.selectedItems()
+        if not sel:
+            return
+        it0 = self._tbl_adm_evaluadores.item(sel[0].row(), 0)
+        ev = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
+        if isinstance(ev, dict) and ev.get("usuario_id") is not None:
+            self._selected_eval_uid = int(ev["usuario_id"])
+            self._render_delegaciones_permisos_tabla()
+
+    def _render_delegaciones_permisos_tabla(self) -> None:
+        if not hasattr(self, "_tbl_adm_delegados"):
+            return
+        self._del_checkboxes = {}
+        uid = self._selected_eval_uid
+        ev_meta = next((e for e in (self._delegaciones_data.get("evaluadores") or []) if int(e["usuario_id"]) == int(uid or -1)), None)
+        if not ev_meta:
+            self._lbl_del_evaluador.setText("2. Selecciona una cuenta evaluadora a la izquierda.")
+            self._tbl_adm_delegados.setRowCount(0)
+            return
+
+        if ev_meta.get("es_admin"):
+            self._lbl_del_evaluador.setText(
+                f"2. {ev_meta.get('nombre_completo')} — Administrador (acceso total automático; delegación opcional)"
+            )
+        else:
+            self._lbl_del_evaluador.setText(
+                f"2. Colaboradores que puede evaluar {ev_meta.get('nombre_completo')} ({ev_meta.get('rol', '')}):"
+            )
+
+        q = normalizar_nombre_clave(self._inp_del_buscar.text().strip())
+        colabs = [
+            p for p in (self._delegaciones_data.get("colaboradores") or self._personal)
+            if p.get("activo", True) and (not q or q in normalizar_nombre_clave(p.get("nombre_completo") or ""))
+        ]
+        perm_map = self._delegaciones_by_uid.get(int(uid), {})
+
+        def _mk_chk(val: bool) -> tuple[QWidget, QCheckBox]:
+            w = QWidget()
+            w.setStyleSheet("background: transparent;")
+            l = QHBoxLayout(w)
+            l.setContentsMargins(0, 0, 0, 0)
+            l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cb = QCheckBox()
+            cb.setChecked(bool(val))
+            l.addWidget(cb)
+            return w, cb
+
+        self._tbl_adm_delegados.setUpdatesEnabled(False)
+        try:
+            self._tbl_adm_delegados.setRowCount(len(colabs))
+            for r_i, p in enumerate(colabs):
+                eid = int(p["id"])
+                self._tbl_adm_delegados.setRowHeight(r_i, 36)
+                puestos_n = ", ".join(str(a.get("puesto_nombre") or "") for a in (p.get("puestos_asignados") or [])) or str(p.get("puesto") or "")
+                txt = f"{p.get('nombre_completo', '')}" + (f"  ({puestos_n})" if puestos_n else "")
+                it_c = QTableWidgetItem(txt)
+                it_c.setData(Qt.ItemDataRole.UserRole, eid)
+                self._tbl_adm_delegados.setItem(r_i, 0, it_c)
+
+                cur = perm_map.get(eid) or {}
+                w1, c1 = _mk_chk(bool(cur.get("puede_evaluar", False)))
+                w2, c2 = _mk_chk(bool(cur.get("puede_asignar_perfiles", False)))
+                w3, c3 = _mk_chk(bool(cur.get("puede_editar_metricas", False)))
+                self._tbl_adm_delegados.setCellWidget(r_i, 1, w1)
+                self._tbl_adm_delegados.setCellWidget(r_i, 2, w2)
+                self._tbl_adm_delegados.setCellWidget(r_i, 3, w3)
+                self._del_checkboxes[eid] = (c1, c2, c3)
+        finally:
+            self._tbl_adm_delegados.setUpdatesEnabled(True)
+
+    def _toggle_todos_delegados(self, checked: bool) -> None:
+        for c1, c2, c3 in self._del_checkboxes.values():
+            c1.setChecked(bool(checked))
+            c2.setChecked(bool(checked))
+            c3.setChecked(bool(checked))
+
+    def _on_guardar_delegaciones_evaluador(self) -> None:
+        if self._selected_eval_uid is None:
+            return
+        uid = int(self._selected_eval_uid)
+        perm_map = dict(self._delegaciones_by_uid.get(uid, {}))
+        for eid, (c1, c2, c3) in self._del_checkboxes.items():
+            if c1.isChecked() or c2.isChecked() or c3.isChecked():
+                perm_map[eid] = {
+                    "puede_evaluar": bool(c1.isChecked()),
+                    "puede_asignar_perfiles": bool(c2.isChecked()),
+                    "puede_editar_metricas": bool(c3.isChecked()),
+                }
+            else:
+                perm_map.pop(eid, None)
+
+        items = [
+            {
+                "evaluado_personal_id": int(eid),
+                "puede_evaluar": bool(pm["puede_evaluar"]),
+                "puede_asignar_perfiles": bool(pm["puede_asignar_perfiles"]),
+                "puede_editar_metricas": bool(pm["puede_editar_metricas"]),
+            }
+            for eid, pm in sorted(perm_map.items())
+        ]
+        self._delegaciones_by_uid[uid] = perm_map
+        self._run_bg("save_delegaciones", lambda: self._repo.guardar_delegaciones(uid, {"items": items}))
+
+    def _on_definir_puestos_colaborador(self, emp_override: Optional[Dict[str, Any]] = None) -> None:
         emp = dict(emp_override) if emp_override else None
         if emp is None:
-            eid = self._cmb_e_colab.currentData()
-            if eid is None:
+            eid_c = self._cmb_e_colab.currentData()
+            if eid_c is None:
                 return
-            emp = next((p for p in self._personal if int(p["id"]) == int(eid)), None)
+            emp = next((p for p in self._personal if int(p["id"]) == int(eid_c)), None)
             if emp is None and isinstance(self._estado_colab, dict):
                 pers = dict(self._estado_colab.get("personal") or {})
                 pers["puestos_asignados"] = [
@@ -2042,6 +2600,9 @@ class KpiGlobalTab(QWidget):
                     for p in (self._estado_colab.get("puestos") or [])
                 ]
                 emp = pers
+        eid_eff = int(emp["id"]) if (emp and emp.get("id") is not None) else None
+        if eid_eff is None or not self._can_edit_perfiles_for(eid_eff):
+            return
         if not emp or emp.get("id") is None:
             return
 
@@ -2095,7 +2656,9 @@ class KpiGlobalTab(QWidget):
         pers = dict(est.get("personal") or {})
         colab_nom = str(pers.get("nombre_completo") or self._cmb_e_colab.currentText() or "Colaborador").strip()
         confirmado = bool(est.get("puestos_confirmados_admin", pers.get("puestos_confirmados_admin", False)))
-        is_adm = self._is_admin_user()
+        eid_p = int(pers["id"]) if pers.get("id") is not None else self._cmb_e_colab.currentData()
+        can_perf = self._can_edit_perfiles_for(eid_p)
+        can_met = self._can_edit_metricas_for(eid_p)
         puestos_est = list(est.get("puestos") or [])
 
         self._lbl_paso1_title.setText(f"Paso 1 · Puestos asignados a {colab_nom}")
@@ -2112,16 +2675,17 @@ class KpiGlobalTab(QWidget):
                 " border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
             )
 
-        self._btn_definir_puestos.setVisible(is_adm)
-        self._btn_warn_definir.setVisible(is_adm)
-        self._btn_empty_definir.setVisible(is_adm)
+        self._btn_definir_puestos.setVisible(can_perf)
+        self._btn_eval_metricas.setVisible(can_met and self._eval_puesto_id is not None)
+        self._btn_warn_definir.setVisible(can_perf)
+        self._btn_empty_definir.setVisible(can_perf)
 
         if not puestos_est:
             self._paso1_warn_banner.setVisible(False)
             self._eval_split.setVisible(False)
             self._eval_empty_card.setVisible(True)
             self._lbl_empty_title.setText(f"Aún no has definido qué puestos tiene {colab_nom}")
-            if not is_adm:
+            if not can_perf:
                 self._lbl_empty_sub.setText(
                     "Solicita a un Administrador definir los puestos y ramas de este colaborador para poder evaluarlo."
                 )
@@ -2138,7 +2702,7 @@ class KpiGlobalTab(QWidget):
 
         self._eval_empty_card.setVisible(False)
         self._eval_split.setVisible(True)
-        self._paso1_warn_banner.setVisible((not confirmado) and is_adm)
+        self._paso1_warn_banner.setVisible((not confirmado) and can_perf)
 
         for p_st in puestos_est:
             pid = int(p_st["puesto_id"])
@@ -2711,7 +3275,14 @@ class KpiGlobalTab(QWidget):
             lbl_none.setStyleSheet(f"color: {c['ts']}; font-size: 11px;")
             self._eval_other_puestos_lay.addWidget(lbl_none)
 
-        if self._is_admin_user():
+        eid_e = self._cmb_e_colab.currentData()
+        can_eval_cur = self._can_eval_for(eid_e)
+        self._btn_e_save.setEnabled(can_eval_cur)
+        self._btn_e_save_next.setEnabled(can_eval_cur)
+        if hasattr(self, "_btn_eval_metricas"):
+            self._btn_eval_metricas.setVisible(self._can_edit_metricas_for(eid_e) and self._eval_puesto_id is not None)
+
+        if self._can_edit_perfiles_for(eid_e):
             b_add_o = QPushButton("+ Agregar o editar puestos de este colaborador")
             b_add_o.setProperty("pesa_skip_qss_adapt", True)
             b_add_o.setFixedHeight(26)
@@ -2972,7 +3543,7 @@ class KpiGlobalTab(QWidget):
         ramas = [r for r in (puesto.get("ramas") or []) if r.get("activo", True)]
         for rm in ramas:
             rid = int(rm["id"])
-            crits = [cr for cr in (rm.get("criterios") or []) if cr.get("activo", True)]
+            crits = [cr for cr in (rm.get("criterios") or []) if cr.get("activo", True) and cr.get("personal_id") is None]
 
             card = QFrame()
             card.setProperty("pesa_skip_qss_adapt", True)
@@ -3240,7 +3811,7 @@ class KpiGlobalTab(QWidget):
             f"QTableWidget {{ background-color: {c['surface']}; color: {c['tp']};"
             f" border: 1px solid {c['border']}; border-radius: 10px; }}"
             f"QHeaderView::section {{ background-color: {c['elevated']}; color: {c['ts']};"
-            f" border: none; border-bottom: 1px solid {c['border']}; padding: 8px; font-size: 10.5px; font-weight: 700; }}"
+            f" border: none; border-bottom: 1px solid {c['border']}; padding: 8px 6px; font-size: 10.5px; font-weight: 700; }}"
             f"QTableWidget::item {{ border-bottom: 1px solid {c['border']}; padding: 4px 6px; }}"
             f"QTabWidget::pane {{ border: none; background: transparent; }}"
             f"QTabBar::tab {{ background: {c['surface']}; color: {c['ts']}; border: 1px solid {c['border']};"
@@ -3271,6 +3842,10 @@ class KpiGlobalTab(QWidget):
             self._btn_adm_add_per.setStyleSheet(crimson_css)
         if hasattr(self, "_btn_adm_import_xlsx"):
             self._btn_adm_import_xlsx.setStyleSheet(crimson_css)
+        if hasattr(self, "_btn_del_save"):
+            self._btn_del_save.setStyleSheet(crimson_css)
+        if hasattr(self, "_tab_organigrama"):
+            self._tab_organigrama.apply_theme()
 
         for crd in (self._card_prom, self._card_mejor, self._card_cob, self._card_sem):
             crd.apply_theme()
@@ -3284,3 +3859,4 @@ class KpiGlobalTab(QWidget):
             self._apply_historial_data(self._historial_data)
         self._render_admin_personal()
         self._render_admin_matriz_puesto()
+        self._ajustar_columnas_tablero()

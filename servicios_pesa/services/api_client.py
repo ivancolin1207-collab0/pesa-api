@@ -594,5 +594,147 @@ class ApiClient:
             params["puesto_id"] = int(puesto_id)
         return self.get("/api/kpi-global/exportar-pdf", params=params, timeout=timeout, retries=1)
 
+    def get_kpi_mi_alcance(self, timeout: tuple[float, float] = (8.0, 20.0)):
+        return self.get("/api/kpi-global/mi-alcance", timeout=timeout, retries=1)
+
+    def get_kpi_delegaciones(self, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.get("/api/kpi-global/delegaciones", timeout=timeout, retries=1)
+
+    def guardar_kpi_delegaciones(
+        self,
+        evaluador_usuario_id: int,
+        payload: dict[str, Any],
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        return self.put(
+            f"/api/kpi-global/delegaciones/{int(evaluador_usuario_id)}",
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def get_kpi_metricas(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        return self.get(
+            f"/api/kpi-global/personal/{int(personal_id)}/puestos/{int(puesto_id)}/metricas",
+            timeout=timeout,
+            retries=1,
+        )
+
+    def crear_kpi_metrica(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        payload: dict[str, Any],
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        return self.post(
+            f"/api/kpi-global/personal/{int(personal_id)}/puestos/{int(puesto_id)}/metricas",
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def editar_kpi_metrica(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        criterio_id: int,
+        payload: dict[str, Any],
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        return self.put(
+            f"/api/kpi-global/personal/{int(personal_id)}/puestos/{int(puesto_id)}/metricas/{int(criterio_id)}",
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def eliminar_kpi_metrica(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        criterio_id: int,
+        *,
+        alcance: str = "COLABORADOR",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        return self.delete(
+            f"/api/kpi-global/personal/{int(personal_id)}/puestos/{int(puesto_id)}/metricas/{int(criterio_id)}",
+            params={"alcance": str(alcance or "COLABORADOR").strip().upper()},
+            timeout=timeout,
+            retries=0,
+        )
+
+    def get_kpi_organigrama(
+        self,
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        return self.get("/api/kpi-global/organigrama", params=params, timeout=timeout, retries=1)
+
+    def guardar_nodo_organigrama(
+        self,
+        personal_id: int,
+        payload: dict[str, Any],
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        return self.put(
+            f"/api/kpi-global/organigrama/nodo/{int(personal_id)}",
+            params=params,
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def guardar_estructura_organigrama(
+        self,
+        payload: dict[str, Any],
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        return self.put(
+            "/api/kpi-global/organigrama/estructura",
+            params=params,
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def sincronizar_delegaciones_organigrama(
+        self,
+        payload: dict[str, Any],
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        return self.post(
+            "/api/kpi-global/organigrama/sincronizar-delegaciones",
+            params=params,
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
 
 api_client = ApiClient()

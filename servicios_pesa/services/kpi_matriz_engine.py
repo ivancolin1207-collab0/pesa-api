@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from services.kpi_global_service import (
+    _nombre_coincide_inequivocamente,
     ahora_mexico_naive,
     asegurar_tablas_kpi_global_async,
     asegurar_tablas_kpi_global_sync,
@@ -38,6 +39,14 @@ from services.kpi_global_service import (
 )
 
 logger = logging.getLogger("services.kpi_matriz_engine")
+
+COLABORADORES_CORPORATIVOS_SEED: Tuple[Tuple[str, str], ...] = (
+    ("EMP-CESAR-CA", "César Colín Aviles"),
+    ("EMP-ADRIANA-AL", "Adriana Guadalupe Arias Lopez"),
+    ("EMP-MARIA-AR", "Maria Isabel Arias Rivera"),
+    ("EMP-DULCE-AR", "Dulce Maria Arias Rivera"),
+    ("EMP-JESSICA-CA", "Jessica Isabel Colín Arias"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +432,144 @@ def _es_peso_uniforme(pesos: Sequence[float]) -> bool:
     pos = [float(x or 0.0) for x in pesos]
     if all(x <= 0.0 for x in pos):
         return True
-    avg = sum(pos) / len(pos)
-    return all(abs(x - avg) <= 0.05 for x in pos)
+    first = pos[0]
+    return all(abs(x - first) < 1e-6 for x in pos)
+
+
+def resolver_ramas_efectivas_colaborador(
+    ramas_puesto: Sequence[Mapping[str, Any]],
+    personal_id: Optional[int] = None,
+    overrides_por_criterio: Optional[Mapping[int, Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Combina criterios base de la Matriz (`personal_id IS NULL`) + medidores personalizados
+    del colaborador (`personal_id == eid`) y overrides/ocultamientos individuales sin alterar
+    la matriz base del resto del equipo.
+    """
+    ov_map = dict(overrides_por_criterio or {})
+    ramas_activas = [dict(r) for r in (ramas_puesto or []) if r.get("activo", True)]
+    if not ramas_activas:
+        ramas_activas = [dict(r) for r in (ramas_puesto or [])]
+
+    ramas_out: Dict[int, Dict[str, Any]] = {}
+    crits_by_rama: Dict[int, List[Dict[str, Any]]] = {}
+    for rm in sorted(ramas_activas, key=lambda x: (int(x.get("orden") or 0), int(x.get("id") or 0))):
+        rid = int(rm["id"])
+        rm_copy = dict(rm)
+        rm_copy["criterios"] = []
+        ramas_out[rid] = rm_copy
+        crits_by_rama[rid] = []
+
+    for rm in ramas_activas:
+        orig_rid = int(rm["id"])
+        for cr in rm.get("criterios") or []:
+            cid = int(cr["id"])
+            cr_pid = cr.get("personal_id")
+            if cr_pid is not None:
+                if personal_id is None or int(cr_pid) != int(personal_id):
+                    continue
+            ov = ov_map.get(cid)
+            eff_active = bool(ov.get("activo", True)) if ov is not None and ov.get("activo") is not None else bool(cr.get("activo", True))
+            if not eff_active:
+                continue
+
+            target_rid = orig_rid
+            if ov is not None and ov.get("rama_id_override") is not None:
+                cand_rid = int(ov["rama_id_override"])
+                if cand_rid in ramas_out:
+                    target_rid = cand_rid
+
+            cd = dict(cr)
+            cd["rama_id"] = target_rid
+            cd["rama_id_original"] = orig_rid
+            if ov is not None:
+                if str(ov.get("nombre_override") or "").strip():
+                    cd["nombre"] = str(ov["nombre_override"]).strip()
+                if ov.get("nivel_requerido_override") is not None:
+                    cd["nivel_requerido"] = float(ov["nivel_requerido_override"])
+                if ov.get("peso_criterio_override") is not None:
+                    cd["peso_criterio"] = float(ov["peso_criterio_override"])
+                if ov.get("meta_referencia_override") is not None:
+                    cd["meta_referencia"] = str(ov["meta_referencia_override"])
+                if str(ov.get("rubrica_json_override") or "").strip():
+                    cd["rubrica_json"] = str(ov["rubrica_json_override"])
+                    try:
+                        cd["rubrica"] = json.loads(cd["rubrica_json"])
+                    except Exception:
+                        pass
+
+            cd["meta_referencia"] = str(cd.get("meta_referencia") or "")
+            is_pers = cr_pid is not None
+            is_ov = ov is not None
+            cd["es_personalizado"] = is_pers
+            cd["es_override"] = is_ov
+            cd["origen"] = "PERSONALIZADO" if (is_pers or is_ov) else "MATRIZ"
+            crits_by_rama[target_rid].append(cd)
+
+    res: List[Dict[str, Any]] = []
+    for rid, rm_copy in ramas_out.items():
+        lst = crits_by_rama.get(rid, [])
+        lst.sort(key=lambda x: (int(x.get("orden") or 0), int(x.get("id") or 0)))
+        rm_copy["criterios"] = lst
+        res.append(rm_copy)
+    return res
+
+
+def _resumen_criterios_puesto(ramas_eff: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Genera conteo real de criterios efectivos por rubro para Tarjetas y Panel Derecho."""
+    counts = {"kpis": 0, "habilidades": 0, "conocimientos": 0, "total": 0, "personalizados": 0}
+    nrs: List[float] = []
+    top_kpis: List[Dict[str, Any]] = []
+    for idx_r, rm in enumerate(ramas_eff or []):
+        cod_n = normalizar_nombre_clave(f"{rm.get('codigo', '')} {rm.get('nombre', '')}")
+        crits = [c for c in (rm.get("criterios") or []) if c.get("activo", True)]
+        n_c = len(crits)
+        counts["total"] += n_c
+        if "habilidad" in cod_n or (idx_r == 1 and "conocimiento" not in cod_n):
+            counts["habilidades"] += n_c
+        elif "conocimiento" in cod_n or idx_r == 2:
+            counts["conocimientos"] += n_c
+        else:
+            counts["kpis"] += n_c
+        for c in crits:
+            nr = float(c.get("nivel_requerido") if c.get("nivel_requerido") is not None else 4.0)
+            nrs.append(nr)
+            if c.get("es_personalizado") or c.get("es_override"):
+                counts["personalizados"] += 1
+            if len(top_kpis) < 6 and ("desempen" in cod_n or "kpi" in cod_n or idx_r == 0 or c.get("es_personalizado")):
+                top_kpis.append({
+                    "id": int(c["id"]),
+                    "nombre": str(c.get("nombre") or ""),
+                    "nivel_requerido": round(nr, 2),
+                    "meta_referencia": str(c.get("meta_referencia") or ""),
+                    "origen": str(c.get("origen") or "MATRIZ"),
+                    "es_personalizado": bool(c.get("es_personalizado") or c.get("es_override")),
+                })
+    counts["nr_promedio"] = round(sum(nrs) / len(nrs), 2) if nrs else 4.0
+    counts["top_kpis"] = top_kpis[:5]
+    return counts
+
+
+def validar_sin_ciclo_organigrama(
+    personal_id: int,
+    nuevo_padre_id: Optional[int],
+    padres_map: Mapping[int, Optional[int]],
+) -> None:
+    """Impide auto-referencias y ciclos jerárquicos en el organigrama (`ValueError` claro)."""
+    if nuevo_padre_id is None:
+        return
+    eid = int(personal_id)
+    pid = int(nuevo_padre_id)
+    if eid == pid:
+        raise ValueError("Un colaborador no puede reportar a sí mismo en el organigrama.")
+    seen: set[int] = {eid}
+    curr: Optional[int] = pid
+    while curr is not None:
+        if curr == eid or curr in seen:
+            raise ValueError("No se puede asignar un subordinado como superior porque crea un ciclo en el organigrama.")
+        seen.add(curr)
+        nxt = padres_map.get(curr)
+        curr = int(nxt) if nxt is not None else None
 
 
 def calcular_evaluacion_puesto(
@@ -611,6 +756,8 @@ def calcular_tablero_multi_puesto(
     evaluaciones: Sequence[Mapping[str, Any]],
     detalles_by_eval: Optional[Mapping[int, Sequence[Mapping[str, Any]]]] = None,
     calidad_pdf_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    overrides_by_pp: Optional[Mapping[Tuple[int, int], Mapping[int, Mapping[str, Any]]]] = None,
+    delegaciones_by_eval: Optional[Mapping[int, Sequence[Mapping[str, Any]]]] = None,
     periodo: Optional[str] = None,
     puesto_id: Optional[int] = None,
     area: Optional[str] = None,
@@ -716,6 +863,13 @@ def calcular_tablero_multi_puesto(
             if area_filter and normalizar_nombre_clave(p_meta.get("area") or "") != area_filter:
                 continue
 
+            ramas_eff = resolver_ramas_efectivas_colaborador(
+                p_meta.get("ramas") or [],
+                eid,
+                (overrides_by_pp or {}).get((eid, pid), {}),
+            )
+            crit_res = _resumen_criterios_puesto(ramas_eff)
+
             evs = evals_emp_puesto.get((eid, pid), [])
             if evs:
                 latest = evs[0]
@@ -753,6 +907,7 @@ def calcular_tablero_multi_puesto(
                     "semaforo": sem_p,
                     "ramas_desglose": ramas_snap,
                     "detalles_criterios": det_crit,
+                    "criterios_resumen": crit_res,
                     "total_evaluaciones_puesto": n_ev,
                 }
                 evaluados_list.append(item_p)
@@ -775,6 +930,7 @@ def calcular_tablero_multi_puesto(
                     "semaforo": "SIN_DATOS",
                     "ramas_desglose": [],
                     "detalles_criterios": [],
+                    "criterios_resumen": crit_res,
                     "total_evaluaciones_puesto": 0,
                 }
             puestos_detalle.append(item_p)
@@ -804,12 +960,14 @@ def calcular_tablero_multi_puesto(
             pct_con = 0.0
             sem_con = "SIN_DATOS"
 
+        evals_emp_del = [dict(d) for d in (delegaciones_by_eval or {}).get(eid, [])]
         ranking.append({
             "personal_id": eid,
             "nombre": nombre,
             "puesto_legacy": str(emp.get("puesto") or ""),
             "usuario_id": emp.get("usuario_id"),
             "puestos_confirmados_admin": bool(emp.get("puestos_confirmados_admin", False)),
+            "evaluadores_asignados": evals_emp_del,
             "puestos_asignados": puestos_detalle,
             "cobertura_puestos": {"evaluados": n_eval, "asignados": n_asig},
             "promedio_consolidado": prom_con,
@@ -850,6 +1008,10 @@ def calcular_tablero_multi_puesto(
         lideres = []
         mejor_txt = "Sin evaluaciones"
 
+    puestos_act = [p for p in puestos if p.get("activo", True)]
+    meta_v_ref = round(sum(float(p.get("meta_verde") or 100.0) for p in puestos_act) / len(puestos_act), 1) if puestos_act else 100.0
+    meta_a_ref = round(sum(float(p.get("meta_amarillo") or 85.0) for p in puestos_act) / len(puestos_act), 1) if puestos_act else 85.0
+
     return {
         "ok": True,
         "kpis": {
@@ -867,6 +1029,8 @@ def calcular_tablero_multi_puesto(
                 "amarillo": sum(1 for r in evaluados_rows if r["semaforo_consolidado"] == "AMARILLO"),
                 "rojo": sum(1 for r in evaluados_rows if r["semaforo_consolidado"] == "ROJO"),
                 "pendientes": sum(1 for r in ranking if r["cobertura_puestos"]["evaluados"] == 0),
+                "meta_verde": meta_v_ref,
+                "meta_amarillo": meta_a_ref,
             },
         },
         "ranking": ranking,
@@ -881,6 +1045,7 @@ def construir_estado_colaborador(
     evaluaciones_periodo: Sequence[Mapping[str, Any]],
     detalles_by_eval: Mapping[int, Sequence[Mapping[str, Any]]],
     periodo: str,
+    overrides_by_pp: Optional[Mapping[Tuple[int, int], Mapping[int, Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Construye el estado multi-puesto de un colaborador en un periodo para `Evaluar Personal`."""
     eid = int(colaborador["id"])
@@ -941,7 +1106,11 @@ def construir_estado_colaborador(
             "peso_en_perfil": float(a.get("peso_en_perfil") or 0.0),
             "estado": "EVALUADO" if ev is not None else "PENDIENTE",
             "evaluacion": estado_ev,
-            "ramas": p_full.get("ramas") or [],
+            "ramas": resolver_ramas_efectivas_colaborador(
+                p_full.get("ramas") or [],
+                eid,
+                (overrides_by_pp or {}).get((eid, pid), {}),
+            ),
         })
 
     n_eval = sum(1 for x in puestos_estado if x["estado"] == "EVALUADO")
@@ -964,6 +1133,12 @@ def construir_estado_colaborador(
 
 DDL_MATRIZ_PG: Tuple[str, ...] = (
     "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS puestos_confirmados_admin BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS reporta_a_personal_id INTEGER REFERENCES kpi_global_personal(id) ON DELETE SET NULL",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS es_raiz_organigrama BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS nivel_organigrama INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS orden_organigrama INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE kpi_global_personal ADD COLUMN IF NOT EXISTS etiqueta_organigrama TEXT NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS idx_kpi_personal_reporta_a ON kpi_global_personal(reporta_a_personal_id)",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_puestos (
         id            SERIAL PRIMARY KEY,
@@ -1004,12 +1179,16 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         nombre          TEXT NOT NULL,
         nivel_requerido DOUBLE PRECISION NOT NULL DEFAULT 4.0,
         peso_criterio   DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        meta_referencia TEXT NOT NULL DEFAULT '',
+        personal_id     INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
         rubrica_json    TEXT NOT NULL DEFAULT '{}',
         orden           INTEGER NOT NULL DEFAULT 0,
         activo          BOOLEAN NOT NULL DEFAULT TRUE,
         CONSTRAINT uq_kpi_matriz_crit_rama_cod UNIQUE (rama_id, codigo)
     )
     """,
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS meta_referencia TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS personal_id INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE",
     """
     CREATE TABLE IF NOT EXISTS kpi_personal_puestos (
         id             SERIAL PRIMARY KEY,
@@ -1022,6 +1201,42 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         CONSTRAINT uq_kpi_personal_puesto UNIQUE (personal_id, puesto_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_delegaciones (
+        id                    SERIAL PRIMARY KEY,
+        evaluador_usuario_id  INTEGER,
+        evaluador_personal_id INTEGER,
+        evaluado_personal_id  INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puede_evaluar         BOOLEAN NOT NULL DEFAULT TRUE,
+        puede_asignar_perfiles BOOLEAN NOT NULL DEFAULT TRUE,
+        puede_editar_metricas BOOLEAN NOT NULL DEFAULT TRUE,
+        asignado_por          TEXT NOT NULL DEFAULT '',
+        created_at            TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at            TIMESTAMP NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_kpi_deleg_eval_pers UNIQUE (evaluador_usuario_id, evaluado_personal_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kpi_deleg_evaluador ON kpi_global_delegaciones(evaluador_usuario_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kpi_deleg_evaluado ON kpi_global_delegaciones(evaluado_personal_id)",
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_personal_criterio_overrides (
+        id                       SERIAL PRIMARY KEY,
+        personal_id              INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id                INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        criterio_id              INTEGER NOT NULL REFERENCES kpi_matriz_criterios(id) ON DELETE CASCADE,
+        rama_id_override         INTEGER,
+        nombre_override          TEXT,
+        nivel_requerido_override DOUBLE PRECISION,
+        peso_criterio_override   DOUBLE PRECISION,
+        meta_referencia_override TEXT,
+        rubrica_json_override    TEXT,
+        activo                   BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_by               TEXT NOT NULL DEFAULT '',
+        updated_at               TIMESTAMP NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_kpi_per_crit_ov UNIQUE (personal_id, puesto_id, criterio_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kpi_per_crit_ov_pp ON kpi_global_personal_criterio_overrides(personal_id, puesto_id)",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_evaluaciones (
         id                      SERIAL PRIMARY KEY,
@@ -1079,6 +1294,11 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         puesto TEXT NOT NULL DEFAULT '',
         usuario_id INTEGER,
         puestos_confirmados_admin INTEGER NOT NULL DEFAULT 0,
+        reporta_a_personal_id INTEGER,
+        es_raiz_organigrama INTEGER NOT NULL DEFAULT 0,
+        nivel_organigrama INTEGER NOT NULL DEFAULT 0,
+        orden_organigrama INTEGER NOT NULL DEFAULT 0,
+        etiqueta_organigrama TEXT NOT NULL DEFAULT '',
         activo INTEGER NOT NULL DEFAULT 1,
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
     )
@@ -1121,6 +1341,8 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         nombre TEXT NOT NULL,
         nivel_requerido REAL NOT NULL DEFAULT 4.0,
         peso_criterio REAL NOT NULL DEFAULT 0.0,
+        meta_referencia TEXT NOT NULL DEFAULT '',
+        personal_id INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
         rubrica_json TEXT NOT NULL DEFAULT '{}',
         orden INTEGER NOT NULL DEFAULT 0,
         activo INTEGER NOT NULL DEFAULT 1,
@@ -1137,6 +1359,39 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         activo INTEGER NOT NULL DEFAULT 1,
         asignado_at TEXT DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (personal_id, puesto_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_delegaciones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        evaluador_usuario_id INTEGER,
+        evaluador_personal_id INTEGER,
+        evaluado_personal_id INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puede_evaluar INTEGER NOT NULL DEFAULT 1,
+        puede_asignar_perfiles INTEGER NOT NULL DEFAULT 1,
+        puede_editar_metricas INTEGER NOT NULL DEFAULT 1,
+        asignado_por TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (evaluador_usuario_id, evaluado_personal_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_personal_criterio_overrides (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        personal_id INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        criterio_id INTEGER NOT NULL REFERENCES kpi_matriz_criterios(id) ON DELETE CASCADE,
+        rama_id_override INTEGER,
+        nombre_override TEXT,
+        nivel_requerido_override REAL,
+        peso_criterio_override REAL,
+        meta_referencia_override TEXT,
+        rubrica_json_override TEXT,
+        activo INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (personal_id, puesto_id, criterio_id)
     )
     """,
     """
@@ -1345,6 +1600,164 @@ async def backfill_personal_puestos_async(db) -> int:
     return creados
 
 
+async def asegurar_colaboradores_corporativos_async(db) -> int:
+    """Da de alta idempotentemente a los 5 colaboradores corporativos y vincula usuario_id desde cat_tecnicos si coincide."""
+    area_row = await db.fetchrow("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+    if not area_row:
+        area_row = await db.fetchrow(
+            "INSERT INTO kpi_global_areas (nombre, descripcion, activa) VALUES ('Servicio', 'Soporte técnico y servicio', TRUE) RETURNING id"
+        )
+    area_id = int(area_row["id"]) if area_row else 1
+
+    cat_users: List[Dict[str, Any]] = []
+    try:
+        cat_users = [
+            dict(r)
+            for r in await db.fetch(
+                "SELECT id, nombre_completo FROM cat_tecnicos WHERE COALESCE(activo, TRUE) = TRUE"
+            )
+        ]
+    except Exception:
+        cat_users = []
+
+    existentes = [dict(r) for r in await db.fetch("SELECT id, codigo_empleado, nombre_completo, usuario_id, activo FROM kpi_global_personal")]
+    cods = {str(r.get("codigo_empleado") or "").strip().upper(): r for r in existentes}
+    norms = {normalizar_nombre_clave(r.get("nombre_completo") or ""): r for r in existentes if str(r.get("nombre_completo") or "").strip()}
+    used_uids = {int(r["usuario_id"]) for r in existentes if r.get("usuario_id") is not None}
+
+    def _find_uid_match(nombre: str) -> Optional[int]:
+        nk = normalizar_nombre_clave(nombre)
+        if not nk:
+            return None
+        for cu in cat_users:
+            uid = int(cu["id"])
+            if uid in used_uids:
+                continue
+            cu_nom = str(cu.get("nombre_completo") or "").strip()
+            if normalizar_nombre_clave(cu_nom) == nk or _nombre_coincide_inequivocamente(nombre, cu_nom):
+                return uid
+        return None
+
+    insertados = 0
+    for cod, nom in COLABORADORES_CORPORATIVOS_SEED:
+        norm = normalizar_nombre_clave(nom)
+        match = cods.get(cod.upper()) or norms.get(norm)
+        if match is None:
+            for ex in existentes:
+                if _nombre_coincide_inequivocamente(nom, str(ex.get("nombre_completo") or "")):
+                    match = ex
+                    break
+        if match is not None:
+            uid_m = _find_uid_match(nom) if match.get("usuario_id") is None else None
+            if not bool(match.get("activo", True)):
+                await db.execute("UPDATE kpi_global_personal SET activo = TRUE WHERE id = $1", int(match["id"]))
+            if uid_m is not None:
+                await db.execute("UPDATE kpi_global_personal SET usuario_id = $1 WHERE id = $2", uid_m, int(match["id"]))
+                used_uids.add(uid_m)
+                match["usuario_id"] = uid_m
+            continue
+        uid_new = _find_uid_match(nom)
+        row = await db.fetchrow(
+            """
+            INSERT INTO kpi_global_personal (
+                area_id, codigo_empleado, nombre_completo, puesto, usuario_id, puestos_confirmados_admin, activo
+            )
+            VALUES ($1, $2, $3, '', $4, FALSE, TRUE)
+            RETURNING id
+            """,
+            area_id, cod, nom, uid_new,
+        )
+        if uid_new is not None:
+            used_uids.add(uid_new)
+        if row and row.get("id") is not None:
+            nuevo = {"id": int(row["id"]), "codigo_empleado": cod, "nombre_completo": nom, "usuario_id": uid_new, "activo": True}
+            existentes.append(nuevo)
+            cods[cod.upper()] = nuevo
+            norms[norm] = nuevo
+            insertados += 1
+    return insertados
+
+
+def _asegurar_colaboradores_corporativos_cursor(cur, dialect: str = "pg") -> int:
+    ph = "%s" if dialect == "pg" else "?"
+    true_v: Any = True if dialect == "pg" else 1
+    false_v: Any = False if dialect == "pg" else 0
+
+    cur.execute("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+    row_a = cur.fetchone()
+    if not row_a:
+        cur.execute(
+            f"INSERT INTO kpi_global_areas (nombre, descripcion, activa) VALUES ({ph}, {ph}, {ph})",
+            ("Servicio", "Soporte técnico y servicio", true_v),
+        )
+        cur.execute("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+        row_a = cur.fetchone()
+    area_id = int(row_a[0]) if row_a else 1
+
+    cat_users: List[Dict[str, Any]] = []
+    try:
+        cur.execute(f"SELECT id, nombre_completo FROM cat_tecnicos WHERE COALESCE(activo, {true_v}) = {true_v}")
+        cat_users = [{"id": int(r[0]), "nombre_completo": str(r[1] or "")} for r in cur.fetchall() if r[0] is not None]
+    except Exception:
+        cat_users = []
+
+    cur.execute("SELECT id, codigo_empleado, nombre_completo, usuario_id, activo FROM kpi_global_personal")
+    existentes = [
+        {"id": r[0], "codigo_empleado": r[1], "nombre_completo": r[2], "usuario_id": r[3], "activo": bool(r[4])}
+        for r in cur.fetchall()
+    ]
+    cods = {str(r.get("codigo_empleado") or "").strip().upper(): r for r in existentes}
+    norms = {normalizar_nombre_clave(r.get("nombre_completo") or ""): r for r in existentes if str(r.get("nombre_completo") or "").strip()}
+    used_uids = {int(r["usuario_id"]) for r in existentes if r.get("usuario_id") is not None}
+
+    def _find_uid_match(nombre: str) -> Optional[int]:
+        nk = normalizar_nombre_clave(nombre)
+        if not nk:
+            return None
+        for cu in cat_users:
+            uid = int(cu["id"])
+            if uid in used_uids:
+                continue
+            cu_nom = str(cu.get("nombre_completo") or "").strip()
+            if normalizar_nombre_clave(cu_nom) == nk or _nombre_coincide_inequivocamente(nombre, cu_nom):
+                return uid
+        return None
+
+    added = 0
+    for cod, nom in COLABORADORES_CORPORATIVOS_SEED:
+        norm = normalizar_nombre_clave(nom)
+        match = cods.get(cod.upper()) or norms.get(norm)
+        if match is None:
+            for ex in existentes:
+                if _nombre_coincide_inequivocamente(nom, str(ex.get("nombre_completo") or "")):
+                    match = ex
+                    break
+        if match is not None:
+            uid_m = _find_uid_match(nom) if match.get("usuario_id") is None else None
+            if not bool(match.get("activo", True)):
+                cur.execute(f"UPDATE kpi_global_personal SET activo = {ph} WHERE id = {ph}", (true_v, int(match["id"])))
+            if uid_m is not None:
+                cur.execute(f"UPDATE kpi_global_personal SET usuario_id = {ph} WHERE id = {ph}", (uid_m, int(match["id"])))
+                used_uids.add(uid_m)
+                match["usuario_id"] = uid_m
+            continue
+        uid_new = _find_uid_match(nom)
+        cur.execute(
+            f"""
+            INSERT INTO kpi_global_personal (
+                area_id, codigo_empleado, nombre_completo, puesto, usuario_id, puestos_confirmados_admin, activo
+            )
+            VALUES ({ph}, {ph}, {ph}, '', {ph}, {ph}, {ph})
+            """,
+            (area_id, cod, nom, uid_new, false_v, true_v),
+        )
+        if uid_new is not None:
+            used_uids.add(uid_new)
+        existentes.append({"id": None, "codigo_empleado": cod, "nombre_completo": nom, "usuario_id": uid_new, "activo": True})
+        added += 1
+    return added
+
+
 async def _normalizar_ramas_puestos_existentes_async(db) -> None:
     await db.execute(
         "UPDATE kpi_matriz_puestos SET area = 'Sistemas / Programación' WHERE LOWER(nombre) LIKE '%program%' AND area = 'Operaciones'"
@@ -1358,13 +1771,15 @@ _MATRIX_SEED_DONE_PG_ASYNC = False
 
 
 async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False) -> Dict[str, Any]:
-    """DDL idempotente + seed de los 15 puestos + sincronización inicial de personal (asyncpg)."""
+    """DDL idempotente + seed de los 15 puestos + 5 colaboradores corporativos + sync personal (asyncpg)."""
     global _MATRIX_SEED_DONE_PG_ASYNC
     await asegurar_tablas_kpi_global_async(db)
-    await sincronizar_tecnicos_default_kpi_global_async(db)
 
     for ddl in DDL_MATRIZ_PG:
         await db.execute(ddl)
+
+    await asegurar_colaboradores_corporativos_async(db)
+    await sincronizar_tecnicos_default_kpi_global_async(db)
 
     n_puestos = int(await db.fetchval("SELECT COUNT(*) FROM kpi_matriz_puestos") or 0)
     stats: Dict[str, Any] = {"puestos": n_puestos, "ramas": 0, "criterios": 0, "backfill_personal": 0}
@@ -1573,10 +1988,13 @@ def _normalizar_ramas_puestos_existentes_cursor(cur) -> None:
 def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
     """DDL idempotente + seed para PostgreSQL psycopg2."""
     asegurar_tablas_kpi_global_sync(conn)
-    sincronizar_tecnicos_default_kpi_global_sync(conn)
     with conn.cursor() as cur:
         for ddl in DDL_MATRIZ_PG:
             cur.execute(ddl)
+        _asegurar_colaboradores_corporativos_cursor(cur, dialect="pg")
+    conn.commit()
+    sincronizar_tecnicos_default_kpi_global_sync(conn)
+    with conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
         n_p = int(cur.fetchone()[0] or 0)
         stats: Dict[str, Any] = {"puestos": n_p, "ramas": 0, "criterios": 0}
@@ -1596,8 +2014,25 @@ def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[st
         cur.execute(ddl)
     cur.execute("PRAGMA table_info(kpi_global_personal)")
     cols_per = {str(r[1]).lower() for r in cur.fetchall()}
-    if "puestos_confirmados_admin" not in cols_per:
-        cur.execute("ALTER TABLE kpi_global_personal ADD COLUMN puestos_confirmados_admin INTEGER NOT NULL DEFAULT 0")
+    for col_name, col_ddl in (
+        ("puestos_confirmados_admin", "INTEGER NOT NULL DEFAULT 0"),
+        ("reporta_a_personal_id", "INTEGER"),
+        ("es_raiz_organigrama", "INTEGER NOT NULL DEFAULT 0"),
+        ("nivel_organigrama", "INTEGER NOT NULL DEFAULT 0"),
+        ("orden_organigrama", "INTEGER NOT NULL DEFAULT 0"),
+        ("etiqueta_organigrama", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in cols_per:
+            cur.execute(f"ALTER TABLE kpi_global_personal ADD COLUMN {col_name} {col_ddl}")
+    cur.execute("PRAGMA table_info(kpi_matriz_criterios)")
+    cols_cr = {str(r[1]).lower() for r in cur.fetchall()}
+    for col_name, col_ddl in (
+        ("meta_referencia", "TEXT NOT NULL DEFAULT ''"),
+        ("personal_id", "INTEGER"),
+    ):
+        if col_name not in cols_cr:
+            cur.execute(f"ALTER TABLE kpi_matriz_criterios ADD COLUMN {col_name} {col_ddl}")
+    _asegurar_colaboradores_corporativos_cursor(cur, dialect="sqlite")
     cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
     n_p = int(cur.fetchone()[0] or 0)
     stats: Dict[str, Any] = {"puestos": n_p, "ramas": 0, "criterios": 0}
@@ -1846,3 +2281,112 @@ class KpiMatrizDesktopRepo:
             return bytes(resp.content)
         self._raise_api_error(resp)
         return b""
+
+    # ── Alcance, Delegaciones, Métricas Personalizadas y Organigrama ──────────
+
+    def obtener_mi_alcance(self) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_mi_alcance()
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def listar_delegaciones(self) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_delegaciones()
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_delegaciones(self, evaluador_usuario_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_kpi_delegaciones(int(evaluador_usuario_id), payload)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def listar_metricas(self, personal_id: int, puesto_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_metricas(int(personal_id), int(puesto_id))
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def crear_metrica(self, personal_id: int, puesto_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.crear_kpi_metrica(int(personal_id), int(puesto_id), payload)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def editar_metrica(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        criterio_id: int,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.editar_kpi_metrica(int(personal_id), int(puesto_id), int(criterio_id), payload)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_metrica(
+        self,
+        personal_id: int,
+        puesto_id: int,
+        criterio_id: int,
+        *,
+        alcance: str = "COLABORADOR",
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_kpi_metrica(int(personal_id), int(puesto_id), int(criterio_id), alcance=alcance)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def obtener_organigrama(self, *, periodo: str = "") -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_organigrama(periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_nodo_organigrama(
+        self,
+        personal_id: int,
+        payload: Dict[str, Any],
+        *,
+        periodo: str = "",
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_nodo_organigrama(int(personal_id), payload, periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_estructura_organigrama(self, payload: Dict[str, Any], *, periodo: str = "") -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_estructura_organigrama(payload, periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def sincronizar_delegaciones_organigrama(self, payload: Dict[str, Any], *, periodo: str = "") -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.sincronizar_delegaciones_organigrama(payload, periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}

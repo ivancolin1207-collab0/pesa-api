@@ -447,6 +447,7 @@ def main() -> int:
                 id_tecnico      = usr.get("id_tecnico") or usr.get("id"),
                 jwt_token       = str(saved.get("token") or "").strip() or None,
                 refresh_token   = str(saved.get("refresh_token") or "").strip() or None,
+                tiene_acceso_kpi_global = bool(usr.get("tiene_acceso_kpi_global", False)),
             )
             if _global_session.is_authenticated and _global_session.username:
                 restored_session = saved

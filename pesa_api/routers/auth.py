@@ -39,6 +39,7 @@ class TokenResponse(BaseModel):
     rol: Optional[str] = None
     roles: Optional[list[str]] = None
     firma_digital: Optional[str] = None
+    tiene_acceso_kpi_global: bool = False
 
 
 def _parse_roles_list(rol_principal: str, roles_raw: Any) -> list[str]:
@@ -76,6 +77,19 @@ class UserProfile(BaseModel):
     access_token: Optional[str] = None
     renewed: bool = False
     expires_at: Optional[str] = None
+    tiene_acceso_kpi_global: bool = False
+
+
+async def _calcular_acceso_kpi_global_safe(user_dict: dict, db) -> bool:
+    try:
+        from pesa_api.core.security import es_admin
+        if es_admin(user_dict):
+            return True
+        from pesa_api.routers.kpi_matriz_router import obtener_alcance_kpi_global
+        alc = await obtener_alcance_kpi_global(user_dict, db)
+        return bool(alc.get("tiene_acceso", False))
+    except Exception:
+        return False
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -231,7 +245,11 @@ async def login(
     refresh = create_refresh_token(row["id"])
 
     firma = (row["firma_digital"] or "").strip() or None
-    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s)", usuario, row["id"], user_role, roles_list)
+    acceso_kpi = await _calcular_acceso_kpi_global_safe(
+        {"id": row["id"], "role": user_role, "roles": roles_list, "username": usuario},
+        db,
+    )
+    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s, kpi=%s)", usuario, row["id"], user_role, roles_list, acceso_kpi)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -243,6 +261,7 @@ async def login(
         rol=user_role,
         roles=roles_list,
         firma_digital=firma,
+        tiene_acceso_kpi_global=acceso_kpi,
     )
 
 
@@ -286,6 +305,10 @@ async def refresh_token_endpoint(
     })
     refresh = create_refresh_token(row["id"])
 
+    acceso_kpi = await _calcular_acceso_kpi_global_safe(
+        {"id": row["id"], "role": user_role, "roles": roles_list, "username": usuario},
+        db,
+    )
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -296,6 +319,7 @@ async def refresh_token_endpoint(
         usuario=usuario,
         rol=user_role,
         roles=roles_list,
+        tiene_acceso_kpi_global=acceso_kpi,
     )
 
 @router.get(
@@ -354,6 +378,7 @@ async def get_me(
 
     nombre_full = current_user.get("nombre_completo", "")
     role_val = current_user.get("role", "tecnico")
+    acceso_kpi = await _calcular_acceso_kpi_global_safe(dict(current_user), db)
     return UserProfile(
         id=uid,
         username=current_user.get("username", ""),
@@ -366,6 +391,7 @@ async def get_me(
         access_token=new_token,
         renewed=renewed,
         expires_at=expires_at_iso,
+        tiene_acceso_kpi_global=acceso_kpi,
     )
 
 @router.post(

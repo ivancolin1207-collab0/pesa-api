@@ -779,6 +779,7 @@ class LoginDialog(QDialog):
                             if isinstance(tok_res, dict) and tok_res.get("access_token"):
                                 user_dict["jwt_token"] = tok_res.get("access_token")
                                 user_dict["refresh_token"] = tok_res.get("refresh_token")
+                                user_dict["tiene_acceso_kpi_global"] = bool(tok_res.get("tiene_acceso_kpi_global", False))
                         except Exception:
                             pass
                         return user_dict
@@ -806,6 +807,7 @@ class LoginDialog(QDialog):
                     "id_tecnico": api_res.get("id_tecnico") or api_res.get("id"),
                     "jwt_token": api_res.get("access_token"),
                     "refresh_token": api_res.get("refresh_token"),
+                    "tiene_acceso_kpi_global": bool(api_res.get("tiene_acceso_kpi_global", False)),
                 }
         except Exception as exc_api:
             logger.warning("Fallback login API error: %s", exc_api)
@@ -851,6 +853,7 @@ class LoginDialog(QDialog):
                     id_tecnico      = user_data.get("id_tecnico"),
                     jwt_token       = jwt_tok,
                     refresh_token   = ref_tok,
+                    tiene_acceso_kpi_global = bool(user_data.get("tiene_acceso_kpi_global", False)),
                 )
         except Exception as exc:
             logger.error("Error configurando sesión: %s", exc)
@@ -872,6 +875,7 @@ class LoginDialog(QDialog):
                         "rol": user_data.get("rol", roles[0] if roles else "Técnico"),
                         "roles": roles,
                         "id_tecnico": user_data.get("id_tecnico"),
+                        "tiene_acceso_kpi_global": bool(user_data.get("tiene_acceso_kpi_global", False)),
                     },
                 )
             else:
