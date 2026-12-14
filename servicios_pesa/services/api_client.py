@@ -392,5 +392,190 @@ class ApiClient:
             detail = (resp.text or "")[:240]
         raise RuntimeError(f"HTTP {resp.status_code}: {detail or 'Error marcando envío externo'}")
 
+    # ── KPI Global Multi-Puesto y Multi-Rama (Matriz Excel) ──────────────────
+
+    def get_kpi_matriz(self, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.get("/api/kpi-global/matriz", timeout=timeout, retries=1)
+
+    def get_kpi_tablero(
+        self,
+        *,
+        periodo: str = "",
+        puesto_id: Optional[int] = None,
+        area: str = "",
+        q: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        if puesto_id is not None:
+            params["puesto_id"] = int(puesto_id)
+        if str(area or "").strip():
+            params["area"] = str(area).strip()
+        if str(q or "").strip():
+            params["q"] = str(q).strip()
+        return self.get("/api/kpi-global/tablero", params=params, timeout=timeout, retries=1)
+
+    def get_kpi_estado_colaborador(
+        self,
+        personal_id: int,
+        *,
+        periodo: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params = {"periodo": str(periodo).strip()} if str(periodo or "").strip() else {}
+        return self.get(
+            f"/api/kpi-global/evaluaciones/estado-colaborador/{int(personal_id)}",
+            params=params,
+            timeout=timeout,
+            retries=1,
+        )
+
+    def get_kpi_evaluaciones_matriz(
+        self,
+        *,
+        periodo: str = "",
+        personal_id: Optional[int] = None,
+        puesto_id: Optional[int] = None,
+        q: str = "",
+        page: int = 1,
+        limit: int = 35,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {"page": int(page), "limit": int(limit)}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        if personal_id is not None:
+            params["personal_id"] = int(personal_id)
+        if puesto_id is not None:
+            params["puesto_id"] = int(puesto_id)
+        if str(q or "").strip():
+            params["q"] = str(q).strip()
+        return self.get("/api/kpi-global/evaluaciones-matriz", params=params, timeout=timeout, retries=1)
+
+    def guardar_kpi_evaluacion_matriz(
+        self,
+        payload: dict[str, Any],
+        *,
+        eval_id: Optional[int] = None,
+        timeout: tuple[float, float] = (10.0, 30.0),
+    ):
+        if eval_id is not None:
+            return self.put(f"/api/kpi-global/evaluaciones-matriz/{int(eval_id)}", json_body=payload, timeout=timeout, retries=0)
+        return self.post("/api/kpi-global/evaluaciones-matriz", json_body=payload, timeout=timeout, retries=0)
+
+    def eliminar_kpi_evaluacion_matriz(self, eval_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.delete(f"/api/kpi-global/evaluaciones-matriz/{int(eval_id)}", timeout=timeout, retries=0)
+
+    def guardar_personal_kpi_matriz(
+        self,
+        payload: dict[str, Any],
+        *,
+        personal_id: Optional[int] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        if personal_id is not None:
+            return self.put(f"/api/admin/kpi-global/personal/{int(personal_id)}", json_body=payload, timeout=timeout, retries=0)
+        return self.post("/api/admin/kpi-global/personal", json_body=payload, timeout=timeout, retries=0)
+
+    def eliminar_personal_kpi_matriz(self, personal_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.delete(f"/api/admin/kpi-global/personal/{int(personal_id)}", timeout=timeout, retries=0)
+
+    def sincronizar_tecnicos_kpi_matriz(self, timeout: tuple[float, float] = (10.0, 30.0)):
+        return self.post("/api/admin/kpi-global/personal/sincronizar-tecnicos", json_body={}, timeout=timeout, retries=0)
+
+    def guardar_puesto_kpi_matriz(
+        self,
+        payload: dict[str, Any],
+        *,
+        puesto_id: Optional[int] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        if puesto_id is not None:
+            return self.put(f"/api/admin/kpi-global/matriz/puestos/{int(puesto_id)}", json_body=payload, timeout=timeout, retries=0)
+        return self.post("/api/admin/kpi-global/matriz/puestos", json_body=payload, timeout=timeout, retries=0)
+
+    def eliminar_puesto_kpi_matriz(self, puesto_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.delete(f"/api/admin/kpi-global/matriz/puestos/{int(puesto_id)}", timeout=timeout, retries=0)
+
+    def guardar_rama_kpi_matriz(
+        self,
+        payload: dict[str, Any],
+        *,
+        rama_id: Optional[int] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        if rama_id is not None:
+            return self.put(f"/api/admin/kpi-global/matriz/ramas/{int(rama_id)}", json_body=payload, timeout=timeout, retries=0)
+        return self.post("/api/admin/kpi-global/matriz/ramas", json_body=payload, timeout=timeout, retries=0)
+
+    def eliminar_rama_kpi_matriz(self, rama_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.delete(f"/api/admin/kpi-global/matriz/ramas/{int(rama_id)}", timeout=timeout, retries=0)
+
+    def guardar_criterio_kpi_matriz(
+        self,
+        payload: dict[str, Any],
+        *,
+        criterio_id: Optional[int] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        if criterio_id is not None:
+            return self.put(f"/api/admin/kpi-global/matriz/criterios/{int(criterio_id)}", json_body=payload, timeout=timeout, retries=0)
+        return self.post("/api/admin/kpi-global/matriz/criterios", json_body=payload, timeout=timeout, retries=0)
+
+    def eliminar_criterio_kpi_matriz(self, criterio_id: int, timeout: tuple[float, float] = (8.0, 25.0)):
+        return self.delete(f"/api/admin/kpi-global/matriz/criterios/{int(criterio_id)}", timeout=timeout, retries=0)
+
+    def importar_excel_kpi_matriz(
+        self,
+        filename: str,
+        file_bytes: bytes,
+        timeout: tuple[float, float] = (15.0, 60.0),
+    ):
+        return self.post(
+            "/api/admin/kpi-global/matriz/importar-excel",
+            files={
+                "archivo": (
+                    filename,
+                    file_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+            timeout=timeout,
+            retries=0,
+        )
+
+    def descargar_excel_kpi_matriz(
+        self,
+        *,
+        periodo: str = "",
+        puesto_id: Optional[int] = None,
+        timeout: tuple[float, float] = (12.0, 45.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        if puesto_id is not None:
+            params["puesto_id"] = int(puesto_id)
+        return self.get("/api/kpi-global/exportar-excel", params=params, timeout=timeout, retries=1)
+
+    def descargar_pdf_kpi_matriz(
+        self,
+        *,
+        periodo: str = "",
+        personal_id: Optional[int] = None,
+        puesto_id: Optional[int] = None,
+        timeout: tuple[float, float] = (12.0, 45.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        if personal_id is not None:
+            params["personal_id"] = int(personal_id)
+        if puesto_id is not None:
+            params["puesto_id"] = int(puesto_id)
+        return self.get("/api/kpi-global/exportar-pdf", params=params, timeout=timeout, retries=1)
+
 
 api_client = ApiClient()

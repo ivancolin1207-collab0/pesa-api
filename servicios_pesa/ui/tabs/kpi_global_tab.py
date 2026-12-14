@@ -1,5 +1,2518 @@
 # -*- coding: utf-8 -*-
-"""Re-exportación de KpiGlobalTab para compatibilidad con rutas `ui.tabs.*`."""
-from ui.widgets.kpi_global_tab import KpiGlobalTab
+"""
+ui/tabs/kpi_global_tab.py — Módulo `KPI Global` Multi-Puesto y Multi-Rama.
 
-__all__ = ["KpiGlobalTab"]
+Fuente oficial:
+  Matriz de Competencias y KPIs por Puesto - Básculas PESA (.xlsx)
+
+Arquitectura:
+  - 100% no bloqueante (`QThreadPool` + `SwrCache`, cero I/O en hilo gráfico).
+  - Estética Apple/Linear Dual (Modo Claro y Modo Oscuro, cero colores chillones, bordes neutros sin foco).
+  - Helper recursivo `_clear_layout(layout)` en toda reconstrucción dinámica (0 `NoneType deleteLater`).
+  - RBAC estricto: ADMIN, LOGISTICA y RECEPCION acceden (`TECNICO` oculto + 403);
+    edición de Matriz, Puestos, Ramas, Criterios, Personal, Importación Excel y borrado: SOLO ADMIN.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from PyQt6.QtCore import QDate, QObject, QRectF, QRunnable, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDateEdit,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from auth.session_context import es_admin, puede_acceder_kpi_global, session
+from services.kpi_global_service import ahora_mexico_naive, normalizar_nombre_clave
+from services.kpi_matriz_engine import (
+    KpiMatrizDesktopRepo,
+    calcular_evaluacion_puesto,
+    construir_estado_colaborador,
+)
+from services.ui_perf import SwrCache
+from ui.dialogs.kpi_matriz_dialogs import (
+    CriterioRubricaDialog,
+    PersonalPuestosDialog,
+    PuestoDialog,
+    RamaDialog,
+)
+from ui.theme import PALETTE, show_toast, theme_manager
+
+logger = logging.getLogger("ui.kpi_global_tab")
+
+
+def _clear_layout(layout) -> None:
+    """Limpia recursivamente widgets, sublayouts y spacers sin invocar deleteLater() sobre None."""
+    if layout is None:
+        return
+    while layout.count():
+        item = layout.takeAt(0)
+        if item is None:
+            continue
+        w = item.widget()
+        if w is not None:
+            w.setParent(None)
+            w.deleteLater()
+        else:
+            child_layout = item.layout()
+            if child_layout is not None:
+                _clear_layout(child_layout)
+
+
+def _theme_colors() -> Dict[str, str]:
+    is_dark = bool(getattr(theme_manager, "is_dark", False))
+    p = dict(PALETTE)
+    return {
+        "is_dark": "1" if is_dark else "0",
+        "canvas": p.get("canvas", "#111214" if is_dark else "#F5F5F7"),
+        "surface": p.get("surface", "#1C1C1E" if is_dark else "#FFFFFF"),
+        "elevated": p.get("surface_elevated", "#252528" if is_dark else "#F8FAFC"),
+        "muted": p.get("surface_muted", "#2C2C2E" if is_dark else "#F2F2F7"),
+        "border": p.get("border", "#38383A" if is_dark else "#E5E7EB"),
+        "tp": p.get("text_primary", "#F5F5F7" if is_dark else "#1D1D1F"),
+        "ts": p.get("text_secondary", "#98989D" if is_dark else "#6E6E73"),
+        "inp": "#2C2C2E" if is_dark else "#FFFFFF",
+        "brand": "#C8102E",
+        "brand_hover": "#A60D26",
+        "green": "#22C55E" if is_dark else "#16A34A",
+        "green_bg": "#112A1D" if is_dark else "#DCFCE7",
+        "green_fg": "#4ADE80" if is_dark else "#15803D",
+        "amber": "#FBBF24" if is_dark else "#D97706",
+        "amber_bg": "#2B2210" if is_dark else "#FEF3C7",
+        "amber_fg": "#FCD34D" if is_dark else "#B45309",
+        "red": "#F87171" if is_dark else "#C8102E",
+        "red_bg": "#2E1519" if is_dark else "#FEE2E2",
+        "red_fg": "#FCA5A5" if is_dark else "#B91C1C",
+    }
+
+
+def _sem_colors(sem: str, c: Dict[str, str]) -> tuple[str, str, str]:
+    s = str(sem or "").upper()
+    if s == "VERDE":
+        return c["green_bg"], c["green_fg"], c["green"]
+    if s == "AMARILLO":
+        return c["amber_bg"], c["amber_fg"], c["amber"]
+    if s == "SIN_DATOS":
+        return c["muted"], c["ts"], c["ts"]
+    return c["red_bg"], c["red_fg"], c["red"]
+
+
+def _sem_label(sem: str) -> str:
+    s = str(sem or "").upper()
+    if s == "VERDE":
+        return "Verde · Meta"
+    if s == "AMARILLO":
+        return "Amarillo · Mejora"
+    if s == "SIN_DATOS":
+        return "Pendiente"
+    return "Rojo · Prioritario"
+
+
+def _parse_rubrica(criterio: Dict[str, Any]) -> Dict[str, Any]:
+    raw = criterio.get("rubrica")
+    if isinstance(raw, dict):
+        return raw
+    raw_s = criterio.get("rubrica_json")
+    if isinstance(raw_s, dict):
+        return raw_s
+    if isinstance(raw_s, str) and raw_s.strip().startswith("{"):
+        try:
+            obj = json.loads(raw_s)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {}
+
+
+class _KpiSignals(QObject):
+    done = pyqtSignal(str, int, object, str)
+
+
+class _KpiWorker(QRunnable):
+    def __init__(self, tag: str, seq: int, fn: Callable[[], Any], bridge: _KpiSignals) -> None:
+        super().__init__()
+        self._tag = tag
+        self._seq = seq
+        self._fn = fn
+        self._bridge = bridge
+
+    def run(self) -> None:
+        res = None
+        err = ""
+        try:
+            res = self._fn()
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+            logger.debug("Worker %s error: %s", self._tag, err)
+        try:
+            self._bridge.done.emit(self._tag, self._seq, res, err)
+        except RuntimeError:
+            pass
+
+
+class _ComplianceRingWidget(QWidget):
+    """Anillo vectorial limpio con QPainter mostrando % Cumplimiento y Promedio 1–5."""
+
+    def __init__(self, size_px: int = 116, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.setFixedSize(size_px, size_px)
+        self._pct: float = 0.0
+        self._sub_txt: str = "—"
+        self._sem: str = "SIN_DATOS"
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_value(self, pct: float, sub_txt: str = "", sem: str = "SIN_DATOS") -> None:
+        self._pct = max(0.0, float(pct or 0.0))
+        self._sub_txt = str(sub_txt or "")
+        self._sem = str(sem or "SIN_DATOS")
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        c = _theme_colors()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w, h = float(self.width()), float(self.height())
+        pad = 9.0
+        rect = QRectF(pad, pad, w - 2.0 * pad, h - 2.0 * pad)
+
+        track_pen = QPen(QColor(c["border"]), 7.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(track_pen)
+        p.drawArc(rect, 0, 360 * 16)
+
+        if self._sem != "SIN_DATOS":
+            _, _, fg_hex = _sem_colors(self._sem, c)
+            sweep_pct = min(100.0, max(0.0, self._pct))
+            span = int(-360.0 * (sweep_pct / 100.0) * 16)
+            arc_pen = QPen(QColor(fg_hex), 7.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(arc_pen)
+            p.drawArc(rect, 90 * 16, span)
+
+        p.setPen(QColor(c["tp"]))
+        f_main = p.font()
+        f_main.setPointSize(14)
+        f_main.setBold(True)
+        p.setFont(f_main)
+        main_txt = f"{self._pct:.1f}%" if self._sem != "SIN_DATOS" else "—"
+        p.drawText(QRectF(0.0, h * 0.25, w, h * 0.34), Qt.AlignmentFlag.AlignCenter, main_txt)
+
+        if self._sub_txt:
+            p.setPen(QColor(c["ts"]))
+            f_sub = p.font()
+            f_sub.setPointSize(8)
+            f_sub.setBold(False)
+            p.setFont(f_sub)
+            p.drawText(QRectF(4.0, h * 0.56, w - 8.0, h * 0.24), Qt.AlignmentFlag.AlignCenter, self._sub_txt)
+        p.end()
+
+
+class _KpiSummaryCard(QFrame):
+    """Tarjeta KPI ejecutiva Apple/Linear sin cortes ni colores pastel."""
+
+    def __init__(self, titulo: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self.setFixedHeight(86)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 14, 0)
+        lay.setSpacing(12)
+
+        self._accent = QFrame()
+        self._accent.setFixedWidth(4)
+        lay.addWidget(self._accent)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 10, 0, 10)
+        body.setSpacing(2)
+
+        self._lbl_title = QLabel(titulo.upper())
+        self._lbl_value = QLabel("—")
+        self._lbl_sub = QLabel("")
+
+        body.addWidget(self._lbl_title)
+        body.addWidget(self._lbl_value)
+        body.addWidget(self._lbl_sub)
+        lay.addLayout(body, 1)
+
+        self._accent_color = "#6E6E73"
+        self.apply_theme()
+
+    def set_data(self, value: str, subtitle: str = "", accent_color: str = "#6E6E73") -> None:
+        self._lbl_value.setText(str(value or "—"))
+        self._lbl_sub.setText(str(subtitle or ""))
+        self._accent_color = accent_color
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        c = _theme_colors()
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
+        )
+        self._accent.setStyleSheet(
+            f"background-color: {self._accent_color}; border: none;"
+            " border-top-left-radius: 10px; border-bottom-left-radius: 10px;"
+        )
+        self._lbl_title.setStyleSheet(
+            f"color: {c['ts']}; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; border: none; background: transparent;"
+        )
+        self._lbl_value.setStyleSheet(
+            f"color: {c['tp']}; font-size: 18px; font-weight: 700; border: none; background: transparent;"
+        )
+        self._lbl_sub.setStyleSheet(
+            f"color: {c['ts']}; font-size: 11px; border: none; background: transparent;"
+        )
+
+
+class KpiGlobalTab(QWidget):
+    """Módulo completo `KPI Global` Multi-Puesto y Multi-Rama desde Matriz Excel."""
+
+    def __init__(
+        self,
+        repo: Optional[KpiMatrizDesktopRepo] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._repo = repo or KpiMatrizDesktopRepo()
+        self._swr = SwrCache(ttl_seconds=20.0)
+        self._signals = _KpiSignals(self)
+        self._signals.done.connect(self._on_worker_done)
+        self._seq: Dict[str, int] = {}
+
+        # Estado de datos en memoria
+        self._matriz_data: Dict[str, Any] = {}
+        self._tablero_data: Dict[str, Any] = {}
+        self._historial_data: Dict[str, Any] = {}
+        self._estado_colab: Optional[Dict[str, Any]] = None
+
+        self._puestos: List[Dict[str, Any]] = []
+        self._puestos_by_id: Dict[int, Dict[str, Any]] = {}
+        self._personal: List[Dict[str, Any]] = []
+        self._usuarios_pesa: List[Dict[str, Any]] = []
+        self._periodos: List[str] = []
+        self._areas: List[str] = []
+
+        # Selección activa Tablero
+        self._selected_ranking_row: Optional[Dict[str, Any]] = None
+        self._selected_detail_puesto_id: Optional[int] = None  # None = Consolidado
+
+        # Estado de captura en Evaluar Personal
+        self._editing_eval_id: Optional[int] = None
+        self._eval_puesto_id: Optional[int] = None
+        self._eval_criterio_inputs: Dict[int, Dict[str, Any]] = {}
+        self._eval_rama_summary_lbls: Dict[int, QLabel] = {}
+        self._eval_advance_next_pending: bool = False
+        self._pending_select_puesto_id: Optional[int] = None
+        self._pending_load_details: Optional[Dict[int, Dict[str, Any]]] = None
+
+        self._build_ui()
+        self.apply_theme()
+
+        try:
+            import weakref as _wr
+            _wself = _wr.ref(self)
+
+            def _tm_cb(is_dark: bool = False) -> None:
+                obj = _wself()
+                if obj is not None:
+                    try:
+                        obj.apply_theme(is_dark)
+                    except RuntimeError:
+                        pass
+
+            self._tm_cb = _tm_cb
+            theme_manager.subscribe(_tm_cb)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_admin_user() -> bool:
+        try:
+            if session and session.is_authenticated:
+                return bool(session.has_role("admin") or es_admin(session))
+            return False
+        except Exception:
+            return False
+
+    def _next_seq(self, tag: str) -> int:
+        val = int(self._seq.get(tag, 0)) + 1
+        self._seq[tag] = val
+        return val
+
+    def _run_bg(self, tag: str, fn: Callable[[], Any]) -> None:
+        seq = self._next_seq(tag)
+        QThreadPool.globalInstance().start(_KpiWorker(tag, seq, fn, self._signals))
+
+    def _on_theme_changed(self, _is_dark: bool = False) -> None:
+        self.apply_theme()
+
+    def clear_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+        self._matriz_data = {}
+        self._tablero_data = {}
+        self._historial_data = {}
+        self._estado_colab = None
+
+    def invalidate_swr_cache(self) -> None:
+        self._swr.invalidate(drop_data=True)
+
+    def on_tab_activated(self) -> None:
+        self._sync_rbac_tabs()
+        if not self._matriz_data:
+            self.recargar_todo()
+        else:
+            if self._tablero_data:
+                self._apply_tablero_data(self._tablero_data)
+            if self._swr.is_stale():
+                self._cargar_tablero_async()
+
+    # ── Construcción UI ───────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(12)
+
+        # Cabecera de 1 fila limpia
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self._lbl_title = QLabel("KPI Global")
+        self._lbl_subtitle = QLabel("Evaluación Multi-Puesto y Multi-Rama basada en la Matriz oficial de Básculas PESA")
+        title_col.addWidget(self._lbl_title)
+        title_col.addWidget(self._lbl_subtitle)
+        hdr.addLayout(title_col, 1)
+
+        self._btn_exp_pdf = QPushButton("Exportar PDF")
+        self._btn_exp_pdf.setFixedHeight(34)
+        self._btn_exp_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_exp_pdf.clicked.connect(self._on_export_pdf)
+
+        self._btn_exp_xlsx = QPushButton("Exportar Excel")
+        self._btn_exp_xlsx.setFixedHeight(34)
+        self._btn_exp_xlsx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_exp_xlsx.clicked.connect(self._on_export_excel)
+
+        self._btn_new_eval = QPushButton("+ Evaluar Personal")
+        self._btn_new_eval.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_new_eval.setFixedHeight(34)
+        self._btn_new_eval.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_new_eval.clicked.connect(lambda: self._ir_a_evaluar())
+
+        hdr.addWidget(self._btn_exp_pdf)
+        hdr.addWidget(self._btn_exp_xlsx)
+        hdr.addWidget(self._btn_new_eval)
+        root.addLayout(hdr)
+
+        # Sub-pestañas principales
+        self._tabs = QTabWidget()
+        self._tabs.currentChanged.connect(self._on_subtab_changed)
+
+        self._tab_tablero = self._build_tab_tablero()
+        self._tab_evaluar = self._build_tab_evaluar()
+        self._tab_historial = self._build_tab_historial()
+        self._tab_matriz = self._build_tab_matriz_admin()
+
+        self._tabs.addTab(self._tab_tablero, "Tablero y Ranking")
+        self._tabs.addTab(self._tab_evaluar, "Evaluar Personal")
+        self._tabs.addTab(self._tab_historial, "Historial de Evaluaciones")
+        self._tabs.addTab(self._tab_matriz, "Matriz, Puestos y Personal")
+
+        root.addWidget(self._tabs, 1)
+        self._sync_rbac_tabs()
+
+    def _sync_rbac_tabs(self) -> None:
+        is_adm = self._is_admin_user()
+        if hasattr(self, "_tabs"):
+            self._tabs.setTabVisible(3, is_adm)
+            if not is_adm and self._tabs.currentIndex() == 3:
+                self._tabs.setCurrentIndex(0)
+        if hasattr(self, "_btn_exp_pdf"):
+            can_access = True
+            try:
+                if session and session.is_authenticated:
+                    can_access = puede_acceder_kpi_global(session)
+            except Exception:
+                pass
+            self._btn_new_eval.setVisible(can_access)
+
+    # ── Pestaña 1: Tablero y Ranking ──────────────────────────────────────────
+
+    def _build_tab_tablero(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(10)
+
+        # Filtros compactos
+        filt = QFrame()
+        filt.setObjectName("kg_filt_bar")
+        fl = QHBoxLayout(filt)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(8)
+
+        self._cmb_t_periodo = QComboBox()
+        self._cmb_t_periodo.setFixedHeight(32)
+        self._cmb_t_periodo.setMinimumWidth(140)
+        self._cmb_t_periodo.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
+
+        self._cmb_t_puesto = QComboBox()
+        self._cmb_t_puesto.setFixedHeight(32)
+        self._cmb_t_puesto.setMinimumWidth(195)
+        self._cmb_t_puesto.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
+
+        self._cmb_t_area = QComboBox()
+        self._cmb_t_area.setFixedHeight(32)
+        self._cmb_t_area.setMinimumWidth(140)
+        self._cmb_t_area.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
+
+        self._inp_t_buscar = QLineEdit()
+        self._inp_t_buscar.setFixedHeight(32)
+        self._inp_t_buscar.setPlaceholderText("Buscar colaborador o puesto...")
+        self._inp_t_buscar.returnPressed.connect(self._cargar_tablero_async)
+
+        self._btn_t_refresh = QPushButton("Actualizar")
+        self._btn_t_refresh.setFixedHeight(32)
+        self._btn_t_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_t_refresh.clicked.connect(lambda: self.recargar_todo())
+
+        fl.addWidget(QLabel("Periodo:"))
+        fl.addWidget(self._cmb_t_periodo)
+        fl.addWidget(QLabel("Puesto:"))
+        fl.addWidget(self._cmb_t_puesto)
+        fl.addWidget(QLabel("Área:"))
+        fl.addWidget(self._cmb_t_area)
+        fl.addWidget(self._inp_t_buscar, 1)
+        fl.addWidget(self._btn_t_refresh)
+        lay.addWidget(filt)
+
+        # 4 Tarjetas KPI ejecutivas (exclusivamente en Tablero)
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self._card_prom = _KpiSummaryCard("Cumplimiento Equipo")
+        self._card_mejor = _KpiSummaryCard("Mejor Desempeño")
+        self._card_cob = _KpiSummaryCard("Cobertura Evaluaciones")
+        self._card_sem = _KpiSummaryCard("Semáforo Global")
+        for crd in (self._card_prom, self._card_mejor, self._card_cob, self._card_sem):
+            kpi_row.addWidget(crd, 1)
+        lay.addLayout(kpi_row)
+
+        # Master-Detail 58% / 42%
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(8)
+
+        # Tabla izquierda
+        self._tbl_ranking = QTableWidget(0, 7)
+        self._tbl_ranking.setHorizontalHeaderLabels([
+            "#", "COLABORADOR", "PUESTOS ASIGNADOS", "COBERTURA", "PROM. GLOBAL", "% CUMPL.", "ESTADO",
+        ])
+        self._tbl_ranking.verticalHeader().setVisible(False)
+        self._tbl_ranking.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl_ranking.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._tbl_ranking.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl_ranking.setShowGrid(False)
+        self._tbl_ranking.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._tbl_ranking.itemSelectionChanged.connect(self._on_ranking_selection_changed)
+
+        hh = self._tbl_ranking.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self._tbl_ranking.setColumnWidth(0, 38)
+        self._tbl_ranking.setColumnWidth(1, 185)
+        self._tbl_ranking.setColumnWidth(3, 76)
+        self._tbl_ranking.setColumnWidth(4, 92)
+        self._tbl_ranking.setColumnWidth(5, 86)
+        self._tbl_ranking.setColumnWidth(6, 114)
+
+        # Panel derecho (Detail en QScrollArea)
+        self._detail_card = QFrame()
+        self._detail_card.setObjectName("kg_detail_card")
+        dc_lay = QVBoxLayout(self._detail_card)
+        dc_lay.setContentsMargins(0, 0, 0, 0)
+        dc_lay.setSpacing(0)
+
+        det_scroll = QScrollArea()
+        det_scroll.setWidgetResizable(True)
+        det_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        det_body = QWidget()
+        self._detail_root_lay = QVBoxLayout(det_body)
+        self._detail_root_lay.setContentsMargins(16, 14, 16, 14)
+        self._detail_root_lay.setSpacing(10)
+        det_scroll.setWidget(det_body)
+        dc_lay.addWidget(det_scroll)
+
+        split.addWidget(self._tbl_ranking)
+        split.addWidget(self._detail_card)
+        split.setStretchFactor(0, 58)
+        split.setStretchFactor(1, 42)
+        split.setSizes([720, 520])
+
+        lay.addWidget(split, 1)
+        return w
+
+    # ── Pestaña 2: Evaluar Personal ───────────────────────────────────────────
+
+    def _build_tab_evaluar(self) -> QWidget:
+        w = QWidget()
+        root = QVBoxLayout(w)
+        root.setContentsMargins(0, 10, 0, 0)
+        root.setSpacing(10)
+
+        # Selector superior de contexto
+        ctx = QFrame()
+        ctx.setObjectName("kg_eval_ctx")
+        grid = QGridLayout(ctx)
+        grid.setContentsMargins(14, 10, 14, 10)
+        grid.setSpacing(8)
+
+        lbl_col = QLabel("Colaborador *")
+        lbl_col.setStyleSheet("font-size: 11px; font-weight: 700;")
+        lbl_per = QLabel("Periodo (YYYY-MM)")
+        lbl_per.setStyleSheet("font-size: 11px; font-weight: 700;")
+        lbl_fch = QLabel("Fecha de evaluación")
+        lbl_fch.setStyleSheet("font-size: 11px; font-weight: 700;")
+        lbl_fol = QLabel("Folio / Referencia (opcional)")
+        lbl_fol.setStyleSheet("font-size: 11px; font-weight: 700;")
+
+        self._cmb_e_colab = QComboBox()
+        self._cmb_e_colab.setFixedHeight(32)
+        self._cmb_e_colab.currentIndexChanged.connect(lambda _i: self._on_eval_colab_changed())
+
+        self._cmb_e_periodo = QComboBox()
+        self._cmb_e_periodo.setFixedHeight(32)
+        self._cmb_e_periodo.setEditable(True)
+        self._cmb_e_periodo.currentTextChanged.connect(lambda _t: self._on_eval_periodo_changed())
+
+        self._date_e = QDateEdit()
+        self._date_e.setCalendarPopup(True)
+        self._date_e.setDisplayFormat("yyyy-MM-dd")
+        self._date_e.setDate(QDate.currentDate())
+        self._date_e.setFixedHeight(32)
+
+        self._inp_e_folio = QLineEdit()
+        self._inp_e_folio.setFixedHeight(32)
+        self._inp_e_folio.setPlaceholderText("Ej. OS-26-921 o Evaluación Mensual")
+
+        grid.addWidget(lbl_col, 0, 0)
+        grid.addWidget(lbl_per, 0, 1)
+        grid.addWidget(lbl_fch, 0, 2)
+        grid.addWidget(lbl_fol, 0, 3)
+        grid.addWidget(self._cmb_e_colab, 1, 0)
+        grid.addWidget(self._cmb_e_periodo, 1, 1)
+        grid.addWidget(self._date_e, 1, 2)
+        grid.addWidget(self._inp_e_folio, 1, 3)
+        grid.setColumnStretch(0, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(3, 2)
+
+        lbl_puestos = QLabel("Puestos asignados a este colaborador (clic para evaluar cada puesto independiente):")
+        lbl_puestos.setStyleSheet("font-size: 11px; font-weight: 700;")
+        grid.addWidget(lbl_puestos, 2, 0, 1, 4)
+
+        self._eval_pills_host = QWidget()
+        self._eval_pills_lay = QHBoxLayout(self._eval_pills_host)
+        self._eval_pills_lay.setContentsMargins(0, 0, 0, 0)
+        self._eval_pills_lay.setSpacing(8)
+        grid.addWidget(self._eval_pills_host, 3, 0, 1, 4)
+        root.addWidget(ctx)
+
+        # Split principal 65% captura / 35% resumen en vivo
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        form_w = QWidget()
+        form_lay = QVBoxLayout(form_w)
+        form_lay.setContentsMargins(0, 0, 6, 0)
+        form_lay.setSpacing(10)
+
+        self._eval_ramas_lay = QVBoxLayout()
+        self._eval_ramas_lay.setSpacing(10)
+        form_lay.addLayout(self._eval_ramas_lay)
+
+        self._obs_card = QFrame()
+        self._obs_card.setObjectName("kg_obs_card")
+        ol = QVBoxLayout(self._obs_card)
+        ol.setContentsMargins(14, 10, 14, 10)
+        ol.setSpacing(6)
+        lbl_obs = QLabel("Observaciones Técnicas y Plan de Acción")
+        lbl_obs.setStyleSheet("font-size: 12px; font-weight: 700;")
+        self._inp_e_obs = QPlainTextEdit()
+        self._inp_e_obs.setFixedHeight(68)
+        self._inp_e_obs.setPlaceholderText("Anota acuerdos de capacitación, fortalezas destacadas o seguimiento...")
+        ol.addWidget(lbl_obs)
+        ol.addWidget(self._inp_e_obs)
+        form_lay.addWidget(self._obs_card)
+        form_lay.addStretch()
+        scroll.setWidget(form_w)
+
+        # Panel derecho resumen en vivo
+        self._live_card = QFrame()
+        self._live_card.setObjectName("kg_live_card")
+        ll = QVBoxLayout(self._live_card)
+        ll.setContentsMargins(16, 14, 16, 14)
+        ll.setSpacing(10)
+
+        self._lbl_live_title = QLabel("Cálculo en Vivo del Puesto")
+        self._lbl_live_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self._lbl_live_puesto = QLabel("Selecciona un puesto asignado")
+        ll.addWidget(self._lbl_live_title)
+        ll.addWidget(self._lbl_live_puesto)
+
+        ring_row = QHBoxLayout()
+        ring_row.addStretch()
+        self._eval_ring = _ComplianceRingWidget(118, self._live_card)
+        ring_row.addWidget(self._eval_ring)
+        ring_row.addStretch()
+        ll.addLayout(ring_row)
+
+        self._lbl_live_stats = QLabel("Prom. Global: —  ·  NR: —  ·  0 / 0 criterios")
+        self._lbl_live_stats.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ll.addWidget(self._lbl_live_stats)
+
+        self._lbl_live_sem = QLabel("Sin calificaciones")
+        self._lbl_live_sem.setProperty("pesa_skip_qss_adapt", True)
+        self._lbl_live_sem.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_live_sem.setFixedHeight(26)
+        ll.addWidget(self._lbl_live_sem)
+
+        self._eval_live_ramas_lay = QVBoxLayout()
+        self._eval_live_ramas_lay.setSpacing(6)
+        ll.addLayout(self._eval_live_ramas_lay)
+
+        lbl_oth = QLabel("Otros puestos de este colaborador:")
+        lbl_oth.setStyleSheet("font-size: 11.5px; font-weight: 700; margin-top: 4px;")
+        ll.addWidget(lbl_oth)
+
+        self._eval_other_puestos_lay = QVBoxLayout()
+        self._eval_other_puestos_lay.setSpacing(4)
+        ll.addLayout(self._eval_other_puestos_lay)
+        ll.addStretch()
+
+        # Acciones inferiores del panel derecho
+        self._btn_e_save_next = QPushButton("Guardar y Evaluar Siguiente Puesto →")
+        self._btn_e_save_next.setFixedHeight(34)
+        self._btn_e_save_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_e_save_next.setVisible(False)
+        self._btn_e_save_next.clicked.connect(lambda: self._guardar_evaluacion(advance_next=True))
+        ll.addWidget(self._btn_e_save_next)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._btn_e_clear = QPushButton("Limpiar")
+        self._btn_e_clear.setFixedHeight(36)
+        self._btn_e_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_e_clear.clicked.connect(self._limpiar_formulario_eval)
+
+        self._btn_e_save = QPushButton("Guardar Evaluación")
+        self._btn_e_save.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_e_save.setFixedHeight(36)
+        self._btn_e_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_e_save.clicked.connect(lambda: self._guardar_evaluacion(advance_next=False))
+
+        btn_row.addWidget(self._btn_e_clear, 1)
+        btn_row.addWidget(self._btn_e_save, 2)
+        ll.addLayout(btn_row)
+
+        split.addWidget(scroll)
+        split.addWidget(self._live_card)
+        split.setStretchFactor(0, 65)
+        split.setStretchFactor(1, 35)
+        split.setSizes([780, 420])
+        root.addWidget(split, 1)
+        return w
+
+    # ── Pestaña 3: Historial de Evaluaciones ──────────────────────────────────
+
+    def _build_tab_historial(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(10)
+
+        filt = QFrame()
+        filt.setObjectName("kg_hist_filt")
+        fl = QHBoxLayout(filt)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(8)
+
+        self._cmb_h_periodo = QComboBox()
+        self._cmb_h_periodo.setFixedHeight(32)
+        self._cmb_h_periodo.setMinimumWidth(140)
+        self._cmb_h_periodo.currentIndexChanged.connect(lambda _i: self._cargar_historial_async())
+
+        self._cmb_h_colab = QComboBox()
+        self._cmb_h_colab.setFixedHeight(32)
+        self._cmb_h_colab.setMinimumWidth(185)
+        self._cmb_h_colab.currentIndexChanged.connect(lambda _i: self._cargar_historial_async())
+
+        self._cmb_h_puesto = QComboBox()
+        self._cmb_h_puesto.setFixedHeight(32)
+        self._cmb_h_puesto.setMinimumWidth(185)
+        self._cmb_h_puesto.currentIndexChanged.connect(lambda _i: self._cargar_historial_async())
+
+        self._inp_h_buscar = QLineEdit()
+        self._inp_h_buscar.setFixedHeight(32)
+        self._inp_h_buscar.setPlaceholderText("Buscar folio u observaciones...")
+        self._inp_h_buscar.returnPressed.connect(self._cargar_historial_async)
+
+        btn_h_ref = QPushButton("Actualizar")
+        btn_h_ref.setFixedHeight(32)
+        btn_h_ref.clicked.connect(self._cargar_historial_async)
+
+        fl.addWidget(QLabel("Periodo:"))
+        fl.addWidget(self._cmb_h_periodo)
+        fl.addWidget(QLabel("Colaborador:"))
+        fl.addWidget(self._cmb_h_colab)
+        fl.addWidget(QLabel("Puesto:"))
+        fl.addWidget(self._cmb_h_puesto)
+        fl.addWidget(self._inp_h_buscar, 1)
+        fl.addWidget(btn_h_ref)
+        lay.addWidget(filt)
+
+        self._tbl_historial = QTableWidget(0, 9)
+        self._tbl_historial.setHorizontalHeaderLabels([
+            "FECHA", "PERIODO", "COLABORADOR", "PUESTO EVALUADO", "RAMAS (RESUMEN)",
+            "PROM.", "% CUMPL.", "EVALUADOR", "ACCIONES",
+        ])
+        self._tbl_historial.verticalHeader().setVisible(False)
+        self._tbl_historial.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl_historial.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl_historial.setShowGrid(False)
+        self._tbl_historial.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        hh = self._tbl_historial.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
+        self._tbl_historial.setColumnWidth(0, 92)
+        self._tbl_historial.setColumnWidth(1, 76)
+        self._tbl_historial.setColumnWidth(2, 165)
+        self._tbl_historial.setColumnWidth(3, 165)
+        self._tbl_historial.setColumnWidth(5, 68)
+        self._tbl_historial.setColumnWidth(6, 78)
+        self._tbl_historial.setColumnWidth(7, 130)
+        self._tbl_historial.setColumnWidth(8, 152)
+
+        lay.addWidget(self._tbl_historial, 1)
+        return w
+
+    # ── Pestaña 4: Matriz, Puestos y Personal (Solo ADMIN) ────────────────────
+
+    def _build_tab_matriz_admin(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(10)
+
+        self._subtabs_admin = QTabWidget()
+
+        # Sub-pestaña 1: Personal y Puestos Asignados
+        sub1 = QWidget()
+        s1_lay = QVBoxLayout(sub1)
+        s1_lay.setContentsMargins(0, 10, 0, 0)
+        s1_lay.setSpacing(10)
+
+        bar_p = QHBoxLayout()
+        bar_p.setSpacing(8)
+        self._inp_adm_buscar_per = QLineEdit()
+        self._inp_adm_buscar_per.setFixedHeight(34)
+        self._inp_adm_buscar_per.setPlaceholderText("Buscar colaborador o puesto asignado...")
+        self._inp_adm_buscar_per.textChanged.connect(lambda _t: self._render_admin_personal())
+
+        self._btn_adm_sync = QPushButton("Sincronizar Técnicos PESA")
+        self._btn_adm_sync.setFixedHeight(34)
+        self._btn_adm_sync.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_adm_sync.clicked.connect(self._on_sync_tecnicos)
+
+        self._btn_adm_add_per = QPushButton("+ Agregar Colaborador")
+        self._btn_adm_add_per.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_adm_add_per.setFixedHeight(34)
+        self._btn_adm_add_per.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_adm_add_per.clicked.connect(lambda: self._on_edit_personal(None))
+
+        bar_p.addWidget(self._inp_adm_buscar_per, 1)
+        bar_p.addWidget(self._btn_adm_sync)
+        bar_p.addWidget(self._btn_adm_add_per)
+        s1_lay.addLayout(bar_p)
+
+        self._tbl_adm_personal = QTableWidget(0, 5)
+        self._tbl_adm_personal.setHorizontalHeaderLabels([
+            "COLABORADOR", "USUARIO PESA", "PUESTOS ASIGNADOS (MULTI-PUESTO)", "ESTADO", "ACCIONES",
+        ])
+        self._tbl_adm_personal.verticalHeader().setVisible(False)
+        self._tbl_adm_personal.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl_adm_personal.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl_adm_personal.setShowGrid(False)
+        self._tbl_adm_personal.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        hh1 = self._tbl_adm_personal.horizontalHeader()
+        hh1.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hh1.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hh1.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh1.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        hh1.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self._tbl_adm_personal.setColumnWidth(0, 220)
+        self._tbl_adm_personal.setColumnWidth(1, 185)
+        self._tbl_adm_personal.setColumnWidth(3, 95)
+        self._tbl_adm_personal.setColumnWidth(4, 232)
+        s1_lay.addWidget(self._tbl_adm_personal, 1)
+
+        # Sub-pestaña 2: Puestos, Ramas y Criterios (Matriz)
+        sub2 = QWidget()
+        s2_lay = QVBoxLayout(sub2)
+        s2_lay.setContentsMargins(0, 10, 0, 0)
+        s2_lay.setSpacing(10)
+
+        bar_m = QHBoxLayout()
+        bar_m.setSpacing(8)
+        bar_m.addWidget(QLabel("Puesto:"))
+        self._cmb_adm_puesto = QComboBox()
+        self._cmb_adm_puesto.setFixedHeight(34)
+        self._cmb_adm_puesto.setMinimumWidth(250)
+        self._cmb_adm_puesto.currentIndexChanged.connect(lambda _i: self._render_admin_matriz_puesto())
+
+        self._btn_adm_new_puesto = QPushButton("+ Nuevo Puesto")
+        self._btn_adm_new_puesto.setFixedHeight(34)
+        self._btn_adm_new_puesto.clicked.connect(lambda: self._on_edit_puesto(None))
+
+        self._btn_adm_edit_puesto = QPushButton("Editar Puesto")
+        self._btn_adm_edit_puesto.setFixedHeight(34)
+        self._btn_adm_edit_puesto.clicked.connect(self._on_edit_selected_puesto)
+
+        self._btn_adm_del_puesto = QPushButton("Eliminar Puesto")
+        self._btn_adm_del_puesto.setFixedHeight(34)
+        self._btn_adm_del_puesto.clicked.connect(self._on_delete_selected_puesto)
+
+        self._btn_adm_import_xlsx = QPushButton("Importar / Actualizar desde Excel (.xlsx)")
+        self._btn_adm_import_xlsx.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_adm_import_xlsx.setFixedHeight(34)
+        self._btn_adm_import_xlsx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_adm_import_xlsx.clicked.connect(self._on_importar_excel)
+
+        bar_m.addWidget(self._cmb_adm_puesto)
+        bar_m.addWidget(self._btn_adm_new_puesto)
+        bar_m.addWidget(self._btn_adm_edit_puesto)
+        bar_m.addWidget(self._btn_adm_del_puesto)
+        bar_m.addStretch()
+        bar_m.addWidget(self._btn_adm_import_xlsx)
+        s2_lay.addLayout(bar_m)
+
+        # Cabecera del puesto seleccionado + botón + Nueva Rama
+        info_m = QHBoxLayout()
+        self._lbl_adm_puesto_meta = QLabel("")
+        self._btn_adm_add_rama = QPushButton("+ Nueva Rama")
+        self._btn_adm_add_rama.setFixedHeight(30)
+        self._btn_adm_add_rama.clicked.connect(lambda: self._on_edit_rama(None))
+        info_m.addWidget(self._lbl_adm_puesto_meta, 1)
+        info_m.addWidget(self._btn_adm_add_rama)
+        s2_lay.addLayout(info_m)
+
+        sc_m = QScrollArea()
+        sc_m.setWidgetResizable(True)
+        sc_m.setFrameShape(QFrame.Shape.NoFrame)
+        sc_m_body = QWidget()
+        self._cfg_ramas_lay = QVBoxLayout(sc_m_body)
+        self._cfg_ramas_lay.setContentsMargins(0, 0, 6, 0)
+        self._cfg_ramas_lay.setSpacing(12)
+        sc_m.setWidget(sc_m_body)
+        s2_lay.addWidget(sc_m, 1)
+
+        self._subtabs_admin.addTab(sub1, "Personal y Puestos Asignados")
+        self._subtabs_admin.addTab(sub2, "Puestos, Ramas y Criterios (Matriz)")
+        lay.addWidget(self._subtabs_admin, 1)
+        return w
+
+    # ── Carga asíncrona y handlers ────────────────────────────────────────────
+
+    def recargar_todo(self) -> None:
+        self._run_bg("matriz", self._repo.obtener_matriz)
+
+    def _cargar_tablero_async(self) -> None:
+        per = str(self._cmb_t_periodo.currentData() or "")
+        pid = self._cmb_t_puesto.currentData()
+        area = str(self._cmb_t_area.currentData() or "")
+        q = self._inp_t_buscar.text().strip()
+        self._run_bg(
+            "tablero",
+            lambda: self._repo.obtener_tablero(periodo=per, puesto_id=pid, area=area, q=q),
+        )
+
+    def _cargar_historial_async(self) -> None:
+        per = str(self._cmb_h_periodo.currentData() or "")
+        emp_id = self._cmb_h_colab.currentData()
+        pid = self._cmb_h_puesto.currentData()
+        q = self._inp_h_buscar.text().strip()
+        self._run_bg(
+            "historial",
+            lambda: self._repo.listar_evaluaciones(periodo=per, personal_id=emp_id, puesto_id=pid, q=q),
+        )
+
+    def _cargar_estado_colab_async(self) -> None:
+        eid = self._cmb_e_colab.currentData()
+        if eid is None:
+            return
+        per = self._cmb_e_periodo.currentText().strip() or ahora_mexico_naive().strftime("%Y-%m")
+        self._run_bg(
+            "estado_colab",
+            lambda: self._repo.obtener_estado_colaborador(int(eid), periodo=per),
+        )
+
+    def _on_subtab_changed(self, idx: int) -> None:
+        if idx == 0 and not self._tablero_data:
+            self._cargar_tablero_async()
+        elif idx == 1 and self._estado_colab is None:
+            self._cargar_estado_colab_async()
+        elif idx == 2:
+            self._cargar_historial_async()
+        elif idx == 3:
+            self._render_admin_personal()
+            self._render_admin_matriz_puesto()
+
+    def _on_worker_done(self, tag: str, seq: int, res: object, err: str) -> None:
+        if seq != self._seq.get(tag, 0):
+            return
+        if err:
+            logger.warning("Error en operación '%s': %s", tag, err)
+            if tag in ("guardar_eval", "eliminar_eval", "admin_save", "importar_excel", "export_pdf", "export_excel"):
+                QMessageBox.warning(self, "KPI Global", err)
+            else:
+                try:
+                    show_toast(self, err, level="error")
+                except Exception:
+                    pass
+            return
+
+        if tag == "matriz" and isinstance(res, dict):
+            self._apply_matriz_data(res)
+            self._cargar_tablero_async()
+            self._cargar_estado_colab_async()
+            if self._tabs.currentIndex() == 2:
+                self._cargar_historial_async()
+        elif tag == "tablero" and isinstance(res, dict):
+            self._swr.mark_fresh()
+            self._apply_tablero_data(res)
+        elif tag == "estado_colab" and isinstance(res, dict):
+            self._apply_estado_colaborador(res)
+        elif tag == "historial" and isinstance(res, dict):
+            self._apply_historial_data(res)
+        elif tag == "guardar_eval" and isinstance(res, dict):
+            self._btn_e_save.setEnabled(True)
+            self._btn_e_save_next.setEnabled(True)
+            self._editing_eval_id = None
+            try:
+                show_toast(self, "Evaluación guardada correctamente.", level="success")
+            except Exception:
+                pass
+            self._swr.invalidate(drop_data=True)
+            self._eval_advance_next_pending = bool(getattr(self, "_requested_advance_next", False))
+            self._requested_advance_next = False
+            self._cargar_estado_colab_async()
+            self._cargar_tablero_async()
+            if self._tabs.currentIndex() == 2:
+                self._cargar_historial_async()
+        elif tag == "eliminar_eval":
+            try:
+                show_toast(self, "Evaluación eliminada.", level="success")
+            except Exception:
+                pass
+            self._swr.invalidate(drop_data=True)
+            self._cargar_historial_async()
+            self._cargar_tablero_async()
+            self._cargar_estado_colab_async()
+        elif tag in ("admin_save", "importar_excel") and isinstance(res, dict):
+            if isinstance(res.get("matriz"), dict):
+                self._apply_matriz_data(res["matriz"])
+            else:
+                self.recargar_todo()
+            self._cargar_tablero_async()
+            self._cargar_estado_colab_async()
+            msg = "Matriz actualizada desde Excel." if tag == "importar_excel" else "Cambios guardados."
+            try:
+                show_toast(self, msg, level="success")
+            except Exception:
+                pass
+        elif tag == "export_pdf" and isinstance(res, dict):
+            self._abrir_archivo_exportado(res["path"], "PDF")
+        elif tag == "export_excel" and isinstance(res, dict):
+            self._abrir_archivo_exportado(res["path"], "Excel")
+
+    # ── Hidratación de catálogos y vistas ─────────────────────────────────────
+
+    def _apply_matriz_data(self, data: Dict[str, Any]) -> None:
+        self._matriz_data = data
+        self._puestos = [dict(p) for p in (data.get("puestos") or []) if p.get("activo", True)]
+        self._puestos_by_id = {int(p["id"]): p for p in self._puestos}
+        self._personal = [dict(p) for p in (data.get("personal") or [])]
+        self._usuarios_pesa = [dict(u) for u in (data.get("usuarios_pesa") or [])]
+        self._periodos = list(data.get("periodos_disponibles") or [])
+        self._areas = list(data.get("areas") or [])
+
+        # Combos Tablero
+        self._repopulate_combo(
+            self._cmb_t_periodo,
+            [("Todos los periodos", "")] + [(p, p) for p in self._periodos],
+            keep_current=True,
+            default_index=1 if self._periodos else 0,
+        )
+        self._repopulate_combo(
+            self._cmb_t_puesto,
+            [("Todos los puestos", None)] + [(f"{p['nombre']} ({p['area']})", int(p["id"])) for p in self._puestos],
+            keep_current=True,
+        )
+        self._repopulate_combo(
+            self._cmb_t_area,
+            [("Todas las áreas", "")] + [(a, a) for a in self._areas],
+            keep_current=True,
+        )
+
+        # Combos Evaluar
+        activos = [p for p in self._personal if p.get("activo", True)]
+        self._repopulate_combo(
+            self._cmb_e_colab,
+            [(p["nombre_completo"], int(p["id"])) for p in activos],
+            keep_current=True,
+        )
+        cur_p_txt = self._cmb_e_periodo.currentText().strip()
+        self._cmb_e_periodo.blockSignals(True)
+        self._cmb_e_periodo.clear()
+        for per in self._periodos:
+            self._cmb_e_periodo.addItem(per, per)
+        if cur_p_txt and self._cmb_e_periodo.findText(cur_p_txt) < 0:
+            self._cmb_e_periodo.insertItem(0, cur_p_txt, cur_p_txt)
+        if cur_p_txt:
+            self._cmb_e_periodo.setCurrentText(cur_p_txt)
+        elif self._periodos:
+            self._cmb_e_periodo.setCurrentIndex(0)
+        self._cmb_e_periodo.blockSignals(False)
+
+        # Combos Historial
+        self._repopulate_combo(
+            self._cmb_h_periodo,
+            [("Todos los periodos", "")] + [(p, p) for p in self._periodos],
+            keep_current=True,
+        )
+        self._repopulate_combo(
+            self._cmb_h_colab,
+            [("Todos los colaboradores", None)] + [(p["nombre_completo"], int(p["id"])) for p in self._personal],
+            keep_current=True,
+        )
+        self._repopulate_combo(
+            self._cmb_h_puesto,
+            [("Todos los puestos", None)] + [(p["nombre"], int(p["id"])) for p in self._puestos],
+            keep_current=True,
+        )
+
+        # Combo Admin Puesto
+        self._repopulate_combo(
+            self._cmb_adm_puesto,
+            [(f"{p['nombre']} · {p['area']}", int(p["id"])) for p in self._puestos],
+            keep_current=True,
+        )
+
+        self._render_admin_personal()
+        self._render_admin_matriz_puesto()
+
+    @staticmethod
+    def _repopulate_combo(
+        cmb: QComboBox,
+        items: List[tuple[str, Any]],
+        *,
+        keep_current: bool = True,
+        default_index: int = 0,
+    ) -> None:
+        prev = cmb.currentData() if keep_current else None
+        had_items = cmb.count() > 0
+        cmb.blockSignals(True)
+        cmb.clear()
+        for lbl, val in items:
+            cmb.addItem(str(lbl), val)
+        if keep_current and had_items:
+            idx = cmb.findData(prev)
+            cmb.setCurrentIndex(idx if idx >= 0 else min(default_index, max(0, cmb.count() - 1)))
+        elif cmb.count() > 0:
+            cmb.setCurrentIndex(min(default_index, cmb.count() - 1))
+        cmb.blockSignals(False)
+
+    # ── Renderizado Tablero y Master-Detail ───────────────────────────────────
+
+    def _apply_tablero_data(self, data: Dict[str, Any]) -> None:
+        self._tablero_data = data
+        c = _theme_colors()
+        kpis = data.get("kpis") or {}
+        prom_cump = float(kpis.get("promedio_cumplimiento") or 0.0)
+        prom_esc = float(kpis.get("promedio_escala") or 0.0)
+        mejor = kpis.get("mejor_desempeno") or {}
+        cob = kpis.get("cobertura_puestos") or {}
+        sem = kpis.get("semaforo_global") or {}
+
+        col_prom = c["green"] if prom_cump >= 100.0 else (c["amber"] if prom_cump >= 85.0 else c["red"])
+        self._card_prom.set_data(f"{prom_cump:.1f}%", f"Promedio global: {prom_esc:.2f} / 5.00", col_prom)
+        self._card_mejor.set_data(str(mejor.get("texto") or "Sin datos"), "Líder de cumplimiento del periodo", c["green"] if float(mejor.get("cumplimiento") or 0) >= 100 else c["tp"])
+        n_ev_p = int(cob.get("evaluados") or 0)
+        n_as_p = int(cob.get("asignados") or 0)
+        self._card_cob.set_data(
+            f"{n_ev_p} / {n_as_p}",
+            f"{int(cob.get('colaboradores_evaluados') or 0)} de {int(cob.get('total_colaboradores') or 0)} colaboradores evaluados",
+            c["green"] if n_as_p > 0 and n_ev_p >= n_as_p else c["amber"],
+        )
+        self._card_sem.set_data(
+            f"{int(sem.get('verde') or 0)}V · {int(sem.get('amarillo') or 0)}A · {int(sem.get('rojo') or 0)}R",
+            f"Meta >=100% · Pendientes: {int(sem.get('pendientes') or 0)}",
+            c["red"] if int(sem.get("rojo") or 0) > 0 else (c["amber"] if int(sem.get("amarillo") or 0) > 0 else c["green"]),
+        )
+
+        ranking = list(data.get("ranking") or [])
+        prev_pid = self._selected_ranking_row.get("personal_id") if self._selected_ranking_row else None
+
+        self._tbl_ranking.setUpdatesEnabled(False)
+        try:
+            self._tbl_ranking.setRowCount(len(ranking))
+            for r_idx, row in enumerate(ranking):
+                self._tbl_ranking.setRowHeight(r_idx, 58)
+                it_pos = QTableWidgetItem(str(row.get("posicion") or r_idx + 1))
+                it_pos.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                it_pos.setData(Qt.ItemDataRole.UserRole, row)
+                self._tbl_ranking.setItem(r_idx, 0, it_pos)
+
+                # Col 1: Colaborador (+ % calidad PDF si aplica)
+                w1 = QWidget()
+                w1.setStyleSheet("background: transparent;")
+                l1 = QVBoxLayout(w1)
+                l1.setContentsMargins(6, 6, 6, 6)
+                l1.setSpacing(2)
+                lbl_n = QLabel(str(row.get("nombre") or ""))
+                lbl_n.setStyleSheet(f"color: {c['tp']}; font-size: 12.5px; font-weight: 700; background: transparent;")
+                qpdf = row.get("calidad_pdf_porcentaje")
+                sub_t = f"Calidad PDF: {float(qpdf):.1f}%" if qpdf is not None else str(row.get("puesto_legacy") or "Personal PESA")
+                lbl_s = QLabel(sub_t)
+                lbl_s.setStyleSheet(f"color: {c['ts']}; font-size: 11px; background: transparent;")
+                l1.addWidget(lbl_n)
+                l1.addWidget(lbl_s)
+                self._tbl_ranking.setCellWidget(r_idx, 1, w1)
+
+                # Col 2: Chips de puestos asignados
+                w2 = QWidget()
+                w2.setStyleSheet("background: transparent;")
+                l2 = QHBoxLayout(w2)
+                l2.setContentsMargins(6, 4, 6, 4)
+                l2.setSpacing(6)
+                puestos_det = list(row.get("puestos_asignados") or [])
+                if puestos_det:
+                    for pd in puestos_det[:3]:
+                        ev_ok = pd.get("estado") == "EVALUADO"
+                        dot = "●" if ev_ok else "○"
+                        pct_t = f" ({float(pd.get('porcentaje_cumplimiento') or 0):.0f}%)" if ev_ok else ""
+                        chip = QLabel(f"{dot} {pd.get('puesto_nombre')}{pct_t}")
+                        chip.setProperty("pesa_skip_qss_adapt", True)
+                        ch_bg = c["green_bg"] if ev_ok else c["muted"]
+                        ch_fg = c["green_fg"] if ev_ok else c["ts"]
+                        chip.setStyleSheet(
+                            f"background: {ch_bg}; color: {ch_fg}; border: 1px solid {c['border']};"
+                            " border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 600;"
+                        )
+                        l2.addWidget(chip)
+                    if len(puestos_det) > 3:
+                        more = QLabel(f"+{len(puestos_det) - 3}")
+                        more.setStyleSheet(f"color: {c['ts']}; font-size: 11px; font-weight: 700;")
+                        l2.addWidget(more)
+                else:
+                    lbl_no = QLabel("Sin puesto asignado")
+                    lbl_no.setStyleSheet(f"color: {c['ts']}; font-size: 11px;")
+                    l2.addWidget(lbl_no)
+                l2.addStretch()
+                self._tbl_ranking.setCellWidget(r_idx, 2, w2)
+
+                # Col 3: Cobertura
+                rcob = row.get("cobertura_puestos") or {}
+                ev_n, as_n = int(rcob.get("evaluados") or 0), int(rcob.get("asignados") or 0)
+                it_cob = QTableWidgetItem(f"{ev_n} / {as_n}")
+                it_cob.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_ranking.setItem(r_idx, 3, it_cob)
+
+                # Col 4: Prom Global
+                it_pr = QTableWidgetItem(f"{float(row.get('promedio_consolidado') or 0):.2f} / 5" if ev_n > 0 else "—")
+                it_pr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_ranking.setItem(r_idx, 4, it_pr)
+
+                # Col 5: % Cumplimiento
+                it_pc = QTableWidgetItem(f"{float(row.get('cumplimiento_consolidado') or 0):.1f}%" if ev_n > 0 else "—")
+                it_pc.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_ranking.setItem(r_idx, 5, it_pc)
+
+                # Col 6: Estado Pill
+                w6 = QWidget()
+                w6.setStyleSheet("background: transparent;")
+                l6 = QHBoxLayout(w6)
+                l6.setContentsMargins(6, 0, 6, 0)
+                l6.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                sem_r = str(row.get("semaforo_consolidado") or "SIN_DATOS")
+                s_bg, s_fg, _ = _sem_colors(sem_r, c)
+                pill = QLabel(_sem_label(sem_r))
+                pill.setProperty("pesa_skip_qss_adapt", True)
+                pill.setStyleSheet(
+                    f"background: {s_bg}; color: {s_fg}; border-radius: 6px;"
+                    " padding: 3px 8px; font-size: 10.5px; font-weight: 700;"
+                )
+                l6.addWidget(pill)
+                self._tbl_ranking.setCellWidget(r_idx, 6, w6)
+        finally:
+            self._tbl_ranking.setUpdatesEnabled(True)
+
+        if ranking:
+            target_idx = 0
+            if prev_pid is not None:
+                for i, r in enumerate(ranking):
+                    if int(r["personal_id"]) == int(prev_pid):
+                        target_idx = i
+                        break
+            self._tbl_ranking.selectRow(target_idx)
+            self._selected_ranking_row = ranking[target_idx]
+            self._render_detail_panel()
+        else:
+            self._selected_ranking_row = None
+            self._render_detail_panel()
+
+    def _on_ranking_selection_changed(self) -> None:
+        sel = self._tbl_ranking.selectedItems()
+        if not sel:
+            return
+        row_idx = sel[0].row()
+        it0 = self._tbl_ranking.item(row_idx, 0)
+        if it0 is None:
+            return
+        row_data = it0.data(Qt.ItemDataRole.UserRole)
+        if isinstance(row_data, dict):
+            self._selected_ranking_row = row_data
+            self._selected_detail_puesto_id = None  # Iniciar en Consolidado al cambiar de colaborador
+            self._render_detail_panel()
+
+    def _select_detail_puesto(self, puesto_id: Optional[int]) -> None:
+        self._selected_detail_puesto_id = puesto_id
+        self._render_detail_panel()
+
+    def _render_detail_panel(self) -> None:
+        _clear_layout(self._detail_root_lay)
+        c = _theme_colors()
+        row = self._selected_ranking_row
+        if not row:
+            empty = QLabel("Selecciona un colaborador en la tabla para consultar su detalle multi-puesto y desglose por ramas.")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet(f"color: {c['ts']}; font-size: 12.5px; padding: 32px;")
+            self._detail_root_lay.addWidget(empty)
+            self._detail_root_lay.addStretch()
+            return
+
+        # Cabecera colaborador + anillo
+        top_box = QHBoxLayout()
+        top_box.setSpacing(12)
+        info_col = QVBoxLayout()
+        info_col.setSpacing(3)
+        lbl_nom = QLabel(str(row.get("nombre") or ""))
+        lbl_nom.setWordWrap(True)
+        lbl_nom.setStyleSheet(f"color: {c['tp']}; font-size: 16px; font-weight: 700;")
+        info_col.addWidget(lbl_nom)
+
+        rcob = row.get("cobertura_puestos") or {}
+        lbl_cob = QLabel(f"Cobertura en periodo: {int(rcob.get('evaluados') or 0)} de {int(rcob.get('asignados') or 0)} puestos evaluados")
+        lbl_cob.setStyleSheet(f"color: {c['ts']}; font-size: 12px;")
+        info_col.addWidget(lbl_cob)
+
+        qpdf = row.get("calidad_pdf_porcentaje")
+        if qpdf is not None:
+            lbl_pdf = QLabel(f"Calidad PDF (Revisión Formatos): {float(qpdf):.1f}%")
+            lbl_pdf.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 600;")
+            info_col.addWidget(lbl_pdf)
+
+        puestos_det = list(row.get("puestos_asignados") or [])
+        active_pd: Optional[Dict[str, Any]] = None
+        if self._selected_detail_puesto_id is not None:
+            active_pd = next((x for x in puestos_det if int(x["puesto_id"]) == int(self._selected_detail_puesto_id)), None)
+
+        ring = _ComplianceRingWidget(96, self._detail_card)
+        if active_pd is not None:
+            if active_pd.get("estado") == "EVALUADO":
+                ring.set_value(
+                    float(active_pd.get("porcentaje_cumplimiento") or 0.0),
+                    f"{float(active_pd.get('promedio_global') or 0.0):.2f}/5",
+                    str(active_pd.get("semaforo") or "ROJO"),
+                )
+            else:
+                ring.set_value(0.0, "Pendiente", "SIN_DATOS")
+        else:
+            ev_cnt = int(rcob.get("evaluados") or 0)
+            ring.set_value(
+                float(row.get("cumplimiento_consolidado") or 0.0),
+                f"{float(row.get('promedio_consolidado') or 0.0):.2f}/5" if ev_cnt > 0 else "Sin eval.",
+                str(row.get("semaforo_consolidado") or "SIN_DATOS"),
+            )
+
+        top_box.addLayout(info_col, 1)
+        top_box.addWidget(ring)
+        self._detail_root_lay.addLayout(top_box)
+
+        # Pills selectoras: Consolidado | Puesto 1 | Puesto 2...
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(6)
+        btn_con = QPushButton("Consolidado")
+        btn_con.setProperty("pesa_skip_qss_adapt", True)
+        btn_con.setFixedHeight(28)
+        btn_con.setCursor(Qt.CursorShape.PointingHandCursor)
+        is_con = active_pd is None
+        btn_con.setStyleSheet(
+            f"QPushButton {{ background: {'#C8102E' if is_con else c['muted']}; color: {'#FFFFFF' if is_con else c['tp']};"
+            f" border: 1px solid {'#C8102E' if is_con else c['border']}; border-radius: 7px; padding: 0 10px; font-size: 11.5px; font-weight: 700; }}"
+        )
+        btn_con.clicked.connect(lambda: self._select_detail_puesto(None))
+        pills_row.addWidget(btn_con)
+
+        for pd in puestos_det:
+            pid = int(pd["puesto_id"])
+            is_act = active_pd is not None and int(active_pd["puesto_id"]) == pid
+            ev_ok = pd.get("estado") == "EVALUADO"
+            lbl_p = f"✓ {pd.get('puesto_nombre')} ({float(pd.get('porcentaje_cumplimiento') or 0):.0f}%)" if ev_ok else f"○ {pd.get('puesto_nombre')}"
+            bp = QPushButton(lbl_p)
+            bp.setProperty("pesa_skip_qss_adapt", True)
+            bp.setFixedHeight(28)
+            bp.setCursor(Qt.CursorShape.PointingHandCursor)
+            bp.setStyleSheet(
+                f"QPushButton {{ background: {'#C8102E' if is_act else c['surface']}; color: {'#FFFFFF' if is_act else c['tp']};"
+                f" border: 1px solid {'#C8102E' if is_act else c['border']}; border-radius: 7px; padding: 0 9px; font-size: 11px; font-weight: 600; }}"
+            )
+            bp.clicked.connect(lambda _=False, x_pid=pid: self._select_detail_puesto(x_pid))
+            pills_row.addWidget(bp)
+        pills_row.addStretch()
+        self._detail_root_lay.addLayout(pills_row)
+
+        # Contenido según vista Consolidado vs Puesto específico
+        eid = int(row["personal_id"])
+        if active_pd is None:
+            if not puestos_det:
+                lbl_np = QLabel("Este colaborador aún no tiene puestos asignados en la Matriz.")
+                lbl_np.setWordWrap(True)
+                lbl_np.setStyleSheet(f"color: {c['ts']}; padding: 12px;")
+                self._detail_root_lay.addWidget(lbl_np)
+            for pd in puestos_det:
+                pid = int(pd["puesto_id"])
+                card = QFrame()
+                card.setProperty("pesa_skip_qss_adapt", True)
+                card.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 9px; }}")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(12, 10, 12, 10)
+                cl.setSpacing(6)
+
+                h_r = QHBoxLayout()
+                lbl_pt = QLabel(f"{pd.get('puesto_nombre')}  ({pd.get('area')})")
+                lbl_pt.setStyleSheet(f"color: {c['tp']}; font-size: 12.5px; font-weight: 700; border: none;")
+                h_r.addWidget(lbl_pt, 1)
+
+                if pd.get("estado") == "EVALUADO":
+                    sbg, sfg, _ = _sem_colors(str(pd.get("semaforo") or "ROJO"), c)
+                    st_l = QLabel(f"{float(pd.get('porcentaje_cumplimiento') or 0):.1f}% · {float(pd.get('promedio_global') or 0):.2f}/5")
+                    st_l.setStyleSheet(f"background: {sbg}; color: {sfg}; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 700; border: none;")
+                    h_r.addWidget(st_l)
+                    cl.addLayout(h_r)
+                    rm_parts = [f"{rm.get('nombre')}: {float(rm.get('promedio') or 0):.2f}" for rm in (pd.get("ramas_desglose") or [])]
+                    lbl_rms = QLabel("  |  ".join(rm_parts) or "Evaluado")
+                    lbl_rms.setWordWrap(True)
+                    lbl_rms.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
+                    cl.addWidget(lbl_rms)
+                else:
+                    btn_ev = QPushButton("Evaluar")
+                    btn_ev.setProperty("pesa_skip_qss_adapt", True)
+                    btn_ev.setFixedHeight(26)
+                    btn_ev.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_ev.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 10px; font-size: 11px; font-weight: 700; }")
+                    btn_ev.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                    h_r.addWidget(btn_ev)
+                    cl.addLayout(h_r)
+                    lbl_pd = QLabel("Pendiente de evaluación en este periodo")
+                    lbl_pd.setStyleSheet(f"color: {c['amber_fg']}; font-size: 11px; border: none;")
+                    cl.addWidget(lbl_pd)
+                self._detail_root_lay.addWidget(card)
+        else:
+            pid = int(active_pd["puesto_id"])
+            if active_pd.get("estado") != "EVALUADO":
+                box = QFrame()
+                box.setProperty("pesa_skip_qss_adapt", True)
+                box.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 10px; }}")
+                bl = QVBoxLayout(box)
+                bl.setContentsMargins(16, 18, 16, 18)
+                bl.setSpacing(8)
+                t1 = QLabel(f"'{active_pd.get('puesto_nombre')}' pendiente en este periodo")
+                t1.setStyleSheet(f"color: {c['tp']}; font-size: 13px; font-weight: 700; border: none;")
+                t2 = QLabel("Sus ramas (Desempeño, Habilidades, Conocimientos) se evalúan por separado respecto a otros puestos asignados.")
+                t2.setWordWrap(True)
+                t2.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; border: none;")
+                btn_go = QPushButton("Evaluar este puesto ahora")
+                btn_go.setProperty("pesa_skip_qss_adapt", True)
+                btn_go.setFixedHeight(34)
+                btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_go.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 700; }")
+                btn_go.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                bl.addWidget(t1)
+                bl.addWidget(t2)
+                bl.addWidget(btn_go, 0, Qt.AlignmentFlag.AlignLeft)
+                self._detail_root_lay.addWidget(box)
+            else:
+                # Tarjetas por rama + tabla de criterios vs NR
+                for rm in active_pd.get("ramas_desglose") or []:
+                    rm_f = QFrame()
+                    rm_f.setProperty("pesa_skip_qss_adapt", True)
+                    rm_f.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 8px; }}")
+                    rm_l = QHBoxLayout(rm_f)
+                    rm_l.setContentsMargins(10, 8, 10, 8)
+                    lbl_rn = QLabel(f"{rm.get('nombre')} ({int(rm.get('evaluados') or 0)}/{int(rm.get('total_criterios') or 0)})")
+                    lbl_rn.setStyleSheet(f"color: {c['tp']}; font-size: 12px; font-weight: 700; border: none;")
+                    lbl_rv = QLabel(f"Prom. {float(rm.get('promedio') or 0):.2f} · NR {float(rm.get('nr_promedio') or 4):.2f} · {float(rm.get('porcentaje') or 0):.1f}%")
+                    lbl_rv.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 600; border: none;")
+                    rm_l.addWidget(lbl_rn, 1)
+                    rm_l.addWidget(lbl_rv)
+                    self._detail_root_lay.addWidget(rm_f)
+
+                det_c = list(active_pd.get("detalles_criterios") or [])
+                if det_c:
+                    tbl_d = QTableWidget(len(det_c), 4)
+                    tbl_d.setHorizontalHeaderLabels(["CRITERIO", "CALIF.", "NR", "BRECHA"])
+                    tbl_d.verticalHeader().setVisible(False)
+                    tbl_d.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+                    tbl_d.setShowGrid(False)
+                    tbl_d.setMinimumHeight(min(300, 32 + len(det_c) * 30))
+                    hh_d = tbl_d.horizontalHeader()
+                    hh_d.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+                    hh_d.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+                    hh_d.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+                    hh_d.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+                    tbl_d.setColumnWidth(1, 60)
+                    tbl_d.setColumnWidth(2, 52)
+                    tbl_d.setColumnWidth(3, 72)
+                    for i_d, d in enumerate(det_c):
+                        tbl_d.setRowHeight(i_d, 28)
+                        val = d.get("valor_numerico")
+                        nr = float(d.get("nivel_requerido_snap") or 4.0)
+                        tbl_d.setItem(i_d, 0, QTableWidgetItem(str(d.get("criterio_nombre") or "")))
+                        tbl_d.setItem(i_d, 1, QTableWidgetItem("N/A" if val is None else f"{float(val):g}"))
+                        tbl_d.setItem(i_d, 2, QTableWidgetItem(f"{nr:g}"))
+                        if val is None:
+                            gap_txt = "—"
+                        elif float(val) < nr:
+                            gap_txt = f"{float(val) - nr:+.1f}"
+                        else:
+                            gap_txt = "OK"
+                        it_g = QTableWidgetItem(gap_txt)
+                        if val is not None and float(val) < nr:
+                            it_g.setForeground(QColor(c["red"]))
+                        elif val is not None:
+                            it_g.setForeground(QColor(c["green"]))
+                        tbl_d.setItem(i_d, 3, it_g)
+                    self._detail_root_lay.addWidget(tbl_d)
+
+                btn_ed = QPushButton("Editar Evaluación de este Puesto")
+                btn_ed.setFixedHeight(32)
+                btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_ed.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
+                self._detail_root_lay.addWidget(btn_ed, 0, Qt.AlignmentFlag.AlignRight)
+
+        self._detail_root_lay.addStretch()
+
+    # ── Flujo Pestaña 2: Evaluar Personal Multi-Puesto / Multi-Rama ──────────
+
+    def _ir_a_evaluar(self, personal_id: Optional[int] = None, puesto_id: Optional[int] = None) -> None:
+        self._pending_select_puesto_id = puesto_id
+        if personal_id is not None:
+            idx = self._cmb_e_colab.findData(int(personal_id))
+            if idx >= 0:
+                self._cmb_e_colab.setCurrentIndex(idx)
+        self._tabs.setCurrentIndex(1)
+        if personal_id is None:
+            self._cargar_estado_colab_async()
+
+    def _on_eval_colab_changed(self) -> None:
+        self._editing_eval_id = None
+        self._eval_puesto_id = None
+        self._cargar_estado_colab_async()
+
+    def _on_eval_periodo_changed(self) -> None:
+        txt = self._cmb_e_periodo.currentText().strip()
+        if len(txt) == 7 and txt[4] == "-":
+            self._cargar_estado_colab_async()
+
+    def _apply_estado_colaborador(self, data: Dict[str, Any]) -> None:
+        self._estado_colab = data
+        puestos_est = list(data.get("puestos") or [])
+
+        # Si se pidió avanzar al siguiente puesto pendiente tras guardar
+        if self._eval_advance_next_pending:
+            self._eval_advance_next_pending = False
+            next_p = next((p for p in puestos_est if p.get("estado") != "EVALUADO"), None)
+            if next_p:
+                self._eval_puesto_id = int(next_p["puesto_id"])
+
+        if self._pending_select_puesto_id is not None:
+            if any(int(p["puesto_id"]) == int(self._pending_select_puesto_id) for p in puestos_est):
+                self._eval_puesto_id = int(self._pending_select_puesto_id)
+            self._pending_select_puesto_id = None
+
+        if self._eval_puesto_id is None or not any(int(p["puesto_id"]) == int(self._eval_puesto_id) for p in puestos_est):
+            pend = next((p for p in puestos_est if p.get("estado") != "EVALUADO"), None)
+            chosen = pend or (puestos_est[0] if puestos_est else None)
+            self._eval_puesto_id = int(chosen["puesto_id"]) if chosen else None
+
+        self._render_eval_puesto_pills()
+        self._render_eval_ramas_form()
+
+    def _render_eval_puesto_pills(self) -> None:
+        _clear_layout(self._eval_pills_lay)
+        c = _theme_colors()
+        puestos_est = list((self._estado_colab or {}).get("puestos") or [])
+        if not puestos_est:
+            lbl = QLabel("Este colaborador no tiene puestos asignados todavía.")
+            lbl.setStyleSheet(f"color: {c['amber_fg']}; font-size: 12px; font-weight: 600;")
+            self._eval_pills_lay.addWidget(lbl)
+            if self._is_admin_user():
+                btn_asg = QPushButton("Asignar Puestos a este Colaborador")
+                btn_asg.setFixedHeight(28)
+                btn_asg.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_asg.clicked.connect(lambda: self._tabs.setCurrentIndex(3))
+                self._eval_pills_lay.addWidget(btn_asg)
+            self._eval_pills_lay.addStretch()
+            return
+
+        for p_st in puestos_est:
+            pid = int(p_st["puesto_id"])
+            is_act = (self._eval_puesto_id == pid)
+            ev_ok = p_st.get("estado") == "EVALUADO"
+            ev_obj = p_st.get("evaluacion") or {}
+            txt = (
+                f"✓ {p_st['nombre']} · Evaluado ({float(ev_obj.get('porcentaje_cumplimiento') or 0):.1f}%)"
+                if ev_ok
+                else f"• {p_st['nombre']} · Pendiente"
+            )
+            btn = QPushButton(txt)
+            btn.setProperty("pesa_skip_qss_adapt", True)
+            btn.setFixedHeight(30)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if is_act:
+                btn.setStyleSheet(
+                    "QPushButton { background: #C8102E; color: #FFFFFF; border: 1px solid #C8102E;"
+                    " border-radius: 8px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }"
+                )
+            elif ev_ok:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {c['green_bg']}; color: {c['green_fg']}; border: 1px solid {c['border']};"
+                    f" border-radius: 8px; padding: 0 12px; font-size: 11.5px; font-weight: 600; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {c['surface']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                    f" border-radius: 8px; padding: 0 12px; font-size: 11.5px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ border-color: #C8102E; }}"
+                )
+            btn.clicked.connect(lambda _=False, x_pid=pid: self._select_eval_puesto(x_pid))
+            self._eval_pills_lay.addWidget(btn)
+        self._eval_pills_lay.addStretch()
+
+    def _select_eval_puesto(self, puesto_id: int) -> None:
+        self._eval_puesto_id = int(puesto_id)
+        self._pending_load_details = None
+        self._render_eval_puesto_pills()
+        self._render_eval_ramas_form()
+
+    def _render_eval_ramas_form(self) -> None:
+        _clear_layout(self._eval_ramas_lay)
+        self._eval_criterio_inputs = {}
+        self._eval_rama_summary_lbls = {}
+        c = _theme_colors()
+
+        puestos_est = list((self._estado_colab or {}).get("puestos") or [])
+        p_st = next((p for p in puestos_est if int(p["puesto_id"]) == int(self._eval_puesto_id or -1)), None)
+        if not p_st:
+            self._editing_eval_id = None
+            self._lbl_live_puesto.setText("Sin puesto seleccionado")
+            self._recalcular_live_eval()
+            return
+
+        # Pre-cargar evaluación existente del periodo si la hay (o los detalles pendientes desde Historial)
+        ev_existing = p_st.get("evaluacion")
+        det_existing: Dict[int, Dict[str, Any]] = {}
+        if self._pending_load_details is not None:
+            det_existing = dict(self._pending_load_details)
+            self._pending_load_details = None
+        elif isinstance(ev_existing, dict) and ev_existing.get("id"):
+            self._editing_eval_id = int(ev_existing["id"])
+            if ev_existing.get("fecha"):
+                qd = QDate.fromString(str(ev_existing["fecha"])[:10], "yyyy-MM-dd")
+                if qd.isValid():
+                    self._date_e.setDate(qd)
+            self._inp_e_folio.setText(str(ev_existing.get("folio_referencia") or ""))
+            self._inp_e_obs.setPlainText(str(ev_existing.get("observaciones") or ""))
+            for d in ev_existing.get("detalles") or []:
+                if d.get("criterio_id") is not None:
+                    det_existing[int(d["criterio_id"])] = d
+        else:
+            self._editing_eval_id = None
+            self._inp_e_obs.clear()
+
+        self._lbl_live_puesto.setText(f"{p_st['nombre']} · {p_st.get('area', '')}")
+        ramas = [r for r in (p_st.get("ramas") or []) if r.get("activo", True)]
+
+        for rm in ramas:
+            rid = int(rm["id"])
+            tipo = str(rm.get("tipo_captura") or "ESCALA_1_5").upper()
+            crits = [cr for cr in (rm.get("criterios") or []) if cr.get("activo", True)]
+
+            card = QFrame()
+            card.setProperty("pesa_skip_qss_adapt", True)
+            card.setStyleSheet(f"QFrame {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(8)
+
+            hdr = QHBoxLayout()
+            lbl_r = QLabel(str(rm.get("nombre") or "Rama"))
+            lbl_r.setStyleSheet(f"color: {c['tp']}; font-size: 13.5px; font-weight: 700; border: none;")
+            lbl_avg = QLabel("Promedio: —")
+            lbl_avg.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 700; border: none;")
+            hdr.addWidget(lbl_r, 1)
+            hdr.addWidget(lbl_avg)
+            cl.addLayout(hdr)
+            self._eval_rama_summary_lbls[rid] = lbl_avg
+
+            for idx_cr, cr in enumerate(crits):
+                cid = int(cr["id"])
+                nr = float(cr.get("nivel_requerido") if cr.get("nivel_requerido") is not None else 4.0)
+                rub = _parse_rubrica(cr)
+                pre = det_existing.get(cid)
+                pre_val = pre.get("valor_numerico") if pre else None
+
+                row_w = QFrame()
+                row_w.setProperty("pesa_skip_qss_adapt", True)
+                row_w.setStyleSheet(
+                    f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
+                )
+                rl = QVBoxLayout(row_w)
+                rl.setContentsMargins(10, 8, 10, 8)
+                rl.setSpacing(4)
+
+                top_c = QHBoxLayout()
+                top_c.setSpacing(8)
+                lbl_cn = QLabel(str(cr.get("nombre") or ""))
+                lbl_cn.setWordWrap(True)
+                lbl_cn.setStyleSheet(f"color: {c['tp']}; font-size: 12px; font-weight: 600; border: none;")
+                top_c.addWidget(lbl_cn, 1)
+
+                lbl_nr = QLabel(f"NR: {nr:g}")
+                lbl_nr.setProperty("pesa_skip_qss_adapt", True)
+                lbl_nr.setStyleSheet(
+                    f"background: {c['muted']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                    " border-radius: 5px; padding: 2px 6px; font-size: 10.5px; font-weight: 700;"
+                )
+                top_c.addWidget(lbl_nr)
+
+                btn_help = QPushButton("?")
+                btn_help.setProperty("pesa_skip_qss_adapt", True)
+                btn_help.setFixedSize(22, 22)
+                btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
+                tip_lines = [f"Nivel Requerido (NR): {nr:g}"]
+                if rub.get("objetivo"):
+                    tip_lines.append(f"Objetivo: {rub['objetivo']}")
+                if rub.get("formula"):
+                    tip_lines.append(f"Fórmula: {rub['formula']}")
+                for lv in range(1, 6):
+                    if rub.get(str(lv)):
+                        tip_lines.append(f"• Nivel {lv}: {rub[str(lv)]}")
+                tip_full = "\n".join(tip_lines)
+                btn_help.setToolTip(tip_full)
+                btn_help.setStyleSheet(
+                    f"QPushButton {{ background: {c['surface']}; color: {c['ts']}; border: 1px solid {c['border']};"
+                    " border-radius: 11px; font-size: 11px; font-weight: 700; padding: 0; }"
+                )
+                btn_help.clicked.connect(
+                    lambda _=False, tit=str(cr.get("nombre") or ""), msg=tip_full: QMessageBox.information(self, tit, msg)
+                )
+                top_c.addWidget(btn_help)
+
+                lbl_rub_live = QLabel("")
+                lbl_rub_live.setWordWrap(True)
+                lbl_rub_live.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
+
+                if tipo == "PORCENTAJE_0_100":
+                    pct_box = QHBoxLayout()
+                    pct_box.setSpacing(4)
+                    sp = QDoubleSpinBox()
+                    sp.setRange(0.0, 100.0)
+                    sp.setDecimals(1)
+                    sp.setSuffix("%")
+                    sp.setFixedWidth(84)
+                    sp.setValue(float(pre_val) if pre_val is not None else 100.0)
+                    for preset in (100, 95, 90, 80, 70):
+                        bp = QPushButton(f"{preset}%")
+                        bp.setProperty("pesa_skip_qss_adapt", True)
+                        bp.setFixedHeight(26)
+                        bp.setStyleSheet(
+                            f"QPushButton {{ background: {c['surface']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                            " border-radius: 6px; padding: 0 7px; font-size: 11px; font-weight: 600; }"
+                        )
+                        bp.clicked.connect(lambda _=False, v=float(preset), s=sp: s.setValue(v))
+                        pct_box.addWidget(bp)
+                    pct_box.addWidget(sp)
+                    top_c.addLayout(pct_box)
+                    self._eval_criterio_inputs[cid] = {
+                        "tipo": tipo,
+                        "rama_id": rid,
+                        "nr": nr,
+                        "rub": rub,
+                        "spin": sp,
+                        "value": float(sp.value()),
+                        "lbl_rub": lbl_rub_live,
+                    }
+                    sp.valueChanged.connect(lambda val, x_cid=cid: self._on_pct_criterio_changed(x_cid, float(val)))
+                else:
+                    seg_lay = QHBoxLayout()
+                    seg_lay.setSpacing(4)
+                    lvl_btns: Dict[Optional[int], QPushButton] = {}
+                    init_val: Optional[int] = int(round(float(pre_val))) if pre_val is not None else None
+                    for opt in (1, 2, 3, 4, 5, None):
+                        b_txt = "N/A" if opt is None else str(opt)
+                        b_lv = QPushButton(b_txt)
+                        b_lv.setProperty("pesa_skip_qss_adapt", True)
+                        b_lv.setFixedSize(36 if opt is None else 30, 28)
+                        b_lv.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_lv.clicked.connect(lambda _=False, x_cid=cid, x_val=opt: self._set_escala_criterio(x_cid, x_val))
+                        lvl_btns[opt] = b_lv
+                        seg_lay.addWidget(b_lv)
+                    top_c.addLayout(seg_lay)
+                    self._eval_criterio_inputs[cid] = {
+                        "tipo": tipo,
+                        "rama_id": rid,
+                        "nr": nr,
+                        "rub": rub,
+                        "btns": lvl_btns,
+                        "value": init_val,
+                        "lbl_rub": lbl_rub_live,
+                    }
+                    self._refresh_escala_btn_styles(cid)
+
+                rl.addLayout(top_c)
+                rl.addWidget(lbl_rub_live)
+                cl.addWidget(row_w)
+
+            self._eval_ramas_lay.addWidget(card)
+
+        self._recalcular_live_eval()
+
+    def _refresh_escala_btn_styles(self, criterio_id: int) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info:
+            return
+        c = _theme_colors()
+        cur_v = info.get("value")
+        nr = float(info.get("nr") or 4.0)
+        rub = info.get("rub") or {}
+        for opt, btn in (info.get("btns") or {}).items():
+            selected = (cur_v == opt) if opt is not None else (cur_v is None and "_na_explicit" in info and info["_na_explicit"])
+            if selected:
+                if opt is None:
+                    bg, fg, brd = c["muted"], c["tp"], c["ts"]
+                elif float(opt) >= nr:
+                    bg, fg, brd = c["green"], "#FFFFFF", c["green"]
+                else:
+                    bg, fg, brd = c["brand"], "#FFFFFF", c["brand"]
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {brd};"
+                    " border-radius: 6px; font-size: 11.5px; font-weight: 700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {c['surface']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                    " border-radius: 6px; font-size: 11.5px; font-weight: 600; }"
+                    f"QPushButton:hover {{ border-color: {c['brand']}; }}"
+                )
+
+        lbl: Optional[QLabel] = info.get("lbl_rub")
+        if lbl is not None:
+            if cur_v is not None:
+                desc = str(rub.get(str(int(cur_v))) or "").strip()
+                gap = " · Brecha respecto a NR" if float(cur_v) < nr else " · Cumple NR"
+                lbl.setText(f"Nivel {int(cur_v)}{gap}: {desc}" if desc else f"Nivel {int(cur_v)}{gap}")
+                lbl.setStyleSheet(
+                    f"color: {c['amber_fg'] if float(cur_v) < nr else c['green_fg']}; font-size: 11px; border: none;"
+                )
+            else:
+                lbl.setText("Sin calificar (clic en 1–5 para ver la guía de nivel o deja N/A si no aplica).")
+                lbl.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
+
+    def _set_escala_criterio(self, criterio_id: int, val: Optional[int]) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info:
+            return
+        info["value"] = val
+        info["_na_explicit"] = (val is None)
+        self._refresh_escala_btn_styles(criterio_id)
+        self._recalcular_live_eval()
+
+    def _on_pct_criterio_changed(self, criterio_id: int, val: float) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info:
+            return
+        info["value"] = float(val)
+        self._recalcular_live_eval()
+
+    def _recalcular_live_eval(self) -> None:
+        c = _theme_colors()
+        puestos_est = list((self._estado_colab or {}).get("puestos") or [])
+        p_st = next((p for p in puestos_est if int(p["puesto_id"]) == int(self._eval_puesto_id or -1)), None)
+        if not p_st:
+            self._eval_ring.set_value(0.0, "—", "SIN_DATOS")
+            self._lbl_live_stats.setText("Prom. Global: —  ·  NR: —  ·  0 / 0")
+            self._lbl_live_sem.setText("Sin puesto")
+            _clear_layout(self._eval_live_ramas_lay)
+            _clear_layout(self._eval_other_puestos_lay)
+            self._btn_e_save_next.setVisible(False)
+            return
+
+        p_meta = self._puestos_by_id.get(int(p_st["puesto_id"])) or {
+            "id": p_st["puesto_id"],
+            "nombre": p_st["nombre"],
+            "escala_max": p_st.get("escala_max", 5.0),
+            "meta_verde": p_st.get("meta_verde", 100.0),
+            "meta_amarillo": p_st.get("meta_amarillo", 85.0),
+        }
+        det_inp = [
+            {"criterio_id": cid, "valor_numerico": info.get("value")}
+            for cid, info in self._eval_criterio_inputs.items()
+        ]
+        calc = calcular_evaluacion_puesto(p_meta, p_st.get("ramas") or [], det_inp)
+
+        pct = float(calc.get("porcentaje_cumplimiento") or 0.0)
+        prom_g = float(calc.get("promedio_global") or 0.0)
+        nr_g = float(calc.get("promedio_nr_global") or 4.0)
+        sem = str(calc.get("semaforo") or "SIN_DATOS")
+        ev_c = int(calc.get("criterios_evaluados") or 0)
+        tot_c = int(calc.get("total_criterios") or 0)
+
+        self._eval_ring.set_value(pct, f"{prom_g:.2f} / 5", sem)
+        self._lbl_live_stats.setText(f"Prom. Global: {prom_g:.2f}/5  ·  NR: {nr_g:.2f}  ·  {ev_c}/{tot_c}")
+        s_bg, s_fg, _ = _sem_colors(sem, c)
+        self._lbl_live_sem.setText(_sem_label(sem))
+        self._lbl_live_sem.setStyleSheet(
+            f"background: {s_bg}; color: {s_fg}; border-radius: 6px; padding: 0 10px; font-size: 11.5px; font-weight: 700;"
+        )
+
+        _clear_layout(self._eval_live_ramas_lay)
+        for rm in calc.get("promedios_ramas") or []:
+            rid = int(rm["rama_id"])
+            lbl_hdr = self._eval_rama_summary_lbls.get(rid)
+            if lbl_hdr is not None:
+                lbl_hdr.setText(
+                    f"Promedio: {float(rm['promedio']):.2f} / 5  ·  NR: {float(rm['nr_promedio']):.2f}  ·  {float(rm['porcentaje']):.1f}%"
+                    if rm["evaluados"] > 0
+                    else "Sin calificaciones aún"
+                )
+            rf = QFrame()
+            rf.setProperty("pesa_skip_qss_adapt", True)
+            rf.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 7px; }}")
+            rl = QHBoxLayout(rf)
+            rl.setContentsMargins(10, 6, 10, 6)
+            ln = QLabel(str(rm["nombre"]))
+            ln.setStyleSheet(f"color: {c['tp']}; font-size: 11.5px; font-weight: 600; border: none;")
+            lv = QLabel(f"{float(rm['promedio']):.2f}/5 ({float(rm['porcentaje']):.0f}%)" if rm["evaluados"] > 0 else "—")
+            lv.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 700; border: none;")
+            rl.addWidget(ln, 1)
+            rl.addWidget(lv)
+            self._eval_live_ramas_lay.addWidget(rf)
+
+        _clear_layout(self._eval_other_puestos_lay)
+        otros = [p for p in puestos_est if int(p["puesto_id"]) != int(p_st["puesto_id"])]
+        has_other_pending = False
+        for op in otros:
+            ev_ok = op.get("estado") == "EVALUADO"
+            if not ev_ok:
+                has_other_pending = True
+            lbl_op = QLabel(f"{'✓' if ev_ok else '•'} {op['nombre']} — {'Evaluado' if ev_ok else 'Pendiente'}")
+            lbl_op.setStyleSheet(f"color: {c['green_fg'] if ev_ok else c['amber_fg']}; font-size: 11.5px;")
+            self._eval_other_puestos_lay.addWidget(lbl_op)
+        if not otros:
+            lbl_none = QLabel("Solo tiene 1 puesto asignado.")
+            lbl_none.setStyleSheet(f"color: {c['ts']}; font-size: 11px;")
+            self._eval_other_puestos_lay.addWidget(lbl_none)
+        self._btn_e_save_next.setVisible(has_other_pending)
+
+    def _limpiar_formulario_eval(self) -> None:
+        self._editing_eval_id = None
+        for cid, info in self._eval_criterio_inputs.items():
+            if info["tipo"] == "PORCENTAJE_0_100":
+                info["spin"].setValue(100.0)
+            else:
+                info["value"] = None
+                info["_na_explicit"] = False
+                self._refresh_escala_btn_styles(cid)
+        self._inp_e_obs.clear()
+        self._recalcular_live_eval()
+
+    def _guardar_evaluacion(self, *, advance_next: bool = False) -> None:
+        eid = self._cmb_e_colab.currentData()
+        pid = self._eval_puesto_id
+        if eid is None or pid is None:
+            QMessageBox.warning(self, "Datos incompletos", "Selecciona colaborador y puesto.")
+            return
+        detalles = [
+            {"criterio_id": cid, "valor_numerico": info.get("value"), "comentario": ""}
+            for cid, info in self._eval_criterio_inputs.items()
+            if info.get("value") is not None
+        ]
+        if not detalles:
+            QMessageBox.warning(self, "Sin calificaciones", "Califica al menos un criterio (1–5) antes de guardar.")
+            return
+
+        payload = {
+            "personal_id": int(eid),
+            "puesto_id": int(pid),
+            "periodo": self._cmb_e_periodo.currentText().strip() or self._date_e.date().toString("yyyy-MM"),
+            "fecha": self._date_e.date().toString("yyyy-MM-dd"),
+            "folio_referencia": self._inp_e_folio.text().strip(),
+            "observaciones": self._inp_e_obs.toPlainText().strip(),
+            "detalles": detalles,
+        }
+        self._requested_advance_next = advance_next
+        self._btn_e_save.setEnabled(False)
+        self._btn_e_save_next.setEnabled(False)
+        eval_id = self._editing_eval_id
+        self._run_bg("guardar_eval", lambda: self._repo.guardar_evaluacion(payload, eval_id=eval_id))
+
+    # ── Renderizado Pestaña 3: Historial ──────────────────────────────────────
+
+    def _apply_historial_data(self, data: Dict[str, Any]) -> None:
+        self._historial_data = data
+        c = _theme_colors()
+        items = list(data.get("items") or [])
+        is_adm = self._is_admin_user()
+
+        self._tbl_historial.setUpdatesEnabled(False)
+        try:
+            self._tbl_historial.setRowCount(len(items))
+            for r_idx, ev in enumerate(items):
+                self._tbl_historial.setRowHeight(r_idx, 52)
+                self._tbl_historial.setItem(r_idx, 0, QTableWidgetItem(str(ev.get("fecha") or "")[:10]))
+                self._tbl_historial.setItem(r_idx, 1, QTableWidgetItem(str(ev.get("periodo") or "")))
+                self._tbl_historial.setItem(r_idx, 2, QTableWidgetItem(str(ev.get("colaborador_nombre") or "")))
+                self._tbl_historial.setItem(r_idx, 3, QTableWidgetItem(str(ev.get("puesto_nombre") or "")))
+
+                ramas_res = " · ".join(
+                    f"{str(rm.get('codigo') or rm.get('nombre') or '')[:6]}: {float(rm.get('promedio') or 0):.2f}"
+                    for rm in (ev.get("promedios_ramas") or [])
+                )
+                self._tbl_historial.setItem(r_idx, 4, QTableWidgetItem(ramas_res or "—"))
+
+                it_pr = QTableWidgetItem(f"{float(ev.get('promedio_global') or 0):.2f}/5")
+                it_pr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_historial.setItem(r_idx, 5, it_pr)
+
+                it_pc = QTableWidgetItem(f"{float(ev.get('porcentaje_cumplimiento') or 0):.1f}%")
+                it_pc.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_historial.setItem(r_idx, 6, it_pc)
+
+                self._tbl_historial.setItem(r_idx, 7, QTableWidgetItem(str(ev.get("evaluador_nombre") or "")))
+
+                act_w = QWidget()
+                act_w.setStyleSheet("background: transparent;")
+                al = QHBoxLayout(act_w)
+                al.setContentsMargins(6, 0, 6, 0)
+                al.setSpacing(6)
+                al.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                btn_ed = QPushButton("Editar")
+                btn_ed.setFixedHeight(28)
+                btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_ed.clicked.connect(lambda _=False, ev_ref=ev: self._editar_desde_historial(ev_ref))
+                al.addWidget(btn_ed)
+
+                if is_adm:
+                    btn_del = QPushButton("Eliminar")
+                    btn_del.setProperty("pesa_skip_qss_adapt", True)
+                    btn_del.setFixedHeight(28)
+                    btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_del.setStyleSheet(
+                        f"QPushButton {{ background: {c['red_bg']}; color: {c['red_fg']}; border: 1px solid {c['border']};"
+                        " border-radius: 6px; padding: 0 9px; font-size: 11px; font-weight: 700; }"
+                    )
+                    btn_del.clicked.connect(lambda _=False, eid_ev=int(ev["id"]): self._eliminar_eval_historial(eid_ev))
+                    al.addWidget(btn_del)
+
+                self._tbl_historial.setCellWidget(r_idx, 8, act_w)
+        finally:
+            self._tbl_historial.setUpdatesEnabled(True)
+
+    def _editar_desde_historial(self, ev: Dict[str, Any]) -> None:
+        self._editing_eval_id = int(ev["id"])
+        self._pending_load_details = {
+            int(d["criterio_id"]): dict(d)
+            for d in (ev.get("detalles") or [])
+            if d.get("criterio_id") is not None
+        }
+        self._cmb_e_periodo.setCurrentText(str(ev.get("periodo") or ""))
+        self._ir_a_evaluar(int(ev["personal_id"]), int(ev["puesto_id"]))
+
+    def _eliminar_eval_historial(self, eval_id: int) -> None:
+        if not self._is_admin_user():
+            return
+        resp = QMessageBox.question(
+            self,
+            "Eliminar evaluación",
+            "¿Eliminar permanentemente esta evaluación del historial?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("eliminar_eval", lambda: self._repo.eliminar_evaluacion(int(eval_id)))
+
+    # ── Renderizado y Acciones Pestaña 4: Matriz, Puestos y Personal (ADMIN) ──
+
+    def _render_admin_personal(self) -> None:
+        if not hasattr(self, "_tbl_adm_personal"):
+            return
+        c = _theme_colors()
+        q = normalizar_nombre_clave(self._inp_adm_buscar_per.text() if hasattr(self, "_inp_adm_buscar_per") else "")
+        u_map = {int(u["id"]): u for u in self._usuarios_pesa if u.get("id") is not None}
+
+        rows = []
+        for p in self._personal:
+            if q:
+                p_txt = " ".join(str(a.get("puesto_nombre") or "") for a in (p.get("puestos_asignados") or []))
+                if q not in normalizar_nombre_clave(p.get("nombre_completo") or "") and q not in normalizar_nombre_clave(p_txt):
+                    continue
+            rows.append(p)
+
+        self._tbl_adm_personal.setUpdatesEnabled(False)
+        try:
+            self._tbl_adm_personal.setRowCount(len(rows))
+            for r_idx, emp in enumerate(rows):
+                self._tbl_adm_personal.setRowHeight(r_idx, 52)
+                self._tbl_adm_personal.setItem(r_idx, 0, QTableWidgetItem(str(emp.get("nombre_completo") or "")))
+                u = u_map.get(int(emp["usuario_id"])) if emp.get("usuario_id") is not None else None
+                self._tbl_adm_personal.setItem(r_idx, 1, QTableWidgetItem(f"{u['usuario']} ({u.get('rol')})" if u else "Sin cuenta vinculada"))
+
+                w_ch = QWidget()
+                w_ch.setStyleSheet("background: transparent;")
+                lc = QHBoxLayout(w_ch)
+                lc.setContentsMargins(6, 4, 6, 4)
+                lc.setSpacing(6)
+                asigs = list(emp.get("puestos_asignados") or [])
+                if asigs:
+                    for a in asigs:
+                        prin = "★ " if a.get("es_principal") else ""
+                        wt = f" ({float(a['peso_en_perfil']):g}%)" if float(a.get("peso_en_perfil") or 0) > 0 else ""
+                        lbl = QLabel(f"{prin}{a.get('puesto_nombre')}{wt}")
+                        lbl.setProperty("pesa_skip_qss_adapt", True)
+                        lbl.setStyleSheet(
+                            f"background: {c['elevated']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                            " border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+                        )
+                        lc.addWidget(lbl)
+                else:
+                    lbl0 = QLabel("Sin puestos asignados")
+                    lbl0.setStyleSheet(f"color: {c['ts']}; font-size: 11px;")
+                    lc.addWidget(lbl0)
+                lc.addStretch()
+                self._tbl_adm_personal.setCellWidget(r_idx, 2, w_ch)
+
+                est_txt = "Activo" if emp.get("activo", True) else "Inactivo"
+                it_st = QTableWidgetItem(est_txt)
+                it_st.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._tbl_adm_personal.setItem(r_idx, 3, it_st)
+
+                w_act = QWidget()
+                w_act.setStyleSheet("background: transparent;")
+                la = QHBoxLayout(w_act)
+                la.setContentsMargins(6, 0, 6, 0)
+                la.setSpacing(6)
+                la.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                b_ed = QPushButton("Editar Puestos / Datos")
+                b_ed.setFixedHeight(28)
+                b_ed.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_ed.clicked.connect(lambda _=False, er=emp: self._on_edit_personal(er))
+
+                b_del = QPushButton("Desactivar" if emp.get("activo", True) else "Eliminar")
+                b_del.setFixedHeight(28)
+                b_del.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_del.clicked.connect(lambda _=False, eid=int(emp["id"]), nm=str(emp["nombre_completo"]): self._on_delete_personal(eid, nm))
+
+                la.addWidget(b_ed)
+                la.addWidget(b_del)
+                self._tbl_adm_personal.setCellWidget(r_idx, 4, w_act)
+        finally:
+            self._tbl_adm_personal.setUpdatesEnabled(True)
+
+    def _render_admin_matriz_puesto(self) -> None:
+        if not hasattr(self, "_cfg_ramas_lay"):
+            return
+        _clear_layout(self._cfg_ramas_lay)
+        c = _theme_colors()
+        pid = self._cmb_adm_puesto.currentData()
+        puesto = self._puestos_by_id.get(int(pid)) if pid is not None else None
+        if not puesto:
+            self._lbl_adm_puesto_meta.setText("Sin puestos disponibles.")
+            self._cfg_ramas_lay.addStretch()
+            return
+
+        self._lbl_adm_puesto_meta.setText(
+            f"Área: {puesto.get('area', '')}  ·  Reporta a: {puesto.get('reporta_a') or '—'}  ·  "
+            f"Riesgo: {puesto.get('nivel_riesgo') or '—'}  ·  Metas: Verde ≥ {float(puesto.get('meta_verde') or 100):g}% / Amarillo ≥ {float(puesto.get('meta_amarillo') or 85):g}%"
+        )
+
+        ramas = [r for r in (puesto.get("ramas") or []) if r.get("activo", True)]
+        for rm in ramas:
+            rid = int(rm["id"])
+            crits = [cr for cr in (rm.get("criterios") or []) if cr.get("activo", True)]
+
+            card = QFrame()
+            card.setProperty("pesa_skip_qss_adapt", True)
+            card.setStyleSheet(f"QFrame {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(8)
+
+            hdr = QHBoxLayout()
+            lbl_rm = QLabel(
+                f"{rm.get('nombre')}  ·  {rm.get('tipo_captura')}  ·  Peso: {float(rm.get('peso_rama') or 0):g}%  ({len(crits)} criterios)"
+            )
+            lbl_rm.setStyleSheet(f"color: {c['tp']}; font-size: 13px; font-weight: 700; border: none;")
+
+            b_add_c = QPushButton("+ Agregar Criterio")
+            b_add_c.setFixedHeight(28)
+            b_add_c.clicked.connect(lambda _=False, x_rid=rid: self._on_edit_criterio(x_rid, None))
+            b_ed_r = QPushButton("Editar Rama")
+            b_ed_r.setFixedHeight(28)
+            b_ed_r.clicked.connect(lambda _=False, x_rm=rm: self._on_edit_rama(x_rm))
+            b_del_r = QPushButton("Eliminar Rama")
+            b_del_r.setFixedHeight(28)
+            b_del_r.clicked.connect(lambda _=False, x_rid=rid: self._on_delete_rama(x_rid))
+
+            hdr.addWidget(lbl_rm, 1)
+            hdr.addWidget(b_add_c)
+            hdr.addWidget(b_ed_r)
+            hdr.addWidget(b_del_r)
+            cl.addLayout(hdr)
+
+            tbl_c = QTableWidget(len(crits), 4)
+            tbl_c.setHorizontalHeaderLabels(["CRITERIO / INDICADOR", "NR", "RÚBRICA 1–5", "ACCIONES"])
+            tbl_c.verticalHeader().setVisible(False)
+            tbl_c.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl_c.setShowGrid(False)
+            tbl_c.setMinimumHeight(max(120, min(320, 34 + len(crits) * 34)))
+            hh_c = tbl_c.horizontalHeader()
+            hh_c.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            hh_c.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            hh_c.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            hh_c.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+            tbl_c.setColumnWidth(1, 56)
+            tbl_c.setColumnWidth(2, 105)
+            tbl_c.setColumnWidth(3, 180)
+
+            for r_i, cr in enumerate(crits):
+                tbl_c.setRowHeight(r_i, 34)
+                rub = _parse_rubrica(cr)
+                has_r = all(str(rub.get(str(lv), "")).strip() for lv in range(1, 6))
+                tbl_c.setItem(r_i, 0, QTableWidgetItem(str(cr.get("nombre") or "")))
+                it_nr = QTableWidgetItem(f"{float(cr.get('nivel_requerido') or 4.0):g}")
+                it_nr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                tbl_c.setItem(r_i, 1, it_nr)
+                it_rb = QTableWidgetItem("Completa 1–5" if has_r else "Parcial")
+                it_rb.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                tbl_c.setItem(r_i, 2, it_rb)
+
+                cw = QWidget()
+                cw.setStyleSheet("background: transparent;")
+                cwl = QHBoxLayout(cw)
+                cwl.setContentsMargins(4, 0, 4, 0)
+                cwl.setSpacing(6)
+                cwl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                be = QPushButton("Editar / Rúbricas")
+                be.setFixedHeight(26)
+                be.clicked.connect(lambda _=False, x_rid=rid, x_cr=cr: self._on_edit_criterio(x_rid, x_cr))
+                bd = QPushButton("Eliminar")
+                bd.setFixedHeight(26)
+                bd.clicked.connect(lambda _=False, x_cid=int(cr["id"]): self._on_delete_criterio(x_cid))
+                cwl.addWidget(be)
+                cwl.addWidget(bd)
+                tbl_c.setCellWidget(r_i, 3, cw)
+
+            cl.addWidget(tbl_c)
+            self._cfg_ramas_lay.addWidget(card)
+
+        self._cfg_ramas_lay.addStretch()
+
+    # ── Handlers CRUD ADMIN ───────────────────────────────────────────────────
+
+    def _on_edit_personal(self, emp: Optional[Dict[str, Any]]) -> None:
+        if not self._is_admin_user():
+            return
+        dlg = PersonalPuestosDialog(
+            puestos=self._puestos,
+            usuarios_pesa=self._usuarios_pesa,
+            personal_item=emp,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            pl = dlg.resultado_payload
+            pid = int(emp["id"]) if emp else None
+            self._run_bg("admin_save", lambda: self._repo.guardar_personal_multi_puesto(pl, personal_id=pid))
+
+    def _on_delete_personal(self, personal_id: int, nombre: str) -> None:
+        if not self._is_admin_user():
+            return
+        if QMessageBox.question(
+            self,
+            "Confirmar",
+            f"¿Desactivar / eliminar a '{nombre}' del catálogo de KPI Global?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("admin_save", lambda: self._repo.eliminar_personal(int(personal_id)))
+
+    def _on_sync_tecnicos(self) -> None:
+        if not self._is_admin_user():
+            return
+        self._run_bg("admin_save", self._repo.sincronizar_tecnicos)
+
+    def _on_edit_puesto(self, puesto: Optional[Dict[str, Any]]) -> None:
+        if not self._is_admin_user():
+            return
+        dlg = PuestoDialog(puesto=puesto, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            pl = dlg.resultado_payload
+            pid = int(puesto["id"]) if puesto else None
+            self._run_bg("admin_save", lambda: self._repo.guardar_puesto(pl, puesto_id=pid))
+
+    def _on_edit_selected_puesto(self) -> None:
+        pid = self._cmb_adm_puesto.currentData()
+        if pid is not None and int(pid) in self._puestos_by_id:
+            self._on_edit_puesto(self._puestos_by_id[int(pid)])
+
+    def _on_delete_selected_puesto(self) -> None:
+        if not self._is_admin_user():
+            return
+        pid = self._cmb_adm_puesto.currentData()
+        if pid is None or int(pid) not in self._puestos_by_id:
+            return
+        ps = self._puestos_by_id[int(pid)]
+        if QMessageBox.question(
+            self,
+            "Eliminar Puesto",
+            f"¿Eliminar o desactivar el puesto '{ps['nombre']}' de la Matriz?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("admin_save", lambda: self._repo.eliminar_puesto(int(pid)))
+
+    def _on_edit_rama(self, rama: Optional[Dict[str, Any]]) -> None:
+        if not self._is_admin_user():
+            return
+        pid = self._cmb_adm_puesto.currentData()
+        if pid is None:
+            return
+        dlg = RamaDialog(puesto_id=int(pid), rama=rama, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            pl = dlg.resultado_payload
+            rid = int(rama["id"]) if rama else None
+            self._run_bg("admin_save", lambda: self._repo.guardar_rama(pl, rama_id=rid))
+
+    def _on_delete_rama(self, rama_id: int) -> None:
+        if not self._is_admin_user():
+            return
+        if QMessageBox.question(
+            self,
+            "Eliminar Rama",
+            "¿Eliminar o desactivar esta rama y sus criterios?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("admin_save", lambda: self._repo.eliminar_rama(int(rama_id)))
+
+    def _on_edit_criterio(self, rama_id: int, criterio: Optional[Dict[str, Any]]) -> None:
+        if not self._is_admin_user():
+            return
+        dlg = CriterioRubricaDialog(rama_id=int(rama_id), criterio=criterio, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            pl = dlg.resultado_payload
+            cid = int(criterio["id"]) if criterio else None
+            self._run_bg("admin_save", lambda: self._repo.guardar_criterio(pl, criterio_id=cid))
+
+    def _on_delete_criterio(self, criterio_id: int) -> None:
+        if not self._is_admin_user():
+            return
+        if QMessageBox.question(
+            self,
+            "Eliminar Criterio",
+            "¿Eliminar o desactivar este criterio de evaluación?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("admin_save", lambda: self._repo.eliminar_criterio(int(criterio_id)))
+
+    def _on_importar_excel(self) -> None:
+        if not self._is_admin_user():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Seleccionar Matriz de Competencias y KPIs (.xlsx)",
+            "",
+            "Archivos Excel (*.xlsx)",
+        )
+        if not path:
+            return
+        self._run_bg("importar_excel", lambda: self._repo.importar_excel(path))
+
+    # ── Exportaciones Excel / PDF ─────────────────────────────────────────────
+
+    def _on_export_excel(self) -> None:
+        per = str(self._cmb_t_periodo.currentData() or "")
+        pid = self._cmb_t_puesto.currentData()
+        sug = f"KPI_Global_Matriz_{per or 'Todos'}.xlsx"
+        dest, _ = QFileDialog.getSaveFileName(self, "Guardar Reporte Excel", sug, "Excel (*.xlsx)")
+        if not dest:
+            return
+
+        def _do():
+            raw = self._repo.exportar_excel_bytes(periodo=per, puesto_id=pid)
+            Path(dest).write_bytes(raw)
+            return {"path": dest}
+
+        self._run_bg("export_excel", _do)
+
+    def _on_export_pdf(self) -> None:
+        per = str(self._cmb_t_periodo.currentData() or "")
+        pid = self._cmb_t_puesto.currentData()
+        out_path = str(Path(tempfile.gettempdir()) / f"KPI_Global_Matriz_{per or 'Todos'}.pdf")
+
+        def _do():
+            raw = self._repo.exportar_pdf_bytes(periodo=per, puesto_id=pid)
+            Path(out_path).write_bytes(raw)
+            return {"path": out_path}
+
+        self._run_bg("export_pdf", _do)
+
+    def _abrir_archivo_exportado(self, path: str, kind: str) -> None:
+        try:
+            show_toast(self, f"{kind} generado correctamente.", level="success")
+        except Exception:
+            pass
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", path], check=False)
+            else:
+                subprocess.run(["xdg-open", path], check=False)
+        except Exception:
+            pass
+
+    # ── Estilizado Apple/Linear Dual (Claro y Oscuro) ─────────────────────────
+
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        c = _theme_colors()
+        self.setStyleSheet(
+            f"QWidget {{ background-color: {c['canvas']}; color: {c['tp']}; }}"
+            f"QLabel {{ color: {c['tp']}; background: transparent; }}"
+            f"QFrame#kg_filt_bar, QFrame#kg_detail_card, QFrame#kg_eval_ctx, QFrame#kg_obs_card,"
+            f" QFrame#kg_live_card, QFrame#kg_hist_filt {{"
+            f" background-color: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
+            f"QComboBox, QLineEdit, QDateEdit, QDoubleSpinBox, QPlainTextEdit {{"
+            f" background-color: {c['inp']}; color: {c['tp']}; border: 1px solid {c['border']};"
+            f" border-radius: 7px; padding: 4px 10px; font-size: 12px; }}"
+            f"QComboBox:focus, QLineEdit:focus, QDateEdit:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {{"
+            f" border: 1.5px solid {c['tp']}; }}"
+            f"QTableWidget {{ background-color: {c['surface']}; color: {c['tp']};"
+            f" border: 1px solid {c['border']}; border-radius: 10px; }}"
+            f"QHeaderView::section {{ background-color: {c['elevated']}; color: {c['ts']};"
+            f" border: none; border-bottom: 1px solid {c['border']}; padding: 8px; font-size: 10.5px; font-weight: 700; }}"
+            f"QTableWidget::item {{ border-bottom: 1px solid {c['border']}; padding: 4px 6px; }}"
+            f"QTabWidget::pane {{ border: none; background: transparent; }}"
+            f"QTabBar::tab {{ background: {c['surface']}; color: {c['ts']}; border: 1px solid {c['border']};"
+            f" border-radius: 7px; padding: 6px 14px; margin-right: 6px; font-size: 12px; font-weight: 600; }}"
+            f"QTabBar::tab:selected {{ background: #C8102E; color: #FFFFFF; border-color: #C8102E; font-weight: 700; }}"
+            f"QPushButton {{ background-color: {c['surface']}; color: {c['tp']};"
+            f" border: 1px solid {c['border']}; border-radius: 7px; padding: 0 12px; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ border-color: {c['ts']}; background-color: {c['elevated']}; }}"
+        )
+        self._lbl_title.setStyleSheet(f"color: {c['tp']}; font-size: 20px; font-weight: 700; background: transparent;")
+        self._lbl_subtitle.setStyleSheet(f"color: {c['ts']}; font-size: 12px; background: transparent;")
+
+        crimson_css = (
+            "QPushButton { background-color: #C8102E; color: #FFFFFF; border: none;"
+            " border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #A60D26; }"
+            "QPushButton:disabled { background-color: #9CA3AF; }"
+        )
+        self._btn_new_eval.setStyleSheet(crimson_css)
+        self._btn_e_save.setStyleSheet(crimson_css)
+        if hasattr(self, "_btn_adm_add_per"):
+            self._btn_adm_add_per.setStyleSheet(crimson_css)
+        if hasattr(self, "_btn_adm_import_xlsx"):
+            self._btn_adm_import_xlsx.setStyleSheet(crimson_css)
+
+        for crd in (self._card_prom, self._card_mejor, self._card_cob, self._card_sem):
+            crd.apply_theme()
+
+        if self._tablero_data:
+            self._apply_tablero_data(self._tablero_data)
+        if self._estado_colab:
+            self._render_eval_puesto_pills()
+            self._render_eval_ramas_form()
+        if self._historial_data:
+            self._apply_historial_data(self._historial_data)
+        self._render_admin_personal()
+        self._render_admin_matriz_puesto()

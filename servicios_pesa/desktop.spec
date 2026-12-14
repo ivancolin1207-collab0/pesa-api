@@ -58,7 +58,10 @@ all_hidden = sorted(list(set(
         'services.informe_ajuste_service',
         'services.kpi_calidad_service',
         'services.kpi_global_service',
+        'services.kpi_matriz_engine',
         'kpi_global_pdf',
+        'kpi_matriz_export',
+        'ui.dialogs.kpi_matriz_dialogs',
         'services.entrenamiento_utils',
         'services.admin_alertas_service',
         'ui.dialogs.admin_alertas_dialog',
@@ -105,6 +108,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('Img', 'Img'),
+        ('data', 'data'),
         ('ui', 'ui'),
         ('services', 'services'),
         ('database', 'database'),

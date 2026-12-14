@@ -636,6 +636,19 @@ async def delete_evaluacion_kpi_global(
         num_id,
     )
     if not existing:
+        ex_m = None
+        try:
+            ex_m = await db.fetchrow("SELECT id FROM kpi_matriz_evaluaciones WHERE id = $1", num_id)
+        except Exception:
+            ex_m = None
+        if ex_m:
+            await db.execute("DELETE FROM kpi_matriz_evaluaciones WHERE id = $1", num_id)
+            return {
+                "ok": True,
+                "deleted_id": num_id,
+                "origen": "MATRIZ",
+                "already_deleted": False,
+            }
         # Eliminación idempotente: evita falso HTTP 404 ante doble clic o caché previa
         return {
             "ok": True,

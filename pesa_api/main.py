@@ -25,7 +25,7 @@ from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, admin_alertas_router, control_recepcion,
     informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
-    kpi_global_router, desktop_router,
+    kpi_global_router, kpi_matriz_router, desktop_router,
 )
 
 logger = logging.getLogger("pesa_api")
@@ -350,8 +350,10 @@ async def lifespan(app: FastAPI):
                         asegurar_tablas_kpi_global_async,
                         sincronizar_tecnicos_default_kpi_global_async,
                     )
+                    from services.kpi_matriz_engine import asegurar_y_sembrar_kpi_matriz_async
                     await asegurar_tablas_kpi_global_async(conn)
                     await sincronizar_tecnicos_default_kpi_global_async(conn)
+                    await asegurar_y_sembrar_kpi_matriz_async(conn)
                 except Exception as _kg_err:
                     logger.warning("⚠️  DDL kpi_global en lifespan omitido: %s", _kg_err)
             except Exception as _eq_err:
@@ -457,7 +459,11 @@ app.include_router(informes_ajuste_router.router, prefix="/api",              ta
 # ── KPI Calidad PDF (exclusivo ADMIN — v4.3.7) ────────────────────────
 app.include_router(kpi_calidad_router.router, prefix="/api/admin/kpi-calidad",    tags=["KPI Calidad PDF"])
 app.include_router(kpi_calidad_router.router, prefix="/api/v1/admin/kpi-calidad", tags=["KPI Calidad PDF V1"])
-# ── KPI Global (exclusivo ADMIN, LOGISTICA y RECEPCION — v4.4.5) ──────
+# ── KPI Global (exclusivo ADMIN, LOGISTICA y RECEPCION — v4.4.5 / v5 Matriz)
+app.include_router(kpi_matriz_router.router,        prefix="/api/kpi-global",              tags=["KPI Global Matriz"])
+app.include_router(kpi_matriz_router.router,        prefix="/api/v1/kpi-global",           tags=["KPI Global Matriz V1"])
+app.include_router(kpi_matriz_router.admin_router,  prefix="/api/admin/kpi-global",        tags=["KPI Global Matriz Admin"])
+app.include_router(kpi_matriz_router.admin_router,  prefix="/api/v1/admin/kpi-global",     tags=["KPI Global Matriz Admin V1"])
 app.include_router(kpi_global_router.router,  prefix="/api/kpi-global",           tags=["KPI Global"])
 app.include_router(kpi_global_router.router,  prefix="/api/v1/kpi-global",        tags=["KPI Global V1"])
 # ── Cliente Desktop Windows Portátil (v4.4.8) ─────────────────────────

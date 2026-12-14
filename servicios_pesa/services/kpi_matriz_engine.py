@@ -1,0 +1,1786 @@
+# -*- coding: utf-8 -*-
+"""
+services/kpi_matriz_engine.py — Motor relacional Multi-Puesto y Multi-Rama para `KPI Global`.
+
+Fuente oficial:
+  `./Matriz de Competencias y KPIs por Puesto - Básculas PESA.xlsx`
+  (materializada en `./servicios_pesa/data/kpi_matriz_seed.json` e importable en vivo
+   vía `POST /api/admin/kpi-global/matriz/importar-excel`).
+
+Características clave:
+  - Arquitectura N:M (`kpi_personal_puestos`): un colaborador puede tener 1, 2 o más puestos
+    asignados, evaluándose cada puesto en sus propias ramas sin mezclar criterios.
+  - Cálculo metrológico idéntico al libro oficial (`Promedio Rama`, `Promedio Global`,
+    `Promedio NR Global`, `% de Cumplimiento = Promedio Global / Promedio NR Global × 100%`)
+    con protección total contra división por cero (`0.0`, jamás `#DIV/0!`).
+  - Migración aditiva e idempotente para PostgreSQL (asyncpg / psycopg2) y SQLite.
+  - Cero dependencias de PyQt6 (apto para FastAPI/Render y modo headless).
+"""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import re
+import sys
+import unicodedata
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+from services.kpi_global_service import (
+    ahora_mexico_naive,
+    asegurar_tablas_kpi_global_async,
+    asegurar_tablas_kpi_global_sync,
+    normalizar_nombre_clave,
+    sincronizar_tecnicos_default_kpi_global_async,
+    sincronizar_tecnicos_default_kpi_global_sync,
+)
+
+logger = logging.getLogger("services.kpi_matriz_engine")
+
+
+# ---------------------------------------------------------------------------
+# Helpers puros de texto, rutas y resolución del JSON semilla
+# ---------------------------------------------------------------------------
+
+def _slug_codigo(texto: str, prefix: str = "", max_len: int = 48) -> str:
+    norm = normalizar_nombre_clave(texto).upper()
+    slug = re.sub(r"[^A-Z0-9]+", "_", norm).strip("_")
+    if not slug:
+        slug = "ITEM"
+    full = f"{prefix}{slug}" if prefix else slug
+    return full[:max_len]
+
+
+def _limpiar_area_resumen(raw_area: Any) -> str:
+    s = " ".join(str(raw_area or "").strip().split())
+    if not s:
+        return "General"
+    m = re.match(r"^Por confirmar\s*\(([^)]+)\)$", s, re.I)
+    if m:
+        s = m.group(1).strip()
+    s = re.sub(r"\s*\(Por confirmar\)$", "", s, flags=re.I).strip()
+    return s or "General"
+
+
+def _limpiar_texto_campo(raw: Any) -> str:
+    s = " ".join(str(raw or "").strip().split())
+    m = re.match(r"^Por confirmar\s*\(([^)]+)\)$", s, re.I)
+    if m:
+        return m.group(1).strip()
+    return s
+
+
+def _locate_seed_json() -> Path:
+    candidates: List[Path] = []
+    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        meipass = Path(sys._MEIPASS)
+        candidates.append(meipass / "data" / "kpi_matriz_seed.json")
+        candidates.append(meipass / "servicios_pesa" / "data" / "kpi_matriz_seed.json")
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[1] / "data" / "kpi_matriz_seed.json")
+    candidates.append(here.parents[2] / "servicios_pesa" / "data" / "kpi_matriz_seed.json")
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return candidates[0]
+
+
+def cargar_seed_matriz() -> Dict[str, Any]:
+    """Carga `./servicios_pesa/data/kpi_matriz_seed.json`."""
+    seed_path = _locate_seed_json()
+    if not seed_path.exists():
+        raise FileNotFoundError(f"No se encontró kpi_matriz_seed.json en {seed_path}")
+    return json.loads(seed_path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Parser oficial desde Excel (.xlsx)
+# ---------------------------------------------------------------------------
+
+def _clasificar_rama_excel(grupo_nombre: str) -> Tuple[str, str, str]:
+    """Retorna `(codigo_base, nombre_limpio, tipo_captura)`."""
+    clean = " ".join(str(grupo_nombre or "").strip().split())
+    low = normalizar_nombre_clave(clean)
+    if "desempen" in low or "kpi" in low:
+        return ("DESEMPENO", clean or "Desempeño / KPIs (NR)", "PORCENTAJE_0_100" if "(%)" in low else "ESCALA_1_5")
+    if "habilidad" in low:
+        return ("HABILIDADES", clean or "Habilidades (NR)", "PORCENTAJE_0_100" if "(%)" in low else "ESCALA_1_5")
+    if "conocimiento" in low:
+        return ("CONOCIMIENTOS", clean or "Conocimientos (NR)", "PORCENTAJE_0_100" if "(%)" in low else "ESCALA_1_5")
+    tipo = "PORCENTAJE_0_100" if ("%" in clean or "porcentaje" in low) else "ESCALA_1_5"
+    return (_slug_codigo(clean, max_len=24), clean, tipo)
+
+
+def parsear_matriz_excel(source: Union[str, Path, bytes]) -> Dict[str, Any]:
+    """
+    Parsea `./Matriz de Competencias y KPIs por Puesto - Básculas PESA.xlsx`
+    (o bytes equivalentes) extrayendo:
+      - Escala oficial 1..5 y reglas de `Resumen y Escala`
+      - Todos los puestos, sus metadatos, 3 ramas por puesto, criterios, `NR`
+        y rúbricas completas `Nivel 1` a `Nivel 5`.
+    """
+    import openpyxl
+
+    if isinstance(source, (bytes, bytearray)):
+        wb = openpyxl.load_workbook(io.BytesIO(bytes(source)), data_only=False)
+    else:
+        wb = openpyxl.load_workbook(str(source), data_only=False)
+
+    escala_niveles: List[Dict[str, Any]] = []
+    reglas_calculo: List[Dict[str, str]] = []
+    resumen_puestos: Dict[str, Dict[str, Any]] = {}
+
+    if "Resumen y Escala" in wb.sheetnames:
+        ws_res = wb["Resumen y Escala"]
+        for r in range(6, 11):
+            niv_raw = ws_res.cell(r, 2).value
+            if niv_raw is not None:
+                try:
+                    niv = int(float(niv_raw))
+                except Exception:
+                    niv = r - 5
+                escala_niveles.append({
+                    "nivel": niv,
+                    "titulo": str(ws_res.cell(r, 3).value or "").strip(),
+                    "descripcion": str(ws_res.cell(r, 4).value or "").strip(),
+                })
+        for r in range(6, 10):
+            concepto = str(ws_res.cell(r, 6).value or "").strip()
+            regla = str(ws_res.cell(r, 8).value or "").strip()
+            if concepto or regla:
+                reglas_calculo.append({"concepto": concepto, "regla": regla})
+        for r in range(13, ws_res.max_row + 1):
+            p_nom = str(ws_res.cell(r, 3).value or "").strip()
+            if not p_nom or "promedio" in normalizar_nombre_clave(p_nom):
+                continue
+            no_raw = ws_res.cell(r, 2).value
+            try:
+                orden = int(float(no_raw)) if no_raw is not None else (r - 12)
+            except Exception:
+                orden = r - 12
+            resumen_puestos[normalizar_nombre_clave(p_nom)] = {
+                "nombre": p_nom,
+                "area": _limpiar_area_resumen(ws_res.cell(r, 4).value),
+                "reporta_a": _limpiar_texto_campo(ws_res.cell(r, 5).value),
+                "nivel_riesgo": _limpiar_texto_campo(ws_res.cell(r, 6).value),
+                "orden": orden,
+            }
+
+    rubrica_escala_base: Dict[str, str] = {}
+    for item in escala_niveles:
+        niv_k = str(item["nivel"])
+        tit = item.get("titulo") or f"Nivel {niv_k}"
+        desc = item.get("descripcion") or ""
+        rubrica_escala_base[niv_k] = f"{tit}: {desc}" if desc else tit
+
+    puestos_out: List[Dict[str, Any]] = []
+    sheet_order = 0
+    for sname in wb.sheetnames:
+        if normalizar_nombre_clave(sname) == "resumen y escala":
+            continue
+        ws = wb[sname]
+        sheet_order += 1
+        r_meta = resumen_puestos.get(normalizar_nombre_clave(sname), {})
+
+        area = r_meta.get("area") or _limpiar_area_resumen(ws.cell(4, 9).value)
+        reporta_a = r_meta.get("reporta_a") or _limpiar_texto_campo(ws.cell(5, 4).value)
+        nivel_riesgo = r_meta.get("nivel_riesgo") or _limpiar_texto_campo(ws.cell(5, 9).value)
+        doc_cod = str(ws.cell(4, 4).value or "").strip()
+        orden_puesto = int(r_meta.get("orden") or sheet_order)
+        puesto_codigo = _slug_codigo(sname, max_len=40)
+
+        # Extraer tabla inferior de Guía Detallada de KPIs (rows >= 18)
+        rubricas_por_idx: Dict[int, Dict[str, Any]] = {}
+        rubricas_por_nombre: Dict[str, Dict[str, Any]] = {}
+        for r in range(18, ws.max_row + 1):
+            b_val = ws.cell(r, 2).value
+            if b_val is None:
+                continue
+            try:
+                kpi_num = int(float(str(b_val).strip()))
+            except Exception:
+                continue
+            kpi_nom = " ".join(str(ws.cell(r, 3).value or "").strip().split())
+            objetivo = " ".join(str(ws.cell(r, 4).value or "").strip().split())
+            formula = " ".join(str(ws.cell(r, 5).value or "").strip().split())
+            evidencia = " ".join(str(ws.cell(r, 6).value or "").strip().split())
+            frecuencia = " ".join(str(ws.cell(r, 7).value or "").strip().split())
+            meta_txt = " ".join(str(ws.cell(r, 8).value or "").strip().split())
+            m_nr = re.search(r"NR\s*[:=]\s*(\d+(?:\.\d+)?)", meta_txt, re.I)
+            nr_parsed = float(m_nr.group(1)) if m_nr else None
+
+            rub_dict: Dict[str, Any] = {
+                "1": " ".join(str(ws.cell(r, 9).value or "").strip().split()),
+                "2": " ".join(str(ws.cell(r, 10).value or "").strip().split()),
+                "3": " ".join(str(ws.cell(r, 11).value or "").strip().split()),
+                "4": " ".join(str(ws.cell(r, 12).value or "").strip().split()),
+                "5": " ".join(str(ws.cell(r, 13).value or "").strip().split()),
+                "objetivo": objetivo,
+                "formula": formula,
+                "evidencia": evidencia,
+                "frecuencia": frecuencia,
+                "meta": meta_txt,
+                "nr": nr_parsed,
+            }
+            rubricas_por_idx[kpi_num] = rub_dict
+            if kpi_nom:
+                rubricas_por_nombre[normalizar_nombre_clave(kpi_nom)] = rub_dict
+
+        # Extraer bloques (Ramas) combinados en fila 8
+        r8_groups: List[Tuple[int, int, str]] = []
+        for m in sorted(ws.merged_cells.ranges, key=lambda x: (x.min_row, x.min_col)):
+            if m.min_row == 8:
+                g_txt = " ".join(str(ws.cell(8, m.min_col).value or "").strip().split())
+                r8_groups.append((int(m.min_col), int(m.max_col), g_txt))
+
+        ramas_raw: List[Dict[str, Any]] = []
+        for c1, c2, gname in r8_groups:
+            gn = normalizar_nombre_clave(gname)
+            if "datos" in gn or "colaborador" in gn or "resultado" in gn:
+                continue
+            rama_cod, rama_nombre, tipo_captura = _clasificar_rama_excel(gname)
+            criterios_rama: List[Dict[str, Any]] = []
+            crit_ord = 0
+            for c in range(c1, c2 + 1):
+                h_raw = " ".join(str(ws.cell(9, c).value or "").strip().split())
+                if not h_raw:
+                    continue
+                h_low = normalizar_nombre_clave(h_raw)
+                if h_low.startswith("promedio") or h_low.startswith("% de") or h_low in ("resultados", "conclusiones"):
+                    continue
+                crit_ord += 1
+                nr_r10 = ws.cell(10, c).value
+                nr_val: Optional[float] = float(nr_r10) if isinstance(nr_r10, (int, float)) else None
+
+                rub_info: Dict[str, Any]
+                if rama_cod == "DESEMPENO":
+                    matched = rubricas_por_nombre.get(h_low) or rubricas_por_idx.get(crit_ord)
+                    if matched is not None:
+                        rub_info = dict(matched)
+                        if nr_val is None and matched.get("nr") is not None:
+                            nr_val = float(matched["nr"])
+                    else:
+                        rub_info = dict(rubrica_escala_base)
+                else:
+                    rub_info = dict(rubrica_escala_base)
+                    rub_info["meta"] = f"Nivel requerido estándar (NR: {int(nr_val) if nr_val is not None and nr_val.is_integer() else (nr_val if nr_val is not None else 4)})"
+
+                if nr_val is None:
+                    nr_val = 4.0
+
+                criterios_rama.append({
+                    "codigo": _slug_codigo(f"{rama_cod}_{crit_ord}_{h_raw[:16]}", max_len=40),
+                    "nombre": h_raw,
+                    "nivel_requerido": round(float(nr_val), 2),
+                    "peso_criterio": 0.0,
+                    "rubrica_json": json.dumps(rub_info, ensure_ascii=False),
+                    "orden": crit_ord,
+                    "activo": True,
+                })
+
+            ramas_raw.append({
+                "codigo": rama_cod,
+                "nombre": rama_nombre,
+                "tipo_captura": tipo_captura,
+                "peso_rama": 0.0,
+                "orden": len(ramas_raw) + 1,
+                "activo": True,
+                "criterios": criterios_rama,
+            })
+
+        # Distribuir peso equitativo sumando 100.00 en la metadata de ramas
+        if ramas_raw:
+            base_w = round(100.0 / len(ramas_raw), 2)
+            for idx_r, rr in enumerate(ramas_raw):
+                if idx_r < len(ramas_raw) - 1:
+                    rr["peso_rama"] = base_w
+                else:
+                    rr["peso_rama"] = round(100.0 - base_w * (len(ramas_raw) - 1), 2)
+
+        desc_parts = [p for p in (doc_cod, f"Reporta a: {reporta_a}" if reporta_a else "", f"Riesgo: {nivel_riesgo}" if nivel_riesgo else "") if p]
+        puestos_out.append({
+            "codigo": puesto_codigo,
+            "nombre": sname.strip(),
+            "area": area,
+            "reporta_a": reporta_a,
+            "nivel_riesgo": nivel_riesgo,
+            "descripcion": " · ".join(desc_parts),
+            "escala_max": 5.0,
+            "meta_verde": 100.0,
+            "meta_amarillo": 85.0,
+            "orden": orden_puesto,
+            "activo": True,
+            "ramas": ramas_raw,
+        })
+
+    return {
+        "version": 1,
+        "fuente": "Matriz de Competencias y KPIs por Puesto - Básculas PESA.xlsx",
+        "generado_at": ahora_mexico_naive().isoformat(timespec="seconds"),
+        "escala_niveles": escala_niveles,
+        "reglas_calculo": reglas_calculo,
+        "puestos": puestos_out,
+    }
+
+
+def generar_seed_json_desde_excel(xlsx_path: Union[str, Path], out_json_path: Union[str, Path]) -> Dict[str, Any]:
+    parsed = parsear_matriz_excel(xlsx_path)
+    out_p = Path(out_json_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Mapeo inteligente de puesto legacy (`kpi_global_personal.puesto`) -> matriz
+# ---------------------------------------------------------------------------
+
+_LEGACY_PUESTO_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("auxiliar de calibracion", "Auxiliar de Calibración"),
+    ("auxiliar calibracion", "Auxiliar de Calibración"),
+    ("auxiliar tecnico", "Auxiliar Técnico"),
+    ("inspector", "Inspector y Téc. Calibración"),
+    ("tecnico calibracion", "Inspector y Téc. Calibración"),
+    ("tecnico de calibracion", "Inspector y Téc. Calibración"),
+    ("tecnico de programacion", "Técnico de Programación"),
+    ("programador", "Programador"),
+    ("gerente de operaciones", "Gerencia de Operaciones"),
+    ("gerencia de operaciones", "Gerencia de Operaciones"),
+    ("gerente administrativo", "Gerencia Administrativa"),
+    ("gerencia administrativa", "Gerencia Administrativa"),
+    ("jefe administrativo", "Jefe Administrativo"),
+    ("recursos humanos", "Recursos Humanos"),
+    ("contabilidad", "Contabilidad"),
+    ("facturacion", "Facturación"),
+    ("compras", "Compras"),
+    ("ventas", "Ventas"),
+    ("direccion general", "Dirección General"),
+    ("tecnico de servicio", "Técnico de Servicio"),
+    ("jefe de servicio", "Técnico de Servicio"),
+    ("tecnico", "Técnico de Servicio"),
+)
+
+
+def mapear_puesto_legacy_a_matriz(
+    puesto_texto: str,
+    puestos: Sequence[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Resuelve el puesto oficial de la matriz que mejor corresponde al texto legacy."""
+    if not puestos:
+        return None
+    norm = normalizar_nombre_clave(puesto_texto)
+    by_norm = {normalizar_nombre_clave(p.get("nombre") or ""): dict(p) for p in puestos if p.get("activo", True)}
+    if not by_norm:
+        by_norm = {normalizar_nombre_clave(p.get("nombre") or ""): dict(p) for p in puestos}
+
+    if norm and norm in by_norm:
+        return by_norm[norm]
+    for alias_key, target_name in _LEGACY_PUESTO_ALIASES:
+        if alias_key in norm:
+            t_norm = normalizar_nombre_clave(target_name)
+            if t_norm in by_norm:
+                return by_norm[t_norm]
+    if norm:
+        for p_norm, p_dict in by_norm.items():
+            if norm in p_norm or p_norm in norm:
+                return p_dict
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Motor matemático puro (exacto al Excel oficial, cero #DIV/0!)
+# ---------------------------------------------------------------------------
+
+def calcular_semaforo_matriz(
+    porcentaje_cumplimiento: float,
+    meta_verde: float = 100.0,
+    meta_amarillo: float = 85.0,
+) -> str:
+    val = float(porcentaje_cumplimiento or 0.0)
+    if val >= float(meta_verde):
+        return "VERDE"
+    if val >= float(meta_amarillo):
+        return "AMARILLO"
+    return "ROJO"
+
+
+def _es_peso_uniforme(pesos: Sequence[float]) -> bool:
+    if not pesos:
+        return True
+    pos = [float(x or 0.0) for x in pesos]
+    if all(x <= 0.0 for x in pos):
+        return True
+    avg = sum(pos) / len(pos)
+    return all(abs(x - avg) <= 0.05 for x in pos)
+
+
+def calcular_evaluacion_puesto(
+    puesto: Mapping[str, Any],
+    ramas_con_criterios: Sequence[Mapping[str, Any]],
+    detalles_input: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Calcula exactamente:
+      - Promedio por cada rama (omitiendo `None` / `N/A`, nunca divide entre 0)
+      - Promedio Global NR y Promedio Global en escala 1–5
+      - `% de Cumplimiento = (Promedio Global / Promedio NR Global) × 100%`
+      - Semáforo (`VERDE >= meta_verde`, `AMARILLO >= meta_amarillo`, `ROJO < meta_amarillo`)
+    """
+    val_by_criterio: Dict[int, Mapping[str, Any]] = {}
+    for det in detalles_input or []:
+        cid = det.get("criterio_id")
+        if cid is not None:
+            val_by_criterio[int(cid)] = det
+
+    escala_max = float(puesto.get("escala_max") or 5.0) or 5.0
+    meta_verde = float(puesto.get("meta_verde") if puesto.get("meta_verde") is not None else 100.0)
+    meta_amarillo = float(puesto.get("meta_amarillo") if puesto.get("meta_amarillo") is not None else 85.0)
+
+    promedios_ramas: List[Dict[str, Any]] = []
+    detalles_norm: List[Dict[str, Any]] = []
+
+    ramas_activas = [r for r in (ramas_con_criterios or []) if r.get("activo", True)]
+    if not ramas_activas:
+        ramas_activas = list(ramas_con_criterios or [])
+
+    for rama in sorted(ramas_activas, key=lambda x: (int(x.get("orden") or 0), int(x.get("id") or 0))):
+        rid = int(rama["id"])
+        tipo = str(rama.get("tipo_captura") or "ESCALA_1_5").upper()
+        criterios = [c for c in (rama.get("criterios") or []) if c.get("activo", True)]
+        if not criterios:
+            criterios = list(rama.get("criterios") or [])
+        criterios_sorted = sorted(criterios, key=lambda x: (int(x.get("orden") or 0), int(x.get("id") or 0)))
+
+        vals_escala: List[float] = []
+        vals_raw: List[float] = []
+        nrs_eval: List[float] = []
+        nrs_all: List[float] = []
+        brechas: List[Dict[str, Any]] = []
+
+        for crit in criterios_sorted:
+            cid = int(crit["id"])
+            nr = float(crit.get("nivel_requerido") if crit.get("nivel_requerido") is not None else 4.0)
+            nrs_all.append(nr)
+
+            inp = val_by_criterio.get(cid) or {}
+            raw_v = inp.get("valor_numerico")
+            comentario = str(inp.get("comentario") or "").strip()
+
+            val_num: Optional[float]
+            val_esc: Optional[float]
+            pct_eq: Optional[float]
+
+            if raw_v is None or str(raw_v).strip() == "":
+                val_num = None
+                val_esc = None
+                pct_eq = None
+            else:
+                v_f = float(raw_v)
+                if tipo == "PORCENTAJE_0_100":
+                    v_f = max(0.0, min(100.0, v_f))
+                    val_num = round(v_f, 2)
+                    val_esc = round((v_f / 100.0) * escala_max, 4)
+                    pct_eq = round((val_esc / nr) * 100.0, 2) if nr > 0 else round(v_f, 2)
+                else:
+                    v_f = max(1.0, min(escala_max, v_f))
+                    val_num = round(v_f, 2)
+                    val_esc = val_num
+                    pct_eq = round((val_num / nr) * 100.0, 2) if nr > 0 else 0.0
+                vals_raw.append(val_num)
+                vals_escala.append(val_esc)
+                nrs_eval.append(nr)
+                if val_esc < nr:
+                    brechas.append({
+                        "criterio_id": cid,
+                        "nombre": str(crit.get("nombre") or ""),
+                        "valor": val_esc,
+                        "nivel_requerido": nr,
+                        "diferencia": round(val_esc - nr, 2),
+                    })
+
+            detalles_norm.append({
+                "rama_id": rid,
+                "criterio_id": cid,
+                "criterio_nombre": str(crit.get("nombre") or ""),
+                "valor_numerico": val_num,
+                "valor_escala": val_esc,
+                "nivel_requerido_snap": round(nr, 2),
+                "porcentaje_equivalente": pct_eq,
+                "comentario": comentario,
+            })
+
+        n_eval = len(vals_escala)
+        nr_prom = round(sum(nrs_eval) / len(nrs_eval), 4) if nrs_eval else (
+            round(sum(nrs_all) / len(nrs_all), 4) if nrs_all else 4.0
+        )
+        prom_esc = round(sum(vals_escala) / n_eval, 4) if n_eval > 0 else 0.0
+        prom_raw = round(sum(vals_raw) / n_eval, 2) if n_eval > 0 else 0.0
+        pct_rama = round((prom_esc / nr_prom) * 100.0, 2) if (n_eval > 0 and nr_prom > 0) else 0.0
+
+        promedios_ramas.append({
+            "rama_id": rid,
+            "codigo": str(rama.get("codigo") or ""),
+            "nombre": str(rama.get("nombre") or ""),
+            "tipo_captura": tipo,
+            "peso_rama": float(rama.get("peso_rama") or 0.0),
+            "promedio": round(prom_esc, 2),
+            "promedio_exacto": prom_esc,
+            "promedio_captura": prom_raw,
+            "nr_promedio": round(nr_prom, 2),
+            "nr_exacto": nr_prom,
+            "porcentaje": pct_rama,
+            "total_criterios": len(criterios_sorted),
+            "evaluados": n_eval,
+            "brechas": brechas,
+        })
+
+    ramas_eval = [r for r in promedios_ramas if int(r["evaluados"]) > 0]
+    if not ramas_eval:
+        prom_global = 0.0
+        prom_nr_global = round(
+            sum(r["nr_exacto"] for r in promedios_ramas) / len(promedios_ramas), 2
+        ) if promedios_ramas else 4.0
+        pct_global = 0.0
+    else:
+        pesos = [float(r.get("peso_rama") or 0.0) for r in ramas_eval]
+        if _es_peso_uniforme(pesos):
+            prom_global_ex = sum(r["promedio_exacto"] for r in ramas_eval) / len(ramas_eval)
+            prom_nr_ex = sum(r["nr_exacto"] for r in ramas_eval) / len(ramas_eval)
+        else:
+            tot_w = sum(max(0.0, w) for w in pesos) or 1.0
+            prom_global_ex = sum(r["promedio_exacto"] * max(0.0, r["peso_rama"]) for r in ramas_eval) / tot_w
+            prom_nr_ex = sum(r["nr_exacto"] * max(0.0, r["peso_rama"]) for r in ramas_eval) / tot_w
+
+        prom_global = round(prom_global_ex, 2)
+        prom_nr_global = round(prom_nr_ex, 2)
+        pct_global = round((prom_global_ex / prom_nr_ex) * 100.0, 2) if prom_nr_ex > 0 else 0.0
+
+    sem = (
+        calcular_semaforo_matriz(pct_global, meta_verde=meta_verde, meta_amarillo=meta_amarillo)
+        if ramas_eval
+        else "SIN_DATOS"
+    )
+
+    total_criterios_puesto = sum(int(r["total_criterios"]) for r in promedios_ramas)
+    total_eval_puesto = sum(int(r["evaluados"]) for r in promedios_ramas)
+
+    return {
+        "puesto_id": int(puesto["id"]),
+        "puesto_nombre": str(puesto.get("nombre") or ""),
+        "promedios_ramas": promedios_ramas,
+        "promedio_nr_global": prom_nr_global,
+        "promedio_global": prom_global,
+        "porcentaje_cumplimiento": pct_global,
+        "semaforo": sem,
+        "total_criterios": total_criterios_puesto,
+        "criterios_evaluados": total_eval_puesto,
+        "detalles": detalles_norm,
+    }
+
+
+def _match_calidad_pdf(emp: Mapping[str, Any], calidad_pdf_map: Mapping[str, Mapping[str, Any]]) -> Optional[float]:
+    if not calidad_pdf_map:
+        return None
+    uid = emp.get("usuario_id")
+    if uid is not None and f"uid:{int(uid)}" in calidad_pdf_map:
+        return float(calidad_pdf_map[f"uid:{int(uid)}"]["porcentaje_calidad"])
+    nk = normalizar_nombre_clave(emp.get("nombre_completo") or "")
+    if nk and nk in calidad_pdf_map:
+        return float(calidad_pdf_map[nk]["porcentaje_calidad"])
+    return None
+
+
+def calcular_tablero_multi_puesto(
+    *,
+    personal: Sequence[Mapping[str, Any]],
+    asignaciones: Sequence[Mapping[str, Any]],
+    puestos: Sequence[Mapping[str, Any]],
+    evaluaciones: Sequence[Mapping[str, Any]],
+    detalles_by_eval: Optional[Mapping[int, Sequence[Mapping[str, Any]]]] = None,
+    calidad_pdf_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    periodo: Optional[str] = None,
+    puesto_id: Optional[int] = None,
+    area: Optional[str] = None,
+    q: str = "",
+) -> Dict[str, Any]:
+    """
+    Consolida el tablero multi-puesto manteniendo separados los resultados y ramas de cada puesto,
+    y calculando la cobertura real `puestos_evaluados / puestos_asignados` por colaborador y global.
+    """
+    puestos_by_id = {int(p["id"]): dict(p) for p in puestos if p.get("activo", True)}
+    all_puestos_by_id = {int(p["id"]): dict(p) for p in puestos}
+
+    per_filter = str(periodo or "").strip()
+    if per_filter.lower() in ("", "todos", "all"):
+        per_filter = ""
+    area_filter = normalizar_nombre_clave(area or "")
+    if area_filter in ("todas", "todas las areas", "all"):
+        area_filter = ""
+    q_norm = normalizar_nombre_clave(q)
+
+    # Agrupar asignaciones por personal_id
+    asig_by_emp: Dict[int, List[Dict[str, Any]]] = {}
+    for a in asignaciones or []:
+        if not a.get("activo", True):
+            continue
+        pid = int(a["puesto_id"])
+        if pid not in all_puestos_by_id:
+            continue
+        asig_by_emp.setdefault(int(a["personal_id"]), []).append(dict(a))
+
+    # Filtrar evaluaciones por periodo si aplica
+    evals_filtradas: List[Dict[str, Any]] = []
+    for ev in evaluaciones or []:
+        if per_filter and str(ev.get("periodo") or "").strip() != per_filter:
+            continue
+        evals_filtradas.append(dict(ev))
+
+    # Últimas evaluaciones por (personal_id, puesto_id)
+    evals_emp_puesto: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+    for ev in sorted(
+        evals_filtradas,
+        key=lambda x: (str(x.get("fecha") or ""), int(x.get("id") or 0)),
+        reverse=True,
+    ):
+        key = (int(ev["personal_id"]), int(ev["puesto_id"]))
+        evals_emp_puesto.setdefault(key, []).append(ev)
+
+    ranking: List[Dict[str, Any]] = []
+    total_asig_global = 0
+    total_eval_puestos_global = 0
+
+    for emp in personal or []:
+        if not emp.get("activo", True):
+            continue
+        eid = int(emp["id"])
+        nombre = str(emp.get("nombre_completo") or "").strip()
+        emp_asigs = asig_by_emp.get(eid, [])
+        emp_asigs.sort(key=lambda x: (0 if x.get("es_principal") else 1, int(all_puestos_by_id[int(x["puesto_id"])].get("orden") or 0)))
+
+        # Incluir también puestos evaluados históricamente aunque se hayan desasignado luego, solo si tienen evaluación en periodo
+        puestos_ids_emp = [int(a["puesto_id"]) for a in emp_asigs]
+        for (ev_eid, ev_pid) in evals_emp_puesto:
+            if ev_eid == eid and ev_pid not in puestos_ids_emp and ev_pid in all_puestos_by_id:
+                puestos_ids_emp.append(ev_pid)
+
+        # Filtro por puesto_id / área
+        if puesto_id is not None and int(puesto_id) not in puestos_ids_emp:
+            continue
+        if area_filter:
+            areas_emp = [
+                normalizar_nombre_clave(all_puestos_by_id[pid].get("area") or "")
+                for pid in puestos_ids_emp
+                if pid in all_puestos_by_id
+            ]
+            if area_filter not in areas_emp:
+                continue
+
+        if q_norm:
+            nombres_p = " ".join(
+                normalizar_nombre_clave(all_puestos_by_id[pid].get("nombre") or "")
+                for pid in puestos_ids_emp
+                if pid in all_puestos_by_id
+            )
+            if (
+                q_norm not in normalizar_nombre_clave(nombre)
+                and q_norm not in nombres_p
+                and q_norm not in normalizar_nombre_clave(emp.get("puesto") or "")
+            ):
+                continue
+
+        peso_map = {int(a["puesto_id"]): float(a.get("peso_en_perfil") or 0.0) for a in emp_asigs}
+        principal_set = {int(a["puesto_id"]) for a in emp_asigs if a.get("es_principal")}
+
+        puestos_detalle: List[Dict[str, Any]] = []
+        evaluados_list: List[Dict[str, Any]] = []
+
+        for pid in puestos_ids_emp:
+            if puesto_id is not None and pid != int(puesto_id):
+                continue
+            p_meta = all_puestos_by_id.get(pid) or puestos_by_id.get(pid)
+            if not p_meta:
+                continue
+            if area_filter and normalizar_nombre_clave(p_meta.get("area") or "") != area_filter:
+                continue
+
+            evs = evals_emp_puesto.get((eid, pid), [])
+            if evs:
+                latest = evs[0]
+                n_ev = len(evs)
+                prom_g = round(sum(float(x.get("promedio_global") or 0.0) for x in evs) / n_ev, 2)
+                pct_c = round(sum(float(x.get("porcentaje_cumplimiento") or 0.0) for x in evs) / n_ev, 2)
+                sem_p = calcular_semaforo_matriz(
+                    pct_c,
+                    meta_verde=float(p_meta.get("meta_verde") or 100.0),
+                    meta_amarillo=float(p_meta.get("meta_amarillo") or 85.0),
+                )
+                ramas_snap = latest.get("promedios_ramas")
+                if not isinstance(ramas_snap, list):
+                    try:
+                        ramas_snap = json.loads(str(latest.get("promedios_ramas_json") or "[]"))
+                    except Exception:
+                        ramas_snap = []
+                det_crit = list((detalles_by_eval or {}).get(int(latest["id"]), []))
+
+                item_p = {
+                    "puesto_id": pid,
+                    "puesto_nombre": str(p_meta.get("nombre") or ""),
+                    "area": str(p_meta.get("area") or ""),
+                    "es_principal": pid in principal_set,
+                    "peso_en_perfil": peso_map.get(pid, 0.0),
+                    "estado": "EVALUADO",
+                    "evaluacion_id": int(latest["id"]),
+                    "periodo": str(latest.get("periodo") or ""),
+                    "fecha": str(latest.get("fecha") or ""),
+                    "evaluador_nombre": str(latest.get("evaluador_nombre") or ""),
+                    "observaciones": str(latest.get("observaciones") or ""),
+                    "promedio_global": prom_g,
+                    "promedio_nr_global": float(latest.get("promedio_nr_global") or 4.0),
+                    "porcentaje_cumplimiento": pct_c,
+                    "semaforo": sem_p,
+                    "ramas_desglose": ramas_snap,
+                    "detalles_criterios": det_crit,
+                    "total_evaluaciones_puesto": n_ev,
+                }
+                evaluados_list.append(item_p)
+            else:
+                item_p = {
+                    "puesto_id": pid,
+                    "puesto_nombre": str(p_meta.get("nombre") or ""),
+                    "area": str(p_meta.get("area") or ""),
+                    "es_principal": pid in principal_set,
+                    "peso_en_perfil": peso_map.get(pid, 0.0),
+                    "estado": "PENDIENTE",
+                    "evaluacion_id": None,
+                    "periodo": per_filter,
+                    "fecha": "",
+                    "evaluador_nombre": "",
+                    "observaciones": "",
+                    "promedio_global": 0.0,
+                    "promedio_nr_global": 4.0,
+                    "porcentaje_cumplimiento": 0.0,
+                    "semaforo": "SIN_DATOS",
+                    "ramas_desglose": [],
+                    "detalles_criterios": [],
+                    "total_evaluaciones_puesto": 0,
+                }
+            puestos_detalle.append(item_p)
+
+        n_asig = len(puestos_detalle)
+        n_eval = len(evaluados_list)
+        if n_asig == 0 and not evaluados_list:
+            # Colaborador aún sin puestos asignados: mostrar en tab si no hay filtro de puesto
+            if puesto_id is not None or area_filter:
+                continue
+
+        total_asig_global += n_asig
+        total_eval_puestos_global += n_eval
+
+        if evaluados_list:
+            pesos_ev = [float(x.get("peso_en_perfil") or 0.0) for x in evaluados_list]
+            if all(w > 0.0 for w in pesos_ev) and not _es_peso_uniforme(pesos_ev):
+                tw = sum(pesos_ev) or 1.0
+                prom_con = round(sum(x["promedio_global"] * float(x["peso_en_perfil"]) for x in evaluados_list) / tw, 2)
+                pct_con = round(sum(x["porcentaje_cumplimiento"] * float(x["peso_en_perfil"]) for x in evaluados_list) / tw, 2)
+            else:
+                prom_con = round(sum(x["promedio_global"] for x in evaluados_list) / n_eval, 2)
+                pct_con = round(sum(x["porcentaje_cumplimiento"] for x in evaluados_list) / n_eval, 2)
+            sem_con = calcular_semaforo_matriz(pct_con, 100.0, 85.0)
+        else:
+            prom_con = 0.0
+            pct_con = 0.0
+            sem_con = "SIN_DATOS"
+
+        ranking.append({
+            "personal_id": eid,
+            "nombre": nombre,
+            "puesto_legacy": str(emp.get("puesto") or ""),
+            "usuario_id": emp.get("usuario_id"),
+            "puestos_asignados": puestos_detalle,
+            "cobertura_puestos": {"evaluados": n_eval, "asignados": n_asig},
+            "promedio_consolidado": prom_con,
+            "cumplimiento_consolidado": pct_con,
+            "semaforo_consolidado": sem_con,
+            "calidad_pdf_porcentaje": _match_calidad_pdf(emp, calidad_pdf_map or {}),
+        })
+
+    # Ordenar: primero los evaluados de mayor a menor % cumplimiento, luego pendientes alfabéticamente
+    ranking.sort(
+        key=lambda r: (
+            0 if r["cobertura_puestos"]["evaluados"] > 0 else 1,
+            -float(r["cumplimiento_consolidado"]),
+            -float(r["promedio_consolidado"]),
+            r["nombre"].lower(),
+        )
+    )
+    for idx, row in enumerate(ranking, 1):
+        row["posicion"] = idx
+
+    evaluados_rows = [r for r in ranking if r["cobertura_puestos"]["evaluados"] > 0]
+    prom_equipo = (
+        round(sum(r["cumplimiento_consolidado"] for r in evaluados_rows) / len(evaluados_rows), 2)
+        if evaluados_rows
+        else 0.0
+    )
+    prom_escala_equipo = (
+        round(sum(r["promedio_consolidado"] for r in evaluados_rows) / len(evaluados_rows), 2)
+        if evaluados_rows
+        else 0.0
+    )
+    if evaluados_rows:
+        best_pct = max(r["cumplimiento_consolidado"] for r in evaluados_rows)
+        lideres = [r["nombre"] for r in evaluados_rows if abs(r["cumplimiento_consolidado"] - best_pct) < 0.05]
+        mejor_txt = f"{lideres[0]} ({best_pct:.1f}%)" if len(lideres) == 1 else f"{len(lideres)} empatados ({best_pct:.1f}%)"
+    else:
+        best_pct = 0.0
+        lideres = []
+        mejor_txt = "Sin evaluaciones"
+
+    return {
+        "ok": True,
+        "kpis": {
+            "promedio_cumplimiento": prom_equipo,
+            "promedio_escala": prom_escala_equipo,
+            "mejor_desempeno": {"texto": mejor_txt, "cumplimiento": best_pct, "lideres": lideres},
+            "cobertura_puestos": {
+                "evaluados": total_eval_puestos_global,
+                "asignados": total_asig_global,
+                "colaboradores_evaluados": len(evaluados_rows),
+                "total_colaboradores": len(ranking),
+            },
+            "semaforo_global": {
+                "verde": sum(1 for r in evaluados_rows if r["semaforo_consolidado"] == "VERDE"),
+                "amarillo": sum(1 for r in evaluados_rows if r["semaforo_consolidado"] == "AMARILLO"),
+                "rojo": sum(1 for r in evaluados_rows if r["semaforo_consolidado"] == "ROJO"),
+                "pendientes": sum(1 for r in ranking if r["cobertura_puestos"]["evaluados"] == 0),
+            },
+        },
+        "ranking": ranking,
+    }
+
+
+def construir_estado_colaborador(
+    *,
+    colaborador: Mapping[str, Any],
+    asignaciones: Sequence[Mapping[str, Any]],
+    puestos_completos: Sequence[Mapping[str, Any]],
+    evaluaciones_periodo: Sequence[Mapping[str, Any]],
+    detalles_by_eval: Mapping[int, Sequence[Mapping[str, Any]]],
+    periodo: str,
+) -> Dict[str, Any]:
+    """Construye el estado multi-puesto de un colaborador en un periodo para `Evaluar Personal`."""
+    eid = int(colaborador["id"])
+    puestos_map = {int(p["id"]): dict(p) for p in puestos_completos}
+    emp_asigs = [
+        dict(a) for a in asignaciones
+        if int(a["personal_id"]) == eid and a.get("activo", True) and int(a["puesto_id"]) in puestos_map
+    ]
+    emp_asigs.sort(
+        key=lambda a: (0 if a.get("es_principal") else 1, int(puestos_map[int(a["puesto_id"])].get("orden") or 0))
+    )
+
+    ev_by_puesto: Dict[int, Dict[str, Any]] = {}
+    for ev in sorted(
+        evaluaciones_periodo or [],
+        key=lambda x: (str(x.get("fecha") or ""), int(x.get("id") or 0)),
+        reverse=True,
+    ):
+        if int(ev["personal_id"]) == eid:
+            pid = int(ev["puesto_id"])
+            if pid not in ev_by_puesto:
+                ev_by_puesto[pid] = dict(ev)
+
+    puestos_estado: List[Dict[str, Any]] = []
+    for a in emp_asigs:
+        pid = int(a["puesto_id"])
+        p_full = puestos_map[pid]
+        ev = ev_by_puesto.get(pid)
+        estado_ev = None
+        if ev is not None:
+            eid_ev = int(ev["id"])
+            estado_ev = {
+                "id": eid_ev,
+                "periodo": str(ev.get("periodo") or periodo),
+                "fecha": str(ev.get("fecha") or ""),
+                "folio_referencia": str(ev.get("folio_referencia") or ""),
+                "observaciones": str(ev.get("observaciones") or ""),
+                "evaluador_nombre": str(ev.get("evaluador_nombre") or ""),
+                "promedio_global": float(ev.get("promedio_global") or 0.0),
+                "promedio_nr_global": float(ev.get("promedio_nr_global") or 4.0),
+                "porcentaje_cumplimiento": float(ev.get("porcentaje_cumplimiento") or 0.0),
+                "semaforo": str(ev.get("semaforo") or "ROJO"),
+                "promedios_ramas": json.loads(str(ev.get("promedios_ramas_json") or "[]"))
+                if not isinstance(ev.get("promedios_ramas"), list)
+                else ev["promedios_ramas"],
+                "detalles": list(detalles_by_eval.get(eid_ev, [])),
+            }
+        puestos_estado.append({
+            "puesto_id": pid,
+            "nombre": str(p_full.get("nombre") or ""),
+            "area": str(p_full.get("area") or ""),
+            "reporta_a": str(p_full.get("reporta_a") or ""),
+            "nivel_riesgo": str(p_full.get("nivel_riesgo") or ""),
+            "escala_max": float(p_full.get("escala_max") or 5.0),
+            "meta_verde": float(p_full.get("meta_verde") or 100.0),
+            "meta_amarillo": float(p_full.get("meta_amarillo") or 85.0),
+            "es_principal": bool(a.get("es_principal")),
+            "peso_en_perfil": float(a.get("peso_en_perfil") or 0.0),
+            "estado": "EVALUADO" if ev is not None else "PENDIENTE",
+            "evaluacion": estado_ev,
+            "ramas": p_full.get("ramas") or [],
+        })
+
+    n_eval = sum(1 for x in puestos_estado if x["estado"] == "EVALUADO")
+    return {
+        "ok": True,
+        "personal": dict(colaborador),
+        "periodo": str(periodo or ""),
+        "cobertura": {"evaluados": n_eval, "asignados": len(puestos_estado)},
+        "puestos": puestos_estado,
+    }
+
+
+# ---------------------------------------------------------------------------
+# DDL idempotente (PostgreSQL & SQLite) + Seeder / Importador
+# ---------------------------------------------------------------------------
+
+DDL_MATRIZ_PG: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_puestos (
+        id            SERIAL PRIMARY KEY,
+        codigo        TEXT NOT NULL UNIQUE,
+        nombre        TEXT NOT NULL UNIQUE,
+        area          TEXT NOT NULL DEFAULT 'General',
+        reporta_a     TEXT NOT NULL DEFAULT '',
+        nivel_riesgo  TEXT NOT NULL DEFAULT '',
+        descripcion   TEXT NOT NULL DEFAULT '',
+        escala_max    DOUBLE PRECISION NOT NULL DEFAULT 5.0,
+        meta_verde    DOUBLE PRECISION NOT NULL DEFAULT 100.0,
+        meta_amarillo DOUBLE PRECISION NOT NULL DEFAULT 85.0,
+        orden         INTEGER NOT NULL DEFAULT 0,
+        activo        BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at    TIMESTAMP DEFAULT NOW()
+    )
+    """,
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS reporta_a TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS nivel_riesgo TEXT NOT NULL DEFAULT ''",
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_ramas (
+        id           SERIAL PRIMARY KEY,
+        puesto_id    INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        codigo       TEXT NOT NULL,
+        nombre       TEXT NOT NULL,
+        tipo_captura TEXT NOT NULL DEFAULT 'ESCALA_1_5',
+        peso_rama    DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        orden        INTEGER NOT NULL DEFAULT 0,
+        activo       BOOLEAN NOT NULL DEFAULT TRUE,
+        CONSTRAINT uq_kpi_matriz_rama_puesto_cod UNIQUE (puesto_id, codigo)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_criterios (
+        id              SERIAL PRIMARY KEY,
+        rama_id         INTEGER NOT NULL REFERENCES kpi_matriz_ramas(id) ON DELETE CASCADE,
+        codigo          TEXT NOT NULL,
+        nombre          TEXT NOT NULL,
+        nivel_requerido DOUBLE PRECISION NOT NULL DEFAULT 4.0,
+        peso_criterio   DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        rubrica_json    TEXT NOT NULL DEFAULT '{}',
+        orden           INTEGER NOT NULL DEFAULT 0,
+        activo          BOOLEAN NOT NULL DEFAULT TRUE,
+        CONSTRAINT uq_kpi_matriz_crit_rama_cod UNIQUE (rama_id, codigo)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_personal_puestos (
+        id             SERIAL PRIMARY KEY,
+        personal_id    INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id      INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        es_principal   BOOLEAN NOT NULL DEFAULT FALSE,
+        peso_en_perfil DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        activo         BOOLEAN NOT NULL DEFAULT TRUE,
+        asignado_at    TIMESTAMP DEFAULT NOW(),
+        CONSTRAINT uq_kpi_personal_puesto UNIQUE (personal_id, puesto_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_evaluaciones (
+        id                      SERIAL PRIMARY KEY,
+        personal_id             INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id               INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        periodo                 TEXT NOT NULL,
+        fecha                   DATE NOT NULL,
+        evaluador_id            INTEGER,
+        evaluador_nombre        TEXT NOT NULL DEFAULT 'Administrador',
+        folio_referencia        TEXT NOT NULL DEFAULT '',
+        observaciones           TEXT NOT NULL DEFAULT '',
+        promedios_ramas_json    TEXT NOT NULL DEFAULT '[]',
+        promedio_nr_global      DOUBLE PRECISION NOT NULL DEFAULT 4.0,
+        promedio_global         DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        porcentaje_cumplimiento DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        semaforo                TEXT NOT NULL DEFAULT 'ROJO',
+        created_at              TIMESTAMP DEFAULT NOW(),
+        updated_at              TIMESTAMP DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_evaluacion_detalles (
+        id                     SERIAL PRIMARY KEY,
+        evaluacion_id          INTEGER NOT NULL REFERENCES kpi_matriz_evaluaciones(id) ON DELETE CASCADE,
+        rama_id                INTEGER NOT NULL REFERENCES kpi_matriz_ramas(id) ON DELETE CASCADE,
+        criterio_id            INTEGER NOT NULL REFERENCES kpi_matriz_criterios(id) ON DELETE CASCADE,
+        valor_numerico         DOUBLE PRECISION,
+        nivel_requerido_snap   DOUBLE PRECISION NOT NULL DEFAULT 4.0,
+        porcentaje_equivalente DOUBLE PRECISION,
+        comentario             TEXT NOT NULL DEFAULT '',
+        CONSTRAINT uq_kpi_matriz_det_eval_crit UNIQUE (evaluacion_id, criterio_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kpi_m_eval_per_puesto ON kpi_matriz_evaluaciones (personal_id, puesto_id, periodo)",
+    "CREATE INDEX IF NOT EXISTS idx_kpi_m_eval_periodo ON kpi_matriz_evaluaciones (periodo, fecha DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_kpi_m_det_eval ON kpi_matriz_evaluacion_detalles (evaluacion_id)",
+)
+
+DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_areas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nombre TEXT NOT NULL UNIQUE,
+        descripcion TEXT,
+        activa INTEGER NOT NULL DEFAULT 1,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_personal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        area_id INTEGER NOT NULL,
+        codigo_empleado TEXT NOT NULL UNIQUE,
+        nombre_completo TEXT NOT NULL,
+        puesto TEXT NOT NULL DEFAULT '',
+        usuario_id INTEGER,
+        activo INTEGER NOT NULL DEFAULT 1,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_puestos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        codigo TEXT NOT NULL UNIQUE,
+        nombre TEXT NOT NULL UNIQUE,
+        area TEXT NOT NULL DEFAULT 'General',
+        reporta_a TEXT NOT NULL DEFAULT '',
+        nivel_riesgo TEXT NOT NULL DEFAULT '',
+        descripcion TEXT NOT NULL DEFAULT '',
+        escala_max REAL NOT NULL DEFAULT 5.0,
+        meta_verde REAL NOT NULL DEFAULT 100.0,
+        meta_amarillo REAL NOT NULL DEFAULT 85.0,
+        orden INTEGER NOT NULL DEFAULT 0,
+        activo INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_ramas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        puesto_id INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        codigo TEXT NOT NULL,
+        nombre TEXT NOT NULL,
+        tipo_captura TEXT NOT NULL DEFAULT 'ESCALA_1_5',
+        peso_rama REAL NOT NULL DEFAULT 0.0,
+        orden INTEGER NOT NULL DEFAULT 0,
+        activo INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (puesto_id, codigo)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_criterios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rama_id INTEGER NOT NULL REFERENCES kpi_matriz_ramas(id) ON DELETE CASCADE,
+        codigo TEXT NOT NULL,
+        nombre TEXT NOT NULL,
+        nivel_requerido REAL NOT NULL DEFAULT 4.0,
+        peso_criterio REAL NOT NULL DEFAULT 0.0,
+        rubrica_json TEXT NOT NULL DEFAULT '{}',
+        orden INTEGER NOT NULL DEFAULT 0,
+        activo INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (rama_id, codigo)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_personal_puestos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        personal_id INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        es_principal INTEGER NOT NULL DEFAULT 0,
+        peso_en_perfil REAL NOT NULL DEFAULT 0.0,
+        activo INTEGER NOT NULL DEFAULT 1,
+        asignado_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (personal_id, puesto_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_evaluaciones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        personal_id INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        puesto_id INTEGER NOT NULL REFERENCES kpi_matriz_puestos(id) ON DELETE CASCADE,
+        periodo TEXT NOT NULL,
+        fecha TEXT NOT NULL,
+        evaluador_id INTEGER,
+        evaluador_nombre TEXT NOT NULL DEFAULT 'Administrador',
+        folio_referencia TEXT NOT NULL DEFAULT '',
+        observaciones TEXT NOT NULL DEFAULT '',
+        promedios_ramas_json TEXT NOT NULL DEFAULT '[]',
+        promedio_nr_global REAL NOT NULL DEFAULT 4.0,
+        promedio_global REAL NOT NULL DEFAULT 0.0,
+        porcentaje_cumplimiento REAL NOT NULL DEFAULT 0.0,
+        semaforo TEXT NOT NULL DEFAULT 'ROJO',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_matriz_evaluacion_detalles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        evaluacion_id INTEGER NOT NULL REFERENCES kpi_matriz_evaluaciones(id) ON DELETE CASCADE,
+        rama_id INTEGER NOT NULL REFERENCES kpi_matriz_ramas(id) ON DELETE CASCADE,
+        criterio_id INTEGER NOT NULL REFERENCES kpi_matriz_criterios(id) ON DELETE CASCADE,
+        valor_numerico REAL,
+        nivel_requerido_snap REAL NOT NULL DEFAULT 4.0,
+        porcentaje_equivalente REAL,
+        comentario TEXT NOT NULL DEFAULT '',
+        UNIQUE (evaluacion_id, criterio_id)
+    )
+    """,
+)
+
+
+async def importar_matriz_desde_parsed_async(
+    db,
+    parsed: Mapping[str, Any],
+    *,
+    actualizar_existentes: bool = True,
+) -> Dict[str, Any]:
+    """Importa/actualiza idempotentemente puestos, ramas y criterios desde dict parseado."""
+    stats = {"puestos": 0, "ramas": 0, "criterios": 0}
+    now_dt = ahora_mexico_naive()
+
+    for p_item in parsed.get("puestos") or []:
+        cod = str(p_item.get("codigo") or _slug_codigo(p_item.get("nombre") or "PUESTO")).strip().upper()
+        nom = str(p_item.get("nombre") or "").strip()
+        if not nom:
+            continue
+        area = str(p_item.get("area") or "General").strip()
+        rep = str(p_item.get("reporta_a") or "").strip()
+        ries = str(p_item.get("nivel_riesgo") or "").strip()
+        desc = str(p_item.get("descripcion") or "").strip()
+        esc_max = float(p_item.get("escala_max") or 5.0)
+        m_v = float(p_item.get("meta_verde") if p_item.get("meta_verde") is not None else 100.0)
+        m_a = float(p_item.get("meta_amarillo") if p_item.get("meta_amarillo") is not None else 85.0)
+        orden = int(p_item.get("orden") or 0)
+
+        existing = await db.fetchrow(
+            "SELECT id FROM kpi_matriz_puestos WHERE codigo = $1 OR LOWER(TRIM(nombre)) = LOWER(TRIM($2)) LIMIT 1",
+            cod,
+            nom,
+        )
+        if existing:
+            pid = int(existing["id"])
+            if actualizar_existentes:
+                await db.execute(
+                    """
+                    UPDATE kpi_matriz_puestos
+                    SET nombre = $1, area = $2, reporta_a = $3, nivel_riesgo = $4,
+                        descripcion = $5, escala_max = $6, meta_verde = $7,
+                        meta_amarillo = $8, orden = $9, activo = TRUE, updated_at = $10
+                    WHERE id = $11
+                    """,
+                    nom, area, rep, ries, desc, esc_max, m_v, m_a, orden, now_dt, pid,
+                )
+        else:
+            row_p = await db.fetchrow(
+                """
+                INSERT INTO kpi_matriz_puestos (
+                    codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
+                    escala_max, meta_verde, meta_amarillo, orden, activo, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, $11)
+                RETURNING id
+                """,
+                cod, nom, area, rep, ries, desc, esc_max, m_v, m_a, orden, now_dt,
+            )
+            pid = int(row_p["id"])
+        stats["puestos"] += 1
+
+        for r_item in p_item.get("ramas") or []:
+            rcod = str(r_item.get("codigo") or _slug_codigo(r_item.get("nombre") or "RAMA", max_len=24)).strip().upper()
+            rnom = str(r_item.get("nombre") or rcod).strip()
+            rtipo = str(r_item.get("tipo_captura") or "ESCALA_1_5").strip().upper()
+            rpeso = float(r_item.get("peso_rama") or 0.0)
+            rord = int(r_item.get("orden") or 0)
+
+            ex_r = await db.fetchrow(
+                "SELECT id FROM kpi_matriz_ramas WHERE puesto_id = $1 AND codigo = $2 LIMIT 1",
+                pid, rcod,
+            )
+            if ex_r:
+                rid = int(ex_r["id"])
+                if actualizar_existentes:
+                    await db.execute(
+                        """
+                        UPDATE kpi_matriz_ramas
+                        SET nombre = $1, tipo_captura = $2, peso_rama = $3, orden = $4, activo = TRUE
+                        WHERE id = $5
+                        """,
+                        rnom, rtipo, rpeso, rord, rid,
+                    )
+            else:
+                row_r = await db.fetchrow(
+                    """
+                    INSERT INTO kpi_matriz_ramas (puesto_id, codigo, nombre, tipo_captura, peso_rama, orden, activo)
+                    VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                    RETURNING id
+                    """,
+                    pid, rcod, rnom, rtipo, rpeso, rord,
+                )
+                rid = int(row_r["id"])
+            stats["ramas"] += 1
+
+            for c_item in r_item.get("criterios") or []:
+                ccod = str(c_item.get("codigo") or _slug_codigo(c_item.get("nombre") or "CRIT")).strip().upper()
+                cnom = str(c_item.get("nombre") or "").strip()
+                if not cnom:
+                    continue
+                cnr = float(c_item.get("nivel_requerido") if c_item.get("nivel_requerido") is not None else 4.0)
+                cpeso = float(c_item.get("peso_criterio") or 0.0)
+                rub_raw = c_item.get("rubrica_json")
+                if not isinstance(rub_raw, str):
+                    rub_raw = json.dumps(rub_raw or {}, ensure_ascii=False)
+                cord = int(c_item.get("orden") or 0)
+
+                ex_c = await db.fetchrow(
+                    "SELECT id FROM kpi_matriz_criterios WHERE rama_id = $1 AND codigo = $2 LIMIT 1",
+                    rid, ccod,
+                )
+                if ex_c:
+                    cid = int(ex_c["id"])
+                    if actualizar_existentes:
+                        await db.execute(
+                            """
+                            UPDATE kpi_matriz_criterios
+                            SET nombre = $1, nivel_requerido = $2, peso_criterio = $3,
+                                rubrica_json = $4, orden = $5, activo = TRUE
+                            WHERE id = $6
+                            """,
+                            cnom, cnr, cpeso, rub_raw, cord, cid,
+                        )
+                else:
+                    await db.execute(
+                        """
+                        INSERT INTO kpi_matriz_criterios (
+                            rama_id, codigo, nombre, nivel_requerido, peso_criterio, rubrica_json, orden, activo
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+                        """,
+                        rid, ccod, cnom, cnr, cpeso, rub_raw, cord,
+                    )
+                stats["criterios"] += 1
+
+    return stats
+
+
+async def backfill_personal_puestos_async(db) -> int:
+    """Asigna su puesto inicial en `kpi_personal_puestos` a personal que aún no tenga ninguno."""
+    puestos = [dict(r) for r in await db.fetch("SELECT id, nombre, activo FROM kpi_matriz_puestos ORDER BY orden, id")]
+    if not puestos:
+        return 0
+    personal = [dict(r) for r in await db.fetch("SELECT id, puesto, activo FROM kpi_global_personal")]
+    ya_asignados = {
+        int(r["personal_id"])
+        for r in await db.fetch("SELECT DISTINCT personal_id FROM kpi_personal_puestos")
+    }
+    now_dt = ahora_mexico_naive()
+    creados = 0
+    for emp in personal:
+        eid = int(emp["id"])
+        if eid in ya_asignados:
+            continue
+        match = mapear_puesto_legacy_a_matriz(str(emp.get("puesto") or ""), puestos)
+        if match is None:
+            continue
+        await db.execute(
+            """
+            INSERT INTO kpi_personal_puestos (personal_id, puesto_id, es_principal, peso_en_perfil, activo, asignado_at)
+            VALUES ($1, $2, TRUE, 0.0, TRUE, $3)
+            ON CONFLICT (personal_id, puesto_id) DO NOTHING
+            """,
+            eid, int(match["id"]), now_dt,
+        )
+        creados += 1
+    return creados
+
+
+_MATRIX_SEED_DONE_PG_ASYNC = False
+
+
+async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False) -> Dict[str, Any]:
+    """DDL idempotente + seed de los 15 puestos + sincronización inicial de personal (asyncpg)."""
+    global _MATRIX_SEED_DONE_PG_ASYNC
+    await asegurar_tablas_kpi_global_async(db)
+    await sincronizar_tecnicos_default_kpi_global_async(db)
+
+    for ddl in DDL_MATRIZ_PG:
+        await db.execute(ddl)
+
+    n_puestos = int(await db.fetchval("SELECT COUNT(*) FROM kpi_matriz_puestos") or 0)
+    stats: Dict[str, Any] = {"puestos": n_puestos, "ramas": 0, "criterios": 0, "backfill_personal": 0}
+    if n_puestos == 0 or force_reseed or not _MATRIX_SEED_DONE_PG_ASYNC:
+        seed = cargar_seed_matriz()
+        stats.update(await importar_matriz_desde_parsed_async(db, seed, actualizar_existentes=(n_puestos == 0 or force_reseed)))
+        _MATRIX_SEED_DONE_PG_ASYNC = True
+
+    stats["backfill_personal"] = await backfill_personal_puestos_async(db)
+    return stats
+
+
+def _importar_matriz_desde_parsed_cursor(
+    cur,
+    parsed: Mapping[str, Any],
+    *,
+    dialect: str = "pg",
+    actualizar_existentes: bool = True,
+) -> Dict[str, Any]:
+    """Versión sincrónica compartida para psycopg2 (`%s`) y sqlite3 (`?`)."""
+    ph = "%s" if dialect == "pg" else "?"
+    stats = {"puestos": 0, "ramas": 0, "criterios": 0}
+    now_str = ahora_mexico_naive().isoformat(timespec="seconds")
+
+    for p_item in parsed.get("puestos") or []:
+        cod = str(p_item.get("codigo") or _slug_codigo(p_item.get("nombre") or "PUESTO")).strip().upper()
+        nom = str(p_item.get("nombre") or "").strip()
+        if not nom:
+            continue
+        area = str(p_item.get("area") or "General").strip()
+        rep = str(p_item.get("reporta_a") or "").strip()
+        ries = str(p_item.get("nivel_riesgo") or "").strip()
+        desc = str(p_item.get("descripcion") or "").strip()
+        esc_max = float(p_item.get("escala_max") or 5.0)
+        m_v = float(p_item.get("meta_verde") if p_item.get("meta_verde") is not None else 100.0)
+        m_a = float(p_item.get("meta_amarillo") if p_item.get("meta_amarillo") is not None else 85.0)
+        orden = int(p_item.get("orden") or 0)
+        true_v: Any = True if dialect == "pg" else 1
+
+        cur.execute(
+            f"SELECT id FROM kpi_matriz_puestos WHERE codigo = {ph} OR LOWER(TRIM(nombre)) = LOWER(TRIM({ph})) LIMIT 1",
+            (cod, nom),
+        )
+        ex = cur.fetchone()
+        if ex:
+            pid = int(ex[0])
+            if actualizar_existentes:
+                cur.execute(
+                    f"""
+                    UPDATE kpi_matriz_puestos
+                    SET nombre={ph}, area={ph}, reporta_a={ph}, nivel_riesgo={ph},
+                        descripcion={ph}, escala_max={ph}, meta_verde={ph},
+                        meta_amarillo={ph}, orden={ph}, activo={ph}, updated_at={ph}
+                    WHERE id={ph}
+                    """,
+                    (nom, area, rep, ries, desc, esc_max, m_v, m_a, orden, true_v, now_str, pid),
+                )
+        else:
+            cur.execute(
+                f"""
+                INSERT INTO kpi_matriz_puestos (
+                    codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
+                    escala_max, meta_verde, meta_amarillo, orden, activo, updated_at
+                )
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                """,
+                (cod, nom, area, rep, ries, desc, esc_max, m_v, m_a, orden, true_v, now_str),
+            )
+            if dialect == "pg":
+                cur.execute(f"SELECT id FROM kpi_matriz_puestos WHERE codigo = {ph}", (cod,))
+                pid = int(cur.fetchone()[0])
+            else:
+                pid = int(cur.lastrowid)
+        stats["puestos"] += 1
+
+        for r_item in p_item.get("ramas") or []:
+            rcod = str(r_item.get("codigo") or _slug_codigo(r_item.get("nombre") or "RAMA", max_len=24)).strip().upper()
+            rnom = str(r_item.get("nombre") or rcod).strip()
+            rtipo = str(r_item.get("tipo_captura") or "ESCALA_1_5").strip().upper()
+            rpeso = float(r_item.get("peso_rama") or 0.0)
+            rord = int(r_item.get("orden") or 0)
+
+            cur.execute(
+                f"SELECT id FROM kpi_matriz_ramas WHERE puesto_id={ph} AND codigo={ph} LIMIT 1",
+                (pid, rcod),
+            )
+            ex_r = cur.fetchone()
+            if ex_r:
+                rid = int(ex_r[0])
+                if actualizar_existentes:
+                    cur.execute(
+                        f"UPDATE kpi_matriz_ramas SET nombre={ph}, tipo_captura={ph}, peso_rama={ph}, orden={ph}, activo={ph} WHERE id={ph}",
+                        (rnom, rtipo, rpeso, rord, true_v, rid),
+                    )
+            else:
+                cur.execute(
+                    f"""
+                    INSERT INTO kpi_matriz_ramas (puesto_id, codigo, nombre, tipo_captura, peso_rama, orden, activo)
+                    VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                    """,
+                    (pid, rcod, rnom, rtipo, rpeso, rord, true_v),
+                )
+                if dialect == "pg":
+                    cur.execute(f"SELECT id FROM kpi_matriz_ramas WHERE puesto_id={ph} AND codigo={ph}", (pid, rcod))
+                    rid = int(cur.fetchone()[0])
+                else:
+                    rid = int(cur.lastrowid)
+            stats["ramas"] += 1
+
+            for c_item in r_item.get("criterios") or []:
+                ccod = str(c_item.get("codigo") or _slug_codigo(c_item.get("nombre") or "CRIT")).strip().upper()
+                cnom = str(c_item.get("nombre") or "").strip()
+                if not cnom:
+                    continue
+                cnr = float(c_item.get("nivel_requerido") if c_item.get("nivel_requerido") is not None else 4.0)
+                cpeso = float(c_item.get("peso_criterio") or 0.0)
+                rub_raw = c_item.get("rubrica_json")
+                if not isinstance(rub_raw, str):
+                    rub_raw = json.dumps(rub_raw or {}, ensure_ascii=False)
+                cord = int(c_item.get("orden") or 0)
+
+                cur.execute(
+                    f"SELECT id FROM kpi_matriz_criterios WHERE rama_id={ph} AND codigo={ph} LIMIT 1",
+                    (rid, ccod),
+                )
+                ex_c = cur.fetchone()
+                if ex_c:
+                    if actualizar_existentes:
+                        cur.execute(
+                            f"""
+                            UPDATE kpi_matriz_criterios
+                            SET nombre={ph}, nivel_requerido={ph}, peso_criterio={ph},
+                                rubrica_json={ph}, orden={ph}, activo={ph}
+                            WHERE id={ph}
+                            """,
+                            (cnom, cnr, cpeso, rub_raw, cord, true_v, int(ex_c[0])),
+                        )
+                else:
+                    cur.execute(
+                        f"""
+                        INSERT INTO kpi_matriz_criterios (
+                            rama_id, codigo, nombre, nivel_requerido, peso_criterio, rubrica_json, orden, activo
+                        )
+                        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                        """,
+                        (rid, ccod, cnom, cnr, cpeso, rub_raw, cord, true_v),
+                    )
+                stats["criterios"] += 1
+
+    return stats
+
+
+def _backfill_personal_cursor(cur, dialect: str = "pg") -> int:
+    ph = "%s" if dialect == "pg" else "?"
+    true_v: Any = True if dialect == "pg" else 1
+    now_str = ahora_mexico_naive().isoformat(timespec="seconds")
+
+    cur.execute("SELECT id, nombre, activo FROM kpi_matriz_puestos ORDER BY orden, id")
+    puestos = [{"id": r[0], "nombre": r[1], "activo": bool(r[2])} for r in cur.fetchall()]
+    if not puestos:
+        return 0
+    cur.execute("SELECT id, puesto, activo FROM kpi_global_personal")
+    personal = [{"id": r[0], "puesto": r[1], "activo": bool(r[2])} for r in cur.fetchall()]
+    cur.execute("SELECT DISTINCT personal_id FROM kpi_personal_puestos")
+    ya = {int(r[0]) for r in cur.fetchall()}
+
+    added = 0
+    for emp in personal:
+        eid = int(emp["id"])
+        if eid in ya:
+            continue
+        match = mapear_puesto_legacy_a_matriz(str(emp.get("puesto") or ""), puestos)
+        if match is None:
+            continue
+        if dialect == "pg":
+            cur.execute(
+                """
+                INSERT INTO kpi_personal_puestos (personal_id, puesto_id, es_principal, peso_en_perfil, activo, asignado_at)
+                VALUES (%s, %s, TRUE, 0.0, TRUE, %s)
+                ON CONFLICT (personal_id, puesto_id) DO NOTHING
+                """,
+                (eid, int(match["id"]), now_str),
+            )
+        else:
+            cur.execute(
+                f"""
+                INSERT OR IGNORE INTO kpi_personal_puestos (personal_id, puesto_id, es_principal, peso_en_perfil, activo, asignado_at)
+                VALUES ({ph}, {ph}, {ph}, 0.0, {ph}, {ph})
+                """,
+                (eid, int(match["id"]), true_v, true_v, now_str),
+            )
+        added += 1
+    return added
+
+
+def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
+    """DDL idempotente + seed para PostgreSQL psycopg2."""
+    asegurar_tablas_kpi_global_sync(conn)
+    sincronizar_tecnicos_default_kpi_global_sync(conn)
+    with conn.cursor() as cur:
+        for ddl in DDL_MATRIZ_PG:
+            cur.execute(ddl)
+        cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
+        n_p = int(cur.fetchone()[0] or 0)
+        stats: Dict[str, Any] = {"puestos": n_p, "ramas": 0, "criterios": 0}
+        if n_p == 0:
+            seed = cargar_seed_matriz()
+            stats = _importar_matriz_desde_parsed_cursor(cur, seed, dialect="pg", actualizar_existentes=False)
+        stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="pg")
+    conn.commit()
+    return stats
+
+
+def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """DDL idempotente + seed para SQLite local/portátil."""
+    cur = conn.cursor()
+    for ddl in DDL_MATRIZ_SQLITE:
+        cur.execute(ddl)
+    cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
+    n_p = int(cur.fetchone()[0] or 0)
+    stats: Dict[str, Any] = {"puestos": n_p, "ramas": 0, "criterios": 0}
+    if n_p == 0:
+        data = dict(seed_dict) if seed_dict is not None else cargar_seed_matriz()
+        stats = _importar_matriz_desde_parsed_cursor(cur, data, dialect="sqlite", actualizar_existentes=False)
+    stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="sqlite")
+    conn.commit()
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Repositorio Desktop (`API Render` principal + fallback PG local opcional)
+# ---------------------------------------------------------------------------
+
+class KpiMatrizDesktopRepo:
+    """Acceso unificado para `KpiGlobalTab` en PyQt6 (100% vía `api_client` en modo portátil)."""
+
+    def __init__(self, db_pool=None, api=None) -> None:
+        self._db = db_pool
+        self._api = api
+        self._schema_ready = False
+
+    def _has_jwt(self) -> bool:
+        try:
+            from auth.session_context import session
+            return bool(session.jwt_token)
+        except Exception:
+            return False
+
+    def _get_api(self):
+        if self._api is not None:
+            return self._api
+        from services.api_client import api_client
+        return api_client
+
+    @staticmethod
+    def _raise_api_error(resp) -> None:
+        detail = ""
+        try:
+            data = resp.json()
+            detail = str(data.get("detail") or data.get("message") or "")
+        except Exception:
+            detail = (getattr(resp, "text", "") or "")[:240]
+        code = getattr(resp, "status_code", 0)
+        if code == 403:
+            raise PermissionError(detail or "Acceso denegado a KPI Global.")
+        if code in (400, 422):
+            raise ValueError(detail or "Datos inválidos.")
+        raise RuntimeError(f"HTTP {code}: {detail or 'Error en servidor'}")
+
+    def _use_api(self) -> bool:
+        api = self._get_api()
+        return self._api is not None or self._has_jwt() or bool(getattr(api, "should_use_api", lambda: True)())
+
+    def obtener_matriz(self) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_matriz() if hasattr(api, "get_kpi_matriz") else api.get("/api/kpi-global/matriz")
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def obtener_tablero(
+        self,
+        *,
+        periodo: str = "",
+        puesto_id: Optional[int] = None,
+        area: str = "",
+        q: str = "",
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_tablero(periodo=periodo, puesto_id=puesto_id, area=area, q=q)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def obtener_estado_colaborador(self, personal_id: int, *, periodo: str = "") -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_estado_colaborador(personal_id, periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def listar_evaluaciones(
+        self,
+        *,
+        periodo: str = "",
+        personal_id: Optional[int] = None,
+        puesto_id: Optional[int] = None,
+        q: str = "",
+        page: int = 1,
+        limit: int = 35,
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_evaluaciones_matriz(
+            periodo=periodo,
+            personal_id=personal_id,
+            puesto_id=puesto_id,
+            q=q,
+            page=page,
+            limit=limit,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_evaluacion(self, payload: Dict[str, Any], *, eval_id: Optional[int] = None) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_kpi_evaluacion_matriz(payload, eval_id=eval_id)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_evaluacion(self, eval_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_kpi_evaluacion_matriz(eval_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_personal_multi_puesto(
+        self,
+        payload: Dict[str, Any],
+        *,
+        personal_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_personal_kpi_matriz(payload, personal_id=personal_id)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_personal(self, personal_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_personal_kpi_matriz(personal_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def sincronizar_tecnicos(self) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.sincronizar_tecnicos_kpi_matriz()
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_puesto(self, payload: Dict[str, Any], *, puesto_id: Optional[int] = None) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_puesto_kpi_matriz(payload, puesto_id=puesto_id)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_puesto(self, puesto_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_puesto_kpi_matriz(puesto_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_rama(self, payload: Dict[str, Any], *, rama_id: Optional[int] = None) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_rama_kpi_matriz(payload, rama_id=rama_id)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_rama(self, rama_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_rama_kpi_matriz(rama_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def guardar_criterio(self, payload: Dict[str, Any], *, criterio_id: Optional[int] = None) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.guardar_criterio_kpi_matriz(payload, criterio_id=criterio_id)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_criterio(self, criterio_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_criterio_kpi_matriz(criterio_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def importar_excel(self, file_path: Union[str, Path]) -> Dict[str, Any]:
+        api = self._get_api()
+        p = Path(file_path)
+        resp = api.importar_excel_kpi_matriz(p.name, p.read_bytes())
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def exportar_excel_bytes(self, *, periodo: str = "", puesto_id: Optional[int] = None) -> bytes:
+        api = self._get_api()
+        resp = api.descargar_excel_kpi_matriz(periodo=periodo, puesto_id=puesto_id)
+        if resp.status_code == 200:
+            return bytes(resp.content)
+        self._raise_api_error(resp)
+        return b""
+
+    def exportar_pdf_bytes(
+        self,
+        *,
+        periodo: str = "",
+        personal_id: Optional[int] = None,
+        puesto_id: Optional[int] = None,
+    ) -> bytes:
+        api = self._get_api()
+        resp = api.descargar_pdf_kpi_matriz(periodo=periodo, personal_id=personal_id, puesto_id=puesto_id)
+        if resp.status_code == 200:
+            return bytes(resp.content)
+        self._raise_api_error(resp)
+        return b""
