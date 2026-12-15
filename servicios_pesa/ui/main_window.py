@@ -82,21 +82,30 @@ _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("configuracion",     "configuracion",     "Configuración",        "Conexión a BD y ajustes del sistema",            ["admin"]),
 ]
 
+_NAV_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("operacion",  "OPERACIÓN",         ("dashboard", "control_recepcion", "lote", "escaneos", "buscar_os")),
+    ("metrologia", "METROLOGÍA Y KPIs", ("informes_ajuste", "kpi_calidad", "kpi_global", "basculas_celdas")),
+    ("sistema",    "SISTEMA",           ("mi_firma", "catalogos", "configuracion")),
+)
+
 _ICON_MAP: dict[str, str] = {k: k for k, *_ in _NAV_ITEMS}
 
 
 class VectorNavIcon(QWidget):
     """Dibuja iconos vectoriales geométricos limpios (1.7px) para navegación corporativa."""
 
-    def __init__(self, icon_key: str, color: str = "#475569", parent=None):
+    def __init__(self, icon_key: str, color: str = "#6B7280", parent=None, bg_fill: Optional[str] = None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._key = icon_key
         self._color = QColor(color)
+        self._bg_fill = bg_fill
         self.setFixedSize(20, 20)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
-    def set_color(self, hex_color: str) -> None:
+    def set_color(self, hex_color: str, bg_fill: Optional[str] = None) -> None:
         self._color = QColor(hex_color)
+        if bg_fill is not None:
+            self._bg_fill = bg_fill
         self.update()
 
     @staticmethod
@@ -184,10 +193,20 @@ class VectorNavIcon(QWidget):
             dl(p, 3.0, 6.0, 17.0, 6.0)
             dl(p, 3.0, 10.0, 17.0, 10.0)
             dl(p, 3.0, 14.0, 17.0, 14.0)
-            p.setBrush(QColor(_P["surface"]))
+            p.setBrush(QColor(self._bg_fill or _P["surface"]))
             p.drawEllipse(QRectF(6.0, 4.2, 3.6, 3.6))
             p.drawEllipse(QRectF(11.5, 8.2, 3.6, 3.6))
             p.drawEllipse(QRectF(7.5, 12.2, 3.6, 3.6))
+        elif k == "logout":
+            path = QPainterPath()
+            path.moveTo(9.5, 3.2)
+            path.lineTo(4.2, 3.2)
+            path.lineTo(4.2, 16.8)
+            path.lineTo(9.5, 16.8)
+            p.drawPath(path)
+            dl(p, 8.2, 10.0, 16.8, 10.0)
+            dl(p, 13.8, 7.0, 16.8, 10.0)
+            dl(p, 13.8, 13.0, 16.8, 10.0)
         elif k == "sun":
             p.drawEllipse(QRectF(6.5, 6.5, 7.0, 7.0))
             dl(p, 10.0, 2.2, 10.0, 4.2)
@@ -241,34 +260,19 @@ class VectorNavIcon(QWidget):
 # ══════════════════════════════════════════════════════════════════════════════
 # SidebarNavButton — Botón de navegación corporativo Básculas PESA
 # ══════════════════════════════════════════════════════════════════════════════
-def _sidebar_carbon_tokens(is_dark: Optional[bool] = None) -> dict[str, str]:
-    """Paleta Carbón Titanio fija para el Sidebar ejecutivo (siempre oscuro en Claro y Oscuro)."""
-    if is_dark is None:
-        try:
-            from ui.theme import theme_manager
-            is_dark = theme_manager.is_dark()
-        except Exception:
-            is_dark = False
-    is_d = bool(is_dark)
-    return {
-        "bg":           "#090B10" if is_d else "#111318",
-        "elevated":     "#131722" if is_d else "#1A1E27",
-        "hover":        "#171C28" if is_d else "#1A1E27",
-        "active_bg":    "#1A202E" if is_d else "#1E2430",
-        "pressed":      "#222938" if is_d else "#242B3A",
-        "border":       "#1D2330" if is_d else "#222834",
-        "border_hover": "#333D52" if is_d else "#384152",
-        "text":         "#F3F4F6",
-        "muted":        "#9CA3AF",
-        "subtle":       "#6B7280",
-        "rail":         "#E11D48",
-    }
+def _sidebar_tokens(is_dark: Optional[bool] = None) -> dict[str, str]:
+    """Tokens cromáticos duales de alto contraste WCAG para el Sidebar (Claro y Oscuro)."""
+    from ui.theme import get_sidebar_tokens
+    return get_sidebar_tokens(is_dark)
+
+
+_sidebar_carbon_tokens = _sidebar_tokens
 
 
 class SidebarNavButton(QPushButton):
     """
-    Botón de navegación Carbón Titanio (#111318 / #1E2430 + riel lateral #E11D48).
-    Soporta estado expandido y colapsado (solo ícono centrado + tooltip).
+    Botón de navegación dual Perla/Titanio (Claro) y Obsidiana Nítida (Oscuro)
+    con barra de acento izquierda de 3px, re-tinte dinámico de íconos y modo colapsado.
     """
     def __init__(self, icon: str, label: str, tooltip: str, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
@@ -278,6 +282,7 @@ class SidebarNavButton(QPushButton):
         self._tooltip = tooltip or label
         self._active = False
         self._collapsed = False
+        self._hovered = False
         self._is_dark_sb: Optional[bool] = None
 
         self.setToolTip("")
@@ -291,17 +296,29 @@ class SidebarNavButton(QPushButton):
     def _build_layout(self):
         lay = QHBoxLayout(self)
         self._lay = lay
-        lay.setContentsMargins(12, 0, 10, 0)
+        lay.setContentsMargins(10, 0, 10, 0)
         lay.setSpacing(10)
         lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        self._lbl_icon = VectorNavIcon(self._icon, "#475569", self)
+        self._lbl_icon = VectorNavIcon(self._icon, "#6B7280", self)
         lay.addWidget(self._lbl_icon)
 
         self._lbl_text = QLabel(self._label)
         self._lbl_text.setStyleSheet("font-size: 13px; font-weight: 500; background: transparent;")
         self._lbl_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(self._lbl_text, stretch=1)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        if not self._active:
+            self._apply_inactive_text_icon()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if not self._active:
+            self._apply_inactive_text_icon()
+        super().leaveEvent(event)
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
@@ -318,88 +335,192 @@ class SidebarNavButton(QPushButton):
             self.setToolTip(tip)
         else:
             self._lbl_text.show()
-            self._lay.setContentsMargins(12, 0, 10, 0)
+            self._lay.setContentsMargins(10, 0, 10, 0)
             self._lay.setSpacing(10)
             self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self.setToolTip("")
-        self.apply_theme()
+        self.apply_theme(self._is_dark_sb)
 
     def set_active(self, active: bool) -> None:
-        self._active = active
-        if active:
+        self._active = bool(active)
+        if self._active:
             self._apply_active()
         else:
             self._apply_inactive()
 
-    def apply_theme(self, is_dark: bool = False) -> None:
-        self._is_dark_sb = bool(is_dark)
+    def apply_theme(self, is_dark: Optional[bool] = None) -> None:
+        if is_dark is not None:
+            self._is_dark_sb = bool(is_dark)
         if self._active:
             self._apply_active()
         else:
             self._apply_inactive()
 
     def _apply_active(self):
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
-        m_h = 6 if self._collapsed else 8
+        t = _sidebar_tokens(self._is_dark_sb)
+        m_h = 11 if self._collapsed else 8
         self.setStyleSheet(f"""
             QPushButton {{
-                background-color: {t['active_bg']};
-                border: none;
-                border-left: 3px solid {t['rail']};
-                border-radius: 9px;
-                margin: 2px {m_h}px;
+                background-color: {t['sidebar_item_active_bg']};
+                border: 1px solid {t['sidebar_item_active_border']};
+                border-left: 3px solid {t['sidebar_item_active_accent']};
+                border-radius: 8px;
+                margin: 0px {m_h}px;
             }}
         """)
-        self._lbl_icon.set_color("#FFFFFF")
+        self._lbl_icon.set_color(
+            t["sidebar_item_active_accent"],
+            bg_fill=t["sidebar_item_active_bg"],
+        )
         self._lbl_text.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {t['text']}; background: transparent;"
+            f"font-size: 13px; font-weight: 600; color: {t['sidebar_item_active_fg']}; background: transparent;"
+        )
+
+    def _apply_inactive_text_icon(self) -> None:
+        t = _sidebar_tokens(self._is_dark_sb)
+        fg = t["sidebar_item_hover_fg"] if self._hovered else t["sidebar_item_fg"]
+        ic = t["sidebar_item_hover_icon"] if self._hovered else t["sidebar_item_icon"]
+        bg_f = t["sidebar_item_hover_bg"] if self._hovered else t["sidebar_bg"]
+        self._lbl_icon.set_color(ic, bg_fill=bg_f)
+        self._lbl_text.setStyleSheet(
+            f"font-size: 13px; font-weight: 500; color: {fg}; background: transparent;"
         )
 
     def _apply_inactive(self):
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
-        m_h = 6 if self._collapsed else 8
+        t = _sidebar_tokens(self._is_dark_sb)
+        m_h = 11 if self._collapsed else 8
         self.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
-                border: none;
+                border: 1px solid transparent;
                 border-left: 3px solid transparent;
-                border-radius: 9px;
-                margin: 2px {m_h}px;
+                border-radius: 8px;
+                margin: 0px {m_h}px;
             }}
             QPushButton:hover {{
-                background-color: {t['hover']};
+                background-color: {t['sidebar_item_hover_bg']};
             }}
             QPushButton:pressed {{
-                background-color: {t['pressed']};
+                background-color: {t['sidebar_item_pressed_bg']};
             }}
         """)
-        self._lbl_icon.set_color(t["muted"])
-        self._lbl_text.setStyleSheet(
-            f"font-size: 13px; font-weight: 500; color: {t['muted']}; background: transparent;"
-        )
+        self._apply_inactive_text_icon()
 
     def is_active(self) -> bool:
         return self._active
 
 
+class _SidebarFlatActionButton(QPushButton):
+    """Botón plano minimalista para acciones del pie del Sidebar (Tema / Salir)."""
+
+    def __init__(self, icon_key: str, text: str = "", tooltip: str = "", parent=None):
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self._hovered = False
+        self._collapsed = False
+        self._fg = "#4B5563"
+        self._fg_hover = "#111827"
+        self._bg_hover = "#E5E9F0"
+        self._bg_pressed = "#DDE3EC"
+        self._icon_fg = "#4B5563"
+        self._icon_fg_hover = "#111827"
+
+        self.setFixedHeight(32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+        lay = QHBoxLayout(self)
+        self._lay = lay
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(6)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._icon_w = VectorNavIcon(icon_key, self._icon_fg, self)
+        self._lbl_w = QLabel(text)
+        self._lbl_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._icon_w)
+        lay.addWidget(self._lbl_w)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._sync_fg()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._sync_fg()
+        super().leaveEvent(event)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
+        self._lbl_w.setVisible(not self._collapsed)
+        if self._collapsed:
+            self._lay.setContentsMargins(0, 0, 0, 0)
+            self._lay.setSpacing(0)
+        else:
+            self._lay.setContentsMargins(8, 0, 8, 0)
+            self._lay.setSpacing(6)
+
+    def configure(
+        self,
+        *,
+        icon_key: Optional[str] = None,
+        text: Optional[str] = None,
+        fg: str,
+        bg_hover: str,
+        fg_hover: str,
+        bg_pressed: str,
+        icon_fg: Optional[str] = None,
+        icon_fg_hover: Optional[str] = None,
+    ) -> None:
+        if icon_key is not None:
+            self._icon_w._key = icon_key
+        if text is not None:
+            self._lbl_w.setText(text)
+        self._fg = fg
+        self._bg_hover = bg_hover
+        self._fg_hover = fg_hover
+        self._bg_pressed = bg_pressed
+        self._icon_fg = icon_fg or fg
+        self._icon_fg_hover = icon_fg_hover or fg_hover
+        self.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                border: none;
+                border-radius: 7px;
+                margin: 0px;
+                padding: 0px;
+            }}
+            QPushButton:hover {{
+                background: {self._bg_hover};
+            }}
+            QPushButton:pressed {{
+                background: {self._bg_pressed};
+            }}
+        """)
+        self._sync_fg()
+
+    def _sync_fg(self) -> None:
+        c_lbl = self._fg_hover if self._hovered else self._fg
+        c_ic = self._icon_fg_hover if self._hovered else self._icon_fg
+        self._icon_w.set_color(c_ic)
+        self._lbl_w.setStyleSheet(
+            f"font-size: 11.5px; font-weight: 600; color: {c_lbl}; background: transparent; border: none;"
+        )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# UserChip — Chip del usuario en la parte inferior del sidebar
+# UserChip — Perfil minimalista del usuario en la parte inferior del sidebar
 # ══════════════════════════════════════════════════════════════════════════════
 class UserChip(QFrame):
-    """Muestra el usuario activo y su rol con diseño pill-chip."""
-
-    _ROLE_COLORS = {
-        "admin":     ("#C8102E", "#F5F5F7"),
-        "logistica": ("#0F172A", "#F5F5F7"),
-        "servicio":  ("#334155", "#F5F5F7"),
-        "recepcion": ("#334155", "#F5F5F7"),
-    }
+    """Muestra el usuario activo y su rol con diseño limpio sin recuadro pesado."""
 
     def __init__(self, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setProperty("pesa_skip_qss_adapt", True)
         self.setObjectName("user_chip")
-        self.setFixedHeight(46)
+        self.setFixedHeight(42)
         self._user_nombre = "—"
         self._user_role = ""
         self._collapsed = False
@@ -407,19 +528,19 @@ class UserChip(QFrame):
 
         lay = QHBoxLayout(self)
         self._lay = lay
-        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setContentsMargins(4, 3, 2, 3)
         lay.setSpacing(9)
 
-        # Avatar circular
+        # Avatar circular #C8102E (32x32 px)
         self._avatar = QLabel("·")
-        self._avatar.setFixedSize(30, 30)
+        self._avatar.setFixedSize(32, 32)
         self._avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._avatar.setStyleSheet("""
-            background-color: #E11D48;
-            color: white;
-            font-size: 12.5px;
+            background-color: #C8102E;
+            color: #FFFFFF;
+            font-size: 12px;
             font-weight: 700;
-            border-radius: 15px;
+            border-radius: 16px;
         """)
         lay.addWidget(self._avatar)
 
@@ -446,133 +567,114 @@ class UserChip(QFrame):
         self._collapsed = bool(collapsed)
         if self._collapsed:
             self._info_widget.hide()
-            self.setFixedHeight(40)
-            self._lay.setContentsMargins(4, 4, 4, 4)
+            self.setFixedHeight(38)
+            self._lay.setContentsMargins(0, 2, 0, 2)
             self._lay.setSpacing(0)
             self._lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
             tip = f"{self._user_nombre} ({self._user_role})" if self._user_role else self._user_nombre
             self.setToolTip(tip)
         else:
             self._info_widget.show()
-            self.setFixedHeight(46)
-            self._lay.setContentsMargins(10, 5, 10, 5)
+            self.setFixedHeight(42)
+            self._lay.setContentsMargins(4, 3, 2, 3)
             self._lay.setSpacing(9)
             self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self.setToolTip("")
 
     def _update_frame_style(self):
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
-        self.setStyleSheet(f"""
-            QFrame#user_chip {{
-                background-color: {t['elevated']};
-                border-radius: 9px;
-                border: 1px solid {t['border']};
-            }}
+        self.setStyleSheet("""
+            QFrame#user_chip {
+                background-color: transparent;
+                border: none;
+            }
         """)
 
     def apply_theme(self, is_dark: bool = False) -> None:
         self._is_dark_sb = bool(is_dark)
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
+        t = _sidebar_tokens(self._is_dark_sb)
         self._update_frame_style()
         self._lbl_name.setStyleSheet(
-            f"font-size: 12px; font-weight: 600; color: {t['text']}; background: transparent;"
+            f"font-size: 12.5px; font-weight: 600; color: {t['sidebar_brand_title']}; background: transparent;"
         )
         self._lbl_role.setStyleSheet(
-            f"font-size: 10px; color: {t['muted']}; font-weight: 500; background: transparent;"
+            f"font-size: 11px; color: {t['sidebar_brand_sub']}; font-weight: 500; background: transparent;"
         )
 
     def update_user(self, nombre: str, role: str) -> None:
-        """Actualiza el chip con los datos del usuario autenticado."""
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
+        """Actualiza el perfil con los datos del usuario autenticado."""
         self._user_nombre = str(nombre or "—")
         self._user_role = str(role or "")
         initials = "".join(p[0].upper() for p in self._user_nombre.split() if p)[:2] or "US"
-        color, _bg = self._ROLE_COLORS.get(role, ("#E11D48", t["elevated"]))
 
         self._avatar.setText(initials)
-        self._avatar.setStyleSheet(f"""
-            background-color: {color};
-            color: white;
+        self._avatar.setStyleSheet("""
+            background-color: #C8102E;
+            color: #FFFFFF;
             font-size: 12px;
             font-weight: 700;
-            border-radius: 15px;
+            border-radius: 16px;
         """)
+        t = _sidebar_tokens(self._is_dark_sb)
         self._lbl_name.setText(self._user_nombre)
         self._lbl_name.setStyleSheet(
-            f"font-size: 12px; font-weight: 600; color: {t['text']}; background: transparent;"
+            f"font-size: 12.5px; font-weight: 600; color: {t['sidebar_brand_title']}; background: transparent;"
         )
 
         role_labels = {
             "admin": "Administrador", "logistica": "Logística",
             "servicio": "Técnico de Campo", "recepcion": "Recepción",
         }
-        role_txt = role_labels.get(role, role.title())
+        role_txt = role_labels.get(str(role or "").strip().lower(), str(role or "").strip() or "—")
         self._lbl_role.setText(role_txt)
         self._lbl_role.setStyleSheet(
-            f"font-size: 10px; color: {t['muted']}; font-weight: 500; background: transparent;"
+            f"font-size: 11px; color: {t['sidebar_brand_sub']}; font-weight: 500; background: transparent;"
         )
         if self._collapsed:
             self.setToolTip(f"{self._user_nombre} ({role_txt})")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ConnectionIndicator — Estado de conexión BD (punto semántico 6px)
+# ConnectionIndicator — Punto discreto de conexión BD + tooltip versión
 # ══════════════════════════════════════════════════════════════════════════════
 class ConnectionIndicator(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, version_text: str = "", parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setProperty("pesa_skip_qss_adapt", True)
         self._connected: Optional[bool] = None
         self._collapsed = False
         self._is_dark_sb: Optional[bool] = None
-        self.setFixedHeight(20)
+        self._version_text = str(version_text or APP_VERSION)
+        self.setFixedSize(16, 16)
         lay = QHBoxLayout(self)
         self._lay = lay
-        lay.setContentsMargins(10, 1, 6, 1)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._dot = QLabel()
-        self._dot.setFixedSize(6, 6)
-
-        self._lbl = QLabel("Verificando…")
+        self._dot.setFixedSize(8, 8)
         lay.addWidget(self._dot)
-        lay.addWidget(self._lbl, stretch=1)
         self.set_status(None)
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
-        if self._collapsed:
-            self._lbl.hide()
-            self._lay.setContentsMargins(0, 1, 0, 1)
-            self._lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.setToolTip(self._lbl.text())
-        else:
-            self._lbl.show()
-            self._lay.setContentsMargins(10, 1, 6, 1)
-            self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.setToolTip("")
+        self.setFixedSize(16 if self._collapsed else 18, 12 if self._collapsed else 18)
 
     def apply_theme(self, is_dark: bool = False) -> None:
         self._is_dark_sb = bool(is_dark)
         self.set_status(self._connected)
 
     def set_status(self, connected: Optional[bool]) -> None:
-        t = _sidebar_carbon_tokens(self._is_dark_sb)
         self._connected = connected
-        self._lbl.setStyleSheet(
-            f"font-size: 10px; color: {t['muted']}; font-weight: 500; background: transparent;"
-        )
+        ver_suffix = f" · v{self._version_text}" if self._version_text else ""
         if connected is True:
-            self._dot.setStyleSheet("background-color: #22C55E; border-radius: 3px;")
-            self._lbl.setText("BD Conectada")
+            self._dot.setStyleSheet("background-color: #22C55E; border-radius: 4px;")
+            self.setToolTip(f"BD Conectada{ver_suffix}")
         elif connected is False:
-            self._dot.setStyleSheet("background-color: #EF4444; border-radius: 3px;")
-            self._lbl.setText("Sin conexión")
+            self._dot.setStyleSheet("background-color: #EF4444; border-radius: 4px;")
+            self.setToolTip(f"Sin conexión{ver_suffix}")
         else:
-            self._dot.setStyleSheet("background-color: #F59E0B; border-radius: 3px;")
-            self._lbl.setText("Verificando…")
-        if self._collapsed:
-            self.setToolTip(self._lbl.text())
+            self._dot.setStyleSheet("background-color: #F59E0B; border-radius: 4px;")
+            self.setToolTip(f"Verificando…{ver_suffix}")
 
 
 class _MainBgSignals(QObject):
@@ -987,15 +1089,9 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(self._brand_widget)
 
-        # Separador fino bajo marca
+        # Separador fino full-width bajo marca
         self._sep_top = self._hsep()
         lay.addWidget(self._sep_top)
-
-        # ── Cabecera de sección MENÚ (altura fija: 0 solapamiento con logo) ─
-        self._sec_nav_label = QLabel("MENÚ")
-        self._sec_nav_label.setObjectName("sidebar_section")
-        self._sec_nav_label.setFixedHeight(26)
-        lay.addWidget(self._sec_nav_label)
 
         # ── Lista central desplazable sin bordes (QScrollArea) ───────────────
         self._nav_scroll = QScrollArea()
@@ -1009,106 +1105,122 @@ class MainWindow(QMainWindow):
         self._nav_container = QWidget()
         self._nav_container.setObjectName("sidebar_nav_container")
         nav_lay = QVBoxLayout(self._nav_container)
-        nav_lay.setContentsMargins(0, 2, 0, 4)
-        nav_lay.setSpacing(1)
+        nav_lay.setContentsMargins(0, 4, 0, 6)
+        nav_lay.setSpacing(2)
 
-        for key, icon, label, tip, roles in _NAV_ITEMS:
-            icon_char = _ICON_MAP.get(key, icon)
-            btn = SidebarNavButton(icon_char, label, tip)
-            btn.clicked.connect(lambda _=False, k=key: self._navigate(k))
-            self._nav_buttons[key] = btn
-            self._page_meta[key] = (icon_char, label, tip)
-            nav_lay.addWidget(btn)
-            btn.setVisible(False)
+        nav_by_key = {k: (icon, label, tip, roles) for k, icon, label, tip, roles in _NAV_ITEMS}
+        self._nav_section_labels: dict[str, QLabel] = {}
+        self._nav_group_keys: dict[str, tuple[str, ...]] = {}
+        for idx_g, (g_key, g_title, item_keys) in enumerate(_NAV_GROUPS):
+            sec_lbl = QLabel(g_title)
+            sec_lbl.setObjectName(f"sidebar_section_{g_key}")
+            sec_lbl.setProperty("role", "sidebar_section")
+            sec_lbl.setFixedHeight(20 if idx_g == 0 else 24)
+            sec_lbl.setVisible(False)
+            nav_lay.addWidget(sec_lbl)
+            self._nav_section_labels[g_key] = sec_lbl
+            self._nav_group_keys[g_key] = item_keys
+
+            for key in item_keys:
+                icon, label, tip, _roles = nav_by_key[key]
+                icon_char = _ICON_MAP.get(key, icon)
+                btn = SidebarNavButton(icon_char, label, tip)
+                btn.clicked.connect(lambda _=False, k=key: self._navigate(k))
+                self._nav_buttons[key] = btn
+                self._page_meta[key] = (icon_char, label, tip)
+                nav_lay.addWidget(btn)
+                btn.setVisible(False)
+
+        self._sec_nav_label = self._nav_section_labels["operacion"]
 
         nav_lay.addStretch(1)
         self._nav_scroll.setWidget(self._nav_container)
         lay.addWidget(self._nav_scroll, stretch=1)
 
-        # ── Footer fijo (jamás se aplasta ni se encima incluso a 720px alto) ─
+        # ── Footer fijo minimalista (1px divisor, perfil plano y 2 acciones) ─
         self._sidebar_footer = QWidget()
         self._sidebar_footer.setObjectName("sidebar_footer")
         self._sidebar_footer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         foot_lay = QVBoxLayout(self._sidebar_footer)
         foot_lay.setContentsMargins(0, 0, 0, 6)
-        foot_lay.setSpacing(4)
+        foot_lay.setSpacing(3)
 
         self._sep_bot = self._hsep()
         foot_lay.addWidget(self._sep_bot)
 
-        # Chip de usuario
+        # Perfil + punto semántico BD inline
         self._user_chip = UserChip()
         if _HAS_SESSION and _session and _session.is_authenticated:
             self._user_chip.update_user(_session.nombre_completo, _session.role)
         else:
             self._user_chip.update_user("Sin sesión", "—")
 
+        self._conn_indicator = ConnectionIndicator(version_text=APP_VERSION)
+
         self._chip_wrapper = QWidget()
         self._chip_wrapper.setStyleSheet("background: transparent;")
-        self._chip_wrapper_lay = QHBoxLayout(self._chip_wrapper)
-        self._chip_wrapper_lay.setContentsMargins(8, 2, 8, 2)
-        self._chip_wrapper_lay.addWidget(self._user_chip)
+        self._chip_wrapper_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._chip_wrapper)
+        self._chip_wrapper_lay.setContentsMargins(10, 4, 10, 0)
+        self._chip_wrapper_lay.setSpacing(4)
+        self._chip_wrapper_lay.addWidget(self._user_chip, stretch=1)
+        self._chip_wrapper_lay.addWidget(self._conn_indicator, 0, Qt.AlignmentFlag.AlignVCenter)
         foot_lay.addWidget(self._chip_wrapper)
 
-        # Fila compacta de tema + logout (horizontal cuando expandido, apilada al colapsar)
+        # Fila plana de acciones: [☾ Modo Oscuro]  [⎋ Salir]
         self._foot_actions_row = QWidget()
         self._foot_actions_row.setStyleSheet("background: transparent;")
         self._foot_actions_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._foot_actions_row)
         self._foot_actions_lay.setContentsMargins(8, 2, 8, 2)
-        self._foot_actions_lay.setSpacing(6)
+        self._foot_actions_lay.setSpacing(4)
 
-        self._btn_theme_toggle = QPushButton()
+        self._btn_theme_toggle = _SidebarFlatActionButton(
+            "moon", "Modo Oscuro", "Alternar entre Modo Claro y Modo Oscuro",
+        )
         self._btn_theme_toggle.setObjectName("btn_theme_toggle")
-        self._btn_theme_toggle.setFixedHeight(28)
-        self._btn_theme_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_theme_toggle.setToolTip("Alternar entre Modo Claro y Modo Oscuro")
-        tt_lay = QHBoxLayout(self._btn_theme_toggle)
-        self._theme_tt_lay = tt_lay
-        tt_lay.setContentsMargins(8, 0, 8, 0)
-        tt_lay.setSpacing(6)
-        tt_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._theme_icon = VectorNavIcon("moon", "#9CA3AF", self._btn_theme_toggle)
-        self._theme_lbl = QLabel("Oscuro")
-        self._theme_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        tt_lay.addWidget(self._theme_icon)
-        tt_lay.addWidget(self._theme_lbl)
         self._btn_theme_toggle.clicked.connect(self._on_toggle_theme)
         self._foot_actions_lay.addWidget(self._btn_theme_toggle, stretch=1)
 
-        # Botón Cerrar Sesión compacto
-        self._btn_logout = QPushButton("Salir")
+        self._btn_logout = _SidebarFlatActionButton(
+            "logout", "Salir", "Cerrar Sesión",
+        )
         self._btn_logout.setObjectName("btn_logout")
-        self._btn_logout.setFixedHeight(28)
-        self._btn_logout.setMinimumWidth(62)
-        self._btn_logout.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_logout.setToolTip("Cerrar Sesión")
+        self._btn_logout.setMinimumWidth(68)
         self._btn_logout.clicked.connect(self._on_cerrar_sesion)
         self._foot_actions_lay.addWidget(self._btn_logout, stretch=0)
 
         foot_lay.addWidget(self._foot_actions_row)
-
-        # Fila meta: indicador de conexión + versión en una sola línea (ahorra altura a 720px)
-        self._meta_foot_row = QWidget()
-        self._meta_foot_row.setStyleSheet("background: transparent;")
-        self._meta_foot_lay = QHBoxLayout(self._meta_foot_row)
-        self._meta_foot_lay.setContentsMargins(4, 0, 10, 0)
-        self._meta_foot_lay.setSpacing(4)
-
-        self._conn_indicator = ConnectionIndicator()
-        self._meta_foot_lay.addWidget(self._conn_indicator, stretch=1)
-
-        self._ver_label = QLabel(f"v{APP_VERSION}")
-        self._ver_label.setFixedHeight(16)
-        self._ver_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._meta_foot_lay.addWidget(self._ver_label)
-        foot_lay.addWidget(self._meta_foot_row)
-
         lay.addWidget(self._sidebar_footer)
 
         for cw in [sb] + list(sb.findChildren(QWidget)):
             cw.setProperty("pesa_skip_qss_adapt", True)
 
         return sb
+
+    def _refresh_nav_section_visibility(self) -> None:
+        """Oculta títulos de grupos vacíos por RBAC o cuando el sidebar está colapsado (64 px)."""
+        if not hasattr(self, "_nav_section_labels"):
+            return
+        collapsed = bool(getattr(self, "_sidebar_collapsed", False))
+        t = _sidebar_tokens(getattr(self, "_is_dark_sb", None))
+        is_first_vis = True
+        for g_key, _g_title, item_keys in _NAV_GROUPS:
+            sec_lbl = self._nav_section_labels.get(g_key)
+            if sec_lbl is None:
+                continue
+            has_visible_btn = any(
+                (k in self._nav_buttons and not self._nav_buttons[k].isHidden())
+                for k in item_keys
+            )
+            should_show = (not collapsed) and has_visible_btn
+            sec_lbl.setVisible(should_show)
+            if should_show:
+                top_pad = 4 if is_first_vis else 10
+                sec_lbl.setFixedHeight(20 if is_first_vis else 26)
+                sec_lbl.setStyleSheet(
+                    f"color: {t['sidebar_section_fg']}; font-size: 10px; font-weight: 700; "
+                    f"letter-spacing: 0.8px; padding: {top_pad}px 16px 2px 16px; background: transparent;"
+                )
+                is_first_vis = False
 
     def _on_toggle_theme(self) -> None:
         try:
@@ -1118,11 +1230,13 @@ class MainWindow(QMainWindow):
             logger.warning("Error cambiando tema: %s", exc)
 
     def apply_theme(self, is_dark: bool) -> None:
-        """Actualiza Sidebar Carbón Titanio, TopBar, StatusBar y controles del shell en vivo."""
+        """Actualiza Sidebar dual de alto contraste WCAG, TopBar, StatusBar y shell en vivo."""
         from ui.theme import PALETTE as _P
-        t = _sidebar_carbon_tokens(is_dark)
-        sb_bg = t["bg"]
-        sb_border = t["border"]
+        self._is_dark_sb = bool(is_dark)
+        t = _sidebar_tokens(self._is_dark_sb)
+        sb_bg = t["sidebar_bg"]
+        sb_border = t["sidebar_border"]
+        sb_div = t["sidebar_divider"]
         hdr_bg = "#151922" if is_dark else "#FFFFFF"
         hdr_border = "#232938" if is_dark else "#E6E8EF"
         canvas = _P["canvas"]
@@ -1131,7 +1245,6 @@ class MainWindow(QMainWindow):
         border = _P["border"]
         tp = _P["text_primary"]
         ts = _P["text_secondary"]
-        accent = _P["brand_accent"]
 
         if hasattr(self, "_content_wrapper"):
             self._content_wrapper.setStyleSheet(f"QWidget#content_wrapper {{ background-color: {canvas}; }}")
@@ -1153,16 +1266,11 @@ class MainWindow(QMainWindow):
             self._brand_widget.setStyleSheet(f"QWidget#sidebar_brand {{ background-color: {sb_bg}; }}")
         if hasattr(self, "_lbl_brand_name"):
             self._lbl_brand_name.setStyleSheet(
-                f"font-size: 14px; font-weight: 700; color: {t['text']}; letter-spacing: -0.2px; background: transparent;"
+                f"font-size: 14px; font-weight: 700; color: {t['sidebar_brand_title']}; letter-spacing: -0.2px; background: transparent;"
             )
         if hasattr(self, "_lbl_brand_sub"):
             self._lbl_brand_sub.setStyleSheet(
-                f"font-size: 10px; color: {t['muted']}; letter-spacing: 0.4px; font-weight: 600; background: transparent;"
-            )
-        if hasattr(self, "_sec_nav_label"):
-            self._sec_nav_label.setStyleSheet(
-                f"color: {t['subtle']}; font-size: 10px; font-weight: 700; "
-                "letter-spacing: 1.2px; padding: 6px 16px 2px 16px; background: transparent;"
+                f"font-size: 11px; color: {t['sidebar_brand_sub']}; letter-spacing: 0.2px; font-weight: 500; background: transparent;"
             )
         if hasattr(self, "_nav_scroll"):
             self._nav_scroll.setStyleSheet(f"""
@@ -1179,7 +1287,7 @@ class MainWindow(QMainWindow):
                     margin: 2px 0;
                 }}
                 QScrollArea#sidebar_nav_scroll QScrollBar::handle:vertical {{
-                    background: {sb_border};
+                    background: {t['sidebar_scroll_handle']};
                     border-radius: 2px;
                     min-height: 24px;
                 }}
@@ -1191,58 +1299,36 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_nav_container"):
             self._nav_container.setStyleSheet("QWidget#sidebar_nav_container { background: transparent; }")
         if hasattr(self, "_sidebar_footer"):
-            self._sidebar_footer.setStyleSheet("QWidget#sidebar_footer { background: transparent; }")
+            self._sidebar_footer.setStyleSheet(f"QWidget#sidebar_footer {{ background-color: {sb_bg}; }}")
         for sep_attr in ("_sep_top", "_sep_bot"):
             sep = getattr(self, sep_attr, None)
             if sep is not None:
-                sep.setStyleSheet(f"background: {sb_border}; border: none; margin: 0 12px;")
+                sep.setStyleSheet(f"background: {sb_div}; border: none; margin: 0px;")
+
+        self._refresh_nav_section_visibility()
 
         if hasattr(self, "_btn_theme_toggle"):
-            self._btn_theme_toggle.setStyleSheet(f"""
-                QPushButton#btn_theme_toggle {{
-                    background: {t['elevated']};
-                    color: {t['text']};
-                    border: 1px solid {sb_border};
-                    border-radius: 7px;
-                    margin: 0px;
-                    padding: 0 6px;
-                }}
-                QPushButton#btn_theme_toggle:hover {{
-                    background: {t['hover']};
-                    border-color: {t['border_hover']};
-                }}
-            """)
-            self._theme_icon._key = "sun" if is_dark else "moon"
-            self._theme_icon.set_color("#FBBF24" if is_dark else t["muted"])
-            self._theme_lbl.setText("Claro" if is_dark else "Oscuro")
-            self._theme_lbl.setStyleSheet(
-                f"font-size: 11.5px; font-weight: 600; color: {t['text']}; background: transparent;"
+            self._btn_theme_toggle.configure(
+                icon_key="sun" if is_dark else "moon",
+                text="Modo Claro" if is_dark else "Modo Oscuro",
+                fg=t["sidebar_footer_action_fg"],
+                bg_hover=t["sidebar_footer_action_hover_bg"],
+                fg_hover=t["sidebar_footer_action_hover_fg"],
+                bg_pressed=t["sidebar_item_pressed_bg"],
+                icon_fg="#FBBF24" if is_dark else t["sidebar_footer_action_fg"],
+                icon_fg_hover="#FBBF24" if is_dark else t["sidebar_footer_action_hover_fg"],
             )
 
         if hasattr(self, "_btn_logout"):
-            self._btn_logout.setStyleSheet(f"""
-                QPushButton#btn_logout {{
-                    background: {t['elevated']};
-                    color: {t['muted']};
-                    border: 1px solid {sb_border};
-                    border-radius: 7px;
-                    font-size: 11.5px;
-                    font-weight: 600;
-                    margin: 0px;
-                    padding: 0 8px;
-                }}
-                QPushButton#btn_logout:hover {{
-                    background: {t['hover']};
-                    color: #F43F5E;
-                    border-color: #E11D48;
-                }}
-                QPushButton#btn_logout:pressed {{
-                    background: {t['pressed']};
-                }}
-            """)
-        if hasattr(self, "_ver_label"):
-            self._ver_label.setStyleSheet(
-                f"color: {t['subtle']}; font-size: 9.5px; font-weight: 500; padding-right: 4px; background: transparent;"
+            self._btn_logout.configure(
+                icon_key="logout",
+                text="Salir",
+                fg=t["sidebar_footer_action_fg"],
+                bg_hover=t["sidebar_logout_hover_bg"],
+                fg_hover=t["sidebar_logout_hover_fg"],
+                bg_pressed=t["sidebar_logout_hover_bg"],
+                icon_fg=t["sidebar_footer_action_fg"],
+                icon_fg_hover=t["sidebar_logout_hover_fg"],
             )
 
         if hasattr(self, "_header"):
@@ -1352,34 +1438,27 @@ class MainWindow(QMainWindow):
                 self._brand_row.setContentsMargins(14, 10, 14, 10)
                 self._brand_row.setSpacing(10)
                 self._brand_row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        if hasattr(self, "_sec_nav_label"):
-            self._sec_nav_label.setVisible(not collapsed)
-        if hasattr(self, "_ver_label"):
-            self._ver_label.setVisible(not collapsed)
         if hasattr(self, "_chip_wrapper_lay"):
-            self._chip_wrapper_lay.setContentsMargins(6 if collapsed else 8, 2, 6 if collapsed else 8, 2)
+            self._chip_wrapper_lay.setDirection(
+                QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
+            )
+            self._chip_wrapper_lay.setContentsMargins(6 if collapsed else 10, 4, 6 if collapsed else 10, 0)
+            self._chip_wrapper_lay.setSpacing(2 if collapsed else 4)
+            self._chip_wrapper_lay.setAlignment(
+                self._conn_indicator,
+                Qt.AlignmentFlag.AlignCenter if collapsed else Qt.AlignmentFlag.AlignVCenter,
+            )
         if hasattr(self, "_foot_actions_lay"):
             self._foot_actions_lay.setDirection(
                 QBoxLayout.Direction.TopToBottom if collapsed else QBoxLayout.Direction.LeftToRight
             )
             self._foot_actions_lay.setContentsMargins(6 if collapsed else 8, 2, 6 if collapsed else 8, 2)
-            self._foot_actions_lay.setSpacing(4 if collapsed else 6)
-        if hasattr(self, "_meta_foot_lay"):
-            self._meta_foot_lay.setContentsMargins(0 if collapsed else 4, 0, 0 if collapsed else 10, 0)
+            self._foot_actions_lay.setSpacing(2 if collapsed else 4)
+        if hasattr(self, "_btn_theme_toggle"):
+            self._btn_theme_toggle.set_collapsed(collapsed)
         if hasattr(self, "_btn_logout"):
-            self._btn_logout.setText("Salir")
-            self._btn_logout.setMinimumWidth(0 if collapsed else 62)
-        if hasattr(self, "_theme_lbl"):
-            self._theme_lbl.setVisible(not collapsed)
-        if hasattr(self, "_theme_tt_lay"):
-            if collapsed:
-                self._theme_tt_lay.setContentsMargins(0, 0, 0, 0)
-                self._theme_tt_lay.setSpacing(0)
-                self._theme_tt_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            else:
-                self._theme_tt_lay.setContentsMargins(8, 0, 8, 0)
-                self._theme_tt_lay.setSpacing(6)
-                self._theme_tt_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._btn_logout.set_collapsed(collapsed)
+            self._btn_logout.setMinimumWidth(0 if collapsed else 68)
         if hasattr(self, "_user_chip"):
             self._user_chip.set_collapsed(collapsed)
         if hasattr(self, "_conn_indicator"):
@@ -1392,6 +1471,7 @@ class MainWindow(QMainWindow):
 
         for btn in self._nav_buttons.values():
             btn.set_collapsed(collapsed)
+        self._refresh_nav_section_visibility()
 
         if not animate or not self.isVisible():
             self._sidebar.setMinimumWidth(target_w)
@@ -1528,10 +1608,11 @@ class MainWindow(QMainWindow):
         for btn in self._nav_buttons.values():
             btn.setVisible(False)
 
-        # Paso 2: mostrar solo los permitidos para el rol activo
+        # Paso 2: mostrar solo los permitidos para el rol activo y actualizar títulos de grupo
         for key in allowed:
             if key in self._nav_buttons:
                 self._nav_buttons[key].setVisible(True)
+        self._refresh_nav_section_visibility()
 
         # Paso 3: actualizar chip de usuario y controles de cabecera
         if _session.is_authenticated:

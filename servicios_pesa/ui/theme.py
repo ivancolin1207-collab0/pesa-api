@@ -97,6 +97,28 @@ LIGHT_PALETTE: dict[str, str] = {
     "dl_hist_link":         "#166534",  # Link Hist. (N) sobre fila verde
     "dash_dl_row_bg":       "#F0FDF4",  # Tinte verde fila descargada en Dashboard/Historial
     "dash_dl_row_hover":    "#DCFCE7",  # Hover verde fila descargada en Dashboard/Historial
+    "sidebar_bg":                    "#F3F4F6",  # Superficie clara Perla / Titanio
+    "sidebar_border":                "#E2E5EC",  # Borde separador derecho 1px
+    "sidebar_divider":               "#E5E7EB",  # Divisor interno horizontal 1px
+    "sidebar_brand_title":           "#111827",  # Título marca Básculas PESA
+    "sidebar_brand_sub":             "#6B7280",  # Subtítulo marca ERP Metrológico
+    "sidebar_section_fg":            "#6B7280",  # Etiquetas de grupo (OPERACIÓN, ...)
+    "sidebar_item_fg":               "#374151",  # Texto inactivo alto contraste (>7:1)
+    "sidebar_item_icon":             "#6B7280",  # Ícono inactivo
+    "sidebar_item_hover_bg":         "#E8ECF2",  # Hover sutil sobre Perla
+    "sidebar_item_hover_fg":         "#111827",  # Texto hover
+    "sidebar_item_hover_icon":       "#374151",  # Ícono hover
+    "sidebar_item_pressed_bg":       "#DDE3EC",  # Pressed sutil
+    "sidebar_item_active_bg":        "#FFFFFF",  # Tarjeta activa blanca
+    "sidebar_item_active_border":    "#DDE1EA",  # Borde sutil tarjeta activa
+    "sidebar_item_active_fg":        "#111827",  # Texto activo SemiBold
+    "sidebar_item_active_accent":    "#C8102E",  # Barra lateral 3px + ícono activo
+    "sidebar_footer_action_fg":      "#4B5563",  # Botón plano Oscuro / Salir
+    "sidebar_footer_action_hover_bg":"#E5E9F0",  # Hover botón plano footer
+    "sidebar_footer_action_hover_fg":"#111827",  # Texto hover botón plano footer
+    "sidebar_logout_hover_bg":       "#FEE2E2",  # Hover suave botón Salir
+    "sidebar_logout_hover_fg":       "#B91C1C",  # Texto/ícono hover Salir
+    "sidebar_scroll_handle":         "#CBD5E1",  # Scrollbar 4px
 }
 
 DARK_PALETTE: dict[str, str] = {
@@ -156,6 +178,28 @@ DARK_PALETTE: dict[str, str] = {
     "dl_hist_link":         "#4ADE80",  # Link Hist. (N) sobre fila verde oscuro
     "dash_dl_row_bg":       "#0F261C",  # Tinte verde fila descargada en Dashboard/Historial oscuro
     "dash_dl_row_hover":    "#143627",  # Hover verde fila descargada en Dashboard/Historial oscuro
+    "sidebar_bg":                    "#13161D",  # Obsidiana Nítida
+    "sidebar_border":                "#252A36",  # Borde separador derecho 1px
+    "sidebar_divider":               "#232836",  # Divisor interno horizontal 1px
+    "sidebar_brand_title":           "#F9FAFB",  # Título marca
+    "sidebar_brand_sub":             "#9CA3AF",  # Subtítulo marca
+    "sidebar_section_fg":            "#94A3B8",  # Etiquetas de grupo legibles
+    "sidebar_item_fg":               "#D1D5DB",  # Plata clara (>10:1 sobre #13161D)
+    "sidebar_item_icon":             "#9CA3AF",  # Ícono inactivo visible
+    "sidebar_item_hover_bg":         "#1D222E",  # Hover sutil
+    "sidebar_item_hover_fg":         "#FFFFFF",  # Texto hover
+    "sidebar_item_hover_icon":       "#E5E7EB",  # Ícono hover
+    "sidebar_item_pressed_bg":       "#262D3D",  # Pressed sutil
+    "sidebar_item_active_bg":        "#222836",  # Tarjeta activa oscura elevada
+    "sidebar_item_active_border":    "#333C50",  # Borde sutil tarjeta activa
+    "sidebar_item_active_fg":        "#FFFFFF",  # Texto activo SemiBold
+    "sidebar_item_active_accent":    "#F43F5E",  # Barra lateral 3px + ícono activo
+    "sidebar_footer_action_fg":      "#D1D5DB",  # Botón plano Claro / Salir
+    "sidebar_footer_action_hover_bg":"#1D222E",  # Hover botón plano footer
+    "sidebar_footer_action_hover_fg":"#FFFFFF",  # Texto hover botón plano footer
+    "sidebar_logout_hover_bg":       "#3B1820",  # Hover suave botón Salir oscuro
+    "sidebar_logout_hover_fg":       "#FDA4AF",  # Texto/ícono hover Salir oscuro
+    "sidebar_scroll_handle":         "#334155",  # Scrollbar 4px
 }
 
 # Diccionario mutable en vivo — leído por StatusBadge, delegates y vistas
@@ -660,6 +704,13 @@ class ThemeManager:
 
 
 theme_manager = ThemeManager()
+
+
+def get_sidebar_tokens(is_dark: Optional[bool] = None) -> dict[str, str]:
+    """Retorna tokens cromáticos de alto contraste del Sidebar para Modo Claro u Oscuro."""
+    is_d = bool(theme_manager.is_dark) if is_dark is None else bool(is_dark)
+    pal = DARK_PALETTE if is_d else LIGHT_PALETTE
+    return {k: v for k, v in pal.items() if k.startswith("sidebar_")}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
