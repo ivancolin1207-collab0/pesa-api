@@ -501,27 +501,31 @@ def generar_excel_kpi_matriz(
         ws_res.cell(rr, ci).fill = fill_soft
         ws_res.cell(rr, ci).border = border_all
 
-    # Tabla 2 en Resumen: Ranking Consolidado Multi-Puesto de Colaboradores
+    # Tabla 2 en Resumen: Ranking Consolidado Multi-Puesto de Colaboradores (3 Pilares + Objetividad)
     rr += 2
-    ws_res.merge_cells(start_row=rr, start_column=2, end_row=rr, end_column=11)
-    ws_res.cell(rr, 2, "Ranking Consolidado Multi-Puesto de Colaboradores").font = f_hdr_w
+    ws_res.merge_cells(start_row=rr, start_column=2, end_row=rr, end_column=13)
+    ws_res.cell(rr, 2, "Ranking Consolidado Multi-Puesto de Colaboradores (3 Pilares)").font = f_hdr_w
     ws_res.cell(rr, 2).fill = fill_navy
     rr += 1
 
-    rk_hdrs = ["#", "Colaborador", "Puestos Asignados y Resultados", "Cobertura", "Prom. Consolidado (1-5)", "% Cumplimiento", "Semáforo", "% Calidad PDF"]
-    rk_cols = [2, 3, 4, 7, 8, 9, 10, 11]
-    ws_res.merge_cells(start_row=rr, start_column=4, end_row=rr, end_column=6)
+    rk_hdrs = [
+        "#", "Colaborador", "Puestos Asignados y Resultados", "Cobertura",
+        "Pilar ERP", "Pilar Metas", "Pilar Comp.", "% Duros",
+        "Prom. (1-5)", "% Cumplimiento", "Semáforo",
+    ]
+    rk_cols = [2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]
+    ws_res.merge_cells(start_row=rr, start_column=4, end_row=rr, end_column=5)
     for col_i, ht in zip(rk_cols, rk_hdrs):
         c = ws_res.cell(rr, col_i, ht)
         c.fill = fill_slate
         c.font = f_hdr_w
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for ci in range(2, 12):
+    for ci in range(2, 14):
         ws_res.cell(rr, ci).border = border_all
     rr += 1
 
     for row_rk in tablero_data.get("ranking") or []:
-        ws_res.merge_cells(start_row=rr, start_column=4, end_row=rr, end_column=6)
+        ws_res.merge_cells(start_row=rr, start_column=4, end_row=rr, end_column=5)
         cob = row_rk.get("cobertura_puestos") or {}
         p_txts = []
         for pd in row_rk.get("puestos_asignados") or []:
@@ -532,22 +536,115 @@ def generar_excel_kpi_matriz(
         ws_res.cell(rr, 2, int(row_rk.get("posicion") or 0)).alignment = Alignment(horizontal="center")
         ws_res.cell(rr, 3, str(row_rk.get("nombre") or "")).font = f_bold
         ws_res.cell(rr, 4, " | ".join(p_txts) or "Sin puestos asignados").alignment = Alignment(wrap_text=True)
-        ws_res.cell(rr, 7, f"{int(cob.get('evaluados') or 0)}/{int(cob.get('asignados') or 0)}").alignment = Alignment(horizontal="center")
-        c_pc = ws_res.cell(rr, 8, float(row_rk.get("promedio_consolidado") or 0.0))
+        ws_res.cell(rr, 6, f"{int(cob.get('evaluados') or 0)}/{int(cob.get('asignados') or 0)}").alignment = Alignment(horizontal="center")
+        for col_idx, val_p in (
+            (7, row_rk.get("score_erp")),
+            (8, row_rk.get("score_numerico")),
+            (9, row_rk.get("score_comp")),
+        ):
+            cell_p = ws_res.cell(rr, col_idx, (float(val_p) / 100.0) if val_p is not None else "—")
+            if val_p is not None:
+                cell_p.number_format = "0.0%"
+            cell_p.alignment = Alignment(horizontal="center")
+        c_duros = ws_res.cell(rr, 10, float(row_rk.get("porcentaje_datos_duros") or 0.0) / 100.0)
+        c_duros.number_format = "0.0%"
+        c_duros.alignment = Alignment(horizontal="center")
+
+        c_pc = ws_res.cell(rr, 11, float(row_rk.get("promedio_consolidado") or 0.0))
         c_pc.number_format = "0.00"
-        c_cc = ws_res.cell(rr, 9, float(row_rk.get("cumplimiento_consolidado") or 0.0) / 100.0)
+        c_cc = ws_res.cell(rr, 12, float(row_rk.get("cumplimiento_consolidado") or 0.0) / 100.0)
         c_cc.number_format = "0.0%"
         sem_c = str(row_rk.get("semaforo_consolidado") or "SIN_DATOS")
-        ws_res.cell(rr, 10, sem_c).alignment = Alignment(horizontal="center")
-        q_pdf = row_rk.get("calidad_pdf_porcentaje")
-        ws_res.cell(rr, 11, f"{float(q_pdf):.1f}%" if q_pdf is not None else "—").alignment = Alignment(horizontal="center")
-        for ci in range(2, 12):
+        ws_res.cell(rr, 13, sem_c).alignment = Alignment(horizontal="center")
+        for ci in range(2, 14):
             ws_res.cell(rr, ci).border = border_all
         rr += 1
 
-    col_w_res = {"B": 7, "C": 28, "D": 24, "E": 22, "F": 15, "G": 15, "H": 15, "I": 16, "J": 18, "K": 18}
+    col_w_res = {"B": 7, "C": 28, "D": 24, "E": 20, "F": 12, "G": 13, "H": 13, "I": 13, "J": 13, "K": 13, "L": 15, "M": 15}
     for letter, w_v in col_w_res.items():
         ws_res.column_dimensions[letter].width = w_v
+
+    # Hoja dedicada: Evidencia Verificable, Real vs. Meta y Anexo Telemetría ERP
+    ws_ev = wb.create_sheet(title="Evidencia y Telemetria ERP")
+    ws_ev.views.sheetView[0].showGridLines = True
+    ws_ev.merge_cells("B2:K2")
+    ws_ev["B2"] = f"Auditoría Caja de Cristal — Evidencias, Metas Real vs. Meta y Telemetría ERP ({periodo_label})"
+    ws_ev["B2"].font = f_title
+    ws_ev["B2"].fill = fill_crimson
+    ws_ev["B2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_ev.row_dimensions[2].height = 24
+
+    ev_hdrs = [
+        "Colaborador", "Puesto", "Periodo", "Pilar / Fuente",
+        "Indicador / Criterio", "Real", "Meta", "% Cumpl.",
+        "Evidencia / Folios Auditables", "Plan de Acción",
+    ]
+    for ci, h_txt in enumerate(ev_hdrs, 2):
+        ch = ws_ev.cell(4, ci, h_txt)
+        ch.fill = fill_navy
+        ch.font = f_hdr_w
+        ch.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ch.border = border_all
+    ws_ev.row_dimensions[4].height = 24
+
+    r_ev = 5
+    for ev in evaluaciones or []:
+        col_nom = str(ev.get("colaborador_nombre") or ev.get("nombre") or "—")
+        p_nom = str(ev.get("puesto_nombre") or "—")
+        per_ev = str(ev.get("periodo") or "")
+        plan_ev = str(ev.get("plan_accion") or ev.get("observaciones") or "")
+        pil_obj = ev.get("pilares") if isinstance(ev.get("pilares"), dict) else {}
+        if not pil_obj and isinstance(ev.get("pilares_json"), str) and ev["pilares_json"].strip().startswith("{"):
+            try:
+                pil_obj = json.loads(ev["pilares_json"])
+            except Exception:
+                pil_obj = {}
+
+        for ind in (pil_obj.get("erp_indicadores") or []):
+            cum = [str(x.get("folio") or "") for x in (ind.get("cumplidos") or []) if x.get("folio")]
+            inc = [str(x.get("folio") or "") for x in (ind.get("incumplidos") or []) if x.get("folio")]
+            exc = [str(x.get("folio") or "") for x in (ind.get("excepciones") or []) if x.get("folio")]
+            fol_res = f"OK({len(cum)}): {', '.join(cum[:6])} | Inc({len(inc)}): {', '.join(inc[:6])} | Exc({len(exc)})"
+            real_s = f"{ind.get('numerador', 0)}/{ind.get('denominador', 0)}"
+            pct_s = f"{float(ind['porcentaje']):.1f}%" if ind.get("porcentaje") is not None else "Sin muestra"
+            vals_ev = [
+                col_nom, p_nom, per_ev, "AUTO_ERP",
+                str(ind.get("nombre") or ind.get("clave") or ""),
+                real_s, f"{float(ind.get('meta') or 95.0):g}%", pct_s, fol_res, plan_ev,
+            ]
+            for ci, v in enumerate(vals_ev, 2):
+                cell_v = ws_ev.cell(r_ev, ci, v)
+                cell_v.font = f_norm
+                cell_v.alignment = Alignment(horizontal="center" if ci in (4, 7, 8, 9) else "left", vertical="top", wrap_text=True)
+                cell_v.border = border_all
+            ws_ev.row_dimensions[r_ev].height = 28
+            r_ev += 1
+
+        for det in ev.get("detalles") or []:
+            evid_s = str(det.get("evidencia_texto") or det.get("comentario") or "").strip()
+            tm_d = str(det.get("fuente_datos") or det.get("tipo_medicion") or "EVALUACION_NR")
+            if not evid_s and det.get("valor_real") is None:
+                continue
+            r_val = f"{float(det['valor_real']):g}" if det.get("valor_real") is not None else (
+                f"{float(det['valor_numerico']):g}" if det.get("valor_numerico") is not None else "N/A"
+            )
+            m_val = f"{float(det['valor_meta']):g}" if det.get("valor_meta") is not None else f"NR {float(det.get('nivel_requerido_snap') or 4.0):g}"
+            pct_d = f"{float(det['porcentaje_equivalente']):.1f}%" if det.get("porcentaje_equivalente") is not None else "N/A"
+            vals_d = [
+                col_nom, p_nom, per_ev, tm_d,
+                str(det.get("criterio_nombre") or ""),
+                r_val, m_val, pct_d, evid_s or "Sin observación", plan_ev,
+            ]
+            for ci, v in enumerate(vals_d, 2):
+                cell_v = ws_ev.cell(r_ev, ci, v)
+                cell_v.font = f_norm
+                cell_v.alignment = Alignment(horizontal="center" if ci in (4, 7, 8, 9) else "left", vertical="top", wrap_text=True)
+                cell_v.border = border_all
+            ws_ev.row_dimensions[r_ev].height = 26
+            r_ev += 1
+
+    for col_l, wv in (("B", 24), ("C", 22), ("D", 10), ("E", 16), ("F", 30), ("G", 11), ("H", 11), ("I", 12), ("J", 42), ("K", 30)):
+        ws_ev.column_dimensions[col_l].width = wv
 
     out = io.BytesIO()
     wb.save(out)
@@ -590,35 +687,39 @@ def generar_pdf_kpi_matriz(
     kpis = tablero_data.get("kpis") or {}
     prom_cump = float(kpis.get("promedio_cumplimiento") or 0.0)
     prom_esc = float(kpis.get("promedio_escala") or 0.0)
+    erp_prom = kpis.get("cumplimiento_erp_promedio")
+    obj_idx = float(kpis.get("indice_objetividad") or 0.0)
     mejor = (kpis.get("mejor_desempeno") or {}).get("texto") or "Sin evaluaciones"
     cob = kpis.get("cobertura_puestos") or {}
     dist = kpis.get("semaforo_global") or {}
 
+    erp_txt = f"{float(erp_prom):.1f}%" if erp_prom is not None else "—"
     cards = Table(
         [
             [
                 Paragraph("<b>CUMPLIMIENTO EQUIPO</b>", st_small),
-                Paragraph("<b>MEJOR DESEMPEÑO</b>", st_small),
-                Paragraph("<b>COBERTURA PUESTOS</b>", st_small),
-                Paragraph("<b>SEMÁFORO GLOBAL</b>", st_small),
+                Paragraph("<b>DATOS DUROS ERP</b>", st_small),
+                Paragraph("<b>ÍNDICE OBJETIVIDAD</b>", st_small),
+                Paragraph("<b>COBERTURA &amp; SEMÁFORO</b>", st_small),
             ],
             [
-                Paragraph(f"<font size='13'><b>{prom_cump:.1f}%</b></font><br/><font size='7'>Prom. {prom_esc:.2f}/5</font>", st_cell_b),
-                Paragraph(f"<font size='9'><b>{_html.escape(str(mejor))}</b></font>", st_cell_b),
+                Paragraph(f"<font size='13'><b>{prom_cump:.1f}%</b></font><br/><font size='7'>Prom. {prom_esc:.2f}/5 · Líder: {_html.escape(str(mejor)[:26])}</font>", st_cell_b),
+                Paragraph(f"<font size='13'><b>{erp_txt}</b></font><br/><font size='7'>Telemetría automática PostgreSQL</font>", st_cell_b),
                 Paragraph(
-                    f"<font size='12'><b>{int(cob.get('evaluados') or 0)} / {int(cob.get('asignados') or 0)}</b></font><br/>"
-                    f"<font size='7'>{int(cob.get('colaboradores_evaluados') or 0)} colaboradores</font>",
+                    f"<font size='13'><b>{obj_idx:.1f}%</b></font><br/>"
+                    f"<font size='7'>Peso en ERP + Metas verificables</font>",
                     st_cell,
                 ),
                 Paragraph(
-                    f"<font color='#15803D'><b>V: {int(dist.get('verde') or 0)}</b></font> · "
-                    f"<font color='#B45309'><b>A: {int(dist.get('amarillo') or 0)}</b></font> · "
-                    f"<font color='#C8102E'><b>R: {int(dist.get('rojo') or 0)}</b></font>",
+                    f"<font size='11'><b>{int(cob.get('evaluados') or 0)}/{int(cob.get('asignados') or 0)} puestos</b></font><br/>"
+                    f"<font color='#15803D'><b>V:{int(dist.get('verde') or 0)}</b></font> · "
+                    f"<font color='#B45309'><b>A:{int(dist.get('amarillo') or 0)}</b></font> · "
+                    f"<font color='#C8102E'><b>R:{int(dist.get('rojo') or 0)}</b></font>",
                     st_cell,
                 ),
             ],
         ],
-        colWidths=[38 * mm, 58 * mm, 42 * mm, 44 * mm],
+        colWidths=[50 * mm, 42 * mm, 42 * mm, 48 * mm],
     )
     cards.setStyle(
         TableStyle(
@@ -637,7 +738,7 @@ def generar_pdf_kpi_matriz(
     story.append(cards)
     story.append(Spacer(1, 8))
 
-    story.append(Paragraph("1. Clasificación Consolidada Multi-Puesto", st_sec))
+    story.append(Paragraph("1. Clasificación Consolidada Multi-Puesto (3 Pilares)", st_sec))
     ranking = tablero_data.get("ranking") or []
     if ranking:
         rows_rk = [
@@ -645,14 +746,15 @@ def generar_pdf_kpi_matriz(
                 Paragraph("<b>#</b>", st_cell_b),
                 Paragraph("<b>Colaborador</b>", st_cell_b),
                 Paragraph("<b>Puestos Asignados</b>", st_cell_b),
-                Paragraph("<b>Cob.</b>", st_cell_b),
-                Paragraph("<b>Prom.</b>", st_cell_b),
+                Paragraph("<b>ERP</b>", st_cell_b),
+                Paragraph("<b>Metas</b>", st_cell_b),
+                Paragraph("<b>Comp.</b>", st_cell_b),
+                Paragraph("<b>Duros</b>", st_cell_b),
                 Paragraph("<b>Cumpl.</b>", st_cell_b),
                 Paragraph("<b>Estado</b>", st_cell_b),
             ]
         ]
         for r in ranking:
-            rcob = r.get("cobertura_puestos") or {}
             p_chips = []
             for pd in r.get("puestos_asignados") or []:
                 nm = _html.escape(str(pd.get("puesto_nombre") or ""))
@@ -661,16 +763,22 @@ def generar_pdf_kpi_matriz(
                 else:
                     p_chips.append(f"◦ {nm} (Pend.)")
             sem = str(r.get("semaforo_consolidado") or "SIN_DATOS")
+            erp_v = f"{float(r['score_erp']):.1f}%" if r.get("score_erp") is not None else "—"
+            num_v = f"{float(r['score_numerico']):.1f}%" if r.get("score_numerico") is not None else "—"
+            cmp_v = f"{float(r['score_comp']):.1f}%" if r.get("score_comp") is not None else "—"
+            dur_v = f"{float(r.get('porcentaje_datos_duros') or 0):.0f}%"
             rows_rk.append([
                 Paragraph(str(r.get("posicion") or ""), st_cell),
                 Paragraph(f"<b>{_html.escape(str(r.get('nombre') or ''))}</b>", st_cell),
                 Paragraph("<br/>".join(p_chips) or "Sin puestos", st_cell),
-                Paragraph(f"{int(rcob.get('evaluados') or 0)}/{int(rcob.get('asignados') or 0)}", st_cell),
-                Paragraph(f"{float(r.get('promedio_consolidado') or 0):.2f}/5", st_cell),
+                Paragraph(erp_v, st_cell),
+                Paragraph(num_v, st_cell),
+                Paragraph(cmp_v, st_cell),
+                Paragraph(dur_v, st_cell),
                 Paragraph(f"<b>{float(r.get('cumplimiento_consolidado') or 0):.1f}%</b>", st_cell),
                 Paragraph(f"<b>{sem}</b>", ParagraphStyle("s_c", parent=st_cell, textColor=_semaforo_color(sem))),
             ])
-        trk = Table(rows_rk, colWidths=[8 * mm, 42 * mm, 64 * mm, 13 * mm, 16 * mm, 18 * mm, 21 * mm], repeatRows=1)
+        trk = Table(rows_rk, colWidths=[7 * mm, 38 * mm, 46 * mm, 14 * mm, 14 * mm, 14 * mm, 13 * mm, 16 * mm, 20 * mm], repeatRows=1)
         trk.setStyle(
             TableStyle(
                 [
@@ -688,15 +796,15 @@ def generar_pdf_kpi_matriz(
     else:
         story.append(Paragraph("No hay colaboradores ni evaluaciones en el filtro actual.", st_small))
 
-    # Fichas por colaborador con puestos evaluados separados
+    # Fichas por colaborador con desglose de 3 pilares, evidencia y anexo ERP
     evals_personas = [r for r in ranking if (r.get("cobertura_puestos") or {}).get("evaluados", 0) > 0]
     for person in evals_personas:
         story.append(PageBreak())
         rcob = person.get("cobertura_puestos") or {}
         story.append(
             _build_header_table(
-                f"FICHA MULTI-PUESTO — {_html.escape(str(person.get('nombre') or ''))}",
-                f"Cobertura: {rcob.get('evaluados', 0)}/{rcob.get('asignados', 0)} · Consolidado: {float(person.get('cumplimiento_consolidado') or 0):.1f}% · Periodo: {_html.escape(periodo_label)}",
+                f"FICHA MULTI-PUESTO 3 PILARES — {_html.escape(str(person.get('nombre') or ''))}",
+                f"Cobertura: {rcob.get('evaluados', 0)}/{rcob.get('asignados', 0)} · Consolidado: {float(person.get('cumplimiento_consolidado') or 0):.1f}% · Datos Duros: {float(person.get('porcentaje_datos_duros') or 0):.0f}% · Periodo: {_html.escape(periodo_label)}",
                 styles,
             )
         )
@@ -708,12 +816,15 @@ def generar_pdf_kpi_matriz(
                 story.append(Paragraph(f"<b>{p_nom}</b> — Pendiente de evaluación en este periodo.", st_small))
                 story.append(Spacer(1, 4))
                 continue
+            s_erp_p = f"{float(pd['score_erp']):.1f}%" if pd.get("score_erp") is not None else "N/A"
+            s_num_p = f"{float(pd['score_numerico']):.1f}%" if pd.get("score_numerico") is not None else "N/A"
+            s_cmp_p = f"{float(pd['score_comp']):.1f}%" if pd.get("score_comp") is not None else "N/A"
             story.append(
                 Paragraph(
                     f"<b>Puesto: {p_nom}</b> ({_html.escape(str(pd.get('area') or ''))})  ·  "
-                    f"Promedio: <b>{float(pd.get('promedio_global') or 0):.2f} / 5.00</b>  ·  "
-                    f"Cumplimiento: <b>{float(pd.get('porcentaje_cumplimiento') or 0):.1f}%</b>  ·  "
-                    f"Estado: <b>{pd.get('semaforo')}</b>",
+                    f"Cumplimiento: <b>{float(pd.get('porcentaje_cumplimiento') or 0):.1f}%</b> ({float(pd.get('promedio_global') or 0):.2f}/5)  ·  "
+                    f"ERP: <b>{s_erp_p}</b> · Metas: <b>{s_num_p}</b> · Comp: <b>{s_cmp_p}</b>  ·  "
+                    f"Datos Duros: <b>{float(pd.get('porcentaje_datos_duros') or 0):.0f}%</b>",
                     st_cell,
                 )
             )
@@ -753,6 +864,85 @@ def generar_pdf_kpi_matriz(
                 )
             )
             story.append(trm)
+
+            # Evidencias capturadas (Real vs. Meta y Competencias)
+            evid_rows = []
+            for det in pd.get("detalles_criterios") or []:
+                ev_t = str(det.get("evidencia_texto") or det.get("comentario") or "").strip()
+                if ev_t or det.get("valor_real") is not None:
+                    r_s = f"{float(det['valor_real']):g}" if det.get("valor_real") is not None else (
+                        f"{float(det['valor_numerico']):g}" if det.get("valor_numerico") is not None else "N/A"
+                    )
+                    m_s = f"{float(det['valor_meta']):g}" if det.get("valor_meta") is not None else f"NR {float(det.get('nivel_requerido_snap') or 4.0):g}"
+                    pct_s = f"{float(det['porcentaje_equivalente']):.1f}%" if det.get("porcentaje_equivalente") is not None else "—"
+                    evid_rows.append([
+                        Paragraph(_html.escape(str(det.get("criterio_nombre") or "")), st_cell),
+                        Paragraph(f"{r_s} / {m_s}", st_cell),
+                        Paragraph(pct_s, st_cell),
+                        Paragraph(_html.escape(ev_t or "—"), st_cell),
+                    ])
+            if evid_rows:
+                story.append(Spacer(1, 3))
+                t_ev = Table(
+                    [[
+                        Paragraph("<b>Indicador / Competencia</b>", st_cell_b),
+                        Paragraph("<b>Real / Meta</b>", st_cell_b),
+                        Paragraph("<b>%</b>", st_cell_b),
+                        Paragraph("<b>Evidencia Verificable</b>", st_cell_b),
+                    ]] + evid_rows[:18],
+                    colWidths=[52 * mm, 24 * mm, 16 * mm, 90 * mm],
+                    repeatRows=1,
+                )
+                t_ev.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), _BG_SOFT),
+                    ("BOX", (0, 0), (-1, -1), 0.45, _BORDER_GRAY),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.3, _BORDER_GRAY),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                ]))
+                story.append(t_ev)
+
+            # Anexo ERP auditable del snapshot
+            pil_d = pd.get("pilares") or {}
+            erp_inds = pil_d.get("erp_indicadores") or []
+            if erp_inds:
+                story.append(Spacer(1, 3))
+                erp_tbl_rows = [[
+                    Paragraph("<b>Telemetría ERP (Caja de Cristal)</b>", st_cell_b),
+                    Paragraph("<b>Muestra</b>", st_cell_b),
+                    Paragraph("<b>Meta</b>", st_cell_b),
+                    Paragraph("<b>%</b>", st_cell_b),
+                    Paragraph("<b>Folios Auditados</b>", st_cell_b),
+                ]]
+                for ind in erp_inds:
+                    cum = [str(x.get("folio") or "") for x in (ind.get("cumplidos") or []) if x.get("folio")]
+                    inc = [str(x.get("folio") or "") for x in (ind.get("incumplidos") or []) if x.get("folio")]
+                    exc = [str(x.get("folio") or "") for x in (ind.get("excepciones") or []) if x.get("folio")]
+                    fol_s = f"OK({len(cum)}): {', '.join(cum[:4])} · Inc({len(inc)}): {', '.join(inc[:4])}"
+                    if exc:
+                        fol_s += f" · Exc({len(exc)})"
+                    pct_i = f"{float(ind['porcentaje']):.1f}%" if ind.get("porcentaje") is not None else "Sin muestra"
+                    erp_tbl_rows.append([
+                        Paragraph(_html.escape(str(ind.get("nombre") or ind.get("clave") or "")), st_cell),
+                        Paragraph(f"{int(ind.get('numerador') or 0)}/{int(ind.get('denominador') or 0)}", st_cell),
+                        Paragraph(f"{float(ind.get('meta') or 95):.0f}%", st_cell),
+                        Paragraph(f"<b>{pct_i}</b>", st_cell),
+                        Paragraph(_html.escape(fol_s), st_cell),
+                    ])
+                t_erp = Table(erp_tbl_rows, colWidths=[50 * mm, 16 * mm, 14 * mm, 18 * mm, 84 * mm], repeatRows=1)
+                t_erp.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), _BG_SOFT),
+                    ("BOX", (0, 0), (-1, -1), 0.45, _BORDER_GRAY),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.3, _BORDER_GRAY),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                ]))
+                story.append(t_erp)
+
+            plan_txt = str(pd.get("plan_accion") or pd.get("observaciones") or "").strip()
+            if plan_txt:
+                story.append(Spacer(1, 3))
+                story.append(Paragraph(f"<b>Plan de Acción / Acuerdos:</b> {_html.escape(plan_txt)}", st_small))
             story.append(Spacer(1, 6))
 
     doc.build(story)

@@ -1499,26 +1499,101 @@ class AsignarRecabarFirmaDialog(QDialog):
         return (int(tid) if tid is not None else None, self._combo.currentText().strip())
 
 
+class _KpiMiniBadgeIcon(QWidget):
+    """Micro-badge vectorial de 22x22 px con fondo tintado suave para tarjetas KPICard."""
+
+    def __init__(self, icon_key: str = "layers", accent_color: str = "#64748B", parent=None):
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._key = icon_key or "layers"
+        self._color = QColor(accent_color or "#64748B")
+        self.setFixedSize(22, 22)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_icon(self, icon_key: str, accent_color: Optional[str] = None) -> None:
+        self._key = icon_key or self._key
+        if accent_color:
+            self._color = QColor(accent_color)
+        self.update()
+
+    def set_compact(self, compact: bool) -> None:
+        sz = 18 if compact else 22
+        self.setFixedSize(sz, sz)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        try:
+            from ui.theme import theme_manager
+            is_dark = theme_manager.is_dark()
+        except Exception:
+            is_dark = False
+        col = QColor(self._color)
+        if is_dark and col.name().lower() in ("#18181b", "#111827", "#1d1d1f"):
+            col = QColor("#E5E7EB")
+        bg = QColor(col)
+        bg.setAlpha(38 if is_dark else 26)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(0, 0, int(w), int(h), 6.0, 6.0)
+
+        pen = QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        m = w * 0.27
+        s = w - 2.0 * m
+        if self._key == "clock":
+            p.drawEllipse(int(round(m)), int(round(m)), int(round(s)), int(round(s)))
+            cx, cy = w * 0.5, h * 0.5
+            p.drawLine(int(round(cx)), int(round(cy - s * 0.25)), int(round(cx)), int(round(cy)))
+            p.drawLine(int(round(cx)), int(round(cy)), int(round(cx + s * 0.22)), int(round(cy + s * 0.1)))
+        elif self._key == "check":
+            path = QPainterPath()
+            path.moveTo(m + s * 0.12, h * 0.52)
+            path.lineTo(w * 0.44, h - m - s * 0.12)
+            path.lineTo(w - m - s * 0.08, m + s * 0.16)
+            p.drawPath(path)
+        elif self._key == "scan":
+            r = s * 0.28
+            p.drawLine(int(m), int(m + r), int(m), int(m))
+            p.drawLine(int(m), int(m), int(m + r), int(m))
+            p.drawLine(int(w - m - r), int(m), int(w - m), int(m))
+            p.drawLine(int(w - m), int(m), int(w - m), int(m + r))
+            p.drawLine(int(m), int(h - m - r), int(m), int(h - m))
+            p.drawLine(int(m), int(h - m), int(m + r), int(h - m))
+            p.drawLine(int(w - m - r), int(h - m), int(w - m), int(h - m))
+            p.drawLine(int(w - m), int(h - m - r), int(w - m), int(h - m))
+        else:
+            p.drawRoundedRect(int(round(m)), int(round(m)), int(round(s)), int(round(s * 0.72)), 2.0, 2.0)
+            p.drawLine(int(round(m + 2)), int(round(h - m)), int(round(w - m - 2)), int(round(h - m)))
+        p.end()
+
+
 # =============================================================================
-# Tarjeta KPI -- estilo macOS Pro
+# Tarjeta KPI -- Estilo Tier-1 Ejecutivo (con badge, pill % y barra semantica)
 # =============================================================================
 class KPICard(QFrame):
     """
-    Tarjeta KPI Corporativa Minimalista Básculas PESA (clic para filtrar rápido):
-    Fondo blanco puro (#FFFFFF), borde 1px solid #E5E7EB, radio 12px,
-    indicador discreto activo en #C8102E al seleccionarse como filtro rápido.
+    Tarjeta KPI Corporativa Tier-1 Básculas PESA (clic para filtrar rápido):
+    Badge superior derecho, píldora de porcentaje y micro-barra de progreso semántica inferior.
     """
 
     clicked = pyqtSignal(str)
 
     def __init__(self, title: str, value: str, subtitle: str = "",
                  value_color: str = "#111827", accent_color: str = "#C8102E",
-                 filter_key: str = "", dot_color: Optional[str] = None, parent=None):
+                 filter_key: str = "", dot_color: Optional[str] = None,
+                 icon_key: str = "layers", parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._value_color = value_color
         self._accent_color = accent_color
+        self._bar_color = QColor(dot_color or accent_color or "#C8102E")
         self._filter_key = filter_key
         self._active = False
+        self._pct: Optional[float] = None
+        self._pill_text: str = ""
+        self._compact: bool = False
         self.setObjectName("kpi_card")
         self.setProperty("kpiCard", True)
         self.setProperty("active", False)
@@ -1530,8 +1605,8 @@ class KPICard(QFrame):
 
         lay = QVBoxLayout(self)
         self._lay = lay
-        lay.setContentsMargins(18, 14, 18, 14)
-        lay.setSpacing(4)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(3)
 
         head_row = QHBoxLayout()
         head_row.setContentsMargins(0, 0, 0, 0)
@@ -1546,18 +1621,36 @@ class KPICard(QFrame):
         lbl_title = QLabel(title.upper())
         lbl_title.setObjectName("kpi_title")
         self._lbl_title = lbl_title
-        head_row.addWidget(lbl_title)
-        head_row.addStretch()
+        head_row.addWidget(lbl_title, stretch=1)
 
         self._lbl_active_tag = QLabel("Activo")
         self._lbl_active_tag.setProperty("role", "errorText")
         self._lbl_active_tag.setVisible(False)
         head_row.addWidget(self._lbl_active_tag)
+
+        self._badge_icon = _KpiMiniBadgeIcon(
+            icon_key=icon_key,
+            accent_color=dot_color or accent_color or "#64748B",
+            parent=self,
+        )
+        head_row.addWidget(self._badge_icon)
         lay.addLayout(head_row)
+
+        val_row = QHBoxLayout()
+        val_row.setContentsMargins(0, 0, 0, 0)
+        val_row.setSpacing(8)
 
         self.lbl_value = QLabel(value)
         self.lbl_value.setObjectName("kpi_value")
-        lay.addWidget(self.lbl_value)
+        val_row.addWidget(self.lbl_value)
+
+        self._lbl_pct_pill = QLabel("")
+        self._lbl_pct_pill.setFixedHeight(20)
+        self._lbl_pct_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_pct_pill.setVisible(False)
+        val_row.addWidget(self._lbl_pct_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        val_row.addStretch(1)
+        lay.addLayout(val_row)
 
         self._lbl_sub: Optional[QLabel] = None
         if subtitle:
@@ -1568,24 +1661,50 @@ class KPICard(QFrame):
 
         lay.addStretch()
         self._apply_card_style()
+        self._apply_pill_style()
 
     def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+        self._badge_icon.set_compact(self._compact)
         if compact:
-            self.setMinimumSize(100, 64)
-            self.setFixedHeight(64)
-            self._lay.setContentsMargins(12, 8, 12, 8)
+            self.setMinimumSize(100, 68)
+            self.setFixedHeight(68)
+            self._lay.setContentsMargins(12, 7, 12, 9)
             self._lay.setSpacing(1)
-            self.lbl_value.setStyleSheet("font-size: 20px; font-weight: 700; background: transparent; border: none;")
+            self.lbl_value.setStyleSheet("font-size: 19px; font-weight: 700; background: transparent; border: none;")
             if self._lbl_sub is not None:
                 self._lbl_sub.setStyleSheet("font-size: 10px; background: transparent; border: none;")
         else:
-            self.setMinimumSize(115, 90)
-            self.setFixedHeight(92)
-            self._lay.setContentsMargins(18, 14, 18, 14)
-            self._lay.setSpacing(4)
+            self.setMinimumSize(115, 92)
+            self.setFixedHeight(94)
+            self._lay.setContentsMargins(16, 12, 16, 12)
+            self._lay.setSpacing(3)
             self.lbl_value.setStyleSheet("")
             if self._lbl_sub is not None:
                 self._lbl_sub.setStyleSheet("")
+        self._apply_pill_style()
+
+    def _apply_pill_style(self) -> None:
+        try:
+            from ui.theme import theme_manager
+            is_dark = theme_manager.is_dark()
+        except Exception:
+            is_dark = False
+        bg = "#1C2230" if is_dark else "#F1F5F9"
+        fg = "#D1D5DB" if is_dark else "#475569"
+        brd = "#2E3648" if is_dark else "#E2E8F0"
+        fs = "9.5px" if self._compact else "10.5px"
+        pad = "0 6px" if self._compact else "0 7px"
+        self._lbl_pct_pill.setFixedHeight(17 if self._compact else 20)
+        self._lbl_pct_pill.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border: 1px solid {brd};"
+            f" border-radius: 9px; padding: {pad}; font-size: {fs}; font-weight: 700;"
+        )
+
+    def apply_theme(self, _is_dark: bool = False) -> None:
+        self._apply_pill_style()
+        self._badge_icon.update()
+        self.update()
 
     def _apply_card_style(self) -> None:
         self.setProperty("active", bool(self._active))
@@ -1608,6 +1727,58 @@ class KPICard(QFrame):
 
     def set_value(self, value: str) -> None:
         self.lbl_value.setText(value)
+
+    def set_telemetry(
+        self,
+        value: str,
+        pct: Optional[float] = None,
+        pill_text: str = "",
+        accent_color: Optional[str] = None,
+    ) -> None:
+        self.lbl_value.setText(str(value))
+        self._pct = max(0.0, min(100.0, float(pct))) if pct is not None else None
+        self._pill_text = str(pill_text or "").strip()
+        if accent_color:
+            self._bar_color = QColor(accent_color)
+            self._badge_icon.set_icon(self._badge_icon._key, accent_color)
+        self._lbl_pct_pill.setText(self._pill_text)
+        self._lbl_pct_pill.setVisible(bool(self._pill_text))
+        self._apply_pill_style()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+        if w <= 24 or h <= 16:
+            p.end()
+            return
+        try:
+            from ui.theme import theme_manager
+            is_dark = theme_manager.is_dark()
+        except Exception:
+            is_dark = False
+        clip = QPainterPath()
+        clip.addRoundedRect(1.0, 1.0, float(w - 2), float(h - 2), 11.0, 11.0)
+        p.setClipPath(clip)
+
+        bar_h = 4
+        y_bar = h - bar_h
+        track_col = QColor("#232938" if is_dark else "#EEF2F6")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track_col)
+        p.drawRect(0, y_bar, w, bar_h)
+
+        if self._pct is not None and self._pct > 0.0:
+            fill_col = QColor(self._bar_color)
+            if is_dark and fill_col.name().lower() in ("#18181b", "#111827", "#1d1d1f"):
+                fill_col = QColor("#9CA3AF")
+            fill_w = max(6, int(round(w * (self._pct / 100.0))))
+            p.setBrush(fill_col)
+            p.drawRect(0, y_bar, fill_w, bar_h)
+        p.end()
 
 
 # =============================================================================
@@ -2625,14 +2796,14 @@ class DashboardWidget(QWidget):
     # ── Estilos de botones de acción — heredados del QSS global Apple Light / Dark ──
     _BTN_PDF_STYLE = ""
     _BTN_CAPTURAR_STYLE = (
-        "QPushButton{background:#C8102E;color:#FFFFFF;border:1px solid #C8102E;border-radius:6px;"
+        "QPushButton{background:#18181B;color:#FFFFFF;border:1px solid #18181B;border-radius:6px;"
         "font-size:8.5pt;font-weight:700;padding:0 10px;min-height:26px;}"
-        "QPushButton:hover{background:#A60D26;border-color:#A60D26;}"
+        "QPushButton:hover{background:#27272A;border-color:#27272A;}"
     )
     _BTN_PDF_FINAL_STYLE = (
-        "QPushButton{background:#2C2C2E;color:#FFFFFF;border:1px solid #38383A;border-radius:6px;"
+        "QPushButton{background:#FFFFFF;color:#111827;border:1px solid #D1D5DB;border-radius:6px;"
         "font-size:8.5pt;font-weight:700;padding:0 10px;min-height:26px;}"
-        "QPushButton:hover{background:#3A3A3E;border-color:#52525B;}"
+        "QPushButton:hover{background:#F1F5F9;border-color:#94A3B8;}"
     )
     _BTN_DESCARGAR_STYLE = ""
 
@@ -2754,10 +2925,10 @@ class DashboardWidget(QWidget):
         kpi_row = QHBoxLayout()
         self._kpi_row_lay = kpi_row
         kpi_row.setSpacing(12)
-        self._card_total    = KPICard("Total Periodo",    "--", subtitle="del periodo seleccionado", value_color="#1D1D1F", filter_key="all")
-        self._card_proceso  = KPICard("En Proceso",       "--", subtitle="activos actualmente",      value_color="#1D1D1F", filter_key="proceso",  dot_color="#FF9500")
-        self._card_cerrados = KPICard("Cerrados",         "--", subtitle="finalizados",              value_color="#1D1D1F", filter_key="cerrado",  dot_color="#34C759")
-        self._card_fisicos  = KPICard("Formatos Físicos", "--", subtitle="pendientes de escanear",   value_color="#1D1D1F", filter_key="fisico",   dot_color="#6E6E73")
+        self._card_total    = KPICard("Total Periodo",    "--", subtitle="del periodo seleccionado", value_color="#111827", accent_color="#18181B", filter_key="all", icon_key="layers")
+        self._card_proceso  = KPICard("En Proceso",       "--", subtitle="activos actualmente",      value_color="#111827", accent_color="#D97706", filter_key="proceso",  dot_color="#D97706", icon_key="clock")
+        self._card_cerrados = KPICard("Cerrados",         "--", subtitle="finalizados",              value_color="#111827", accent_color="#16A34A", filter_key="cerrado",  dot_color="#16A34A", icon_key="check")
+        self._card_fisicos  = KPICard("Formatos Físicos", "--", subtitle="pendientes de escanear",   value_color="#111827", accent_color="#64748B", filter_key="fisico",   dot_color="#64748B", icon_key="scan")
         self._kpi_cards = {
             "all": self._card_total,
             "proceso": self._card_proceso,
@@ -3307,19 +3478,14 @@ class DashboardWidget(QWidget):
     # Barra de filtros unificada (Segmented Toolbar)
     # -------------------------------------------------------------------------
     def _build_filter_bar(self) -> QFrame:
-        """Barra de filtros en una sola fila: periodo, tecnico, estado, buscador."""
+        """Barra de filtros ejecutiva sin recuadro pesado: periodo, tecnico, estado, buscador."""
         bar = QFrame()
         bar.setObjectName("filter_bar")
-        bar.setProperty("card", True)
-        sh = QGraphicsDropShadowEffect(bar)
-        sh.setBlurRadius(8)
-        sh.setOffset(0, 1)
-        sh.setColor(QColor(0, 0, 0, 10))
-        bar.setGraphicsEffect(sh)
+        bar.setStyleSheet("QFrame#filter_bar { background: transparent; border: none; }")
 
         outer_lay = QVBoxLayout(bar)
         self._filter_bar_lay = outer_lay
-        outer_lay.setContentsMargins(12, 10, 12, 10)
+        outer_lay.setContentsMargins(2, 4, 2, 4)
         outer_lay.setSpacing(8)
         self._filter_bar_frame = bar
 
@@ -4496,10 +4662,35 @@ class DashboardWidget(QWidget):
                 total, proceso, terminadas, piso,
             )
             total = piso
-        self._card_total.set_value(str(total))
-        self._card_proceso.set_value(str(proceso))
-        self._card_cerrados.set_value(str(terminadas))
-        self._card_fisicos.set_value(str(fisicos))
+        tot_i = int(total or 0)
+        proc_i = int(proceso or 0)
+        term_i = int(terminadas or 0)
+        fis_i = int(fisicos or 0)
+        denom = max(1, tot_i)
+        pct_proc = round((proc_i / denom) * 100.0, 1) if tot_i > 0 else 0.0
+        pct_term = round((term_i / denom) * 100.0, 1) if tot_i > 0 else 0.0
+        pct_fis = round((fis_i / denom) * 100.0, 1) if tot_i > 0 else 0.0
+
+        self._card_total.set_telemetry(
+            str(tot_i),
+            pct=100.0 if tot_i > 0 else 0.0,
+            pill_text="100%" if tot_i > 0 else "",
+        )
+        self._card_proceso.set_telemetry(
+            str(proc_i),
+            pct=pct_proc,
+            pill_text=f"{pct_proc:.0f}%" if tot_i > 0 else "",
+        )
+        self._card_cerrados.set_telemetry(
+            str(term_i),
+            pct=pct_term,
+            pill_text=f"{pct_term:.0f}%" if tot_i > 0 else "",
+        )
+        self._card_fisicos.set_telemetry(
+            str(fis_i),
+            pct=pct_fis,
+            pill_text=f"{pct_fis:.0f}%" if tot_i > 0 else "",
+        )
         self._refresh_pending_count()
         if hasattr(self, "_dash_err_banner") and self._dash_err_banner is not None:
             self._dash_err_banner.setVisible(False)
@@ -6256,15 +6447,7 @@ class DashboardWidget(QWidget):
         else:
             btn_cap = QPushButton("Capturar")
             btn_cap.setObjectName("btn_action_capturar")
-            btn_cap.setProperty("variant", "primary")
-            btn_cap.setStyleSheet(
-                "QPushButton#btn_action_capturar {"
-                " background-color: #C8102E; color: #FFFFFF; border: 1px solid #C8102E;"
-                " border-radius: 6px; font-size: 11.5px; font-weight: 700; padding: 0px 10px; min-height: 26px;"
-                "}"
-                "QPushButton#btn_action_capturar:hover { background-color: #A60D26; border-color: #A60D26; color: #FFFFFF; }"
-                "QPushButton#btn_action_capturar:pressed { background-color: #880B20; border-color: #880B20; color: #FFFFFF; }"
-            )
+            btn_cap.setProperty("variant", "darkAction")
             btn_cap.setFixedSize(88, 28)
             btn_cap.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_cap.setToolTip(f"Capturar datos metrológicos de {folio}")
@@ -9863,7 +10046,7 @@ class DashboardWidget(QWidget):
                 card.set_compact(is_compact)
 
         if hasattr(self, "_filter_bar_lay") and self._filter_bar_lay is not None:
-            self._filter_bar_lay.setContentsMargins(10 if is_compact else 12, 6 if is_compact else 10, 10 if is_compact else 12, 6 if is_compact else 10)
+            self._filter_bar_lay.setContentsMargins(2 if is_compact else 4, 4, 2 if is_compact else 4, 4)
             self._filter_bar_lay.setSpacing(6 if is_compact else 8)
         ctrl_h = 28 if is_compact else 34
         for w_attr in (

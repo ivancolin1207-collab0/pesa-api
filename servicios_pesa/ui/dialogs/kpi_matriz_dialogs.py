@@ -56,7 +56,7 @@ def _base_dialog_css() -> str:
     brd = p.get("border", "#E5E7EB")
     tp = p.get("text_primary", "#1D1D1F")
     ts = p.get("text_secondary", "#6E6E73")
-    inp = "#2C2C2E" if is_dark else "#FFFFFF"
+    inp = "#1C2230" if is_dark else "#FFFFFF"
     return (
         f"QDialog {{ background-color: {canvas}; color: {tp}; }}"
         f"QLabel {{ color: {tp}; background: transparent; }}"
@@ -700,6 +700,82 @@ class PuestoDialog(QDialog):
         grid.addWidget(self._inp_desc, 7, 0, 1, 2)
 
         root.addLayout(grid)
+
+        # Configuracion de 3 Pilares Data-Driven (%)
+        pil_box = QFrame()
+        pil_box.setProperty("class", "areaHeader")
+        pil_box.setStyleSheet(f"QFrame {{ background: {p.get('surface_elevated', '#F8FAFC')}; border: 1px solid {brd}; border-radius: 10px; }}")
+        pl = QVBoxLayout(pil_box)
+        pl.setContentsMargins(12, 10, 12, 10)
+        pl.setSpacing(6)
+
+        phdr = QHBoxLayout()
+        phdr.addWidget(_lbl_field("Ponderación de 3 Pilares (debe sumar 100%)"))
+        phdr.addStretch()
+        btn_pre_op = QPushButton("Operativo 50/30/20")
+        btn_pre_op.setFixedHeight(24)
+        btn_pre_op.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 6px; padding: 0 8px; font-size: 11px; }}")
+        btn_pre_adm = QPushButton("Admin 0/60/40")
+        btn_pre_adm.setFixedHeight(24)
+        btn_pre_adm.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 6px; padding: 0 8px; font-size: 11px; }}")
+        phdr.addWidget(btn_pre_op)
+        phdr.addWidget(btn_pre_adm)
+        pl.addLayout(phdr)
+
+        pgrid = QGridLayout()
+        pgrid.setSpacing(8)
+        pgrid.addWidget(_lbl_field("Pilar 1 · Auto ERP (%)"), 0, 0)
+        pgrid.addWidget(_lbl_field("Pilar 2 · Real vs. Meta (%)"), 0, 1)
+        pgrid.addWidget(_lbl_field("Pilar 3 · Competencias NR (%)"), 0, 2)
+
+        def _def_p(k: str, fb: float) -> float:
+            raw = (self._item or {}).get(k)
+            return float(raw) if raw is not None else fb
+
+        self._sp_p_erp = QDoubleSpinBox()
+        self._sp_p_erp.setRange(0.0, 100.0)
+        self._sp_p_erp.setDecimals(1)
+        self._sp_p_erp.setValue(_def_p("peso_pilar_erp", 50.0))
+
+        self._sp_p_num = QDoubleSpinBox()
+        self._sp_p_num.setRange(0.0, 100.0)
+        self._sp_p_num.setDecimals(1)
+        self._sp_p_num.setValue(_def_p("peso_pilar_numerico", 30.0))
+
+        self._sp_p_comp = QDoubleSpinBox()
+        self._sp_p_comp.setRange(0.0, 100.0)
+        self._sp_p_comp.setDecimals(1)
+        self._sp_p_comp.setValue(_def_p("peso_pilar_competencias", 20.0))
+
+        pgrid.addWidget(self._sp_p_erp, 1, 0)
+        pgrid.addWidget(self._sp_p_num, 1, 1)
+        pgrid.addWidget(self._sp_p_comp, 1, 2)
+        pl.addLayout(pgrid)
+
+        self._lbl_pilares_sum = QLabel("Total pilares: 100.0%")
+        pl.addWidget(self._lbl_pilares_sum)
+
+        def _upd_sum() -> None:
+            tot = float(self._sp_p_erp.value() + self._sp_p_num.value() + self._sp_p_comp.value())
+            ok = abs(tot - 100.0) < 0.05
+            col = "#16A34A" if ok else "#DC2626"
+            self._lbl_pilares_sum.setText(f"Total pilares: {tot:.1f}% " + ("(Correcto)" if ok else "(Debe sumar 100.0%)"))
+            self._lbl_pilares_sum.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {col}; background: transparent;")
+
+        def _set_preset(a: float, b: float, c_val: float) -> None:
+            self._sp_p_erp.setValue(a)
+            self._sp_p_num.setValue(b)
+            self._sp_p_comp.setValue(c_val)
+            _upd_sum()
+
+        self._sp_p_erp.valueChanged.connect(lambda _v: _upd_sum())
+        self._sp_p_num.valueChanged.connect(lambda _v: _upd_sum())
+        self._sp_p_comp.valueChanged.connect(lambda _v: _upd_sum())
+        btn_pre_op.clicked.connect(lambda: _set_preset(50.0, 30.0, 20.0))
+        btn_pre_adm.clicked.connect(lambda: _set_preset(0.0, 60.0, 40.0))
+        _upd_sum()
+
+        root.addWidget(pil_box)
         root.addStretch()
 
         btns = QHBoxLayout()
@@ -726,6 +802,12 @@ class PuestoDialog(QDialog):
         if ma > mv:
             QMessageBox.warning(self, "Metas inválidas", "La meta Amarilla no puede ser mayor que la meta Verde.")
             return
+        p_erp = round(float(self._sp_p_erp.value()), 2)
+        p_num = round(float(self._sp_p_num.value()), 2)
+        p_comp = round(float(self._sp_p_comp.value()), 2)
+        if abs((p_erp + p_num + p_comp) - 100.0) >= 0.05:
+            QMessageBox.warning(self, "Pilares inválidos", "La suma de los 3 pilares (ERP + Numérico + Competencias) debe ser 100%.")
+            return
         self._payload = {
             "codigo": (self._item or {}).get("codigo"),
             "nombre": nom,
@@ -736,6 +818,10 @@ class PuestoDialog(QDialog):
             "escala_max": float((self._item or {}).get("escala_max") or 5.0),
             "meta_verde": mv,
             "meta_amarillo": ma,
+            "peso_pilar_erp": p_erp,
+            "peso_pilar_numerico": p_num,
+            "peso_pilar_competencias": p_comp,
+            "pilares_inicializados": True,
             "orden": int((self._item or {}).get("orden") or 0),
             "activo": True,
         }
@@ -917,6 +1003,73 @@ class CriterioRubricaDialog(QDialog):
         grid.addWidget(_lbl_field("Objetivo / Fórmula de cálculo"), 4, 0, 1, 2)
         self._inp_formula = QLineEdit(str(rub.get("formula") or rub.get("objetivo") or ""))
         grid.addWidget(self._inp_formula, 5, 0, 1, 2)
+
+        grid.addWidget(_lbl_field("Pilar / Tipo de Medición"), 6, 0)
+        self._cmb_tipo_med = QComboBox()
+        self._cmb_tipo_med.addItem("Competencia Matriz NR (1–5)", "COMPETENCIA_NR")
+        self._cmb_tipo_med.addItem("KPI Numérico (Real vs. Meta)", "NUMERICO_META")
+        self._cmb_tipo_med.addItem("Telemetría Automática ERP", "AUTO_ERP")
+        cur_tm = str((self._item or {}).get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+        idx_tm = self._cmb_tipo_med.findData(cur_tm)
+        if idx_tm >= 0:
+            self._cmb_tipo_med.setCurrentIndex(idx_tm)
+        grid.addWidget(self._cmb_tipo_med, 7, 0)
+
+        self._chk_req_ev = QCheckBox("Exigir evidencia escrita si < NR o = 5")
+        self._chk_req_ev.setChecked(bool((self._item or {}).get("requiere_evidencia", True)))
+        grid.addWidget(self._chk_req_ev, 7, 1)
+
+        self._lbl_tel = _lbl_field("Indicador Automático ERP")
+        grid.addWidget(self._lbl_tel, 8, 0, 1, 2)
+        self._cmb_clave_tel = QComboBox()
+        try:
+            from kpi_telemetria_engine import CATALOGO_TELEMETRIA_ERP
+            for ckey, cmeta in CATALOGO_TELEMETRIA_ERP.items():
+                self._cmb_clave_tel.addItem(f"{cmeta.get('nombre', ckey)} ({ckey})", ckey)
+        except Exception:
+            self._cmb_clave_tel.addItem("Cumplimiento cierre OS", "OS_CUMPLIMIENTO_CIERRE")
+        cur_ct = str((self._item or {}).get("clave_telemetria") or "").strip().upper()
+        idx_ct = self._cmb_clave_tel.findData(cur_ct)
+        if idx_ct >= 0:
+            self._cmb_clave_tel.setCurrentIndex(idx_ct)
+        grid.addWidget(self._cmb_clave_tel, 9, 0, 1, 2)
+
+        self._w_num_cfg = QWidget()
+        num_lay = QGridLayout(self._w_num_cfg)
+        num_lay.setContentsMargins(0, 0, 0, 0)
+        num_lay.setSpacing(8)
+        num_lay.addWidget(_lbl_field("Meta Numérica"), 0, 0)
+        self._sp_meta_num = QDoubleSpinBox()
+        self._sp_meta_num.setRange(0.0, 9999999.0)
+        self._sp_meta_num.setDecimals(2)
+        raw_mn = (self._item or {}).get("meta_numerica")
+        self._sp_meta_num.setValue(float(raw_mn) if raw_mn is not None else 95.0)
+        num_lay.addWidget(self._sp_meta_num, 1, 0)
+
+        num_lay.addWidget(_lbl_field("Unidad (ej. %, OS, días)"), 0, 1)
+        self._inp_unidad = QLineEdit(str((self._item or {}).get("unidad_medida") or "%"))
+        num_lay.addWidget(self._inp_unidad, 1, 1)
+
+        num_lay.addWidget(_lbl_field("Dirección"), 0, 2)
+        self._cmb_dir_meta = QComboBox()
+        self._cmb_dir_meta.addItem("Mayor es mejor (Real ≥ Meta)", "MAYOR_MEJOR")
+        self._cmb_dir_meta.addItem("Menor es mejor (Real ≤ Meta)", "MENOR_MEJOR")
+        cur_dm = str((self._item or {}).get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+        idx_dm = self._cmb_dir_meta.findData(cur_dm)
+        if idx_dm >= 0:
+            self._cmb_dir_meta.setCurrentIndex(idx_dm)
+        num_lay.addWidget(self._cmb_dir_meta, 1, 2)
+        grid.addWidget(self._w_num_cfg, 10, 0, 1, 2)
+
+        def _sync_crit_tipo() -> None:
+            tm = str(self._cmb_tipo_med.currentData() or "COMPETENCIA_NR")
+            self._lbl_tel.setVisible(tm == "AUTO_ERP")
+            self._cmb_clave_tel.setVisible(tm == "AUTO_ERP")
+            self._w_num_cfg.setVisible(tm == "NUMERICO_META")
+            self._chk_req_ev.setVisible(tm != "AUTO_ERP")
+
+        self._cmb_tipo_med.currentIndexChanged.connect(lambda _i: _sync_crit_tipo())
+        _sync_crit_tipo()
         sl.addLayout(grid)
 
         self._rub_inputs: Dict[str, QPlainTextEdit] = {}
@@ -966,12 +1119,19 @@ class CriterioRubricaDialog(QDialog):
         rub_out["formula"] = self._inp_formula.text().strip()
         rub_out["nr"] = float(self._sp_nr.value())
 
+        tm = str(self._cmb_tipo_med.currentData() or "COMPETENCIA_NR")
         self._payload = {
             "rama_id": self._rama_id,
             "codigo": (self._item or {}).get("codigo"),
             "nombre": nom,
             "nivel_requerido": float(self._sp_nr.value()),
             "peso_criterio": float((self._item or {}).get("peso_criterio") or 0.0),
+            "tipo_medicion": tm,
+            "clave_telemetria": str(self._cmb_clave_tel.currentData() or "") if tm == "AUTO_ERP" else None,
+            "unidad_medida": self._inp_unidad.text().strip() or "%" if tm == "NUMERICO_META" else None,
+            "meta_numerica": float(self._sp_meta_num.value()) if tm == "NUMERICO_META" else None,
+            "direccion_meta": str(self._cmb_dir_meta.currentData() or "MAYOR_MEJOR") if tm == "NUMERICO_META" else "MAYOR_MEJOR",
+            "requiere_evidencia": bool(self._chk_req_ev.isChecked()),
             "rubrica_json": json.dumps(rub_out, ensure_ascii=False),
             "orden": int((self._item or {}).get("orden") or 0),
             "activo": True,
@@ -1026,6 +1186,7 @@ class MedidorFormDialog(QDialog):
         ramas: List[Dict[str, Any]],
         is_admin: bool = False,
         criterio: Optional[Dict[str, Any]] = None,
+        preset_tipo: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent if isinstance(parent, QWidget) else None)
@@ -1034,6 +1195,7 @@ class MedidorFormDialog(QDialog):
         self._ramas = list(ramas or [])
         self._is_admin = bool(is_admin)
         self._item = dict(criterio) if criterio else None
+        self._preset_tipo = str(preset_tipo or "").strip().upper() or None
         self._payload: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Editar Métrica / Medidor" if self._item else "Agregar Medidor / Criterio")
@@ -1129,6 +1291,77 @@ class MedidorFormDialog(QDialog):
         self._sp_peso.setDecimals(1)
         self._sp_peso.setValue(float((self._item or {}).get("peso_criterio") or 0.0))
         grid.addWidget(self._sp_peso, 5, 1)
+
+        grid.addWidget(_lbl_field("Pilar / Tipo de Medición *"), 6, 0)
+        self._cmb_tipo_med = QComboBox()
+        self._cmb_tipo_med.addItem("Competencia Matriz NR (1–5)", "COMPETENCIA_NR")
+        self._cmb_tipo_med.addItem("KPI Numérico (Real vs. Meta)", "NUMERICO_META")
+        self._cmb_tipo_med.addItem("Telemetría Automática ERP", "AUTO_ERP")
+        def_tipo = str(
+            (self._item or {}).get("tipo_medicion")
+            or self._preset_tipo
+            or "COMPETENCIA_NR"
+        ).strip().upper()
+        idx_tm = self._cmb_tipo_med.findData(def_tipo)
+        if idx_tm >= 0:
+            self._cmb_tipo_med.setCurrentIndex(idx_tm)
+        grid.addWidget(self._cmb_tipo_med, 7, 0)
+
+        self._chk_req_ev = QCheckBox("Exigir evidencia escrita si < NR o = 5")
+        self._chk_req_ev.setChecked(bool((self._item or {}).get("requiere_evidencia", True)))
+        grid.addWidget(self._chk_req_ev, 7, 1)
+
+        self._lbl_tel = _lbl_field("Indicador Automático ERP")
+        grid.addWidget(self._lbl_tel, 8, 0, 1, 2)
+        self._cmb_clave_tel = QComboBox()
+        try:
+            from kpi_telemetria_engine import CATALOGO_TELEMETRIA_ERP
+            for ckey, cmeta in CATALOGO_TELEMETRIA_ERP.items():
+                self._cmb_clave_tel.addItem(f"{cmeta.get('nombre', ckey)} ({ckey})", ckey)
+        except Exception:
+            self._cmb_clave_tel.addItem("Cumplimiento cierre OS", "OS_CUMPLIMIENTO_CIERRE")
+        cur_ct = str((self._item or {}).get("clave_telemetria") or "").strip().upper()
+        idx_ct = self._cmb_clave_tel.findData(cur_ct)
+        if idx_ct >= 0:
+            self._cmb_clave_tel.setCurrentIndex(idx_ct)
+        grid.addWidget(self._cmb_clave_tel, 9, 0, 1, 2)
+
+        self._w_num_cfg = QWidget()
+        num_lay = QGridLayout(self._w_num_cfg)
+        num_lay.setContentsMargins(0, 0, 0, 0)
+        num_lay.setSpacing(8)
+        num_lay.addWidget(_lbl_field("Meta Numérica"), 0, 0)
+        self._sp_meta_num = QDoubleSpinBox()
+        self._sp_meta_num.setRange(0.0, 9999999.0)
+        self._sp_meta_num.setDecimals(2)
+        raw_mn = (self._item or {}).get("meta_numerica")
+        self._sp_meta_num.setValue(float(raw_mn) if raw_mn is not None else 95.0)
+        num_lay.addWidget(self._sp_meta_num, 1, 0)
+
+        num_lay.addWidget(_lbl_field("Unidad (ej. %, OS, cotizaciones)"), 0, 1)
+        self._inp_unidad = QLineEdit(str((self._item or {}).get("unidad_medida") or "%"))
+        num_lay.addWidget(self._inp_unidad, 1, 1)
+
+        num_lay.addWidget(_lbl_field("Dirección"), 0, 2)
+        self._cmb_dir_meta = QComboBox()
+        self._cmb_dir_meta.addItem("Mayor es mejor (Real ≥ Meta)", "MAYOR_MEJOR")
+        self._cmb_dir_meta.addItem("Menor es mejor (Real ≤ Meta)", "MENOR_MEJOR")
+        cur_dm = str((self._item or {}).get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+        idx_dm = self._cmb_dir_meta.findData(cur_dm)
+        if idx_dm >= 0:
+            self._cmb_dir_meta.setCurrentIndex(idx_dm)
+        num_lay.addWidget(self._cmb_dir_meta, 1, 2)
+        grid.addWidget(self._w_num_cfg, 10, 0, 1, 2)
+
+        def _sync_med_tipo() -> None:
+            tm = str(self._cmb_tipo_med.currentData() or "COMPETENCIA_NR")
+            self._lbl_tel.setVisible(tm == "AUTO_ERP")
+            self._cmb_clave_tel.setVisible(tm == "AUTO_ERP")
+            self._w_num_cfg.setVisible(tm == "NUMERICO_META")
+            self._chk_req_ev.setVisible(tm != "AUTO_ERP")
+
+        self._cmb_tipo_med.currentIndexChanged.connect(lambda _i: _sync_med_tipo())
+        _sync_med_tipo()
         sl.addLayout(grid)
 
         # Selector de alcance: Individual vs Todo el Puesto
@@ -1230,12 +1463,19 @@ class MedidorFormDialog(QDialog):
         rub_out["nr"] = float(self._sp_nr.value())
         alcance = "PUESTO" if (self._is_admin and self._rb_puesto.isChecked()) else "COLABORADOR"
 
+        tm = str(self._cmb_tipo_med.currentData() or "COMPETENCIA_NR")
         self._payload = {
             "rama_id": int(rama_id),
             "nombre": nom,
             "nivel_requerido": float(self._sp_nr.value()),
             "peso_criterio": float(self._sp_peso.value()),
             "meta_referencia": meta_val,
+            "tipo_medicion": tm,
+            "clave_telemetria": str(self._cmb_clave_tel.currentData() or "") if tm == "AUTO_ERP" else None,
+            "unidad_medida": self._inp_unidad.text().strip() or "%" if tm == "NUMERICO_META" else None,
+            "meta_numerica": float(self._sp_meta_num.value()) if tm == "NUMERICO_META" else None,
+            "direccion_meta": str(self._cmb_dir_meta.currentData() or "MAYOR_MEJOR") if tm == "NUMERICO_META" else "MAYOR_MEJOR",
+            "requiere_evidencia": bool(self._chk_req_ev.isChecked()),
             "rubrica_json": rub_out,
             "alcance": alcance,
         }
@@ -1497,3 +1737,438 @@ class GestionarMetricasDialog(QDialog):
             if resp != QMessageBox.StandardButton.Yes:
                 return
         self._run_bg("mutated", lambda: self._repo.eliminar_metrica(self._personal_id, self._puesto_id, cid, alcance="COLABORADOR"))
+
+
+# ---------------------------------------------------------------------------
+# Diálogo "Caja de Cristal" — Auditoría de Folios ERP y Excepciones
+# ---------------------------------------------------------------------------
+
+from PyQt6.QtWidgets import QAbstractItemView, QTableWidget, QTableWidgetItem
+
+
+class _EvidErpSignals(QObject):
+    done = pyqtSignal(str, object, str)
+
+
+class _EvidErpWorker(QRunnable):
+    def __init__(self, signals: _EvidErpSignals, mode: str, fn) -> None:
+        super().__init__()
+        self._signals = signals
+        self._mode = mode
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            try:
+                self._signals.done.emit(self._mode, res, "")
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self._signals.done.emit(self._mode, None, str(exc) or exc.__class__.__name__)
+            except RuntimeError:
+                pass
+
+
+class _MotivoExcepcionDialog(QDialog):
+    """Captura motivo auditable (>= 10 caracteres) para justificar una excepción ERP."""
+
+    def __init__(self, folio: str, indicador_nombre: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._folio = str(folio or "")
+        self._indicador = str(indicador_nombre or "")
+        self._motivo = ""
+        self.setWindowTitle(f"Justificar Excepción · {self._folio}")
+        self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 480, 290)
+        except Exception:
+            self.resize(480, 290)
+        self._build_ui()
+        self.setStyleSheet(_base_dialog_css())
+
+    @property
+    def motivo(self) -> str:
+        return self._motivo
+
+    def _build_ui(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        muted = p.get("text_secondary", "#64748B")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        lbl_t = QLabel(f"Justificar folio {self._folio}")
+        lbl_t.setStyleSheet("font-size: 14.5px; font-weight: 700;")
+        lay.addWidget(lbl_t)
+
+        lbl_s = QLabel(f"Indicador: {self._indicador}")
+        lbl_s.setWordWrap(True)
+        lbl_s.setStyleSheet(f"font-size: 11.5px; color: {muted};")
+        lay.addWidget(lbl_s)
+
+        self._ed = QPlainTextEdit()
+        self._ed.setFixedHeight(92)
+        self._ed.setPlaceholderText(
+            "Describe el motivo operativo objetivo (mín. 10 caracteres, ej. 'Cliente solicitó entrega consolidada en viernes')..."
+        )
+        lay.addWidget(self._ed)
+
+        self._lbl_cnt = QLabel("0 / 10 caracteres mínimos")
+        self._lbl_cnt.setStyleSheet("font-size: 11px; font-weight: 600; color: #D97706;")
+        self._ed.textChanged.connect(self._on_txt)
+        lay.addWidget(self._lbl_cnt)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        b_cancel = QPushButton("Cancelar")
+        b_cancel.setFixedHeight(32)
+        b_cancel.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 7px; padding: 0 14px; }}")
+        b_cancel.clicked.connect(self.reject)
+        self._btn_ok = QPushButton("Guardar Justificación")
+        self._btn_ok.setFixedHeight(32)
+        self._btn_ok.setStyleSheet("QPushButton { background: #18181B; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 16px; font-weight: 700; }")
+        self._btn_ok.clicked.connect(self._on_ok)
+        row.addWidget(b_cancel)
+        row.addWidget(self._btn_ok)
+        lay.addLayout(row)
+
+    def _on_txt(self) -> None:
+        n = len(self._ed.toPlainText().strip())
+        ok = n >= 10
+        self._lbl_cnt.setText(f"{n} caracteres ({'Válido' if ok else 'mín. 10'})")
+        self._lbl_cnt.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {'#16A34A' if ok else '#D97706'};")
+
+    def _on_ok(self) -> None:
+        txt = self._ed.toPlainText().strip()
+        if len(txt) < 10:
+            QMessageBox.warning(self, "Motivo insuficiente", "Captura una justificación objetiva de al menos 10 caracteres.")
+            return
+        self._motivo = txt
+        self.accept()
+
+
+class EvidenciaFoliosErpDialog(QDialog):
+    """Inspector transparente 'Caja de Cristal' de folios ERP automáticos y excepciones."""
+
+    def __init__(
+        self,
+        *,
+        repo: Any,
+        personal_id: int,
+        colab_nombre: str,
+        periodo: str,
+        data: Optional[Dict[str, Any]] = None,
+        can_justify: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._repo = repo
+        self._personal_id = int(personal_id)
+        self._colab_nom = str(colab_nombre or "Colaborador")
+        self._periodo = str(periodo or "")
+        self._data: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+        self._can_justify = bool(can_justify)
+        self._filter_mode: str = "TODOS"
+        self.hubo_cambios: bool = False
+
+        self._signals = _EvidErpSignals(self)
+        self._signals.done.connect(self._on_worker_done)
+
+        self.setWindowTitle(f"Evidencia ERP (Caja de Cristal) — {self._colab_nom}")
+        self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 860, 580)
+        except Exception:
+            self.setMinimumSize(720, 480)
+            self.resize(860, 580)
+        self._build_ui()
+        self.setStyleSheet(_base_dialog_css())
+        if self._data:
+            self._poblar_datos()
+        else:
+            self._cargar_async()
+
+    def _build_ui(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        elev = p.get("surface_elevated", "#F8FAFC")
+        muted = p.get("text_secondary", "#64748B")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        col_h = QVBoxLayout()
+        col_h.setSpacing(2)
+        lbl_t = QLabel(f"Auditoría de Datos Duros ERP · {self._colab_nom}")
+        lbl_t.setStyleSheet("font-size: 16px; font-weight: 700;")
+        self._lbl_sub = QLabel(f"Periodo {self._periodo} · Órdenes reales y auditorías PDF (excluye Entrenamiento)")
+        self._lbl_sub.setStyleSheet(f"font-size: 12px; color: {muted};")
+        col_h.addWidget(lbl_t)
+        col_h.addWidget(self._lbl_sub)
+        hdr.addLayout(col_h, 1)
+
+        self._lbl_score_pill = QLabel("Score ERP: —")
+        self._lbl_score_pill.setStyleSheet(
+            f"background: {elev}; border: 1px solid {brd}; border-radius: 8px;"
+            " padding: 6px 12px; font-size: 12.5px; font-weight: 700;"
+        )
+        hdr.addWidget(self._lbl_score_pill)
+        root.addLayout(hdr)
+
+        # Barra de filtros + selector de indicador
+        fbar = QHBoxLayout()
+        fbar.setSpacing(6)
+        self._filter_btns: Dict[str, QPushButton] = {}
+        for fkey, flbl in (
+            ("TODOS", "Todos"),
+            ("CUMPLIDOS", "Cumplidos"),
+            ("INCUMPLIDOS", "Incumplidos"),
+            ("JUSTIFICADOS", "Justificados"),
+        ):
+            bf = QPushButton(flbl)
+            bf.setFixedHeight(28)
+            bf.setCursor(Qt.CursorShape.PointingHandCursor)
+            bf.clicked.connect(lambda _=False, k=fkey: self._set_filter(k))
+            self._filter_btns[fkey] = bf
+            fbar.addWidget(bf)
+
+        fbar.addSpacing(8)
+        self._cmb_ind = QComboBox()
+        self._cmb_ind.setFixedHeight(28)
+        self._cmb_ind.setMinimumWidth(220)
+        self._cmb_ind.currentIndexChanged.connect(lambda _i: self._render_tabla())
+        fbar.addWidget(self._cmb_ind, 1)
+
+        self._btn_ref = QPushButton("↻")
+        self._btn_ref.setFixedSize(30, 28)
+        self._btn_ref.setToolTip("Recargar telemetría desde servidor")
+        self._btn_ref.clicked.connect(self._cargar_async)
+        fbar.addWidget(self._btn_ref)
+        root.addLayout(fbar)
+
+        # Tabla de folios ERP
+        self._tbl = QTableWidget(0, 7)
+        self._tbl.setHorizontalHeaderLabels([
+            "INDICADOR", "FOLIO", "FECHA", "CLIENTE", "RESULTADO / DETALLE", "ESTADO", "ACCIÓN",
+        ])
+        self._tbl.verticalHeader().setVisible(False)
+        self._tbl.setAlternatingRowColors(False)
+        self._tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tbl.setShowGrid(False)
+        self._tbl.setMinimumHeight(260)
+        hh = self._tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self._tbl.setColumnWidth(0, 175)
+        self._tbl.setColumnWidth(1, 108)
+        self._tbl.setColumnWidth(2, 92)
+        self._tbl.setColumnWidth(3, 145)
+        self._tbl.setColumnWidth(5, 96)
+        self._tbl.setColumnWidth(6, 98)
+        root.addWidget(self._tbl, 1)
+
+        foot = QHBoxLayout()
+        self._lbl_summary = QLabel("Cargando folios...")
+        self._lbl_summary.setStyleSheet(f"font-size: 11.5px; color: {muted}; font-weight: 600;")
+        foot.addWidget(self._lbl_summary, 1)
+        b_close = QPushButton("Cerrar")
+        b_close.setFixedHeight(32)
+        b_close.setStyleSheet(f"QPushButton {{ background: {surface}; border: 1px solid {brd}; border-radius: 7px; padding: 0 18px; font-weight: 600; }}")
+        b_close.clicked.connect(self.accept)
+        foot.addWidget(b_close)
+        root.addLayout(foot)
+        self._refresh_filter_btns()
+
+    def _refresh_filter_btns(self) -> None:
+        _, p = _dlg_tokens()
+        brd = p.get("border", "#E5E7EB")
+        surface = p.get("surface", "#FFFFFF")
+        tp = p.get("text_primary", "#111827")
+        for fkey, bf in self._filter_btns.items():
+            act = (self._filter_mode == fkey)
+            if act:
+                bf.setStyleSheet("QPushButton { background: #18181B; color: #FFFFFF; border: 1px solid #18181B; border-radius: 7px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }")
+            else:
+                bf.setStyleSheet(f"QPushButton {{ background: {surface}; color: {tp}; border: 1px solid {brd}; border-radius: 7px; padding: 0 12px; font-size: 11.5px; font-weight: 600; }}")
+
+    def _set_filter(self, key: str) -> None:
+        self._filter_mode = key
+        self._refresh_filter_btns()
+        self._render_tabla()
+
+    def _run_bg(self, mode: str, fn) -> None:
+        QThreadPool.globalInstance().start(_EvidErpWorker(self._signals, mode, fn))
+
+    def _cargar_async(self) -> None:
+        self._lbl_summary.setText("Consultando telemetría ERP...")
+        self._run_bg("load", lambda: self._repo.obtener_telemetria(self._personal_id, periodo=self._periodo))
+
+    def _on_worker_done(self, mode: str, res: object, err: str) -> None:
+        if err:
+            QMessageBox.warning(self, "Evidencia ERP", err)
+            return
+        if mode == "load" and isinstance(res, dict):
+            self._data = res
+            self._poblar_datos()
+        elif mode == "mutated":
+            self.hubo_cambios = True
+            self._cargar_async()
+
+    def _poblar_datos(self) -> None:
+        score = self._data.get("score_erp")
+        sin_m = bool(self._data.get("sin_muestra"))
+        if sin_m or score is None:
+            self._lbl_score_pill.setText("Score ERP: Sin muestra")
+        else:
+            self._lbl_score_pill.setText(f"Score ERP: {float(score):.1f}%")
+
+        prev_clv = self._cmb_ind.currentData()
+        self._cmb_ind.blockSignals(True)
+        self._cmb_ind.clear()
+        self._cmb_ind.addItem("Todos los indicadores ERP", "")
+        for ind in self._data.get("indicadores") or []:
+            clv = str(ind.get("clave") or "")
+            nom = str(ind.get("nombre") or clv)
+            num = int(ind.get("numerador") or 0)
+            den = int(ind.get("denominador") or 0)
+            self._cmb_ind.addItem(f"{nom} ({num}/{den})", clv)
+        if prev_clv:
+            idx = self._cmb_ind.findData(prev_clv)
+            if idx >= 0:
+                self._cmb_ind.setCurrentIndex(idx)
+        self._cmb_ind.blockSignals(False)
+        self._render_tabla()
+
+    def _render_tabla(self) -> None:
+        sel_clv = str(self._cmb_ind.currentData() or "")
+        rows: List[Dict[str, Any]] = []
+        tot_cum = tot_inc = tot_jus = 0
+
+        for ind in self._data.get("indicadores") or []:
+            clv = str(ind.get("clave") or "")
+            nom = str(ind.get("nombre") or clv)
+            if sel_clv and clv != sel_clv:
+                continue
+            for it in ind.get("cumplidos") or []:
+                tot_cum += 1
+                if self._filter_mode in ("TODOS", "CUMPLIDOS"):
+                    rows.append({
+                        "clave": clv, "ind_nom": nom, "kind": "CUMPLIDO",
+                        "folio": it.get("folio", ""), "fecha": it.get("fecha", ""),
+                        "cliente": it.get("cliente", ""), "detalle": it.get("detalle", "Cumplido"),
+                    })
+            for it in ind.get("incumplidos") or []:
+                tot_inc += 1
+                if self._filter_mode in ("TODOS", "INCUMPLIDOS"):
+                    rows.append({
+                        "clave": clv, "ind_nom": nom, "kind": "INCUMPLIDO",
+                        "folio": it.get("folio", ""), "fecha": it.get("fecha", ""),
+                        "cliente": it.get("cliente", ""),
+                        "detalle": it.get("motivo_incumplimiento") or it.get("detalle") or "Incumplimiento",
+                    })
+            for ex in ind.get("excepciones") or []:
+                tot_jus += 1
+                if self._filter_mode in ("TODOS", "JUSTIFICADOS"):
+                    mot = str(ex.get("motivo") or "")
+                    apr = str(ex.get("aprobado_por") or "")
+                    rows.append({
+                        "clave": clv, "ind_nom": nom, "kind": "JUSTIFICADO",
+                        "folio": ex.get("folio", ""), "fecha": str(ex.get("created_at") or "")[:16],
+                        "cliente": ex.get("cliente", ""),
+                        "detalle": f"{mot}" + (f" (por {apr})" if apr else ""),
+                        "excepcion_id": ex.get("id"),
+                    })
+
+        self._lbl_summary.setText(
+            f"Mostrando {len(rows)} registro(s)  ·  Cumplidos: {tot_cum}  ·  Incumplidos: {tot_inc}  ·  Justificados: {tot_jus}"
+        )
+
+        self._tbl.setUpdatesEnabled(False)
+        try:
+            self._tbl.setRowCount(len(rows))
+            for r_idx, r in enumerate(rows):
+                self._tbl.setRowHeight(r_idx, 38)
+                self._tbl.setItem(r_idx, 0, QTableWidgetItem(str(r["ind_nom"])))
+                self._tbl.setItem(r_idx, 1, QTableWidgetItem(str(r["folio"])))
+                self._tbl.setItem(r_idx, 2, QTableWidgetItem(str(r["fecha"])[:16]))
+                self._tbl.setItem(r_idx, 3, QTableWidgetItem(str(r["cliente"])))
+                it_det = QTableWidgetItem(str(r["detalle"]))
+                it_det.setToolTip(str(r["detalle"]))
+                self._tbl.setItem(r_idx, 4, it_det)
+
+                kind = r["kind"]
+                st_lbl = QLabel(
+                    "✓ Cumplido" if kind == "CUMPLIDO"
+                    else ("✓ Justificado" if kind == "JUSTIFICADO" else "⚠ Incumplido")
+                )
+                st_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                if kind == "CUMPLIDO":
+                    st_lbl.setStyleSheet("color: #16A34A; font-size: 11px; font-weight: 700; background: transparent;")
+                elif kind == "JUSTIFICADO":
+                    st_lbl.setStyleSheet("color: #2563EB; font-size: 11px; font-weight: 700; background: transparent;")
+                else:
+                    st_lbl.setStyleSheet("color: #DC2626; font-size: 11px; font-weight: 700; background: transparent;")
+                self._tbl.setCellWidget(r_idx, 5, st_lbl)
+
+                act_w = QWidget()
+                act_w.setStyleSheet("background: transparent;")
+                al = QHBoxLayout(act_w)
+                al.setContentsMargins(4, 3, 4, 3)
+                al.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                if kind == "INCUMPLIDO" and self._can_justify:
+                    b_j = QPushButton("Justificar")
+                    b_j.setFixedSize(82, 26)
+                    b_j.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_j.setStyleSheet("QPushButton { background: #18181B; color: #FFFFFF; border: none; border-radius: 6px; font-size: 11px; font-weight: 700; }")
+                    b_j.clicked.connect(
+                        lambda _=False, cl=r["clave"], nm=r["ind_nom"], fl=str(r["folio"]): self._justificar(cl, nm, fl)
+                    )
+                    al.addWidget(b_j)
+                elif kind == "JUSTIFICADO" and self._can_justify and r.get("excepcion_id") is not None:
+                    b_r = QPushButton("Revocar")
+                    b_r.setFixedSize(76, 26)
+                    b_r.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_r.setStyleSheet("QPushButton { background: transparent; color: #DC2626; border: 1px solid #FCA5A5; border-radius: 6px; font-size: 11px; font-weight: 600; }")
+                    b_r.clicked.connect(lambda _=False, ex_id=int(r["excepcion_id"]): self._revocar(ex_id))
+                    al.addWidget(b_r)
+                else:
+                    al.addWidget(QLabel("—"))
+                self._tbl.setCellWidget(r_idx, 6, act_w)
+        finally:
+            self._tbl.setUpdatesEnabled(True)
+
+    def _justificar(self, clave: str, nombre_ind: str, folio: str) -> None:
+        dlg = _MotivoExcepcionDialog(folio=folio, indicador_nombre=nombre_ind, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        payload = {
+            "personal_id": self._personal_id,
+            "periodo": self._periodo,
+            "clave_telemetria": clave,
+            "folio": folio,
+            "motivo": dlg.motivo,
+        }
+        self._run_bg("mutated", lambda: self._repo.crear_excepcion_erp(payload))
+
+    def _revocar(self, excepcion_id: int) -> None:
+        resp = QMessageBox.question(self, "Revocar Justificación", "¿Revocar esta excepción? El folio volverá a contar en la telemetría ERP.")
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg("mutated", lambda: self._repo.eliminar_excepcion_erp(excepcion_id))
+

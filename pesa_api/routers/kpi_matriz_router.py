@@ -31,6 +31,13 @@ if _SERVICIOS_DIR not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR)
 
 from kpi_matriz_export import generar_excel_kpi_matriz, generar_pdf_kpi_matriz  # noqa: E402
+from kpi_telemetria_engine import (  # noqa: E402
+    CATALOGO_TELEMETRIA_ERP,
+    _normalizar_periodo,
+    calcular_telemetria_colaborador_async,
+    calcular_telemetria_lote_async,
+    pesos_pilares_default_puesto,
+)
 from services.kpi_global_service import (  # noqa: E402
     _es_rol_tecnico,
     ahora_mexico_naive,
@@ -219,6 +226,11 @@ class DetalleEvaluacionInput(BaseModel):
     criterio_id: int
     valor_numerico: Optional[float] = None
     comentario: str = ""
+    valor_real: Optional[float] = None
+    valor_meta: Optional[float] = None
+    evidencia_texto: str = ""
+    fuente_datos: Optional[str] = None
+    detalle_folios_json: Optional[str] = None
 
 
 class EvaluacionMatrizBody(BaseModel):
@@ -228,7 +240,17 @@ class EvaluacionMatrizBody(BaseModel):
     fecha: Optional[str] = None
     folio_referencia: str = ""
     observaciones: str = ""
+    plan_accion: str = ""
+    incluir_telemetria_erp: bool = True
     detalles: List[DetalleEvaluacionInput] = Field(default_factory=list)
+
+
+class ExcepcionErpBody(BaseModel):
+    personal_id: int
+    periodo: str
+    clave_telemetria: str
+    folio: str
+    motivo: str
 
 
 class PuestoUpsertBody(BaseModel):
@@ -241,6 +263,9 @@ class PuestoUpsertBody(BaseModel):
     escala_max: float = 5.0
     meta_verde: float = 100.0
     meta_amarillo: float = 85.0
+    peso_pilar_erp: float = 50.0
+    peso_pilar_numerico: float = 30.0
+    peso_pilar_competencias: float = 20.0
     orden: int = 0
     activo: bool = True
 
@@ -262,6 +287,12 @@ class CriterioUpsertBody(BaseModel):
     nivel_requerido: float = 4.0
     peso_criterio: float = 0.0
     meta_referencia: str = ""
+    tipo_medicion: str = "COMPETENCIA_NR"
+    clave_telemetria: str = ""
+    unidad_medida: str = ""
+    meta_numerica: Optional[float] = None
+    direccion_meta: str = "MAYOR_MEJOR"
+    requiere_evidencia: bool = True
     rubrica_json: Any = Field(default_factory=dict)
     personal_id: Optional[int] = None
     orden: int = 0
@@ -285,6 +316,12 @@ class MetricaGestionBody(BaseModel):
     nivel_requerido: float = 4.0
     peso_criterio: float = 0.0
     meta_referencia: str = ""
+    tipo_medicion: str = "COMPETENCIA_NR"
+    clave_telemetria: str = ""
+    unidad_medida: str = ""
+    meta_numerica: Optional[float] = None
+    direccion_meta: str = "MAYOR_MEJOR"
+    requiere_evidencia: bool = True
     rubrica_json: Any = Field(default_factory=dict)
     alcance: str = "COLABORADOR"  # "COLABORADOR" | "PUESTO"
     orden: Optional[int] = None
@@ -297,6 +334,12 @@ class MetricaUpdateBody(BaseModel):
     nivel_requerido: Optional[float] = None
     peso_criterio: Optional[float] = None
     meta_referencia: Optional[str] = None
+    tipo_medicion: Optional[str] = None
+    clave_telemetria: Optional[str] = None
+    unidad_medida: Optional[str] = None
+    meta_numerica: Optional[float] = None
+    direccion_meta: Optional[str] = None
+    requiere_evidencia: Optional[bool] = None
     rubrica_json: Any = None
     alcance: str = "COLABORADOR"  # "COLABORADOR" | "PUESTO"
     activo: Optional[bool] = None
@@ -383,6 +426,9 @@ async def _cargar_overrides_map_async(db) -> Dict[tuple[int, int], Dict[int, Dic
                    rama_id_override, nombre_override, nivel_requerido_override,
                    peso_criterio_override,
                    COALESCE(meta_referencia_override, '') AS meta_referencia_override,
+                   tipo_medicion_override, clave_telemetria_override,
+                   unidad_medida_override, meta_numerica_override,
+                   direccion_meta_override, requiere_evidencia_override,
                    rubrica_json_override,
                    COALESCE(activo, TRUE) AS activo
             FROM kpi_global_personal_criterio_overrides
@@ -407,6 +453,12 @@ async def _cargar_overrides_map_async(db) -> Dict[tuple[int, int], Dict[int, Dic
             "nivel_requerido_override": rd.get("nivel_requerido_override"),
             "peso_criterio_override": rd.get("peso_criterio_override"),
             "meta_referencia_override": str(rd.get("meta_referencia_override") or ""),
+            "tipo_medicion_override": rd.get("tipo_medicion_override"),
+            "clave_telemetria_override": rd.get("clave_telemetria_override"),
+            "unidad_medida_override": rd.get("unidad_medida_override"),
+            "meta_numerica_override": rd.get("meta_numerica_override"),
+            "direccion_meta_override": rd.get("direccion_meta_override"),
+            "requiere_evidencia_override": rd.get("requiere_evidencia_override"),
             "rubrica_json_override": str(rub_raw) if rub_raw else None,
             "rubrica_override": rub_obj if rub_obj else None,
         }
@@ -533,7 +585,11 @@ async def _cargar_estructura_matriz_async(
         for r in await db.fetch(
             """
             SELECT id, codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
-                   escala_max, meta_verde, meta_amarillo, orden, activo
+                   escala_max, meta_verde, meta_amarillo,
+                   COALESCE(peso_pilar_erp, 50.0) AS peso_pilar_erp,
+                   COALESCE(peso_pilar_numerico, 30.0) AS peso_pilar_numerico,
+                   COALESCE(peso_pilar_competencias, 20.0) AS peso_pilar_competencias,
+                   orden, activo
             FROM kpi_matriz_puestos
             ORDER BY orden ASC, id ASC
             """
@@ -555,6 +611,12 @@ async def _cargar_estructura_matriz_async(
             """
             SELECT id, rama_id, codigo, nombre, nivel_requerido, peso_criterio,
                    COALESCE(meta_referencia, '') AS meta_referencia,
+                   COALESCE(tipo_medicion, 'COMPETENCIA_NR') AS tipo_medicion,
+                   COALESCE(clave_telemetria, '') AS clave_telemetria,
+                   COALESCE(unidad_medida, '') AS unidad_medida,
+                   meta_numerica,
+                   COALESCE(direccion_meta, 'MAYOR_MEJOR') AS direccion_meta,
+                   COALESCE(requiere_evidencia, TRUE) AS requiere_evidencia,
                    rubrica_json, personal_id, orden, activo
             FROM kpi_matriz_criterios
             ORDER BY rama_id ASC, orden ASC, id ASC
@@ -567,6 +629,14 @@ async def _cargar_estructura_matriz_async(
         cd = dict(c)
         cd["rubrica"] = _parse_rubrica_obj(cd.get("rubrica_json"))
         cd["meta_referencia"] = str(cd.get("meta_referencia") or "")
+        tm_n = str(cd.get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+        cd["tipo_medicion"] = tm_n if tm_n in ("AUTO_ERP", "NUMERICO_META", "COMPETENCIA_NR") else "COMPETENCIA_NR"
+        cd["clave_telemetria"] = str(cd.get("clave_telemetria") or "").strip().upper()
+        cd["unidad_medida"] = str(cd.get("unidad_medida") or "").strip()
+        cd["meta_numerica"] = float(cd["meta_numerica"]) if cd.get("meta_numerica") is not None else None
+        dm_n = str(cd.get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+        cd["direccion_meta"] = dm_n if dm_n in ("MAYOR_MEJOR", "MENOR_MEJOR") else "MAYOR_MEJOR"
+        cd["requiere_evidencia"] = bool(cd.get("requiere_evidencia", True))
         cd["personal_id"] = int(cd["personal_id"]) if cd.get("personal_id") is not None else None
         cd["es_personalizado"] = cd["personal_id"] is not None
         crits_by_rama.setdefault(int(cd["rama_id"]), []).append(cd)
@@ -713,8 +783,12 @@ async def _cargar_evaluaciones_matriz_async(
                e.periodo, e.fecha::text AS fecha,
                e.evaluador_id, e.evaluador_nombre,
                e.folio_referencia, e.observaciones,
+               COALESCE(e.plan_accion, '') AS plan_accion,
                e.promedios_ramas_json, e.promedio_nr_global,
                e.promedio_global, e.porcentaje_cumplimiento, e.semaforo,
+               e.score_erp, e.score_numerico, e.score_comp,
+               COALESCE(e.porcentaje_datos_duros, 0.0) AS porcentaje_datos_duros,
+               COALESCE(e.pilares_json, '{}') AS pilares_json,
                e.created_at::text AS created_at, e.updated_at::text AS updated_at
         FROM kpi_matriz_evaluaciones e
         JOIN kpi_global_personal per ON per.id = e.personal_id
@@ -746,8 +820,13 @@ async def _cargar_evaluaciones_matriz_async(
             """
             SELECT d.id, d.evaluacion_id, d.rama_id, d.criterio_id,
                    c.nombre AS criterio_nombre, rm.nombre AS rama_nombre,
+                   COALESCE(c.tipo_medicion, 'COMPETENCIA_NR') AS tipo_medicion,
                    d.valor_numerico, d.nivel_requerido_snap,
-                   d.porcentaje_equivalente, d.comentario
+                   d.porcentaje_equivalente, d.comentario,
+                   d.valor_real, d.valor_meta,
+                   COALESCE(d.evidencia_texto, '') AS evidencia_texto,
+                   COALESCE(d.fuente_datos, 'EVALUACION_NR') AS fuente_datos,
+                   d.detalle_folios_json
             FROM kpi_matriz_evaluacion_detalles d
             LEFT JOIN kpi_matriz_criterios c ON c.id = d.criterio_id
             LEFT JOIN kpi_matriz_ramas rm ON rm.id = d.rama_id
@@ -765,6 +844,10 @@ async def _cargar_evaluaciones_matriz_async(
             ev["promedios_ramas"] = json.loads(str(ev.get("promedios_ramas_json") or "[]"))
         except Exception:
             ev["promedios_ramas"] = []
+        try:
+            ev["pilares"] = json.loads(str(ev.get("pilares_json") or "{}"))
+        except Exception:
+            ev["pilares"] = {}
         ev["detalles"] = det_by_eval.get(int(ev["id"]), [])
 
     return evals, det_by_eval
@@ -966,6 +1049,12 @@ async def _construir_metricas_puesto_colaborador_async(
                 "nivel_requerido": float(ov["nivel_requerido_override"]) if ov and ov.get("nivel_requerido_override") is not None else float(c.get("nivel_requerido") or 4.0),
                 "peso_criterio": float(ov["peso_criterio_override"]) if ov and ov.get("peso_criterio_override") is not None else float(c.get("peso_criterio") or 0.0),
                 "meta_referencia": str((ov.get("meta_referencia_override") if ov and ov.get("meta_referencia_override") else c.get("meta_referencia")) or ""),
+                "tipo_medicion": str((ov.get("tipo_medicion_override") if ov and ov.get("tipo_medicion_override") else c.get("tipo_medicion")) or "COMPETENCIA_NR").upper(),
+                "clave_telemetria": str((ov.get("clave_telemetria_override") if ov and ov.get("clave_telemetria_override") is not None else c.get("clave_telemetria")) or "").upper(),
+                "unidad_medida": str((ov.get("unidad_medida_override") if ov and ov.get("unidad_medida_override") is not None else c.get("unidad_medida")) or ""),
+                "meta_numerica": float(ov["meta_numerica_override"]) if ov and ov.get("meta_numerica_override") is not None else (float(c["meta_numerica"]) if c.get("meta_numerica") is not None else None),
+                "direccion_meta": str((ov.get("direccion_meta_override") if ov and ov.get("direccion_meta_override") else c.get("direccion_meta")) or "MAYOR_MEJOR").upper(),
+                "requiere_evidencia": bool(ov["requiere_evidencia_override"]) if ov and ov.get("requiere_evidencia_override") is not None else bool(c.get("requiere_evidencia", True)),
                 "rubrica": rub,
                 "personal_id": int(c_pid) if c_pid is not None else None,
                 "es_personalizado": bool(c_pid is not None or (ov is not None and activo_pers)),
@@ -1347,6 +1436,14 @@ async def post_metrica_colaborador_puesto(
     rub = _construir_rubrica_default(body.nivel_requerido, body.rubrica_json)
     cod = f"{_slug_codigo(nom, max_len=24)}_{uuid.uuid4().hex[:5].upper()}"
     target_pid = None if alcance_str == "PUESTO" else int(personal_id)
+    tm_val = str(body.tipo_medicion or "COMPETENCIA_NR").strip().upper()
+    if tm_val not in ("AUTO_ERP", "NUMERICO_META", "COMPETENCIA_NR"):
+        tm_val = "COMPETENCIA_NR"
+    clv_val = str(body.clave_telemetria or "").strip().upper()
+    uni_val = str(body.unidad_medida or "").strip()
+    dir_val = str(body.direccion_meta or "MAYOR_MEJOR").strip().upper()
+    if dir_val not in ("MAYOR_MEJOR", "MENOR_MEJOR"):
+        dir_val = "MAYOR_MEJOR"
     ord_val = int(body.orden) if body.orden is not None else (
         int(await db.fetchval("SELECT COALESCE(MAX(orden), 0) + 1 FROM kpi_matriz_criterios WHERE rama_id = $1", int(body.rama_id)) or 1)
     )
@@ -1354,9 +1451,11 @@ async def post_metrica_colaborador_puesto(
         """
         INSERT INTO kpi_matriz_criterios (
             rama_id, codigo, nombre, nivel_requerido, peso_criterio,
-            meta_referencia, rubrica_json, personal_id, orden, activo
+            meta_referencia, tipo_medicion, clave_telemetria, unidad_medida,
+            meta_numerica, direccion_meta, requiere_evidencia,
+            rubrica_json, personal_id, orden, activo
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, TRUE)
         RETURNING id
         """,
         int(body.rama_id),
@@ -1365,6 +1464,12 @@ async def post_metrica_colaborador_puesto(
         float(body.nivel_requerido or 4.0),
         max(0.0, float(body.peso_criterio or 0.0)),
         str(body.meta_referencia or "").strip(),
+        tm_val,
+        clv_val,
+        uni_val,
+        body.meta_numerica,
+        dir_val,
+        bool(body.requiere_evidencia if body.requiere_evidencia is not None else True),
         json.dumps(rub, ensure_ascii=False),
         target_pid,
         ord_val,
@@ -1393,6 +1498,12 @@ async def put_metrica_colaborador_puesto(
         """
         SELECT c.id, c.rama_id, c.nombre, c.nivel_requerido, c.peso_criterio,
                COALESCE(c.meta_referencia, '') AS meta_referencia,
+               COALESCE(c.tipo_medicion, 'COMPETENCIA_NR') AS tipo_medicion,
+               COALESCE(c.clave_telemetria, '') AS clave_telemetria,
+               COALESCE(c.unidad_medida, '') AS unidad_medida,
+               c.meta_numerica,
+               COALESCE(c.direccion_meta, 'MAYOR_MEJOR') AS direccion_meta,
+               COALESCE(c.requiere_evidencia, TRUE) AS requiere_evidencia,
                c.rubrica_json, c.personal_id, c.activo, rm.puesto_id
         FROM kpi_matriz_criterios c
         JOIN kpi_matriz_ramas rm ON rm.id = c.rama_id
@@ -1416,6 +1527,16 @@ async def put_metrica_colaborador_puesto(
         nr_new = float(body.nivel_requerido if body.nivel_requerido is not None else cd["nivel_requerido"])
         peso_new = float(body.peso_criterio if body.peso_criterio is not None else cd["peso_criterio"])
         meta_new = str(body.meta_referencia if body.meta_referencia is not None else cd["meta_referencia"]).strip()
+        tm_new = str(body.tipo_medicion if body.tipo_medicion is not None else cd["tipo_medicion"]).strip().upper()
+        if tm_new not in ("AUTO_ERP", "NUMERICO_META", "COMPETENCIA_NR"):
+            tm_new = "COMPETENCIA_NR"
+        clv_new = str(body.clave_telemetria if body.clave_telemetria is not None else cd["clave_telemetria"]).strip().upper()
+        uni_new = str(body.unidad_medida if body.unidad_medida is not None else cd["unidad_medida"]).strip()
+        mnum_new = body.meta_numerica if body.meta_numerica is not None else cd.get("meta_numerica")
+        dir_new = str(body.direccion_meta if body.direccion_meta is not None else cd["direccion_meta"]).strip().upper()
+        if dir_new not in ("MAYOR_MEJOR", "MENOR_MEJOR"):
+            dir_new = "MAYOR_MEJOR"
+        req_ev_new = bool(body.requiere_evidencia if body.requiere_evidencia is not None else cd["requiere_evidencia"])
         act_new = bool(body.activo if body.activo is not None else cd["activo"])
         rub_str = (
             cd["rubrica_json"]
@@ -1432,16 +1553,24 @@ async def put_metrica_colaborador_puesto(
             """
             UPDATE kpi_matriz_criterios
             SET rama_id = $1, nombre = $2, nivel_requerido = $3, peso_criterio = $4,
-                meta_referencia = $5, rubrica_json = $6, activo = $7
-            WHERE id = $8
+                meta_referencia = $5, tipo_medicion = $6, clave_telemetria = $7,
+                unidad_medida = $8, meta_numerica = $9, direccion_meta = $10,
+                requiere_evidencia = $11, rubrica_json = $12, activo = $13
+            WHERE id = $14
             """,
-            rama_new, nom_new, nr_new, peso_new, meta_new, rub_str, act_new, int(criterio_id),
+            rama_new, nom_new, nr_new, peso_new, meta_new,
+            tm_new, clv_new, uni_new, mnum_new, dir_new, req_ev_new,
+            rub_str, act_new, int(criterio_id),
         )
     else:
         ex_ov = await db.fetchrow(
             """
             SELECT activo, rama_id_override, nombre_override, nivel_requerido_override,
-                   peso_criterio_override, meta_referencia_override, rubrica_json_override
+                   peso_criterio_override, meta_referencia_override,
+                   tipo_medicion_override, clave_telemetria_override,
+                   unidad_medida_override, meta_numerica_override,
+                   direccion_meta_override, requiere_evidencia_override,
+                   rubrica_json_override
             FROM kpi_global_personal_criterio_overrides
             WHERE personal_id = $1 AND puesto_id = $2 AND criterio_id = $3
             """,
@@ -1459,6 +1588,12 @@ async def put_metrica_colaborador_puesto(
         nr_ov = float(body.nivel_requerido) if body.nivel_requerido is not None else prev.get("nivel_requerido_override")
         peso_ov = float(body.peso_criterio) if body.peso_criterio is not None else prev.get("peso_criterio_override")
         meta_ov = str(body.meta_referencia).strip() if body.meta_referencia is not None else prev.get("meta_referencia_override")
+        tm_ov = str(body.tipo_medicion).strip().upper() if body.tipo_medicion is not None else prev.get("tipo_medicion_override")
+        clv_ov = str(body.clave_telemetria).strip().upper() if body.clave_telemetria is not None else prev.get("clave_telemetria_override")
+        uni_ov = str(body.unidad_medida).strip() if body.unidad_medida is not None else prev.get("unidad_medida_override")
+        mnum_ov = float(body.meta_numerica) if body.meta_numerica is not None else prev.get("meta_numerica_override")
+        dir_ov = str(body.direccion_meta).strip().upper() if body.direccion_meta is not None else prev.get("direccion_meta_override")
+        req_ev_ov = bool(body.requiere_evidencia) if body.requiere_evidencia is not None else prev.get("requiere_evidencia_override")
         if body.rubrica_json is not None:
             rub_ov = body.rubrica_json if isinstance(body.rubrica_json, str) else json.dumps(body.rubrica_json or {}, ensure_ascii=False)
         else:
@@ -1469,9 +1604,11 @@ async def put_metrica_colaborador_puesto(
             INSERT INTO kpi_global_personal_criterio_overrides (
                 personal_id, puesto_id, criterio_id, rama_id_override, activo,
                 nombre_override, nivel_requerido_override, peso_criterio_override,
-                meta_referencia_override, rubrica_json_override, updated_by, updated_at
+                meta_referencia_override, tipo_medicion_override, clave_telemetria_override,
+                unidad_medida_override, meta_numerica_override, direccion_meta_override,
+                requiere_evidencia_override, rubrica_json_override, updated_by, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (personal_id, puesto_id, criterio_id) DO UPDATE SET
                 rama_id_override = EXCLUDED.rama_id_override,
                 activo = EXCLUDED.activo,
@@ -1479,12 +1616,19 @@ async def put_metrica_colaborador_puesto(
                 nivel_requerido_override = EXCLUDED.nivel_requerido_override,
                 peso_criterio_override = EXCLUDED.peso_criterio_override,
                 meta_referencia_override = EXCLUDED.meta_referencia_override,
+                tipo_medicion_override = EXCLUDED.tipo_medicion_override,
+                clave_telemetria_override = EXCLUDED.clave_telemetria_override,
+                unidad_medida_override = EXCLUDED.unidad_medida_override,
+                meta_numerica_override = EXCLUDED.meta_numerica_override,
+                direccion_meta_override = EXCLUDED.direccion_meta_override,
+                requiere_evidencia_override = EXCLUDED.requiere_evidencia_override,
                 rubrica_json_override = EXCLUDED.rubrica_json_override,
                 updated_by = EXCLUDED.updated_by,
                 updated_at = EXCLUDED.updated_at
             """,
             eid, int(puesto_id), int(criterio_id), rama_ov, act_p,
-            nom_ov, nr_ov, peso_ov, meta_ov, rub_ov, actor_nom, ahora_mexico_naive(),
+            nom_ov, nr_ov, peso_ov, meta_ov, tm_ov, clv_ov, uni_ov, mnum_ov, dir_ov, req_ev_ov,
+            rub_ov, actor_nom, ahora_mexico_naive(),
         )
     return await _construir_metricas_puesto_colaborador_async(db, eid, int(puesto_id), scope=scope)
 
@@ -1812,6 +1956,106 @@ async def router_actualizar_puestos_personal(
     return await _actualizar_puestos_personal_impl(personal_id, body, periodo, db, scope["user"], scope=scope)
 
 
+@router.get("/telemetria/{personal_id}", summary="Telemetría ERP automática + folios auditables + tendencia 6m")
+async def get_kpi_telemetria_colaborador(
+    personal_id: int,
+    periodo: str = Query(""),
+    puesto_id: Optional[int] = Query(None),
+    db=Depends(get_db),
+    scope: dict = _KPI_SCOPE,
+):
+    _assert_alcance_colaborador(scope, personal_id)
+    try:
+        return await calcular_telemetria_colaborador_async(
+            db,
+            int(personal_id),
+            periodo or None,
+            puesto_id=puesto_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/excepciones-erp", status_code=status.HTTP_201_CREATED, summary="Registrar justificación de excepción ERP sobre folio")
+async def post_excepcion_erp(
+    body: ExcepcionErpBody,
+    db=Depends(get_db),
+    scope: dict = _KPI_SCOPE,
+):
+    _assert_alcance_colaborador(scope, body.personal_id, "puede_evaluar")
+    motivo = str(body.motivo or "").strip()
+    if len(motivo) < 10:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="El motivo de justificación de excepción ERP debe tener al menos 10 caracteres.",
+        )
+    clave = str(body.clave_telemetria or "").strip().upper()
+    if clave not in CATALOGO_TELEMETRIA_ERP:
+        raise HTTPException(status_code=400, detail=f"Clave de telemetría desconocida: {clave}")
+    folio = str(body.folio or "").strip().upper()
+    if not folio:
+        raise HTTPException(status_code=400, detail="El folio de excepción es obligatorio.")
+    per = _normalizar_periodo(body.periodo)
+
+    ex_col = await db.fetchrow("SELECT id FROM kpi_global_personal WHERE id = $1", int(body.personal_id))
+    if not ex_col:
+        raise HTTPException(status_code=404, detail="Colaborador no encontrado.")
+
+    actor_nom = str((scope.get("user") or {}).get("nombre_completo") or (scope.get("user") or {}).get("username") or "Admin").strip()
+    now_dt = ahora_mexico_naive()
+
+    row = await db.fetchrow(
+        """
+        INSERT INTO kpi_global_excepciones_erp (
+            personal_id, periodo, clave_telemetria, folio, motivo, aprobado_por, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (personal_id, periodo, clave_telemetria, folio) DO UPDATE SET
+            motivo = EXCLUDED.motivo,
+            aprobado_por = EXCLUDED.aprobado_por,
+            created_at = EXCLUDED.created_at
+        RETURNING id
+        """,
+        int(body.personal_id), per, clave, folio, motivo, actor_nom, now_dt,
+    )
+    telemetria = await calcular_telemetria_colaborador_async(db, int(body.personal_id), per)
+    return {
+        "ok": True,
+        "id": int(row["id"]) if row and row.get("id") is not None else None,
+        "excepcion": {
+            "id": int(row["id"]) if row and row.get("id") is not None else None,
+            "personal_id": int(body.personal_id),
+            "periodo": per,
+            "clave_telemetria": clave,
+            "folio": folio,
+            "motivo": motivo,
+            "aprobado_por": actor_nom,
+        },
+        "telemetria": telemetria,
+    }
+
+
+@router.delete("/excepciones-erp/{excepcion_id}", summary="Revocar excepción ERP justificada")
+async def delete_excepcion_erp(
+    excepcion_id: int,
+    db=Depends(get_db),
+    scope: dict = _KPI_SCOPE,
+):
+    await asegurar_y_sembrar_kpi_matriz_async(db)
+    ex = await db.fetchrow(
+        "SELECT id, personal_id, periodo FROM kpi_global_excepciones_erp WHERE id = $1",
+        int(excepcion_id),
+    )
+    if not ex:
+        raise HTTPException(status_code=404, detail="Excepción ERP no encontrada.")
+    eid = int(ex["personal_id"])
+    per = str(ex["periodo"] or "")
+    _assert_alcance_colaborador(scope, eid, "puede_evaluar")
+    await db.execute("DELETE FROM kpi_global_excepciones_erp WHERE id = $1", int(excepcion_id))
+    telemetria = await calcular_telemetria_colaborador_async(db, eid, per)
+    return {"ok": True, "deleted_id": int(excepcion_id), "telemetria": telemetria}
+
+
 @router.get("/tablero", summary="Tablero y ranking consolidado multi-puesto")
 async def get_kpi_matriz_tablero(
     periodo: str = Query(""),
@@ -1823,12 +2067,23 @@ async def get_kpi_matriz_tablero(
 ):
     est = await _cargar_estructura_matriz_async(db, scope["user"], scope=scope)
     overrides_by_pp = await _cargar_overrides_map_async(db)
-    evals, det_by_eval = await _cargar_evaluaciones_matriz_async(db, periodo=periodo)
+    all_evals, det_by_eval = await _cargar_evaluaciones_matriz_async(db, periodo="")
+    per_clean = str(periodo or "").strip()
+    if per_clean and per_clean.lower() not in ("todos", "all"):
+        evals = [e for e in all_evals if str(e.get("periodo") or "").strip() == per_clean]
+    else:
+        evals = list(all_evals)
     alc = scope.get("alcance") or {}
     if not alc.get("es_admin"):
         allowed_ids = set(alc.get("evaluados_ids") or ())
         evals = [e for e in evals if int(e["personal_id"]) in allowed_ids]
+        all_evals = [e for e in all_evals if int(e["personal_id"]) in allowed_ids]
     calidad_pdf = await _cargar_calidad_pdf_ref_async(db)
+    per_tel = per_clean if (per_clean and per_clean.lower() not in ("todos", "all")) else (
+        est["periodos_disponibles"][0] if est["periodos_disponibles"] else ahora_mexico_naive().strftime("%Y-%m")
+    )
+    puestos_by_id = {int(p["id"]): p for p in est["puestos"]}
+    tel_map = await calcular_telemetria_lote_async(db, est["personal"], per_tel, puestos_by_id=puestos_by_id)
     res = calcular_tablero_multi_puesto(
         personal=est["personal"],
         asignaciones=est["asignaciones"],
@@ -1842,6 +2097,8 @@ async def get_kpi_matriz_tablero(
         q=q,
         overrides_by_pp=overrides_by_pp,
         delegaciones_by_eval=est.get("delegaciones_por_evaluado"),
+        all_evaluaciones_historicas=all_evals,
+        telemetria_by_personal=tel_map,
     )
     res["periodos_disponibles"] = est["periodos_disponibles"]
     res["areas"] = est["areas"]
@@ -1867,7 +2124,7 @@ async def get_estado_colaborador_matriz(
         periodo=per_eff,
         personal_id=int(personal_id),
     )
-    return construir_estado_colaborador(
+    estado = construir_estado_colaborador(
         colaborador=colab,
         asignaciones=est["asignaciones"],
         puestos_completos=est["puestos"],
@@ -1876,6 +2133,11 @@ async def get_estado_colaborador_matriz(
         periodo=per_eff,
         overrides_by_pp=overrides_by_pp,
     )
+    try:
+        estado["telemetria"] = await calcular_telemetria_colaborador_async(db, int(personal_id), per_eff)
+    except Exception:
+        estado["telemetria"] = {"ok": False, "indicadores": [], "score_erp": None, "sin_muestra": True, "tendencia_6m": []}
+    return estado
 
 
 @router.get("/evaluaciones-matriz", summary="Historial paginado de evaluaciones multi-puesto")
@@ -1950,10 +2212,48 @@ async def _resolver_y_calcular_eval_matriz(db, body: EvaluacionMatrizBody) -> Di
         personal_id=int(colab["id"]),
         overrides_por_criterio=overrides_by_pp.get((int(colab["id"]), int(puesto["id"]))),
     )
+
+    # Candado anti-subjetividad en COMPETENCIA_NR: si valor < NR o >= 5.0 exige evidencia_texto >= 8 chars
+    det_by_cid = {int(d.criterio_id): d for d in (body.detalles or []) if d.criterio_id is not None}
+    for rm in ramas_eff:
+        for cr in rm.get("criterios") or []:
+            cid = int(cr["id"])
+            tm = str(cr.get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+            if tm != "COMPETENCIA_NR" or not bool(cr.get("requiere_evidencia", True)):
+                continue
+            d_in = det_by_cid.get(cid)
+            if not d_in or d_in.valor_numerico is None:
+                continue
+            v_f = float(d_in.valor_numerico)
+            nr_v = float(cr.get("nivel_requerido") if cr.get("nivel_requerido") is not None else 4.0)
+            evid = str(d_in.evidencia_texto or d_in.comentario or "").strip()
+            if (v_f < nr_v or v_f >= 5.0) and len(evid) < 8:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Evidencia obligatoria faltante en '{cr.get('nombre')}' "
+                        f"(calificación {v_f:g} vs NR {nr_v:g}): describe un hecho concreto del periodo (mín. 8 caracteres)."
+                    ),
+                )
+
+    tel_data: Optional[Dict[str, Any]] = None
+    peso_erp = float(puesto["peso_pilar_erp"]) if puesto.get("peso_pilar_erp") is not None else pesos_pilares_default_puesto(puesto.get("nombre", ""), puesto.get("area", ""))[0]
+    if bool(body.incluir_telemetria_erp) and peso_erp > 0.0:
+        try:
+            tel_data = await calcular_telemetria_colaborador_async(
+                db,
+                int(colab["id"]),
+                periodo_eff,
+                puesto_id=int(puesto["id"]),
+            )
+        except Exception:
+            tel_data = None
+
     calc = calcular_evaluacion_puesto(
         puesto,
         ramas_eff,
         [d.model_dump() for d in (body.detalles or [])],
+        telemetria_data=tel_data,
     )
     if int(calc.get("criterios_evaluados") or 0) <= 0:
         raise HTTPException(status_code=400, detail="Debes calificar al menos un criterio para guardar la evaluación.")
@@ -1965,6 +2265,7 @@ async def _resolver_y_calcular_eval_matriz(db, body: EvaluacionMatrizBody) -> Di
         "fecha": fecha_obj,
         "folio_referencia": str(body.folio_referencia or "").strip(),
         "observaciones": str(body.observaciones or "").strip(),
+        "plan_accion": str(body.plan_accion or "").strip(),
         "calc": calc,
     }
 
@@ -1983,16 +2284,16 @@ async def post_evaluacion_matriz(
     actor_nom = str(current_user.get("nombre_completo") or current_user.get("username") or "Usuario").strip()
     now_dt = ahora_mexico_naive()
 
-    # Si ya existe evaluación del mismo colaborador+puesto en el mismo periodo y fecha o upsert explícito:
     row = await db.fetchrow(
         """
         INSERT INTO kpi_matriz_evaluaciones (
             personal_id, puesto_id, periodo, fecha, evaluador_id, evaluador_nombre,
-            folio_referencia, observaciones, promedios_ramas_json,
+            folio_referencia, observaciones, plan_accion, promedios_ramas_json,
             promedio_nr_global, promedio_global, porcentaje_cumplimiento, semaforo,
+            score_erp, score_numerico, score_comp, porcentaje_datos_duros, pilares_json,
             created_at, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
         RETURNING id
         """,
         datos["personal_id"],
@@ -2003,11 +2304,17 @@ async def post_evaluacion_matriz(
         actor_nom,
         datos["folio_referencia"],
         datos["observaciones"],
+        datos["plan_accion"],
         json.dumps(calc["promedios_ramas"], ensure_ascii=False),
         float(calc["promedio_nr_global"]),
         float(calc["promedio_global"]),
         float(calc["porcentaje_cumplimiento"]),
         str(calc["semaforo"]),
+        calc.get("score_erp"),
+        calc.get("score_numerico"),
+        calc.get("score_comp"),
+        float(calc.get("porcentaje_datos_duros") or 0.0),
+        json.dumps(calc.get("pilares") or {}, ensure_ascii=False),
         now_dt,
     )
     eval_id = int(row["id"])
@@ -2016,9 +2323,10 @@ async def post_evaluacion_matriz(
             """
             INSERT INTO kpi_matriz_evaluacion_detalles (
                 evaluacion_id, rama_id, criterio_id, valor_numerico,
-                nivel_requerido_snap, porcentaje_equivalente, comentario
+                nivel_requerido_snap, porcentaje_equivalente, comentario,
+                valor_real, valor_meta, evidencia_texto, fuente_datos, detalle_folios_json
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             """,
             eval_id,
             int(det["rama_id"]),
@@ -2027,11 +2335,22 @@ async def post_evaluacion_matriz(
             float(det["nivel_requerido_snap"]),
             det["porcentaje_equivalente"],
             str(det.get("comentario") or ""),
+            det.get("valor_real"),
+            det.get("valor_meta"),
+            str(det.get("evidencia_texto") or ""),
+            str(det.get("fuente_datos") or "EVALUACION_NR"),
+            det.get("detalle_folios_json"),
         )
     return {
         "ok": True,
         "id": eval_id,
-        "evaluacion": {**calc, "id": eval_id, "periodo": datos["periodo"], "fecha": datos["fecha"].isoformat()},
+        "evaluacion": {
+            **calc,
+            "id": eval_id,
+            "periodo": datos["periodo"],
+            "fecha": datos["fecha"].isoformat(),
+            "plan_accion": datos["plan_accion"],
+        },
     }
 
 
@@ -2062,10 +2381,12 @@ async def put_evaluacion_matriz(
         UPDATE kpi_matriz_evaluaciones
         SET personal_id = $1, puesto_id = $2, periodo = $3, fecha = $4,
             evaluador_id = $5, evaluador_nombre = $6, folio_referencia = $7,
-            observaciones = $8, promedios_ramas_json = $9,
-            promedio_nr_global = $10, promedio_global = $11,
-            porcentaje_cumplimiento = $12, semaforo = $13, updated_at = $14
-        WHERE id = $15
+            observaciones = $8, plan_accion = $9, promedios_ramas_json = $10,
+            promedio_nr_global = $11, promedio_global = $12,
+            porcentaje_cumplimiento = $13, semaforo = $14,
+            score_erp = $15, score_numerico = $16, score_comp = $17,
+            porcentaje_datos_duros = $18, pilares_json = $19, updated_at = $20
+        WHERE id = $21
         """,
         datos["personal_id"],
         datos["puesto_id"],
@@ -2075,11 +2396,17 @@ async def put_evaluacion_matriz(
         actor_nom,
         datos["folio_referencia"],
         datos["observaciones"],
+        datos["plan_accion"],
         json.dumps(calc["promedios_ramas"], ensure_ascii=False),
         float(calc["promedio_nr_global"]),
         float(calc["promedio_global"]),
         float(calc["porcentaje_cumplimiento"]),
         str(calc["semaforo"]),
+        calc.get("score_erp"),
+        calc.get("score_numerico"),
+        calc.get("score_comp"),
+        float(calc.get("porcentaje_datos_duros") or 0.0),
+        json.dumps(calc.get("pilares") or {}, ensure_ascii=False),
         now_dt,
         int(eval_id),
     )
@@ -2089,9 +2416,10 @@ async def put_evaluacion_matriz(
             """
             INSERT INTO kpi_matriz_evaluacion_detalles (
                 evaluacion_id, rama_id, criterio_id, valor_numerico,
-                nivel_requerido_snap, porcentaje_equivalente, comentario
+                nivel_requerido_snap, porcentaje_equivalente, comentario,
+                valor_real, valor_meta, evidencia_texto, fuente_datos, detalle_folios_json
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             """,
             int(eval_id),
             int(det["rama_id"]),
@@ -2100,11 +2428,22 @@ async def put_evaluacion_matriz(
             float(det["nivel_requerido_snap"]),
             det["porcentaje_equivalente"],
             str(det.get("comentario") or ""),
+            det.get("valor_real"),
+            det.get("valor_meta"),
+            str(det.get("evidencia_texto") or ""),
+            str(det.get("fuente_datos") or "EVALUACION_NR"),
+            det.get("detalle_folios_json"),
         )
     return {
         "ok": True,
         "id": int(eval_id),
-        "evaluacion": {**calc, "id": int(eval_id), "periodo": datos["periodo"], "fecha": datos["fecha"].isoformat()},
+        "evaluacion": {
+            **calc,
+            "id": int(eval_id),
+            "periodo": datos["periodo"],
+            "fecha": datos["fecha"].isoformat(),
+            "plan_accion": datos["plan_accion"],
+        },
     }
 
 
@@ -2233,14 +2572,17 @@ async def admin_crear_puesto(
         """
         INSERT INTO kpi_matriz_puestos (
             codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
-            escala_max, meta_verde, meta_amarillo, orden, activo, updated_at
+            escala_max, meta_verde, meta_amarillo,
+            peso_pilar_erp, peso_pilar_numerico, peso_pilar_competencias, pilares_inicializados,
+            orden, activo, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, $13, $14, $15)
         RETURNING id
         """,
         cod, nom, str(body.area or "General").strip(), str(body.reporta_a or "").strip(),
         str(body.nivel_riesgo or "").strip(), str(body.descripcion or "").strip(),
         float(body.escala_max or 5.0), float(body.meta_verde), float(body.meta_amarillo),
+        float(body.peso_pilar_erp), float(body.peso_pilar_numerico), float(body.peso_pilar_competencias),
         int(body.orden or 0), bool(body.activo), ahora_mexico_naive(),
     )
     pid = int(row["id"])
@@ -2281,12 +2623,15 @@ async def admin_editar_puesto(
         UPDATE kpi_matriz_puestos
         SET nombre = $1, area = $2, reporta_a = $3, nivel_riesgo = $4,
             descripcion = $5, escala_max = $6, meta_verde = $7,
-            meta_amarillo = $8, orden = $9, activo = $10, updated_at = $11
-        WHERE id = $12
+            meta_amarillo = $8, peso_pilar_erp = $9, peso_pilar_numerico = $10,
+            peso_pilar_competencias = $11, pilares_inicializados = TRUE,
+            orden = $12, activo = $13, updated_at = $14
+        WHERE id = $15
         """,
         nom, str(body.area or "General").strip(), str(body.reporta_a or "").strip(),
         str(body.nivel_riesgo or "").strip(), str(body.descripcion or "").strip(),
         float(body.escala_max or 5.0), float(body.meta_verde), float(body.meta_amarillo),
+        float(body.peso_pilar_erp), float(body.peso_pilar_numerico), float(body.peso_pilar_competencias),
         int(body.orden or 0), bool(body.activo), ahora_mexico_naive(), int(puesto_id),
     )
     return {"ok": True, "id": int(puesto_id), "matriz": await _cargar_estructura_matriz_async(db, current_user)}
@@ -2398,13 +2743,21 @@ async def admin_crear_criterio(
     row = await db.fetchrow(
         """
         INSERT INTO kpi_matriz_criterios (
-            rama_id, codigo, nombre, nivel_requerido, peso_criterio, meta_referencia, rubrica_json, personal_id, orden, activo
+            rama_id, codigo, nombre, nivel_requerido, peso_criterio, meta_referencia,
+            tipo_medicion, clave_telemetria, unidad_medida, meta_numerica, direccion_meta, requiere_evidencia,
+            rubrica_json, personal_id, orden, activo
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         RETURNING id
         """,
         int(body.rama_id), cod, nom, float(body.nivel_requerido or 4.0),
         float(body.peso_criterio or 0.0), str(body.meta_referencia or "").strip(),
+        str(body.tipo_medicion or "COMPETENCIA_NR").strip().upper(),
+        str(body.clave_telemetria or "").strip().upper(),
+        str(body.unidad_medida or "").strip(),
+        body.meta_numerica,
+        str(body.direccion_meta or "MAYOR_MEJOR").strip().upper(),
+        bool(body.requiere_evidencia),
         rub_str, body.personal_id, int(body.orden or 0), bool(body.activo),
     )
     return {"ok": True, "id": int(row["id"]), "matriz": await _cargar_estructura_matriz_async(db, current_user)}
@@ -2429,11 +2782,20 @@ async def admin_editar_criterio(
         """
         UPDATE kpi_matriz_criterios
         SET nombre = $1, nivel_requerido = $2, peso_criterio = $3,
-            meta_referencia = $4, rubrica_json = $5, orden = $6, activo = $7
-        WHERE id = $8
+            meta_referencia = $4, tipo_medicion = $5, clave_telemetria = $6,
+            unidad_medida = $7, meta_numerica = $8, direccion_meta = $9,
+            requiere_evidencia = $10, rubrica_json = $11, orden = $12, activo = $13
+        WHERE id = $14
         """,
         nom, float(body.nivel_requerido or 4.0), float(body.peso_criterio or 0.0),
-        str(body.meta_referencia or "").strip(), rub_str, int(body.orden or 0), bool(body.activo), int(criterio_id),
+        str(body.meta_referencia or "").strip(),
+        str(body.tipo_medicion or "COMPETENCIA_NR").strip().upper(),
+        str(body.clave_telemetria or "").strip().upper(),
+        str(body.unidad_medida or "").strip(),
+        body.meta_numerica,
+        str(body.direccion_meta or "MAYOR_MEJOR").strip().upper(),
+        bool(body.requiere_evidencia),
+        rub_str, int(body.orden or 0), bool(body.activo), int(criterio_id),
     )
     return {"ok": True, "id": int(criterio_id), "matriz": await _cargar_estructura_matriz_async(db, current_user)}
 

@@ -42,99 +42,99 @@ def _svg_url(filename: str) -> str:
 
 
 LIGHT_COLORS: dict[str, str] = {
-    "bg_primary":          "#F5F5F7",
-    "bg_surface":          "#F2F2F7",
+    "bg_primary":          "#F5F6F9",
+    "bg_surface":          "#F8FAFC",
     "bg_card":             "#FFFFFF",
     "bg_input":            "#FFFFFF",
-    "bg_elevated":         "#F2F2F7",
-    "bg_hover":            "#F2F2F7",
-    "table_header":        "#FBFBFD",
+    "bg_elevated":         "#F8FAFC",
+    "bg_hover":            "#F1F5F9",
+    "table_header":        "#F8FAFC",
 
     "accent_primary":      "#C8102E",
     "accent_hover":        "#A60D26",
     "accent_pressed":      "#880B20",
     "accent_active":       "#C8102E",
-    "accent_muted":        "#F2F2F7",
-    "accent_border":       "#D2D2D7",
-    "navy":                "#1D1D1F",
+    "accent_muted":        "#F1F5F9",
+    "accent_border":       "#D1D5DB",
+    "navy":                "#111827",
     "focus_blue":          "#C8102E",
 
-    "text_primary":        "#1D1D1F",
-    "text_secondary":      "#6E6E73",
-    "text_muted":          "#8E8E93",
-    "text_disabled":       "#8E8E93",
+    "text_primary":        "#111827",
+    "text_secondary":      "#64748B",
+    "text_muted":          "#94A3B8",
+    "text_disabled":       "#94A3B8",
     "text_on_red":         "#FFFFFF",
 
-    "border_default":      "#E5E5EA",
-    "border_strong":       "#D2D2D7",
+    "border_default":      "#E6E8EF",
+    "border_strong":       "#D1D5DB",
     "border_focus":        "#C8102E",
-    "divider":             "#F2F2F7",
+    "divider":             "#EEF2F6",
 
-    "success":             "#34C759",
-    "success_bg":          "#F2F2F7",
-    "warning":             "#FF9500",
-    "warning_bg":          "#F2F2F7",
+    "success":             "#16A34A",
+    "success_bg":          "#F0FDF4",
+    "warning":             "#D97706",
+    "warning_bg":          "#FFFBEB",
     "error":               "#C8102E",
     "error_bg":            "#FFFFFF",
-    "info":                "#1D1D1F",
-    "info_bg":             "#F2F2F7",
+    "info":                "#111827",
+    "info_bg":             "#F8FAFC",
 
-    "estado_proceso":      "#1D1D1F",
-    "estado_proceso_bg":   "#F2F2F7",
-    "estado_cancelada":    "#6E6E73",
-    "estado_cancelada_bg": "#F2F2F7",
-    "estado_escaneada":    "#1D1D1F",
-    "estado_escaneada_bg": "#F2F2F7",
-    "estado_fisico":       "#1D1D1F",
-    "estado_fisico_bg":    "#F2F2F7",
+    "estado_proceso":      "#111827",
+    "estado_proceso_bg":   "#F1F5F9",
+    "estado_cancelada":    "#64748B",
+    "estado_cancelada_bg": "#F1F5F9",
+    "estado_escaneada":    "#111827",
+    "estado_escaneada_bg": "#F1F5F9",
+    "estado_fisico":       "#111827",
+    "estado_fisico_bg":    "#F1F5F9",
 }
 
 DARK_COLORS: dict[str, str] = {
-    "bg_primary":          "#121214",
-    "bg_surface":          "#2C2C2E",
-    "bg_card":             "#1C1C1E",
-    "bg_input":            "#2C2C2E",
-    "bg_elevated":         "#2C2C2E",
-    "bg_hover":            "#323236",
-    "table_header":        "#2C2C2E",
+    "bg_primary":          "#0E1117",
+    "bg_surface":          "#1C2230",
+    "bg_card":             "#151922",
+    "bg_input":            "#1C2230",
+    "bg_elevated":         "#1C2230",
+    "bg_hover":            "#202736",
+    "table_header":        "#1C2230",
 
     "accent_primary":      "#C8102E",
     "accent_hover":        "#A60D26",
     "accent_pressed":      "#880B20",
-    "accent_active":       "#F03E55",
-    "accent_muted":        "#2C2C2E",
-    "accent_border":       "#38383A",
-    "navy":                "#F5F5F7",
-    "focus_blue":          "#F03E55",
+    "accent_active":       "#F43F5E",
+    "accent_muted":        "#1C2230",
+    "accent_border":       "#2E3648",
+    "navy":                "#F3F4F6",
+    "focus_blue":          "#F43F5E",
 
-    "text_primary":        "#F5F5F7",
-    "text_secondary":      "#98989D",
-    "text_muted":          "#636366",
-    "text_disabled":       "#636366",
+    "text_primary":        "#F3F4F6",
+    "text_secondary":      "#9CA3AF",
+    "text_muted":          "#6B7280",
+    "text_disabled":       "#6B7280",
     "text_on_red":         "#FFFFFF",
 
-    "border_default":      "#38383A",
-    "border_strong":       "#38383A",
-    "border_focus":        "#F03E55",
-    "divider":             "#38383A",
+    "border_default":      "#232938",
+    "border_strong":       "#2E3648",
+    "border_focus":        "#F43F5E",
+    "divider":             "#232938",
 
     "success":             "#30D158",
-    "success_bg":          "#2C2C2E",
-    "warning":             "#FF9F0A",
-    "warning_bg":          "#2C2C2E",
-    "error":               "#FF453A",
-    "error_bg":            "#1C1C1E",
-    "info":                "#F5F5F7",
-    "info_bg":             "#2C2C2E",
+    "success_bg":          "#123320",
+    "warning":             "#FBBF24",
+    "warning_bg":          "#3B2F13",
+    "error":               "#F87171",
+    "error_bg":            "#151922",
+    "info":                "#F3F4F6",
+    "info_bg":             "#1C2230",
 
-    "estado_proceso":      "#F5F5F7",
-    "estado_proceso_bg":   "#2C2C2E",
-    "estado_cancelada":    "#98989D",
-    "estado_cancelada_bg": "#2C2C2E",
-    "estado_escaneada":    "#F5F5F7",
-    "estado_escaneada_bg": "#2C2C2E",
-    "estado_fisico":       "#F5F5F7",
-    "estado_fisico_bg":    "#2C2C2E",
+    "estado_proceso":      "#F3F4F6",
+    "estado_proceso_bg":   "#1C2230",
+    "estado_cancelada":    "#9CA3AF",
+    "estado_cancelada_bg": "#1C2230",
+    "estado_escaneada":    "#F3F4F6",
+    "estado_escaneada_bg": "#1C2230",
+    "estado_fisico":       "#F3F4F6",
+    "estado_fisico_bg":    "#1C2230",
 }
 
 # Diccionario mutable en vivo (actualizado por theme_manager al cambiar de modo)
@@ -193,10 +193,10 @@ def generate_stylesheet(modo: str = "light") -> str:
     surface = c["bg_card"]
     elevated = c["bg_elevated"]
     hover = c["bg_hover"]
-    pressed = "#3A3A3E" if is_dark else "#E5E5EA"
+    pressed = "#272F40" if is_dark else "#E2E8F0"
     border = c["border_default"]
     border_strong = c["border_strong"]
-    border_hover = "#636366" if is_dark else "#8E8E93"
+    border_hover = "#4B5563" if is_dark else "#94A3B8"
     divider = c["divider"]
     text_primary = c["text_primary"]
     text_secondary = c["text_secondary"]
@@ -206,42 +206,46 @@ def generate_stylesheet(modo: str = "light") -> str:
     brand_pressed = c["accent_pressed"]
     brand_active = c["accent_active"]
     table_hdr = c["table_header"]
-    scroll_handle = "#48484A" if is_dark else "#D2D2D7"
-    scroll_hover = "#636366" if is_dark else "#8E8E93"
-    disabled_bg = "#1C1C1E" if is_dark else "#F5F5F7"
-    success_btn_bg = "#2C2C2E" if is_dark else "#1D1D1F"
-    success_btn_hover = "#323236" if is_dark else "#3A3A3C"
-    tooltip_bg = "#2C2C2E" if is_dark else "#1D1D1F"
-    tooltip_border = "1px solid #38383A" if is_dark else "none"
+    scroll_handle = "#374151" if is_dark else "#CBD5E1"
+    scroll_hover = "#4B5563" if is_dark else "#94A3B8"
+    disabled_bg = "#151922" if is_dark else "#F8FAFC"
+    success_btn_bg = "#27272A" if is_dark else "#18181B"
+    success_btn_hover = "#323238" if is_dark else "#27272A"
+    dark_act_bg = "#27272A" if is_dark else "#18181B"
+    dark_act_hover = "#323238" if is_dark else "#27272A"
+    dark_act_pressed = "#3F3F46" if is_dark else "#09090B"
+    dark_act_border = "#3F3F46" if is_dark else "#18181B"
+    tooltip_bg = "#1C2230" if is_dark else "#111827"
+    tooltip_border = "1px solid #2E3648" if is_dark else "none"
 
     # Tokens refinados Apple Dark / Light para tarjetas, opciones seleccionables, inputs y footers
-    card_border = "#2C2C2E" if is_dark else "#E5E5EA"
-    card_disabled_bg = "#18181A" if is_dark else "#FAFAFC"
-    card_disabled_border = "#262628" if is_dark else "#E5E5EA"
-    subcard_bg = "#242426" if is_dark else "#F5F5F7"
-    subcard_border = "#38383A" if is_dark else "#E5E5EA"
-    equipocard_bg = "#242426" if is_dark else "#FFFFFF"
-    opt_bg = "#242426" if is_dark else "#FFFFFF"
-    opt_border = "#38383A" if is_dark else "#E5E5EA"
-    opt_hover_bg = "#2C2C2E" if is_dark else "#F2F2F7"
-    opt_hover_border = "#52525B" if is_dark else "#D2D2D7"
-    opt_sel_bg = "#2A181C" if is_dark else "#FFFFFF"
-    opt_sel_hover_bg = "#321C21" if is_dark else "#FFF8F9"
-    opt_sel_border = "#F03E55" if is_dark else "#C8102E"
+    card_border = "#232938" if is_dark else "#E6E8EF"
+    card_disabled_bg = "#12161E" if is_dark else "#F8FAFC"
+    card_disabled_border = "#1F2533" if is_dark else "#E6E8EF"
+    subcard_bg = "#1C2230" if is_dark else "#F8FAFC"
+    subcard_border = "#2E3648" if is_dark else "#E6E8EF"
+    equipocard_bg = "#1C2230" if is_dark else "#FFFFFF"
+    opt_bg = "#1C2230" if is_dark else "#FFFFFF"
+    opt_border = "#2E3648" if is_dark else "#E6E8EF"
+    opt_hover_bg = "#202736" if is_dark else "#F8FAFC"
+    opt_hover_border = "#4B5563" if is_dark else "#CBD5E1"
+    opt_sel_bg = "#26161C" if is_dark else "#FFFFFF"
+    opt_sel_hover_bg = "#2E1A22" if is_dark else "#FFF8F9"
+    opt_sel_border = "#F43F5E" if is_dark else "#C8102E"
     opt_sel_title = "#FFFFFF" if is_dark else "#C8102E"
-    opt_desc = "#A1A1AA" if is_dark else "#6E6E73"
-    opt_sel_desc = "#D1D1D6" if is_dark else "#6E6E73"
-    opt_badge_bg = "#2C2C2E" if is_dark else "#F2F2F7"
-    opt_badge_fg = "#E5E5EA" if is_dark else "#6E6E73"
-    field_label_fg = "#D1D1D6" if is_dark else "#6E6E73"
-    input_border = "#3A3A3C" if is_dark else "#D2D2D7"
-    sep_color = "#2C2C2E" if is_dark else "#F2F2F7"
-    chip_bg = "#2C2C2E" if is_dark else "#F5F5F7"
-    chip_border = "#3A3A3C" if is_dark else "#D2D2D7"
-    chip_hover_bg = "#3A3A3E" if is_dark else "#E5E5EA"
-    cb_border = "#48484A" if is_dark else "#C7C7CC"
-    cb_disabled_border = "#38383A" if is_dark else "#E5E5EA"
-    patron_row_sel_bg = "#262629" if is_dark else "#F2F2F7"
+    opt_desc = "#9CA3AF" if is_dark else "#64748B"
+    opt_sel_desc = "#D1D5DB" if is_dark else "#64748B"
+    opt_badge_bg = "#1C2230" if is_dark else "#F1F5F9"
+    opt_badge_fg = "#E5E7EB" if is_dark else "#64748B"
+    field_label_fg = "#D1D5DB" if is_dark else "#64748B"
+    input_border = "#2E3648" if is_dark else "#D1D5DB"
+    sep_color = "#232938" if is_dark else "#EEF2F6"
+    chip_bg = "#1C2230" if is_dark else "#F8FAFC"
+    chip_border = "#2E3648" if is_dark else "#E2E8F0"
+    chip_hover_bg = "#272F40" if is_dark else "#F1F5F9"
+    cb_border = "#4B5563" if is_dark else "#CBD5E1"
+    cb_disabled_border = "#232938" if is_dark else "#E6E8EF"
+    patron_row_sel_bg = "#202736" if is_dark else "#F1F5F9"
     patron_row_sel_border = brand_active
 
     return f"""
@@ -272,7 +276,7 @@ QLabel {{
 QFrame[card="true"], QFrame#section_card {{
     background-color: {surface};
     border: 1px solid {card_border};
-    border-radius: 14px;
+    border-radius: 12px;
 }}
 QFrame[card="true"]:disabled, QFrame#section_card:disabled {{
     background-color: {card_disabled_bg};
@@ -502,9 +506,9 @@ QPushButton[variant="tableBtn"]:disabled {{
     border-color: {border};
 }}
 QPushButton#btn_action_capturar {{
-    background-color: {brand};
+    background-color: {dark_act_bg};
     color: #FFFFFF;
-    border: 1px solid {brand};
+    border: 1px solid {dark_act_border};
     border-radius: 6px;
     font-size: 11.5px;
     font-weight: 700;
@@ -512,13 +516,13 @@ QPushButton#btn_action_capturar {{
     min-height: 26px;
 }}
 QPushButton#btn_action_capturar:hover {{
-    background-color: {brand_hover};
-    border-color: {brand_hover};
+    background-color: {dark_act_hover};
+    border-color: {dark_act_border};
     color: #FFFFFF;
 }}
 QPushButton#btn_action_capturar:pressed {{
-    background-color: {brand_pressed};
-    border-color: {brand_pressed};
+    background-color: {dark_act_pressed};
+    border-color: {dark_act_pressed};
     color: #FFFFFF;
 }}
 QPushButton[variant="tableDanger"] {{
@@ -986,9 +990,9 @@ QPushButton[variant="overflow"]:hover {{
 
 /* Botón secundario compacto para celdas de tabla y acciones secundarias */
 QPushButton[variant="tableBtn"] {{
-    background-color: {"#242426" if is_dark else "#FFFFFF"};
-    color: {"#F5F5F7" if is_dark else "#1D1D1F"};
-    border: 1px solid {"#38383A" if is_dark else "#D2D2D7"};
+    background-color: {elevated if is_dark else "#FFFFFF"};
+    color: {text_primary};
+    border: 1px solid {border_strong};
     border-radius: 8px;
     padding: 6px 12px;
     font-size: 12px;
@@ -996,13 +1000,40 @@ QPushButton[variant="tableBtn"] {{
     min-height: 16px;
 }}
 QPushButton[variant="tableBtn"]:hover {{
-    background-color: {"#2C2C2E" if is_dark else "#F2F2F7"};
-    border-color: {"#636366" if is_dark else "#1D1D1F"};
+    background-color: {hover};
+    border-color: {border_hover};
 }}
 QPushButton[variant="tableBtn"]:pressed {{
-    background-color: {"#323236" if is_dark else "#E5E5EA"};
+    background-color: {pressed};
 }}
 QPushButton[variant="tableBtn"]:disabled {{
+    background-color: {disabled_bg};
+    color: {text_muted};
+    border-color: {border};
+}}
+
+/* Botón Carbón Ejecutivo (acciones de fila / Evaluar / Inspeccionar sin ruido rojo) */
+QPushButton[variant="darkAction"] {{
+    background-color: {dark_act_bg};
+    color: #FFFFFF;
+    border: 1px solid {dark_act_border};
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 24px;
+}}
+QPushButton[variant="darkAction"]:hover {{
+    background-color: {dark_act_hover};
+    border-color: {border_hover if is_dark else dark_act_hover};
+    color: #FFFFFF;
+}}
+QPushButton[variant="darkAction"]:pressed {{
+    background-color: {dark_act_pressed};
+    border-color: {dark_act_pressed};
+    color: #FFFFFF;
+}}
+QPushButton[variant="darkAction"]:disabled {{
     background-color: {disabled_bg};
     color: {text_muted};
     border-color: {border};

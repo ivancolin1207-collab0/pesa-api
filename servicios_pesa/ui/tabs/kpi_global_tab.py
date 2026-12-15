@@ -64,13 +64,25 @@ from services.ui_perf import SwrCache
 from ui.dialogs.kpi_matriz_dialogs import (
     AsignarPuestosRamasDialog,
     CriterioRubricaDialog,
+    EvidenciaFoliosErpDialog,
     GestionarMetricasDialog,
+    MedidorFormDialog,
     PersonalPuestosDialog,
     PuestoDialog,
     RamaDialog,
 )
 from ui.theme import PALETTE, show_toast, theme_manager
+from ui.widgets.kpi_charts import (
+    KpiBulletBarWidget,
+    KpiPillarRingWidget,
+    KpiTrendChartWidget,
+)
 from ui.widgets.organigrama_canvas import OrganigramaTabWidget
+
+try:
+    from kpi_telemetria_engine import calcular_kpi_numerico as _calc_kpi_numerico
+except Exception:
+    _calc_kpi_numerico = None
 
 logger = logging.getLogger("ui.kpi_global_tab")
 
@@ -563,7 +575,10 @@ class KpiGlobalTab(QWidget):
         self._responsive_profile: str = "standard"
         self._is_compact: bool = False
         self._detail_lbl_name: Optional[QLabel] = None
-        self._detail_ring: Optional[_ComplianceRingWidget] = None
+        self._detail_ring: Optional[KpiPillarRingWidget] = None
+        self._eval_telemetria_data: Optional[Dict[str, Any]] = None
+        self._detail_telemetria_cache: Dict[tuple[int, str], Dict[str, Any]] = {}
+        self._pending_evidencia_open: Optional[tuple[int, str, str, bool]] = None
 
         self._build_ui()
         self.apply_theme()
@@ -817,10 +832,10 @@ class KpiGlobalTab(QWidget):
         kpi_row = QHBoxLayout()
         self._tablero_kpi_row = kpi_row
         kpi_row.setSpacing(8)
-        self._card_prom = _KpiSummaryCard("Cumplimiento Equipo")
-        self._card_mejor = _KpiSummaryCard("Mejor Desempeño")
-        self._card_cob = _KpiSummaryCard("Cobertura Evaluaciones")
-        self._card_sem = _KpiSummaryCard("Semáforo Global")
+        self._card_prom = _KpiSummaryCard("Cumplimiento Global")
+        self._card_mejor = _KpiSummaryCard("Datos Duros ERP (Auto)")
+        self._card_cob = _KpiSummaryCard("Índice de Objetividad")
+        self._card_sem = _KpiSummaryCard("Cobertura & Semáforo")
         for crd in (self._card_prom, self._card_mejor, self._card_cob, self._card_sem):
             kpi_row.addWidget(crd, 1)
         lay.addLayout(kpi_row)
@@ -979,6 +994,12 @@ class KpiGlobalTab(QWidget):
         self._lbl_paso1_badge.setProperty("pesa_skip_qss_adapt", True)
         self._lbl_paso1_badge.setFixedHeight(24)
 
+        self._btn_add_medidor_num = QPushButton("+ Medidor Numérico")
+        self._btn_add_medidor_num.setFixedHeight(32)
+        self._btn_add_medidor_num.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_add_medidor_num.setToolTip("Agregar un indicador numérico Real vs. Meta para este colaborador/puesto")
+        self._btn_add_medidor_num.clicked.connect(self._on_eval_agregar_medidor_numerico)
+
         self._btn_eval_metricas = QPushButton("⚙ Métricas / + Medidor")
         self._btn_eval_metricas.setFixedHeight(32)
         self._btn_eval_metricas.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -992,6 +1013,7 @@ class KpiGlobalTab(QWidget):
         paso1_hdr.addWidget(self._lbl_paso1_title)
         paso1_hdr.addWidget(self._lbl_paso1_badge)
         paso1_hdr.addStretch(1)
+        paso1_hdr.addWidget(self._btn_add_medidor_num)
         paso1_hdr.addWidget(self._btn_eval_metricas)
         paso1_hdr.addWidget(self._btn_definir_puestos)
         ctx_lay.addLayout(paso1_hdr)
@@ -1108,6 +1130,30 @@ class KpiGlobalTab(QWidget):
         form_lay.setContentsMargins(0, 0, 2, 0)
         form_lay.setSpacing(10)
 
+        self._eval_erp_card = QFrame()
+        self._eval_erp_card.setObjectName("kg_erp_eval_card")
+        erp_cl = QVBoxLayout(self._eval_erp_card)
+        erp_cl.setContentsMargins(14, 10, 14, 10)
+        erp_cl.setSpacing(6)
+        erp_hdr = QHBoxLayout()
+        erp_hdr.setSpacing(8)
+        self._lbl_eval_erp_title = QLabel("Pilar 1 · Datos Automáticos ERP (Lectura Directa)")
+        self._lbl_eval_erp_title.setStyleSheet("font-size: 12.5px; font-weight: 700; border: none;")
+        self._lbl_eval_erp_badge = QLabel("Cargando...")
+        self._lbl_eval_erp_badge.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_eval_ver_folios = QPushButton("🔍 Ver / Justificar Folios ERP")
+        self._btn_eval_ver_folios.setFixedHeight(26)
+        self._btn_eval_ver_folios.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_eval_ver_folios.clicked.connect(self._on_eval_ver_folios_erp)
+        erp_hdr.addWidget(self._lbl_eval_erp_title, 1)
+        erp_hdr.addWidget(self._lbl_eval_erp_badge)
+        erp_hdr.addWidget(self._btn_eval_ver_folios)
+        erp_cl.addLayout(erp_hdr)
+        self._eval_erp_bars_lay = QVBoxLayout()
+        self._eval_erp_bars_lay.setSpacing(5)
+        erp_cl.addLayout(self._eval_erp_bars_lay)
+        form_lay.addWidget(self._eval_erp_card)
+
         self._eval_ramas_lay = QVBoxLayout()
         self._eval_ramas_lay.setSpacing(10)
         form_lay.addLayout(self._eval_ramas_lay)
@@ -1126,11 +1172,18 @@ class KpiGlobalTab(QWidget):
 
         obs_col = QVBoxLayout()
         obs_col.setSpacing(4)
-        lbl_obs = QLabel("Observaciones / Plan de acción (opcional)")
-        lbl_obs.setStyleSheet("font-size: 11.5px; font-weight: 700;")
+        lbl_plan = QLabel("Acuerdo / Plan de acción del periodo")
+        lbl_plan.setStyleSheet("font-size: 11px; font-weight: 700;")
+        self._inp_e_plan_accion = QLineEdit()
+        self._inp_e_plan_accion.setFixedHeight(30)
+        self._inp_e_plan_accion.setPlaceholderText("Compromiso concreto, fecha y responsable de seguimiento...")
+        lbl_obs = QLabel("Observaciones adicionales (opcional)")
+        lbl_obs.setStyleSheet("font-size: 11px; font-weight: 700;")
         self._inp_e_obs = QPlainTextEdit()
-        self._inp_e_obs.setFixedHeight(64)
-        self._inp_e_obs.setPlaceholderText("Anota acuerdos de capacitación, fortalezas destacadas o seguimiento...")
+        self._inp_e_obs.setFixedHeight(52)
+        self._inp_e_obs.setPlaceholderText("Anota acuerdos de capacitación, fortalezas destacadas o contexto...")
+        obs_col.addWidget(lbl_plan)
+        obs_col.addWidget(self._inp_e_plan_accion)
         obs_col.addWidget(lbl_obs)
         obs_col.addWidget(self._inp_e_obs)
         ol.addLayout(obs_col, 1)
@@ -1177,7 +1230,7 @@ class KpiGlobalTab(QWidget):
 
         ring_row = QHBoxLayout()
         ring_row.addStretch()
-        self._eval_ring = _ComplianceRingWidget(116, right_body)
+        self._eval_ring = KpiPillarRingWidget(116, right_body)
         ring_row.addWidget(self._eval_ring)
         ring_row.addStretch()
         ll.addLayout(ring_row)
@@ -1185,6 +1238,11 @@ class KpiGlobalTab(QWidget):
         self._lbl_live_stats = QLabel("Prom. Global: —  ·  NR: —  ·  0 / 0 criterios")
         self._lbl_live_stats.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ll.addWidget(self._lbl_live_stats)
+
+        self._lbl_live_duros = QLabel("Datos duros: 0% · Solo competencias")
+        self._lbl_live_duros.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_live_duros.setStyleSheet("font-size: 10.5px; font-weight: 600;")
+        ll.addWidget(self._lbl_live_duros)
 
         self._lbl_live_sem = QLabel("Sin calificaciones")
         self._lbl_live_sem.setProperty("pesa_skip_qss_adapt", True)
@@ -1621,6 +1679,20 @@ class KpiGlobalTab(QWidget):
             "estado_colab",
             lambda: self._repo.obtener_estado_colaborador(int(eid), periodo=per),
         )
+        self._cargar_eval_telemetria_async()
+
+    def _cargar_eval_telemetria_async(self) -> None:
+        eid = self._cmb_e_colab.currentData()
+        if eid is None or not hasattr(self._repo, "obtener_telemetria"):
+            return
+        per = self._cmb_e_periodo.currentText().strip() or ahora_mexico_naive().strftime("%Y-%m")
+        pid = self._eval_puesto_id
+        self._run_bg(
+            "eval_telemetria",
+            lambda x_eid=int(eid), x_per=per, x_pid=pid: self._repo.obtener_telemetria(
+                x_eid, periodo=x_per, puesto_id=x_pid
+            ),
+        )
 
     def _on_subtab_changed(self, idx: int) -> None:
         if idx == 0:
@@ -1681,6 +1753,19 @@ class KpiGlobalTab(QWidget):
             self._apply_tablero_data(res)
         elif tag == "estado_colab" and isinstance(res, dict):
             self._apply_estado_colaborador(res)
+        elif tag == "eval_telemetria" and isinstance(res, dict):
+            self._eval_telemetria_data = res
+            self._refresh_eval_telemetria_box()
+            self._recalcular_live_eval()
+        elif tag == "evidencia_dialog" and isinstance(res, dict):
+            pending = self._pending_evidencia_open
+            self._pending_evidencia_open = None
+            if pending is not None:
+                p_eid, p_nom, p_per, p_just = pending
+                self._detail_telemetria_cache[(int(p_eid), str(p_per))] = res
+                self._launch_evidencia_dialog(
+                    int(p_eid), str(p_nom), str(p_per), res, can_justify=bool(p_just)
+                )
         elif tag == "save_puestos" and isinstance(res, dict):
             if isinstance(res.get("matriz"), dict):
                 self._apply_matriz_data(res["matriz"])
@@ -1844,25 +1929,41 @@ class KpiGlobalTab(QWidget):
         kpis = data.get("kpis") or {}
         prom_cump = float(kpis.get("promedio_cumplimiento") or 0.0)
         prom_esc = float(kpis.get("promedio_escala") or 0.0)
+        delta_m = kpis.get("delta_mes_anterior")
+        erp_avg = kpis.get("cumplimiento_erp_promedio")
+        idx_obj = float(kpis.get("indice_objetividad") or 0.0)
         mejor = kpis.get("mejor_desempeno") or {}
         cob = kpis.get("cobertura_puestos") or {}
         sem = kpis.get("semaforo_global") or {}
 
-        col_prom = c["green"] if prom_cump >= 100.0 else (c["amber"] if prom_cump >= 85.0 else c["red"])
-        self._card_prom.set_data(f"{prom_cump:.1f}%", f"Promedio global: {prom_esc:.2f} / 5.00", col_prom)
-        self._card_mejor.set_data(str(mejor.get("texto") or "Sin datos"), "Líder de cumplimiento del periodo", c["green"] if float(mejor.get("cumplimiento") or 0) >= 100 else c["tp"])
+        col_prom = c["green"] if prom_cump >= 90.0 else (c["amber"] if prom_cump >= 75.0 else c["red"])
+        delta_txt = f" ({float(delta_m):+.1f}%)" if delta_m is not None else ""
+        self._card_prom.set_data(
+            f"{prom_cump:.1f}%{delta_txt}",
+            f"Escala: {prom_esc:.2f}/5 · Líder: {mejor.get('texto', 'Sin datos')}",
+            col_prom,
+        )
+
+        if erp_avg is not None:
+            erp_f = float(erp_avg)
+            erp_col = c["green"] if erp_f >= 95.0 else (c["amber"] if erp_f >= 75.0 else c["red"])
+            self._card_mejor.set_data(f"{erp_f:.1f}%", "Telemetría automática verificada ERP", erp_col)
+        else:
+            self._card_mejor.set_data("Sin muestra", "Sin órdenes ERP cerradas del periodo", c["ts"])
+
+        self._card_cob.set_data(
+            f"{idx_obj:.0f}%",
+            "Peso datos duros (ERP Auto + Real/Meta)",
+            "#2563EB" if idx_obj >= 50.0 else c["amber"],
+        )
+
         n_ev_p = int(cob.get("evaluados") or 0)
         n_as_p = int(cob.get("asignados") or 0)
-        self._card_cob.set_data(
-            f"{n_ev_p} / {n_as_p} puestos",
-            f"{int(cob.get('colaboradores_evaluados') or 0)} de {int(cob.get('total_colaboradores') or 0)} colaboradores evaluados",
-            c["green"] if n_as_p > 0 and n_ev_p >= n_as_p else c["amber"],
-        )
         mv = float(sem.get("meta_verde") or 100.0)
         ma = float(sem.get("meta_amarillo") or 85.0)
         self._card_sem.set_data(
             f"{int(sem.get('verde') or 0)}V · {int(sem.get('amarillo') or 0)}A · {int(sem.get('rojo') or 0)}R",
-            f"Verde ≥ {mv:g}% · Amarillo ≥ {ma:g}% · Pendientes: {int(sem.get('pendientes') or 0)}",
+            f"Puestos {n_ev_p}/{n_as_p} · Pend: {int(sem.get('pendientes') or 0)} (V≥{mv:g}% A≥{ma:g}%)",
             c["red"] if int(sem.get("rojo") or 0) > 0 else (c["amber"] if int(sem.get("amarillo") or 0) > 0 else c["green"]),
         )
 
@@ -2165,24 +2266,39 @@ class KpiGlobalTab(QWidget):
             lbl_pdf.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 600;")
             info_col.addWidget(lbl_pdf)
 
-        ring_sz = 76 if getattr(self, "_is_compact", False) else 90
-        ring = _ComplianceRingWidget(ring_sz, getattr(self, "_detail_body", self._detail_card))
+        ring_sz = 78 if getattr(self, "_is_compact", False) else 94
+        ring = KpiPillarRingWidget(ring_sz, getattr(self, "_detail_body", self._detail_card))
         self._detail_ring = ring
         if active_pd is not None:
             if active_pd.get("estado") == "EVALUADO":
-                ring.set_value(
-                    float(active_pd.get("porcentaje_cumplimiento") or 0.0),
-                    f"{float(active_pd.get('promedio_global') or 0.0):.2f}/5",
-                    str(active_pd.get("semaforo") or "ROJO"),
+                ring.set_pillar_data(
+                    cumplimiento=float(active_pd.get("porcentaje_cumplimiento") or 0.0),
+                    promedio_5=float(active_pd.get("promedio_global") or 0.0),
+                    semaforo=str(active_pd.get("semaforo") or "ROJO"),
+                    score_erp=active_pd.get("score_erp"),
+                    score_numerico=active_pd.get("score_numerico"),
+                    score_comp=active_pd.get("score_comp"),
+                    pct_datos_duros=float(active_pd.get("porcentaje_datos_duros") or 0.0),
                 )
             else:
-                ring.set_value(0.0, "Pendiente", "SIN_DATOS")
+                ring.set_pillar_data(
+                    cumplimiento=0.0,
+                    promedio_5=0.0,
+                    semaforo="SIN_DATOS",
+                    score_erp=row.get("score_erp"),
+                    label_sub="Pendiente",
+                )
         else:
             ev_cnt = int(rcob.get("evaluados") or 0)
-            ring.set_value(
-                float(row.get("cumplimiento_consolidado") or 0.0),
-                f"{float(row.get('promedio_consolidado') or 0.0):.2f}/5" if ev_cnt > 0 else "Sin eval.",
-                str(row.get("semaforo_consolidado") or "SIN_DATOS"),
+            ring.set_pillar_data(
+                cumplimiento=float(row.get("cumplimiento_consolidado") or 0.0),
+                promedio_5=float(row.get("promedio_consolidado") or 0.0),
+                semaforo=str(row.get("semaforo_consolidado") or "SIN_DATOS"),
+                score_erp=row.get("score_erp"),
+                score_numerico=row.get("score_numerico"),
+                score_comp=row.get("score_comp"),
+                pct_datos_duros=float(row.get("indice_objetividad") or 0.0),
+                label_sub=f"{float(row.get('promedio_consolidado') or 0.0):.2f}/5" if ev_cnt > 0 else "Sin eval.",
             )
 
         top_box.addLayout(info_col, 1)
@@ -2197,6 +2313,21 @@ class KpiGlobalTab(QWidget):
             if active_pd is not None
             else (int(puestos_det[0]["puesto_id"]) if puestos_det else None)
         )
+        per_str = (
+            str(self._cmb_t_periodo.currentData() or self._cmb_t_periodo.currentText() or "").strip()
+            or ahora_mexico_naive().strftime("%Y-%m")
+        )
+        colab_nom = str(row.get("nombre") or "Colaborador")
+        if hasattr(self._repo, "obtener_telemetria"):
+            btn_evid = QPushButton("🔍 Ver Evidencia ERP")
+            btn_evid.setFixedHeight(28)
+            btn_evid.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_evid.clicked.connect(
+                lambda _=False, x_eid=eid, x_nom=colab_nom, x_per=per_str, x_j=can_eval: self._abrir_evidencia_erp(
+                    x_eid, x_nom, x_per, can_justify=x_j
+                )
+            )
+            act_row.addWidget(btn_evid)
         if can_perf:
             emp_obj = next((p for p in self._personal if int(p["id"]) == eid), None)
             btn_def_d = QPushButton("✎ Definir Puestos")
@@ -2216,7 +2347,13 @@ class KpiGlobalTab(QWidget):
             btn_ev_top.setProperty("pesa_skip_qss_adapt", True)
             btn_ev_top.setFixedHeight(28)
             btn_ev_top.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_ev_top.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }")
+            _is_d = c["is_dark"] == "1"
+            btn_ev_top.setStyleSheet(
+                f"QPushButton {{ background: {'#27272A' if _is_d else '#18181B'}; color: #FFFFFF;"
+                f" border: 1px solid {'#3F3F46' if _is_d else '#18181B'}; border-radius: 7px;"
+                " padding: 0 12px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background: #323238; }"
+            )
             btn_ev_top.clicked.connect(lambda _=False, x_eid=eid, x_pid=target_puesto_id: self._ir_a_evaluar(x_eid, x_pid))
             act_row.addWidget(btn_ev_top)
         if act_row.count() > 1:
@@ -2258,6 +2395,39 @@ class KpiGlobalTab(QWidget):
             pills_row.addWidget(bp)
         pills_row.addStretch()
         self._detail_root_lay.addLayout(pills_row)
+
+        # Desglose de 3 Pilares Data-Driven (Bullet Bars nativas QPainter)
+        src_obj = active_pd if active_pd is not None else row
+        pil_box = QFrame()
+        pil_box.setProperty("pesa_skip_qss_adapt", True)
+        pil_box.setStyleSheet(f"QFrame {{ background: {c['elevated']}; border: 1px solid {c['border']}; border-radius: 9px; }}")
+        p_lay = QVBoxLayout(pil_box)
+        p_lay.setContentsMargins(10, 8, 10, 8)
+        p_lay.setSpacing(4)
+        lbl_pb = QLabel("Desglose Ejecutivo de 3 Pilares")
+        lbl_pb.setStyleSheet(f"color: {c['ts']}; font-size: 10.5px; font-weight: 700; border: none;")
+        p_lay.addWidget(lbl_pb)
+
+        sc_erp = src_obj.get("score_erp")
+        sc_num = src_obj.get("score_numerico")
+        sc_cmp = src_obj.get("score_comp")
+        for b_tit, b_val, b_meta, b_src, b_det in (
+            ("Pilar 1 · Telemetría Automática ERP", sc_erp, 95.0, "AUTO", "Órdenes cerradas, calidad PDF y SLA en vivo"),
+            ("Pilar 2 · Metas Numéricas Real vs. Meta", sc_num, 90.0, "META", "KPIs cuantitativos verificables del periodo"),
+            ("Pilar 3 · Competencias Matriz NR", sc_cmp, 90.0, "NR", "Evaluación por niveles 1–5 con evidencia"),
+        ):
+            bb = KpiBulletBarWidget(pil_box)
+            bb.set_compact(True)
+            bb.set_indicator(b_tit, float(b_val) if b_val is not None else None, meta_pct=b_meta, detalle_texto=b_det, sin_muestra=(b_val is None), badge_fuente=b_src)
+            p_lay.addWidget(bb)
+        self._detail_root_lay.addWidget(pil_box)
+
+        # Gráfica de tendencia histórica a 6 meses
+        tend_pts = list(row.get("tendencia_6m") or [])
+        trend_w = KpiTrendChartWidget(height_px=136 if getattr(self, "_is_compact", False) else 154, parent=self._detail_card)
+        trend_w.set_compact(bool(getattr(self, "_is_compact", False)))
+        trend_w.set_series(tend_pts, meta_pct=90.0)
+        self._detail_root_lay.addWidget(trend_w)
 
         def _add_criterios_preview(parent_lay: QVBoxLayout, pd_obj: Dict[str, Any], x_pid: int) -> None:
             cres = pd_obj.get("criterios_resumen") or {}
@@ -2325,7 +2495,13 @@ class KpiGlobalTab(QWidget):
                         btn_ev.setProperty("pesa_skip_qss_adapt", True)
                         btn_ev.setFixedHeight(25)
                         btn_ev.setCursor(Qt.CursorShape.PointingHandCursor)
-                        btn_ev.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 6px; padding: 0 10px; font-size: 11px; font-weight: 700; }")
+                        _is_d = c["is_dark"] == "1"
+                        btn_ev.setStyleSheet(
+                            f"QPushButton {{ background: {'#27272A' if _is_d else '#18181B'}; color: #FFFFFF;"
+                            f" border: 1px solid {'#3F3F46' if _is_d else '#18181B'}; border-radius: 6px;"
+                            " padding: 0 10px; font-size: 11px; font-weight: 700; }"
+                            "QPushButton:hover { background: #323238; }"
+                        )
                         btn_ev.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
                         h_r.addWidget(btn_ev)
                     cl.addLayout(h_r)
@@ -2360,7 +2536,13 @@ class KpiGlobalTab(QWidget):
                     btn_go.setProperty("pesa_skip_qss_adapt", True)
                     btn_go.setFixedHeight(32)
                     btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
-                    btn_go.setStyleSheet("QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 700; }")
+                    _is_d = c["is_dark"] == "1"
+                    btn_go.setStyleSheet(
+                        f"QPushButton {{ background: {'#27272A' if _is_d else '#18181B'}; color: #FFFFFF;"
+                        f" border: 1px solid {'#3F3F46' if _is_d else '#18181B'}; border-radius: 8px;"
+                        " padding: 0 14px; font-size: 12px; font-weight: 700; }"
+                        "QPushButton:hover { background: #323238; }"
+                    )
                     btn_go.clicked.connect(lambda _=False, x_eid=eid, x_pid=pid: self._ir_a_evaluar(x_eid, x_pid))
                     btn_row.addWidget(btn_go)
                 btn_row.addStretch()
@@ -2401,8 +2583,17 @@ class KpiGlobalTab(QWidget):
                         tbl_d.setRowHeight(i_d, 28)
                         val = d.get("valor_numerico")
                         nr = float(d.get("nivel_requerido_snap") or 4.0)
-                        tbl_d.setItem(i_d, 0, QTableWidgetItem(str(d.get("criterio_nombre") or "")))
-                        tbl_d.setItem(i_d, 1, QTableWidgetItem("N/A" if val is None else f"{float(val):g}"))
+                        it_nom = QTableWidgetItem(str(d.get("criterio_nombre") or ""))
+                        ev_txt = str(d.get("evidencia_texto") or d.get("comentario") or "").strip()
+                        if ev_txt:
+                            it_nom.setToolTip(f"Evidencia: {ev_txt}")
+                        tbl_d.setItem(i_d, 0, it_nom)
+                        v_real = d.get("valor_real")
+                        v_meta = d.get("valor_meta")
+                        if v_real is not None and v_meta is not None:
+                            tbl_d.setItem(i_d, 1, QTableWidgetItem(f"{float(v_real):g}/{float(v_meta):g}"))
+                        else:
+                            tbl_d.setItem(i_d, 1, QTableWidgetItem("N/A" if val is None else f"{float(val):g}"))
                         tbl_d.setItem(i_d, 2, QTableWidgetItem(f"{nr:g}"))
                         if val is None:
                             gap_txt = "—"
@@ -2485,6 +2676,147 @@ class KpiGlobalTab(QWidget):
         pid = self._eval_puesto_id
         if eid is not None and pid is not None:
             self._abrir_gestionar_metricas(int(eid), int(pid))
+
+    def _on_eval_agregar_medidor_numerico(self) -> None:
+        eid = self._cmb_e_colab.currentData()
+        pid = self._eval_puesto_id
+        if eid is None or pid is None:
+            return
+        if not self._can_edit_metricas_for(int(eid)):
+            QMessageBox.warning(self, "Permiso requerido", "No tienes permiso para agregar medidores a este colaborador.")
+            return
+        puestos_est = list((self._estado_colab or {}).get("puestos") or [])
+        p_st = next((p for p in puestos_est if int(p["puesto_id"]) == int(pid)), None) or {}
+        ramas = [r for r in (p_st.get("ramas") or []) if r.get("activo", True)]
+        if not ramas:
+            p_obj = self._puestos_by_id.get(int(pid)) or {}
+            ramas = [r for r in (p_obj.get("ramas") or []) if r.get("activo", True)]
+        if not ramas:
+            QMessageBox.information(self, "Sin ramas", "Este puesto aún no tiene ramas configuradas.")
+            return
+        emp = next((p for p in self._personal if int(p["id"]) == int(eid)), None) or {}
+        colab_nom = str(emp.get("nombre_completo") or self._cmb_e_colab.currentText() or "Colaborador")
+        puesto_nom = str(p_st.get("nombre") or (self._puestos_by_id.get(int(pid)) or {}).get("nombre") or "Puesto")
+        dlg = MedidorFormDialog(
+            colaborador_nombre=colab_nom,
+            puesto_nombre=puesto_nom,
+            ramas=ramas,
+            is_admin=self._is_admin_user(),
+            criterio=None,
+            preset_tipo="NUMERICO_META",
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.resultado_payload:
+            payload = dlg.resultado_payload
+            self._run_bg("admin_save", lambda: self._repo.crear_metrica(int(eid), int(pid), payload))
+
+    def _on_eval_ver_folios_erp(self) -> None:
+        eid = self._cmb_e_colab.currentData()
+        if eid is None:
+            return
+        per = self._cmb_e_periodo.currentText().strip() or ahora_mexico_naive().strftime("%Y-%m")
+        nom = self._cmb_e_colab.currentText().strip() or "Colaborador"
+        can_j = self._can_eval_for(int(eid))
+        if isinstance(self._eval_telemetria_data, dict) and int(self._eval_telemetria_data.get("personal_id") or -1) == int(eid) and str(self._eval_telemetria_data.get("periodo") or "") == per:
+            self._launch_evidencia_dialog(int(eid), nom, per, self._eval_telemetria_data, can_justify=can_j)
+        else:
+            self._abrir_evidencia_erp(int(eid), nom, per, can_justify=can_j)
+
+    def _abrir_evidencia_erp(self, personal_id: int, colab_nom: str, periodo: str, *, can_justify: bool = True) -> None:
+        if not hasattr(self._repo, "obtener_telemetria"):
+            return
+        self._pending_evidencia_open = (int(personal_id), str(colab_nom), str(periodo), bool(can_justify))
+        self._run_bg(
+            "evidencia_dialog",
+            lambda x_eid=int(personal_id), x_per=str(periodo): self._repo.obtener_telemetria(x_eid, periodo=x_per),
+        )
+
+    def _launch_evidencia_dialog(
+        self,
+        personal_id: int,
+        colab_nom: str,
+        periodo: str,
+        data: Dict[str, Any],
+        *,
+        can_justify: bool = True,
+    ) -> None:
+        dlg = EvidenciaFoliosErpDialog(
+            repo=self._repo,
+            personal_id=int(personal_id),
+            colab_nombre=str(colab_nom),
+            periodo=str(periodo),
+            data=data,
+            can_justify=bool(can_justify),
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.hubo_cambios:
+            self._detail_telemetria_cache.pop((int(personal_id), str(periodo)), None)
+            self._swr.invalidate(drop_data=True)
+            self._cargar_eval_telemetria_async()
+            self._cargar_tablero_async()
+
+    def _refresh_eval_telemetria_box(self) -> None:
+        if not hasattr(self, "_eval_erp_bars_lay"):
+            return
+        _clear_layout(self._eval_erp_bars_lay)
+        c = _theme_colors()
+        tel = self._eval_telemetria_data
+        if not isinstance(tel, dict):
+            self._lbl_eval_erp_badge.setText("Sincronizando...")
+            self._lbl_eval_erp_badge.setStyleSheet(
+                f"background: {c['elevated']}; color: {c['ts']}; border: 1px solid {c['border']};"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+            )
+            lbl_e = QLabel("Consultando telemetría ERP automática del periodo (OS, Calidad PDF, SLA envío)...")
+            lbl_e.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; border: none;")
+            self._eval_erp_bars_lay.addWidget(lbl_e)
+            return
+
+        sc = tel.get("score_erp")
+        sin_m = bool(tel.get("sin_muestra"))
+        if sin_m or sc is None:
+            self._lbl_eval_erp_badge.setText("Sin muestra ERP")
+            self._lbl_eval_erp_badge.setStyleSheet(
+                f"background: {c['elevated']}; color: {c['ts']}; border: 1px solid {c['border']};"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            sc_f = float(sc)
+            b_bg = c["green_bg"] if sc_f >= 95.0 else (c["amber_bg"] if sc_f >= 75.0 else c["red_bg"])
+            b_fg = c["green_fg"] if sc_f >= 95.0 else (c["amber_fg"] if sc_f >= 75.0 else c["red_fg"])
+            self._lbl_eval_erp_badge.setText(f"Score ERP: {sc_f:.1f}%")
+            self._lbl_eval_erp_badge.setStyleSheet(
+                f"background: {b_bg}; color: {b_fg}; border: 1px solid {c['border']};"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+
+        inds = list(tel.get("indicadores") or [])
+        if not inds:
+            lbl_none = QLabel("Sin indicadores automáticos ERP asignados a este perfil (solo métricas cuantitativas y competencias).")
+            lbl_none.setWordWrap(True)
+            lbl_none.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; border: none;")
+            self._eval_erp_bars_lay.addWidget(lbl_none)
+            return
+
+        for ind in inds[:6]:
+            num = int(ind.get("numerador") or 0)
+            den = int(ind.get("denominador") or 0)
+            exc_c = int(ind.get("excepciones_count") or 0)
+            det_t = f"{num}/{den} folios cumplidos" + (f" · {exc_c} justif." if exc_c > 0 else "")
+            if ind.get("formula_texto"):
+                det_t += f" · {ind['formula_texto']}"
+            bb = KpiBulletBarWidget(self._eval_erp_card)
+            bb.set_compact(bool(getattr(self, "_is_compact", False)))
+            bb.set_indicator(
+                str(ind.get("nombre") or ind.get("clave") or "ERP"),
+                float(ind["porcentaje"]) if ind.get("porcentaje") is not None else None,
+                meta_pct=float(ind.get("meta") or 95.0),
+                detalle_texto=det_t,
+                sin_muestra=bool(ind.get("sin_muestra")),
+                badge_fuente="AUTO",
+            )
+            self._eval_erp_bars_lay.addWidget(bb)
 
     def _abrir_gestionar_metricas(self, personal_id: int, puesto_id: Optional[int] = None) -> None:
         if not self._can_edit_metricas_for(personal_id):
@@ -2779,8 +3111,13 @@ class KpiGlobalTab(QWidget):
 
         self._btn_definir_puestos.setVisible(can_perf)
         self._btn_eval_metricas.setVisible(can_met and self._eval_puesto_id is not None)
+        if hasattr(self, "_btn_add_medidor_num"):
+            self._btn_add_medidor_num.setVisible(can_met and self._eval_puesto_id is not None)
+        if hasattr(self, "_btn_eval_ver_folios"):
+            self._btn_eval_ver_folios.setVisible(hasattr(self._repo, "obtener_telemetria"))
         self._btn_warn_definir.setVisible(can_perf)
         self._btn_empty_definir.setVisible(can_perf)
+        self._refresh_eval_telemetria_box()
 
         if not puestos_est:
             self._paso1_warn_banner.setVisible(False)
@@ -2832,6 +3169,7 @@ class KpiGlobalTab(QWidget):
         self._pending_load_details = None
         self._render_eval_puesto_pills()
         self._render_eval_ramas_form()
+        self._cargar_eval_telemetria_async()
 
     def _render_eval_ramas_form(self) -> None:
         _clear_layout(self._eval_ramas_lay)
@@ -2864,12 +3202,16 @@ class KpiGlobalTab(QWidget):
                 if qd.isValid():
                     self._date_e.setDate(qd)
             self._inp_e_folio.setText(str(ev_existing.get("folio_referencia") or ""))
+            if hasattr(self, "_inp_e_plan_accion"):
+                self._inp_e_plan_accion.setText(str(ev_existing.get("plan_accion") or ""))
             self._inp_e_obs.setPlainText(str(ev_existing.get("observaciones") or ""))
             for d in ev_existing.get("detalles") or []:
                 if d.get("criterio_id") is not None:
                     det_existing[int(d["criterio_id"])] = d
         else:
             self._editing_eval_id = None
+            if hasattr(self, "_inp_e_plan_accion"):
+                self._inp_e_plan_accion.clear()
             self._inp_e_obs.clear()
 
         self._lbl_live_puesto.setText(f"{p_st['nombre']} · {p_st.get('area', '')}")
@@ -2918,6 +3260,8 @@ class KpiGlobalTab(QWidget):
                 rub = _parse_rubrica(cr)
                 pre = det_existing.get(cid)
                 pre_val = pre.get("valor_numerico") if pre else None
+                tipo_med = str(cr.get("tipo_medicion") or ("AUTO_ERP" if cr.get("clave_telemetria") else "COMPETENCIA_NR")).strip().upper()
+                req_ev = bool(cr.get("requiere_evidencia", True))
 
                 row_w = _CriterioRowFrame(cid)
                 row_w.setProperty("pesa_skip_qss_adapt", True)
@@ -2930,10 +3274,10 @@ class KpiGlobalTab(QWidget):
                 main_rl.setContentsMargins(14, 12, 14, 12)
                 main_rl.setSpacing(14)
 
-                # Columna izquierda (nombre + descripción del nivel elegido)
+                # Columna izquierda (nombre + descripción del nivel elegido + evidencia)
                 info_l = QVBoxLayout()
                 info_l.setContentsMargins(0, 0, 0, 0)
-                info_l.setSpacing(3)
+                info_l.setSpacing(4)
                 lbl_cn = QLabel(str(cr.get("nombre") or ""))
                 lbl_cn.setWordWrap(True)
                 lbl_cn.setStyleSheet(f"color: {c['tp']}; font-size: 13px; font-weight: 600; border: none;")
@@ -2943,80 +3287,191 @@ class KpiGlobalTab(QWidget):
                 lbl_rub_live.setWordWrap(True)
                 lbl_rub_live.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
                 info_l.addWidget(lbl_rub_live)
+
+                ev_inp: Optional[QLineEdit] = None
+                lbl_ev_req: Optional[QLabel] = None
+                if tipo_med != "AUTO_ERP":
+                    ev_row = QHBoxLayout()
+                    ev_row.setContentsMargins(0, 2, 0, 0)
+                    ev_row.setSpacing(6)
+                    ev_inp = QLineEdit(str((pre or {}).get("evidencia_texto") or (pre or {}).get("comentario") or ""))
+                    ev_inp.setProperty("pesa_skip_qss_adapt", True)
+                    ev_inp.setFixedHeight(26)
+                    ev_inp.setPlaceholderText(
+                        "Evidencia concreta del periodo (obligatoria si < NR o = 5, mín. 8 car.)..."
+                        if tipo_med == "COMPETENCIA_NR"
+                        else "Fuente o respaldo del valor numérico (opcional)..."
+                    )
+                    ev_inp.textChanged.connect(lambda _t, x_cid=cid: self._on_evidencia_text_changed(x_cid))
+                    ev_row.addWidget(ev_inp, 1)
+                    lbl_ev_req = QLabel("")
+                    lbl_ev_req.setVisible(False)
+                    ev_row.addWidget(lbl_ev_req)
+                    info_l.addLayout(ev_row)
+
                 main_rl.addLayout(info_l, 1)
 
-                # Columna derecha fija: NR + botones 1..5 + botón N/A amplio (50x32, jamás recortado)
+                # Columna derecha: según tipo_medicion (AUTO_ERP / NUMERICO_META / COMPETENCIA_NR)
                 ctrl_lay = QHBoxLayout()
                 ctrl_lay.setContentsMargins(0, 0, 0, 0)
                 ctrl_lay.setSpacing(6)
                 ctrl_lay.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-                lbl_nr = QLabel(f"NR: {nr:g}")
-                lbl_nr.setProperty("pesa_skip_qss_adapt", True)
-                lbl_nr.setFixedSize(48, 28)
-                lbl_nr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                lbl_nr.setStyleSheet(
-                    f"background: {c['muted']}; color: {c['tp']}; border: 1px solid {c['border']};"
-                    " border-radius: 6px; padding: 0px; font-size: 11px; font-weight: 700;"
-                )
-                ctrl_lay.addWidget(lbl_nr)
+                if tipo_med == "AUTO_ERP":
+                    clv_tel = str(cr.get("clave_telemetria") or "").strip().upper()
+                    lbl_auto = QLabel(f"AUTO ERP · {clv_tel or 'TELEMETRÍA'}")
+                    lbl_auto.setProperty("pesa_skip_qss_adapt", True)
+                    lbl_auto.setFixedHeight(28)
+                    lbl_auto.setStyleSheet(
+                        f"background: {'#172554' if c['is_dark'] == '1' else '#EFF6FF'};"
+                        f" color: {'#93C5FD' if c['is_dark'] == '1' else '#1D4ED8'};"
+                        f" border: 1px solid {c['border']}; border-radius: 6px; padding: 0 10px; font-size: 11px; font-weight: 700;"
+                    )
+                    ctrl_lay.addWidget(lbl_auto)
+                    lbl_rub_live.setText("Calculado automáticamente desde registros ERP del periodo en el panel superior.")
+                    self._eval_criterio_inputs[cid] = {
+                        "tipo": "AUTO_ERP",
+                        "tipo_med": "AUTO_ERP",
+                        "rama_id": rid,
+                        "nombre": str(cr.get("nombre") or ""),
+                        "nr": nr,
+                        "rub": rub,
+                        "clave_telemetria": clv_tel,
+                        "requiere_evidencia": False,
+                        "fuente_datos": "AUTO_ERP",
+                        "value": pre_val,
+                        "lbl_rub": lbl_rub_live,
+                    }
+                elif tipo_med == "NUMERICO_META":
+                    meta_num = float(cr.get("meta_numerica") if cr.get("meta_numerica") is not None else 95.0)
+                    unidad_m = str(cr.get("unidad_medida") or "%").strip()
+                    dir_m = str(cr.get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+                    sym_d = "≤" if dir_m == "MENOR_MEJOR" else "≥"
 
-                if tipo == "PORCENTAJE_0_100":
-                    pct_box = QHBoxLayout()
-                    pct_box.setSpacing(4)
-                    sp = QDoubleSpinBox()
-                    sp.setRange(0.0, 100.0)
-                    sp.setDecimals(1)
-                    sp.setSuffix("%")
-                    sp.setFixedWidth(84)
-                    sp.setFixedHeight(32)
-                    sp.setValue(float(pre_val) if pre_val is not None else 100.0)
-                    for preset in (100, 95, 90, 80, 70):
-                        bp = QPushButton(f"{preset}%")
-                        bp.setProperty("pesa_skip_qss_adapt", True)
-                        bp.setFixedSize(44, 32)
-                        bp.setStyleSheet(
-                            f"QPushButton {{ background: {c['surface']}; color: {c['tp']}; border: 1px solid {c['border']};"
-                            " border-radius: 6px; padding: 0px; font-size: 11px; font-weight: 600; }"
-                        )
-                        bp.clicked.connect(lambda _=False, v=float(preset), s=sp, x_cid=cid: (s.setValue(v), self._on_criterio_focused(x_cid)))
-                        pct_box.addWidget(bp)
-                    pct_box.addWidget(sp)
-                    ctrl_lay.addLayout(pct_box)
+                    lbl_meta_p = QLabel(f"Meta {sym_d} {meta_num:g} {unidad_m}".strip())
+                    lbl_meta_p.setProperty("pesa_skip_qss_adapt", True)
+                    lbl_meta_p.setFixedHeight(28)
+                    lbl_meta_p.setStyleSheet(
+                        f"background: {c['muted']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                        " border-radius: 6px; padding: 0 8px; font-size: 11px; font-weight: 700;"
+                    )
+                    ctrl_lay.addWidget(lbl_meta_p)
+
+                    sp_real = QDoubleSpinBox()
+                    sp_real.setRange(-999999.0, 9999999.0)
+                    sp_real.setDecimals(2)
+                    sp_real.setFixedSize(96, 32)
+                    has_pre_real = (pre is not None and pre.get("valor_real") is not None)
+                    sp_real.setValue(float(pre["valor_real"]) if has_pre_real else 0.0)
+                    ctrl_lay.addWidget(sp_real)
+
+                    lbl_calc_n = QLabel("Sin capturar")
+                    lbl_calc_n.setProperty("pesa_skip_qss_adapt", True)
+                    lbl_calc_n.setFixedHeight(28)
+                    lbl_calc_n.setMinimumWidth(84)
+                    lbl_calc_n.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    ctrl_lay.addWidget(lbl_calc_n)
+
                     self._eval_criterio_inputs[cid] = {
-                        "tipo": tipo,
+                        "tipo": "NUMERICO_META",
+                        "tipo_med": "NUMERICO_META",
                         "rama_id": rid,
                         "nombre": str(cr.get("nombre") or ""),
                         "nr": nr,
                         "rub": rub,
-                        "spin": sp,
-                        "value": float(sp.value()),
+                        "meta_numerica": meta_num,
+                        "unidad_medida": unidad_m,
+                        "direccion_meta": dir_m,
+                        "requiere_evidencia": req_ev,
+                        "fuente_datos": "CAPTURA_NUMERICA",
+                        "spin_real": sp_real,
+                        "lbl_calc_num": lbl_calc_n,
+                        "evidencia_inp": ev_inp,
+                        "lbl_ev_req": lbl_ev_req,
+                        "captured": bool(has_pre_real),
+                        "valor_real": float(pre["valor_real"]) if has_pre_real else None,
+                        "value": float(pre_val) if (has_pre_real and pre_val is not None) else None,
                         "lbl_rub": lbl_rub_live,
                     }
-                    sp.valueChanged.connect(lambda val, x_cid=cid: self._on_pct_criterio_changed(x_cid, float(val)))
+                    sp_real.valueChanged.connect(lambda val, x_cid=cid: self._on_num_criterio_changed(x_cid, float(val)))
+                    self._refresh_num_criterio_badge(cid)
                 else:
-                    lvl_btns: Dict[Optional[int], QPushButton] = {}
-                    init_val: Optional[int] = int(round(float(pre_val))) if pre_val is not None else None
-                    for opt in (1, 2, 3, 4, 5, None):
-                        b_txt = "N/A" if opt is None else str(opt)
-                        b_lv = QPushButton(b_txt)
-                        b_lv.setProperty("pesa_skip_qss_adapt", True)
-                        b_lv.setFixedSize(50 if opt is None else 34, 32)
-                        b_lv.setCursor(Qt.CursorShape.PointingHandCursor)
-                        b_lv.clicked.connect(lambda _=False, x_cid=cid, x_val=opt: self._set_escala_criterio(x_cid, x_val))
-                        lvl_btns[opt] = b_lv
-                        ctrl_lay.addWidget(b_lv)
-                    self._eval_criterio_inputs[cid] = {
-                        "tipo": tipo,
-                        "rama_id": rid,
-                        "nombre": str(cr.get("nombre") or ""),
-                        "nr": nr,
-                        "rub": rub,
-                        "btns": lvl_btns,
-                        "value": init_val,
-                        "lbl_rub": lbl_rub_live,
-                    }
-                    self._refresh_escala_btn_styles(cid)
+                    lbl_nr = QLabel(f"NR: {nr:g}")
+                    lbl_nr.setProperty("pesa_skip_qss_adapt", True)
+                    lbl_nr.setFixedSize(48, 28)
+                    lbl_nr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    lbl_nr.setStyleSheet(
+                        f"background: {c['muted']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                        " border-radius: 6px; padding: 0px; font-size: 11px; font-weight: 700;"
+                    )
+                    ctrl_lay.addWidget(lbl_nr)
+
+                    if tipo == "PORCENTAJE_0_100":
+                        pct_box = QHBoxLayout()
+                        pct_box.setSpacing(4)
+                        sp = QDoubleSpinBox()
+                        sp.setRange(0.0, 100.0)
+                        sp.setDecimals(1)
+                        sp.setSuffix("%")
+                        sp.setFixedWidth(84)
+                        sp.setFixedHeight(32)
+                        sp.setValue(float(pre_val) if pre_val is not None else 100.0)
+                        for preset in (100, 95, 90, 80, 70):
+                            bp = QPushButton(f"{preset}%")
+                            bp.setProperty("pesa_skip_qss_adapt", True)
+                            bp.setFixedSize(44, 32)
+                            bp.setStyleSheet(
+                                f"QPushButton {{ background: {c['surface']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                                " border-radius: 6px; padding: 0px; font-size: 11px; font-weight: 600; }"
+                            )
+                            bp.clicked.connect(lambda _=False, v=float(preset), s=sp, x_cid=cid: (s.setValue(v), self._on_criterio_focused(x_cid)))
+                            pct_box.addWidget(bp)
+                        pct_box.addWidget(sp)
+                        ctrl_lay.addLayout(pct_box)
+                        self._eval_criterio_inputs[cid] = {
+                            "tipo": tipo,
+                            "tipo_med": "COMPETENCIA_NR",
+                            "rama_id": rid,
+                            "nombre": str(cr.get("nombre") or ""),
+                            "nr": nr,
+                            "rub": rub,
+                            "requiere_evidencia": req_ev,
+                            "fuente_datos": "EVALUACION_NR",
+                            "spin": sp,
+                            "evidencia_inp": ev_inp,
+                            "lbl_ev_req": lbl_ev_req,
+                            "value": float(sp.value()),
+                            "lbl_rub": lbl_rub_live,
+                        }
+                        sp.valueChanged.connect(lambda val, x_cid=cid: self._on_pct_criterio_changed(x_cid, float(val)))
+                    else:
+                        lvl_btns: Dict[Optional[int], QPushButton] = {}
+                        init_val: Optional[int] = int(round(float(pre_val))) if pre_val is not None else None
+                        for opt in (1, 2, 3, 4, 5, None):
+                            b_txt = "N/A" if opt is None else str(opt)
+                            b_lv = QPushButton(b_txt)
+                            b_lv.setProperty("pesa_skip_qss_adapt", True)
+                            b_lv.setFixedSize(50 if opt is None else 34, 32)
+                            b_lv.setCursor(Qt.CursorShape.PointingHandCursor)
+                            b_lv.clicked.connect(lambda _=False, x_cid=cid, x_val=opt: self._set_escala_criterio(x_cid, x_val))
+                            lvl_btns[opt] = b_lv
+                            ctrl_lay.addWidget(b_lv)
+                        self._eval_criterio_inputs[cid] = {
+                            "tipo": tipo,
+                            "tipo_med": "COMPETENCIA_NR",
+                            "rama_id": rid,
+                            "nombre": str(cr.get("nombre") or ""),
+                            "nr": nr,
+                            "rub": rub,
+                            "requiere_evidencia": req_ev,
+                            "fuente_datos": "EVALUACION_NR",
+                            "btns": lvl_btns,
+                            "evidencia_inp": ev_inp,
+                            "lbl_ev_req": lbl_ev_req,
+                            "value": init_val,
+                            "lbl_rub": lbl_rub_live,
+                        }
+                        self._refresh_escala_btn_styles(cid)
 
                 main_rl.addLayout(ctrl_lay)
                 cl.addWidget(row_w)
@@ -3095,6 +3550,8 @@ class KpiGlobalTab(QWidget):
         for cid, info in self._eval_criterio_inputs.items():
             if not show_all and int(info.get("rama_id") or -1) != int(active or -1):
                 continue
+            if info.get("tipo") in ("AUTO_ERP", "NUMERICO_META"):
+                continue
             if info.get("value") is not None or info.get("_na_explicit"):
                 continue
             nr = float(info.get("nr") or 4.0)
@@ -3116,6 +3573,14 @@ class KpiGlobalTab(QWidget):
         show_all = (active == -1 or active is None)
         for cid, info in self._eval_criterio_inputs.items():
             if not show_all and int(info.get("rama_id") or -1) != int(active or -1):
+                continue
+            if info.get("tipo") == "AUTO_ERP":
+                continue
+            if info.get("tipo") == "NUMERICO_META":
+                info["captured"] = False
+                info["valor_real"] = None
+                info["value"] = None
+                self._refresh_num_criterio_badge(cid)
                 continue
             if info["tipo"] == "PORCENTAJE_0_100":
                 info["spin"].setValue(100.0)
@@ -3233,6 +3698,110 @@ class KpiGlobalTab(QWidget):
             else:
                 lbl.setText("Haz clic en 1–5 para calificar (o N/A si no aplica).")
                 lbl.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
+        self._refresh_evidencia_req_style(criterio_id)
+
+    def _refresh_evidencia_req_style(self, criterio_id: int) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info:
+            return
+        ev_inp: Optional[QLineEdit] = info.get("evidencia_inp")
+        lbl_req: Optional[QLabel] = info.get("lbl_ev_req")
+        if ev_inp is None:
+            return
+        c = _theme_colors()
+        cur_v = info.get("value")
+        nr = float(info.get("nr") or 4.0)
+        req_ev = bool(info.get("requiere_evidencia", True))
+        needs = (
+            info.get("tipo_med") == "COMPETENCIA_NR"
+            and req_ev
+            and cur_v is not None
+            and (float(cur_v) < nr or int(round(float(cur_v))) >= 5)
+        )
+        txt = ev_inp.text().strip()
+        missing = needs and len(txt) < 8
+        if missing:
+            ev_inp.setStyleSheet(
+                f"QLineEdit {{ background: {c['inp']}; color: {c['tp']}; border: 1.5px solid #D97706;"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; }"
+            )
+            if lbl_req is not None:
+                lbl_req.setText("* Mín. 8 car.")
+                lbl_req.setStyleSheet("color: #D97706; font-size: 10.5px; font-weight: 700; border: none;")
+                lbl_req.setVisible(True)
+        elif needs and len(txt) >= 8:
+            ev_inp.setStyleSheet(
+                f"QLineEdit {{ background: {c['inp']}; color: {c['tp']}; border: 1px solid #16A34A;"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; }"
+            )
+            if lbl_req is not None:
+                lbl_req.setText("✓ Evidencia OK")
+                lbl_req.setStyleSheet("color: #16A34A; font-size: 10.5px; font-weight: 700; border: none;")
+                lbl_req.setVisible(True)
+        else:
+            ev_inp.setStyleSheet(
+                f"QLineEdit {{ background: {c['inp']}; color: {c['tp']}; border: 1px solid {c['border']};"
+                " border-radius: 6px; padding: 2px 8px; font-size: 11px; }"
+            )
+            if lbl_req is not None:
+                lbl_req.setVisible(False)
+
+    def _on_evidencia_text_changed(self, criterio_id: int) -> None:
+        self._refresh_evidencia_req_style(int(criterio_id))
+
+    def _refresh_num_criterio_badge(self, criterio_id: int) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info or info.get("tipo") != "NUMERICO_META":
+            return
+        c = _theme_colors()
+        lbl_c: Optional[QLabel] = info.get("lbl_calc_num")
+        lbl_r: Optional[QLabel] = info.get("lbl_rub")
+        if not info.get("captured") or info.get("valor_real") is None:
+            if lbl_c is not None:
+                lbl_c.setText("Sin capturar")
+                lbl_c.setStyleSheet(
+                    f"background: {c['muted']}; color: {c['ts']}; border: 1px solid {c['border']};"
+                    " border-radius: 6px; padding: 0 8px; font-size: 11px; font-weight: 600;"
+                )
+            if lbl_r is not None:
+                lbl_r.setText("Captura el valor real alcanzado para calcular el % de cumplimiento.")
+                lbl_r.setStyleSheet(f"color: {c['ts']}; font-size: 11px; border: none;")
+            return
+
+        real_v = float(info["valor_real"])
+        meta_v = float(info.get("meta_numerica") or 95.0)
+        dir_m = str(info.get("direccion_meta") or "MAYOR_MEJOR")
+        unidad = str(info.get("unidad_medida") or "%")
+        if _calc_kpi_numerico is not None:
+            res_n = _calc_kpi_numerico(real_v, meta_v, dir_m, tope_max=100.0)
+            pct_n = float(res_n.get("porcentaje") if res_n.get("porcentaje") is not None else 0.0)
+            niv_n = float(res_n.get("nivel_1_5") or 1.0)
+            sem_n = str(res_n.get("semaforo") or "ROJO")
+        else:
+            pct_n = 100.0 if (real_v >= meta_v if dir_m == "MAYOR_MEJOR" else real_v <= meta_v) else 0.0
+            niv_n = round(pct_n / 20.0, 2)
+            sem_n = "VERDE" if pct_n >= 90.0 else ("AMARILLO" if pct_n >= 75.0 else "ROJO")
+        info["value"] = niv_n
+        sbg, sfg, _ = _sem_colors(sem_n, c)
+        if lbl_c is not None:
+            lbl_c.setText(f"{pct_n:.1f}%")
+            lbl_c.setStyleSheet(
+                f"background: {sbg}; color: {sfg}; border: 1px solid {c['border']};"
+                " border-radius: 6px; padding: 0 8px; font-size: 11.5px; font-weight: 700;"
+            )
+        if lbl_r is not None:
+            lbl_r.setText(f"Real: {real_v:g} {unidad} vs Meta: {meta_v:g} {unidad} → {pct_n:.1f}% (Nivel {niv_n:.2f}/5)")
+            lbl_r.setStyleSheet(f"color: {sfg}; font-size: 11px; font-weight: 600; border: none;")
+
+    def _on_num_criterio_changed(self, criterio_id: int, val: float) -> None:
+        info = self._eval_criterio_inputs.get(criterio_id)
+        if not info:
+            return
+        info["captured"] = True
+        info["valor_real"] = float(val)
+        self._eval_active_criterio_id = int(criterio_id)
+        self._refresh_num_criterio_badge(criterio_id)
+        self._recalcular_live_eval()
 
     def _set_escala_criterio(self, criterio_id: int, val: Optional[int]) -> None:
         info = self._eval_criterio_inputs.get(criterio_id)
@@ -3260,6 +3829,8 @@ class KpiGlobalTab(QWidget):
         if not p_st:
             self._eval_ring.set_value(0.0, "—", "SIN_DATOS")
             self._lbl_live_stats.setText("Prom. Global: —  ·  NR: —  ·  0 / 0")
+            if hasattr(self, "_lbl_live_duros"):
+                self._lbl_live_duros.setText("Datos duros: 0% · Sin puesto activo")
             self._lbl_live_sem.setText("Sin puesto")
             _clear_layout(self._eval_live_ramas_lay)
             _clear_layout(self._eval_other_puestos_lay)
@@ -3273,12 +3844,27 @@ class KpiGlobalTab(QWidget):
             "escala_max": p_st.get("escala_max", 5.0),
             "meta_verde": p_st.get("meta_verde", 100.0),
             "meta_amarillo": p_st.get("meta_amarillo", 85.0),
+            "peso_pilar_erp": p_st.get("peso_pilar_erp", 50.0),
+            "peso_pilar_numerico": p_st.get("peso_pilar_numerico", 30.0),
+            "peso_pilar_competencias": p_st.get("peso_pilar_competencias", 20.0),
         }
-        det_inp = [
-            {"criterio_id": cid, "valor_numerico": info.get("value")}
-            for cid, info in self._eval_criterio_inputs.items()
-        ]
-        calc = calcular_evaluacion_puesto(p_meta, p_st.get("ramas") or [], det_inp)
+        det_inp = []
+        for cid, info in self._eval_criterio_inputs.items():
+            ev_txt = info["evidencia_inp"].text().strip() if info.get("evidencia_inp") is not None else ""
+            det_inp.append({
+                "criterio_id": cid,
+                "valor_numerico": info.get("value"),
+                "valor_real": info.get("valor_real"),
+                "valor_meta": info.get("meta_numerica"),
+                "evidencia_texto": ev_txt,
+                "fuente_datos": info.get("fuente_datos") or "EVALUACION_NR",
+            })
+        calc = calcular_evaluacion_puesto(
+            p_meta,
+            p_st.get("ramas") or [],
+            det_inp,
+            telemetria_data=self._eval_telemetria_data,
+        )
 
         pct = float(calc.get("porcentaje_cumplimiento") or 0.0)
         prom_g = float(calc.get("promedio_global") or 0.0)
@@ -3286,9 +3872,32 @@ class KpiGlobalTab(QWidget):
         sem = str(calc.get("semaforo") or "SIN_DATOS")
         ev_c = int(calc.get("criterios_evaluados") or 0)
         tot_c = int(calc.get("total_criterios") or 0)
+        pct_dd = float(calc.get("porcentaje_datos_duros") or 0.0)
 
-        self._eval_ring.set_value(pct, f"{prom_g:.2f} / 5", sem)
+        self._eval_ring.set_pillar_data(
+            cumplimiento=pct,
+            promedio_5=prom_g,
+            semaforo=sem,
+            score_erp=calc.get("score_erp"),
+            score_numerico=calc.get("score_numerico"),
+            score_comp=calc.get("score_comp"),
+            pct_datos_duros=pct_dd,
+            label_sub=f"{prom_g:.2f} / 5" if prom_g > 0 else "—",
+        )
         self._lbl_live_stats.setText(f"Prom. Global: {prom_g:.2f}/5  ·  NR: {nr_g:.2f}  ·  {ev_c}/{tot_c}")
+        if hasattr(self, "_lbl_live_duros"):
+            sc_e = calc.get("score_erp")
+            sc_n = calc.get("score_numerico")
+            sc_k = calc.get("score_comp")
+            parts_dd = [f"Datos duros: {pct_dd:.0f}%"]
+            if sc_e is not None:
+                parts_dd.append(f"ERP {float(sc_e):.0f}%")
+            if sc_n is not None:
+                parts_dd.append(f"Meta {float(sc_n):.0f}%")
+            if sc_k is not None:
+                parts_dd.append(f"NR {float(sc_k):.0f}%")
+            self._lbl_live_duros.setText(" · ".join(parts_dd))
+            self._lbl_live_duros.setStyleSheet(f"color: {'#2563EB' if pct_dd > 0 else c['ts']}; font-size: 10.5px; font-weight: 600;")
         s_bg, s_fg, _ = _sem_colors(sem, c)
         self._lbl_live_sem.setText(_sem_label(sem))
         self._lbl_live_sem.setStyleSheet(
@@ -3406,12 +4015,23 @@ class KpiGlobalTab(QWidget):
     def _limpiar_formulario_eval(self) -> None:
         self._editing_eval_id = None
         for cid, info in self._eval_criterio_inputs.items():
-            if info["tipo"] == "PORCENTAJE_0_100":
+            if info.get("evidencia_inp") is not None:
+                info["evidencia_inp"].clear()
+            if info.get("tipo") == "AUTO_ERP":
+                continue
+            if info.get("tipo") == "NUMERICO_META":
+                info["captured"] = False
+                info["valor_real"] = None
+                info["value"] = None
+                self._refresh_num_criterio_badge(cid)
+            elif info["tipo"] == "PORCENTAJE_0_100":
                 info["spin"].setValue(100.0)
             else:
                 info["value"] = None
                 info["_na_explicit"] = False
                 self._refresh_escala_btn_styles(cid)
+        if hasattr(self, "_inp_e_plan_accion"):
+            self._inp_e_plan_accion.clear()
         self._inp_e_obs.clear()
         self._recalcular_live_eval()
 
@@ -3421,13 +4041,52 @@ class KpiGlobalTab(QWidget):
         if eid is None or pid is None:
             QMessageBox.warning(self, "Datos incompletos", "Selecciona colaborador y puesto.")
             return
-        detalles = [
-            {"criterio_id": cid, "valor_numerico": info.get("value"), "comentario": ""}
-            for cid, info in self._eval_criterio_inputs.items()
-            if info.get("value") is not None
-        ]
-        if not detalles:
-            QMessageBox.warning(self, "Sin calificaciones", "Califica al menos un criterio (1–5) antes de guardar.")
+
+        detalles = []
+        for cid, info in self._eval_criterio_inputs.items():
+            tipo_med = str(info.get("tipo_med") or "COMPETENCIA_NR").upper()
+            if tipo_med == "AUTO_ERP":
+                continue
+            val = info.get("value")
+            if val is None and not (tipo_med == "NUMERICO_META" and info.get("captured")):
+                continue
+            ev_inp: Optional[QLineEdit] = info.get("evidencia_inp")
+            ev_txt = ev_inp.text().strip() if ev_inp is not None else ""
+            nr_val = float(info.get("nr") or 4.0)
+            req_ev = bool(info.get("requiere_evidencia", True))
+
+            if tipo_med == "COMPETENCIA_NR" and req_ev and val is not None:
+                niv_i = int(round(float(val)))
+                if (float(val) < nr_val or niv_i >= 5) and len(ev_txt) < 8:
+                    rid_m = int(info.get("rama_id") or -1)
+                    if rid_m in self._eval_rama_cards:
+                        self._select_eval_rubro(rid_m)
+                    if ev_inp is not None:
+                        self._refresh_evidencia_req_style(cid)
+                        ev_inp.setFocus()
+                    motivo_req = "calificación menor al Nivel Requerido (NR)" if float(val) < nr_val else "calificación Nivel 5 (Experto)"
+                    QMessageBox.warning(
+                        self,
+                        "Evidencia obligatoria",
+                        f"El criterio '{info.get('nombre', '')}' tiene {motivo_req}.\n\n"
+                        "Para evitar evaluaciones subjetivas, captura un hecho concreto del periodo (mínimo 8 caracteres).",
+                    )
+                    return
+
+            det_item: Dict[str, Any] = {
+                "criterio_id": cid,
+                "valor_numerico": val,
+                "comentario": ev_txt,
+                "evidencia_texto": ev_txt,
+                "fuente_datos": info.get("fuente_datos") or ("CAPTURA_NUMERICA" if tipo_med == "NUMERICO_META" else "EVALUACION_NR"),
+            }
+            if tipo_med == "NUMERICO_META":
+                det_item["valor_real"] = info.get("valor_real")
+                det_item["valor_meta"] = info.get("meta_numerica")
+            detalles.append(det_item)
+
+        if not detalles and not (isinstance(self._eval_telemetria_data, dict) and self._eval_telemetria_data.get("score_erp") is not None):
+            QMessageBox.warning(self, "Sin calificaciones", "Califica al menos un criterio o medidor numérico antes de guardar.")
             return
 
         payload = {
@@ -3437,6 +4096,7 @@ class KpiGlobalTab(QWidget):
             "fecha": self._date_e.date().toString("yyyy-MM-dd"),
             "folio_referencia": self._inp_e_folio.text().strip(),
             "observaciones": self._inp_e_obs.toPlainText().strip(),
+            "plan_accion": self._inp_e_plan_accion.text().strip() if hasattr(self, "_inp_e_plan_accion") else "",
             "detalles": detalles,
         }
         self._requested_advance_next = advance_next
@@ -3515,6 +4175,8 @@ class KpiGlobalTab(QWidget):
             for d in (ev.get("detalles") or [])
             if d.get("criterio_id") is not None
         }
+        if hasattr(self, "_inp_e_plan_accion"):
+            self._inp_e_plan_accion.setText(str(ev.get("plan_accion") or ""))
         self._cmb_e_periodo.setCurrentText(str(ev.get("periodo") or ""))
         self._ir_a_evaluar(int(ev["personal_id"]), int(ev["puesto_id"]))
 
@@ -3901,7 +4563,7 @@ class KpiGlobalTab(QWidget):
             f"QWidget {{ background-color: {c['canvas']}; color: {c['tp']}; }}"
             f"QLabel {{ color: {c['tp']}; background: transparent; }}"
             f"QFrame#kg_filt_bar, QFrame#kg_detail_card, QFrame#kg_eval_ctx, QFrame#kg_obs_card,"
-            f" QFrame#kg_live_card, QFrame#kg_hist_filt, QFrame#kg_rubro_bar, QFrame#kg_rubrica_card, QFrame#kg_empty_card {{"
+            f" QFrame#kg_erp_eval_card, QFrame#kg_live_card, QFrame#kg_hist_filt, QFrame#kg_rubro_bar, QFrame#kg_rubrica_card, QFrame#kg_empty_card {{"
             f" background-color: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
             f"QFrame#kg_warn_banner {{"
             f" background-color: {c['amber_bg']}; border: 1px solid {c['border']}; border-radius: 8px; }}"
@@ -3948,6 +4610,13 @@ class KpiGlobalTab(QWidget):
             self._btn_del_save.setStyleSheet(crimson_css)
         if hasattr(self, "_tab_organigrama"):
             self._tab_organigrama.apply_theme()
+        for chart_cls in (KpiTrendChartWidget, KpiBulletBarWidget, KpiPillarRingWidget):
+            for cw in self.findChildren(chart_cls):
+                try:
+                    cw.apply_theme()
+                except Exception:
+                    pass
+        self._refresh_eval_telemetria_box()
 
         for crd in (self._card_prom, self._card_mejor, self._card_cob, self._card_sem):
             crd.apply_theme()

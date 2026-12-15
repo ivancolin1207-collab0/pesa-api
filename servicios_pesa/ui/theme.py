@@ -41,26 +41,26 @@ logger = logging.getLogger(__name__)
 # TOKENS OFICIALES — LIGHT & APPLE DARK (BÁSCULAS PESA v4.0.5)
 # ──────────────────────────────────────────────────────────────────────────────
 LIGHT_PALETTE: dict[str, str] = {
-    "canvas":           "#F5F5F7",  # Apple System Gray 6
-    "surface":          "#FFFFFF",  # Tarjetas, tablas, sidebar
-    "surface_elevated": "#F2F2F7",  # Inputs/badges/elevados
-    "surface_muted":    "#F2F2F7",  # Badges neutros, cápsulas
-    "surface_hover":    "#F2F2F7",  # Hover filas / botones secundarios
-    "table_header":     "#FBFBFD",  # Encabezados de tabla
-    "border":           "#E5E5EA",  # Borde principal 1px
-    "border_strong":    "#D2D2D7",  # Borde inputs / botones secundarios
-    "divider":          "#F2F2F7",  # Divisores horizontales
-    "text_primary":     "#1D1D1F",  # Texto principal
-    "text_secondary":   "#6E6E73",  # Texto secundario
-    "text_tertiary":    "#8E8E93",  # Placeholders / hints
+    "canvas":           "#F5F6F9",  # Porcelain Executive canvas
+    "surface":          "#FFFFFF",  # Tarjetas, tablas, topbar
+    "surface_elevated": "#F8FAFC",  # Inputs/badges/elevados
+    "surface_muted":    "#F1F5F9",  # Badges neutros, cápsulas
+    "surface_hover":    "#F1F5F9",  # Hover filas / botones secundarios
+    "table_header":     "#F8FAFC",  # Encabezados de tabla
+    "border":           "#E6E8EF",  # Borde principal 1px
+    "border_strong":    "#D1D5DB",  # Borde inputs / botones secundarios
+    "divider":          "#EEF2F6",  # Divisores horizontales
+    "text_primary":     "#111827",  # Texto principal
+    "text_secondary":   "#64748B",  # Texto secundario
+    "text_tertiary":    "#94A3B8",  # Placeholders / hints
     "brand":            "#C8102E",  # Botón relleno principal (texto #FFFFFF)
     "brand_hover":      "#A60D26",  # Rojo hover
     "brand_pressed":    "#880B20",  # Rojo pressed
     "brand_accent":     "#C8102E",  # Texto/borde/ícono activo sobre superficie clara
-    "dot_green":           "#34C759",  # Cerrado / Conectado
-    "dot_amber":           "#FF9500",  # En proceso / Offline
+    "dot_green":           "#16A34A",  # Cerrado / Conectado
+    "dot_amber":           "#D97706",  # En proceso / Offline
     "dot_red":             "#C8102E",  # Pendiente / Alerta
-    "dot_neutral":         "#6E6E73",  # Neutro / Cancelada
+    "dot_neutral":         "#64748B",  # Neutro / Cancelada
     "sem_green_fg":        "#15803D",  # Texto verde estado completo
     "sem_green_accent":    "#16A34A",  # Acento barra / borde / check verde
     "sem_green_bg":        "#DCFCE7",  # Fondo píldora verde suave
@@ -100,22 +100,22 @@ LIGHT_PALETTE: dict[str, str] = {
 }
 
 DARK_PALETTE: dict[str, str] = {
-    "canvas":              "#121214",  # Canvas / Fondo principal
-    "surface":             "#1C1C1E",  # Tarjetas, tablas y sidebar
-    "surface_elevated":    "#2C2C2E",  # Inputs, encabezados de tabla, badges neutros
-    "surface_muted":       "#2C2C2E",  # Cápsulas neutras
-    "surface_hover":       "#323236",  # Hover de filas / botones secundarios
-    "table_header":        "#2C2C2E",  # Encabezados de tabla
-    "border":              "#38383A",  # Bordes y divisores finos
-    "border_strong":       "#38383A",  # Bordes inputs / botones
-    "divider":             "#38383A",  # Divisores finos
-    "text_primary":        "#F5F5F7",  # Texto primario
-    "text_secondary":      "#98989D",  # Texto secundario
-    "text_tertiary":       "#636366",  # Placeholder
+    "canvas":              "#0E1117",  # Obsidian Telemetry canvas
+    "surface":             "#151922",  # Tarjetas, tablas y topbar
+    "surface_elevated":    "#1C2230",  # Inputs, encabezados de tabla, badges neutros
+    "surface_muted":       "#1C2230",  # Cápsulas neutras
+    "surface_hover":       "#202736",  # Hover de filas / botones secundarios
+    "table_header":        "#1C2230",  # Encabezados de tabla
+    "border":              "#232938",  # Bordes y divisores finos
+    "border_strong":       "#2E3648",  # Bordes inputs / botones
+    "divider":             "#232938",  # Divisores finos
+    "text_primary":        "#F3F4F6",  # Texto primario
+    "text_secondary":      "#9CA3AF",  # Texto secundario
+    "text_tertiary":       "#6B7280",  # Placeholder
     "brand":               "#C8102E",  # Botón relleno principal (texto #FFFFFF)
     "brand_hover":         "#A60D26",  # Rojo hover
     "brand_pressed":       "#880B20",  # Rojo pressed
-    "brand_accent":        "#F03E55",  # Texto/borde/ícono activo sobre #1C1C1E (contraste AA/AAA)
+    "brand_accent":        "#F43F5E",  # Texto/borde/ícono activo sobre #151922 (contraste AA/AAA)
     "dot_green":           "#30D158",  # Cerrado / Conectado
     "dot_amber":           "#FF9F0A",  # En proceso
     "dot_red":             "#FF453A",  # Pendiente / Alerta
@@ -202,57 +202,60 @@ def build_qpalette(modo: str) -> QPalette:
 _SHIELDED_NAMES = {"pesa_signature_canvas", "pesa_signature_preview"}
 
 _BG_LIGHT_MAP = {
-    "#ffffff": "#1C1C1E",
-    "#fff":    "#1C1C1E",
-    "white":   "#1C1C1E",
-    "#fbfbfd": "#1C1C1E",
-    "#fcfcfc": "#1C1C1E",
-    "#fafafa": "#2C2C2E",
-    "#fafafc": "#2C2C2E",
-    "#fafbfc": "#242426",
-    "#f9f9fb": "#2C2C2E",
-    "#f7f8fa": "#242426",
-    "#f8f9fb": "#242426",
-    "#f5f5f7": "#121214",
-    "#f0f2f5": "#121214",
-    "#f0f0f5": "#242426",
-    "#f9fafb": "#18181A",
-    "#f8fafc": "#1C1C1E",
-    "#f2f2f7": "#2C2C2E",
-    "#f3f4f6": "#2C2C2E",
-    "#f1f5f9": "#2C2C2E",
-    "#efeff4": "#2C2C2E",
-    "#eaecef": "#323236",
-    "#e5e5ea": "#323236",
-    "#e5e7eb": "#323236",
-    "#e2e8f0": "#323236",
-    "#fff5f6": "#2C2C2E",
-    "#fff5f5": "#2C2C2E",
-    "#fef2f2": "#2C2C2E",
-    "#fff1f2": "#2C2C2E",
+    "#ffffff": "#151922",
+    "#fff":    "#151922",
+    "white":   "#151922",
+    "#fbfbfd": "#151922",
+    "#fcfcfc": "#151922",
+    "#fafafa": "#1C2230",
+    "#fafafc": "#1C2230",
+    "#fafbfc": "#1C2230",
+    "#f9f9fb": "#1C2230",
+    "#f7f8fa": "#1C2230",
+    "#f8f9fb": "#1C2230",
+    "#f5f5f7": "#0E1117",
+    "#f5f6f9": "#0E1117",
+    "#f0f2f5": "#0E1117",
+    "#f0f0f5": "#1C2230",
+    "#f9fafb": "#151922",
+    "#f8fafc": "#1C2230",
+    "#f2f2f7": "#1C2230",
+    "#f3f4f6": "#1C2230",
+    "#f1f5f9": "#1C2230",
+    "#efeff4": "#1C2230",
+    "#eaecef": "#202736",
+    "#e5e5ea": "#232938",
+    "#e5e7eb": "#232938",
+    "#e6e8ef": "#232938",
+    "#e2e8f0": "#232938",
+    "#eef2f6": "#232938",
+    "#fff5f6": "#1C2230",
+    "#fff5f5": "#1C2230",
+    "#fef2f2": "#1C2230",
+    "#fff1f2": "#1C2230",
     "#ffe5e5": "#2A181C",
-    "#f0fdf4": "#2C2C2E",
-    "#f0fff4": "#2C2C2E",
-    "#f0f7e8": "#2C2C2E",
-    "#ecfdf5": "#2C2C2E",
+    "#f0fdf4": "#14261E",
+    "#f0fff4": "#14261E",
+    "#f0f7e8": "#1C2230",
+    "#ecfdf5": "#14261E",
     "#d4f5da": "#1E3024",
-    "#fffbeb": "#2C2C2E",
+    "#fffbeb": "#241F14",
     "#fff6e5": "#2E261A",
-    "#fef3c7": "#2C2C2E",
-    "#eff6ff": "#2C2C2E",
-    "#f0f4ff": "#2C2C2E",
-    "#f0f9ff": "#2C2C2E",
-    "#ebf8ff": "#2C2C2E",
-    "#ebf5ff": "#2C2C2E",
+    "#fef3c7": "#2B2415",
+    "#eff6ff": "#1C2230",
+    "#f0f4ff": "#1C2230",
+    "#f0f9ff": "#1C2230",
+    "#ebf8ff": "#1C2230",
+    "#ebf5ff": "#1C2230",
     "#e5f0ff": "#1F2937",
-    "#dbeafe": "#2C2C2E",
+    "#dbeafe": "#1C2230",
 }
 
 _BG_INPUT_LIGHT_MAP = {
     **_BG_LIGHT_MAP,
-    "#ffffff": "#2C2C2E",
-    "#fff":    "#2C2C2E",
-    "white":   "#2C2C2E",
+    "#ffffff": "#1C2230",
+    "#fff":    "#1C2230",
+    "white":   "#1C2230",
     "#fbfbfd": "#2C2C2E",
     "#fcfcfc": "#2C2C2E",
     "#f8fafc": "#2C2C2E",
@@ -261,53 +264,55 @@ _BG_INPUT_LIGHT_MAP = {
 }
 
 _BORDER_LIGHT_MAP = {
-    "#e5e5ea": "#38383A",
-    "#d2d2d7": "#38383A",
-    "#d1d1d6": "#38383A",
-    "#e5e7eb": "#38383A",
-    "#e2e8f0": "#38383A",
-    "#cbd5e1": "#38383A",
-    "#d1d5db": "#38383A",
-    "#f2f2f7": "#38383A",
-    "#f3f4f6": "#38383A",
-    "#c7c7cc": "#48484A",
-    "#9ca3af": "#636366",
-    "#8e8e93": "#636366",
-    "#fecaca": "#F03E55",
-    "#fca5a5": "#F03E55",
-    "#bbf7d0": "#38383A",
-    "#fde68a": "#38383A",
+    "#e5e5ea": "#232938",
+    "#e6e8ef": "#232938",
+    "#eef2f6": "#232938",
+    "#d2d2d7": "#2E3648",
+    "#d1d1d6": "#2E3648",
+    "#e5e7eb": "#232938",
+    "#e2e8f0": "#232938",
+    "#cbd5e1": "#2E3648",
+    "#d1d5db": "#2E3648",
+    "#f2f2f7": "#232938",
+    "#f3f4f6": "#232938",
+    "#c7c7cc": "#3B4459",
+    "#9ca3af": "#4B5563",
+    "#8e8e93": "#4B5563",
+    "#fecaca": "#F43F5E",
+    "#fca5a5": "#F43F5E",
+    "#bbf7d0": "#2E3648",
+    "#fde68a": "#2E3648",
 }
 
 _TEXT_LIGHT_MAP = {
-    "#1d1d1f": "#F5F5F7",
-    "#111827": "#F5F5F7",
-    "#0f172a": "#F5F5F7",
-    "#1e293b": "#F5F5F7",
-    "#334155": "#F5F5F7",
-    "#374151": "#F5F5F7",
-    "#1f2937": "#F5F5F7",
-    "#000000": "#F5F5F7",
-    "#000":    "#F5F5F7",
-    "black":   "#F5F5F7",
-    "#6e6e73": "#98989D",
-    "#6b7280": "#98989D",
-    "#475569": "#98989D",
-    "#64748b": "#98989D",
-    "#86868b": "#98989D",
-    "#4b5563": "#98989D",
-    "#8e8e93": "#98989D",
-    "#9ca3af": "#98989D",
-    "#94a3b8": "#98989D",
-    "#c7c7cc": "#636366",
-    "#c8102e": "#F03E55",
-    "#b91c1c": "#F03E55",
+    "#1d1d1f": "#F3F4F6",
+    "#111827": "#F3F4F6",
+    "#0f172a": "#F3F4F6",
+    "#1e293b": "#F3F4F6",
+    "#334155": "#F3F4F6",
+    "#374151": "#F3F4F6",
+    "#1f2937": "#F3F4F6",
+    "#000000": "#F3F4F6",
+    "#000":    "#F3F4F6",
+    "black":   "#F3F4F6",
+    "#6e6e73": "#9CA3AF",
+    "#6b7280": "#9CA3AF",
+    "#475569": "#9CA3AF",
+    "#64748b": "#9CA3AF",
+    "#86868b": "#9CA3AF",
+    "#4b5563": "#9CA3AF",
+    "#8e8e93": "#9CA3AF",
+    "#9ca3af": "#9CA3AF",
+    "#94a3b8": "#9CA3AF",
+    "#c7c7cc": "#6B7280",
+    "#c8102e": "#F43F5E",
+    "#b91c1c": "#F43F5E",
     "#dc2626": "#FF453A",
     "#16a34a": "#30D158",
     "#15803d": "#30D158",
     "#34c759": "#30D158",
-    "#d97706": "#FF9F0A",
-    "#ff9500": "#FF9F0A",
+    "#d97706": "#FBBF24",
+    "#ff9500": "#FBBF24",
 }
 
 _RE_BG = re.compile(

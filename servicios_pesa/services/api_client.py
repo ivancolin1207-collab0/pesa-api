@@ -736,5 +736,48 @@ class ApiClient:
             retries=0,
         )
 
+    def get_kpi_telemetria(
+        self,
+        personal_id: int,
+        *,
+        periodo: str = "",
+        puesto_id: Optional[int] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {}
+        if str(periodo or "").strip():
+            params["periodo"] = str(periodo).strip()
+        if puesto_id is not None:
+            params["puesto_id"] = int(puesto_id)
+        return self.get(
+            f"/api/kpi-global/telemetria/{int(personal_id)}",
+            params=params,
+            timeout=timeout,
+            retries=1,
+        )
+
+    def crear_kpi_excepcion_erp(
+        self,
+        payload: dict[str, Any],
+        timeout: tuple[float, float] = (8.0, 20.0),
+    ):
+        return self.post(
+            "/api/kpi-global/excepciones-erp",
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+
+    def eliminar_kpi_excepcion_erp(
+        self,
+        excepcion_id: int,
+        timeout: tuple[float, float] = (8.0, 20.0),
+    ):
+        return self.delete(
+            f"/api/kpi-global/excepciones-erp/{int(excepcion_id)}",
+            timeout=timeout,
+            retries=0,
+        )
+
 
 api_client = ApiClient()

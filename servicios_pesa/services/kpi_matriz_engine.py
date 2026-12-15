@@ -38,6 +38,18 @@ from services.kpi_global_service import (
     sincronizar_tecnicos_default_kpi_global_sync,
 )
 
+_ROOT_SERVICIOS = str(Path(__file__).resolve().parents[1])
+if _ROOT_SERVICIOS not in sys.path:
+    sys.path.insert(0, _ROOT_SERVICIOS)
+
+from kpi_telemetria_engine import (  # noqa: E402
+    _label_mes_corto,
+    _ultimos_6_meses,
+    calcular_consolidado_3_pilares,
+    calcular_kpi_numerico,
+    pesos_pilares_default_puesto,
+)
+
 logger = logging.getLogger("services.kpi_matriz_engine")
 
 COLABORADORES_CORPORATIVOS_SEED: Tuple[Tuple[str, str], ...] = (
@@ -491,6 +503,18 @@ def resolver_ramas_efectivas_colaborador(
                     cd["peso_criterio"] = float(ov["peso_criterio_override"])
                 if ov.get("meta_referencia_override") is not None:
                     cd["meta_referencia"] = str(ov["meta_referencia_override"])
+                if str(ov.get("tipo_medicion_override") or "").strip():
+                    cd["tipo_medicion"] = str(ov["tipo_medicion_override"]).strip().upper()
+                if ov.get("clave_telemetria_override") is not None:
+                    cd["clave_telemetria"] = str(ov["clave_telemetria_override"])
+                if ov.get("unidad_medida_override") is not None:
+                    cd["unidad_medida"] = str(ov["unidad_medida_override"])
+                if ov.get("meta_numerica_override") is not None:
+                    cd["meta_numerica"] = float(ov["meta_numerica_override"])
+                if str(ov.get("direccion_meta_override") or "").strip():
+                    cd["direccion_meta"] = str(ov["direccion_meta_override"]).strip().upper()
+                if ov.get("requiere_evidencia_override") is not None:
+                    cd["requiere_evidencia"] = bool(ov["requiere_evidencia_override"])
                 if str(ov.get("rubrica_json_override") or "").strip():
                     cd["rubrica_json"] = str(ov["rubrica_json_override"])
                     try:
@@ -499,6 +523,16 @@ def resolver_ramas_efectivas_colaborador(
                         pass
 
             cd["meta_referencia"] = str(cd.get("meta_referencia") or "")
+            tm_norm = str(cd.get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+            if tm_norm not in ("AUTO_ERP", "NUMERICO_META", "COMPETENCIA_NR"):
+                tm_norm = "COMPETENCIA_NR"
+            cd["tipo_medicion"] = tm_norm
+            cd["clave_telemetria"] = str(cd.get("clave_telemetria") or "").strip().upper()
+            cd["unidad_medida"] = str(cd.get("unidad_medida") or "").strip()
+            cd["meta_numerica"] = float(cd["meta_numerica"]) if cd.get("meta_numerica") is not None else None
+            dir_m = str(cd.get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+            cd["direccion_meta"] = dir_m if dir_m in ("MAYOR_MEJOR", "MENOR_MEJOR") else "MAYOR_MEJOR"
+            cd["requiere_evidencia"] = bool(cd.get("requiere_evidencia", True))
             is_pers = cr_pid is not None
             is_ov = ov is not None
             cd["es_personalizado"] = is_pers
@@ -516,8 +550,11 @@ def resolver_ramas_efectivas_colaborador(
 
 
 def _resumen_criterios_puesto(ramas_eff: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Genera conteo real de criterios efectivos por rubro para Tarjetas y Panel Derecho."""
-    counts = {"kpis": 0, "habilidades": 0, "conocimientos": 0, "total": 0, "personalizados": 0}
+    """Genera conteo real de criterios efectivos por rubro y tipo de medición."""
+    counts = {
+        "kpis": 0, "habilidades": 0, "conocimientos": 0,
+        "total": 0, "personalizados": 0, "numericos": 0, "auto_erp": 0,
+    }
     nrs: List[float] = []
     top_kpis: List[Dict[str, Any]] = []
     for idx_r, rm in enumerate(ramas_eff or []):
@@ -534,6 +571,11 @@ def _resumen_criterios_puesto(ramas_eff: Sequence[Mapping[str, Any]]) -> Dict[st
         for c in crits:
             nr = float(c.get("nivel_requerido") if c.get("nivel_requerido") is not None else 4.0)
             nrs.append(nr)
+            tm = str(c.get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+            if tm == "NUMERICO_META":
+                counts["numericos"] += 1
+            elif tm == "AUTO_ERP":
+                counts["auto_erp"] += 1
             if c.get("es_personalizado") or c.get("es_override"):
                 counts["personalizados"] += 1
             if len(top_kpis) < 6 and ("desempen" in cod_n or "kpi" in cod_n or idx_r == 0 or c.get("es_personalizado")):
@@ -542,6 +584,7 @@ def _resumen_criterios_puesto(ramas_eff: Sequence[Mapping[str, Any]]) -> Dict[st
                     "nombre": str(c.get("nombre") or ""),
                     "nivel_requerido": round(nr, 2),
                     "meta_referencia": str(c.get("meta_referencia") or ""),
+                    "tipo_medicion": tm,
                     "origen": str(c.get("origen") or "MATRIZ"),
                     "es_personalizado": bool(c.get("es_personalizado") or c.get("es_override")),
                 })
@@ -576,13 +619,15 @@ def calcular_evaluacion_puesto(
     puesto: Mapping[str, Any],
     ramas_con_criterios: Sequence[Mapping[str, Any]],
     detalles_input: Sequence[Mapping[str, Any]],
+    *,
+    telemetria_data: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Calcula exactamente:
-      - Promedio por cada rama (omitiendo `None` / `N/A`, nunca divide entre 0)
-      - Promedio Global NR y Promedio Global en escala 1–5
-      - `% de Cumplimiento = (Promedio Global / Promedio NR Global) × 100%`
-      - Semáforo (`VERDE >= meta_verde`, `AMARILLO >= meta_amarillo`, `ROJO < meta_amarillo`)
+    Calcula la evaluación del puesto soportando los 3 Pilares Data-Driven:
+      1. `AUTO_ERP` (Telemetría automática desde PostgreSQL con snapshot de folios)
+      2. `NUMERICO_META` (KPIs Numéricos Real vs. Meta)
+      3. `COMPETENCIA_NR` (Escala 1–5 oficial con evidencia obligatoria)
+    Preserva 100% de paridad matemática con el libro Excel cuando solo se evalúan competencias NR.
     """
     val_by_criterio: Dict[int, Mapping[str, Any]] = {}
     for det in detalles_input or []:
@@ -590,12 +635,33 @@ def calcular_evaluacion_puesto(
         if cid is not None:
             val_by_criterio[int(cid)] = det
 
+    tel_by_clave: Dict[str, Mapping[str, Any]] = {}
+    for ind in ((telemetria_data or {}).get("indicadores") or []):
+        ck = str(ind.get("clave") or "").strip().upper()
+        if ck:
+            tel_by_clave[ck] = ind
+
     escala_max = float(puesto.get("escala_max") or 5.0) or 5.0
     meta_verde = float(puesto.get("meta_verde") if puesto.get("meta_verde") is not None else 100.0)
     meta_amarillo = float(puesto.get("meta_amarillo") if puesto.get("meta_amarillo") is not None else 85.0)
 
+    def_pe, def_pn, def_pc = pesos_pilares_default_puesto(
+        str(puesto.get("nombre") or ""),
+        str(puesto.get("area") or ""),
+    )
+    peso_erp = float(puesto["peso_pilar_erp"]) if puesto.get("peso_pilar_erp") is not None else def_pe
+    peso_num = float(puesto["peso_pilar_numerico"]) if puesto.get("peso_pilar_numerico") is not None else def_pn
+    peso_cmp = float(puesto["peso_pilar_competencias"]) if puesto.get("peso_pilar_competencias") is not None else def_pc
+
     promedios_ramas: List[Dict[str, Any]] = []
     detalles_norm: List[Dict[str, Any]] = []
+
+    comp_pcts: List[float] = []
+    comp_escs: List[float] = []
+    comp_nrs: List[float] = []
+    num_pcts: List[float] = []
+    erp_pcts: List[float] = []
+    num_detalles_snap: List[Dict[str, Any]] = []
 
     ramas_activas = [r for r in (ramas_con_criterios or []) if r.get("activo", True)]
     if not ramas_activas:
@@ -620,19 +686,82 @@ def calcular_evaluacion_puesto(
             nr = float(crit.get("nivel_requerido") if crit.get("nivel_requerido") is not None else 4.0)
             nrs_all.append(nr)
 
+            tipo_med = str(crit.get("tipo_medicion") or "COMPETENCIA_NR").strip().upper()
+            clave_tel = str(crit.get("clave_telemetria") or "").strip().upper()
+            dir_meta = str(crit.get("direccion_meta") or "MAYOR_MEJOR").strip().upper()
+            meta_crit = crit.get("meta_numerica")
+
             inp = val_by_criterio.get(cid) or {}
             raw_v = inp.get("valor_numerico")
+            val_real_in = inp.get("valor_real")
+            val_meta_in = inp.get("valor_meta") if inp.get("valor_meta") is not None else meta_crit
             comentario = str(inp.get("comentario") or "").strip()
+            evidencia_txt = str(inp.get("evidencia_texto") or comentario or "").strip()
+            fuente_in = str(inp.get("fuente_datos") or "").strip().upper()
+            det_folios_in = inp.get("detalle_folios_json")
 
-            val_num: Optional[float]
-            val_esc: Optional[float]
-            pct_eq: Optional[float]
+            val_num: Optional[float] = None
+            val_esc: Optional[float] = None
+            pct_eq: Optional[float] = None
+            val_real_out: Optional[float] = float(val_real_in) if val_real_in is not None and str(val_real_in).strip() != "" else None
+            val_meta_out: Optional[float] = float(val_meta_in) if val_meta_in is not None and str(val_meta_in).strip() != "" else None
+            fuente_out = fuente_in or "EVALUACION_NR"
+            folios_json_out = det_folios_in if isinstance(det_folios_in, str) else (json.dumps(det_folios_in, ensure_ascii=False) if det_folios_in else None)
 
-            if raw_v is None or str(raw_v).strip() == "":
-                val_num = None
-                val_esc = None
-                pct_eq = None
-            else:
+            if tipo_med == "AUTO_ERP" and clave_tel and clave_tel in tel_by_clave:
+                ind = tel_by_clave[clave_tel]
+                fuente_out = "AUTO_ERP"
+                val_meta_out = float(ind.get("meta") or val_meta_out or 95.0)
+                if not ind.get("sin_muestra") and ind.get("porcentaje") is not None:
+                    pct_eq = round(float(ind["porcentaje"]), 2)
+                    val_real_out = pct_eq
+                    calc_eq = calcular_kpi_numerico(pct_eq, val_meta_out, "MAYOR_MEJOR")
+                    val_esc = calc_eq["nivel_1_5"]
+                    val_num = pct_eq if tipo == "PORCENTAJE_0_100" else val_esc
+                    erp_pcts.append(pct_eq)
+                    vals_raw.append(val_num)
+                    vals_escala.append(val_esc)
+                    nrs_eval.append(nr)
+                folios_json_out = json.dumps({
+                    "clave": clave_tel,
+                    "numerador": ind.get("numerador", 0),
+                    "denominador": ind.get("denominador", 0),
+                    "cumplidos": ind.get("cumplidos", []),
+                    "incumplidos": ind.get("incumplidos", []),
+                    "excepciones": ind.get("excepciones", []),
+                }, ensure_ascii=False)
+            elif tipo_med == "NUMERICO_META" and val_real_out is not None:
+                meta_eff = float(val_meta_out if val_meta_out is not None else 100.0)
+                val_meta_out = meta_eff
+                calc_num = calcular_kpi_numerico(val_real_out, meta_eff, dir_meta)
+                pct_eq = calc_num["porcentaje"]
+                val_esc = calc_num["nivel_1_5"]
+                val_num = pct_eq if tipo == "PORCENTAJE_0_100" else val_esc
+                fuente_out = "CAPTURA_NUMERICA"
+                num_pcts.append(pct_eq)
+                num_detalles_snap.append({
+                    "criterio_id": cid,
+                    "nombre": str(crit.get("nombre") or ""),
+                    "unidad_medida": str(crit.get("unidad_medida") or ""),
+                    "valor_real": val_real_out,
+                    "valor_meta": meta_eff,
+                    "direccion_meta": dir_meta,
+                    "porcentaje": pct_eq,
+                    "semaforo": calc_num["semaforo"],
+                    "evidencia_texto": evidencia_txt,
+                })
+                vals_raw.append(val_num)
+                vals_escala.append(val_esc)
+                nrs_eval.append(nr)
+                if val_esc < nr:
+                    brechas.append({
+                        "criterio_id": cid,
+                        "nombre": str(crit.get("nombre") or ""),
+                        "valor": val_esc,
+                        "nivel_requerido": nr,
+                        "diferencia": round(val_esc - nr, 2),
+                    })
+            elif raw_v is not None and str(raw_v).strip() != "":
                 v_f = float(raw_v)
                 if tipo == "PORCENTAJE_0_100":
                     v_f = max(0.0, min(100.0, v_f))
@@ -644,6 +773,17 @@ def calcular_evaluacion_puesto(
                     val_num = round(v_f, 2)
                     val_esc = val_num
                     pct_eq = round((val_num / nr) * 100.0, 2) if nr > 0 else 0.0
+                if tipo_med == "NUMERICO_META":
+                    fuente_out = "CAPTURA_NUMERICA"
+                    num_pcts.append(pct_eq)
+                elif tipo_med == "AUTO_ERP":
+                    fuente_out = "AUTO_ERP"
+                    erp_pcts.append(pct_eq)
+                else:
+                    fuente_out = "EVALUACION_NR"
+                    comp_pcts.append(pct_eq)
+                    comp_escs.append(val_esc)
+                    comp_nrs.append(nr)
                 vals_raw.append(val_num)
                 vals_escala.append(val_esc)
                 nrs_eval.append(nr)
@@ -660,11 +800,17 @@ def calcular_evaluacion_puesto(
                 "rama_id": rid,
                 "criterio_id": cid,
                 "criterio_nombre": str(crit.get("nombre") or ""),
+                "tipo_medicion": tipo_med,
                 "valor_numerico": val_num,
                 "valor_escala": val_esc,
                 "nivel_requerido_snap": round(nr, 2),
                 "porcentaje_equivalente": pct_eq,
                 "comentario": comentario,
+                "valor_real": val_real_out,
+                "valor_meta": val_meta_out,
+                "evidencia_texto": evidencia_txt,
+                "fuente_datos": fuente_out,
+                "detalle_folios_json": folios_json_out,
             })
 
         n_eval = len(vals_escala)
@@ -694,11 +840,11 @@ def calcular_evaluacion_puesto(
 
     ramas_eval = [r for r in promedios_ramas if int(r["evaluados"]) > 0]
     if not ramas_eval:
-        prom_global = 0.0
+        prom_comp_exacto = 0.0
         prom_nr_global = round(
             sum(r["nr_exacto"] for r in promedios_ramas) / len(promedios_ramas), 2
         ) if promedios_ramas else 4.0
-        pct_global = 0.0
+        pct_comp_ramas = None
     else:
         pesos = [float(r.get("peso_rama") or 0.0) for r in ramas_eval]
         if _es_peso_uniforme(pesos):
@@ -709,27 +855,90 @@ def calcular_evaluacion_puesto(
             prom_global_ex = sum(r["promedio_exacto"] * max(0.0, r["peso_rama"]) for r in ramas_eval) / tot_w
             prom_nr_ex = sum(r["nr_exacto"] * max(0.0, r["peso_rama"]) for r in ramas_eval) / tot_w
 
-        prom_global = round(prom_global_ex, 2)
+        prom_comp_exacto = round(prom_global_ex, 2)
         prom_nr_global = round(prom_nr_ex, 2)
-        pct_global = round((prom_global_ex / prom_nr_ex) * 100.0, 2) if prom_nr_ex > 0 else 0.0
+        pct_comp_ramas = round((prom_global_ex / prom_nr_ex) * 100.0, 2) if prom_nr_ex > 0 else 0.0
 
-    sem = (
-        calcular_semaforo_matriz(pct_global, meta_verde=meta_verde, meta_amarillo=meta_amarillo)
-        if ramas_eval
-        else "SIN_DATOS"
+    # Scores por Pilar
+    score_erp_final: Optional[float] = None
+    if peso_erp > 0.0 and telemetria_data and telemetria_data.get("score_erp") is not None:
+        score_erp_final = round(float(telemetria_data["score_erp"]), 2)
+    elif erp_pcts:
+        score_erp_final = round(sum(erp_pcts) / len(erp_pcts), 2)
+
+    score_num_final: Optional[float] = round(sum(num_pcts) / len(num_pcts), 2) if num_pcts else None
+
+    score_comp_final: Optional[float] = None
+    prom_comp_1_5_val: Optional[float] = None
+    if comp_escs:
+        if not num_pcts and not erp_pcts and pct_comp_ramas is not None:
+            score_comp_final = pct_comp_ramas
+            prom_comp_1_5_val = prom_comp_exacto
+        else:
+            avg_c_esc = sum(comp_escs) / len(comp_escs)
+            avg_c_nr = sum(comp_nrs) / len(comp_nrs)
+            prom_comp_1_5_val = round(avg_c_esc, 2)
+            score_comp_final = round((avg_c_esc / avg_c_nr) * 100.0, 2) if avg_c_nr > 0 else 0.0
+
+    consolidado_pilares = calcular_consolidado_3_pilares(
+        score_erp_final,
+        score_num_final,
+        score_comp_final,
+        peso_erp=peso_erp,
+        peso_numerico=peso_num,
+        peso_comp=peso_cmp,
+        escala_max=escala_max,
+        meta_verde_nr=meta_verde,
+        meta_amarillo_nr=meta_amarillo,
+        prom_comp_1_5=prom_comp_1_5_val,
+        usar_umbral_nr_si_solo_comp=True,
     )
+
+    pilares_snapshot = {
+        "score_erp": consolidado_pilares["score_erp"],
+        "score_numerico": consolidado_pilares["score_numerico"],
+        "score_comp": consolidado_pilares["score_comp"],
+        "porcentaje_datos_duros": consolidado_pilares["porcentaje_datos_duros"],
+        "pesos_configurados": consolidado_pilares["pesos_configurados"],
+        "pesos_efectivos": consolidado_pilares["pesos_efectivos"],
+        "erp_indicadores": [
+            {
+                "clave": ind.get("clave"),
+                "nombre": ind.get("nombre"),
+                "meta": ind.get("meta"),
+                "numerador": ind.get("numerador"),
+                "denominador": ind.get("denominador"),
+                "excepciones_count": ind.get("excepciones_count"),
+                "porcentaje": ind.get("porcentaje"),
+                "semaforo": ind.get("semaforo"),
+                "sin_muestra": ind.get("sin_muestra"),
+                "cumplidos": ind.get("cumplidos", []),
+                "incumplidos": ind.get("incumplidos", []),
+                "excepciones": ind.get("excepciones", []),
+            }
+            for ind in ((telemetria_data or {}).get("indicadores") or [])
+        ],
+        "numericos_detalle": num_detalles_snap,
+    }
 
     total_criterios_puesto = sum(int(r["total_criterios"]) for r in promedios_ramas)
     total_eval_puesto = sum(int(r["evaluados"]) for r in promedios_ramas)
+    if consolidado_pilares["score_erp"] is not None and total_eval_puesto == 0:
+        total_eval_puesto = len(pilares_snapshot["erp_indicadores"])
 
     return {
         "puesto_id": int(puesto["id"]),
         "puesto_nombre": str(puesto.get("nombre") or ""),
         "promedios_ramas": promedios_ramas,
         "promedio_nr_global": prom_nr_global,
-        "promedio_global": prom_global,
-        "porcentaje_cumplimiento": pct_global,
-        "semaforo": sem,
+        "promedio_global": consolidado_pilares["promedio_escala_5"],
+        "porcentaje_cumplimiento": consolidado_pilares["cumplimiento_global"],
+        "semaforo": consolidado_pilares["semaforo"],
+        "score_erp": consolidado_pilares["score_erp"],
+        "score_numerico": consolidado_pilares["score_numerico"],
+        "score_comp": consolidado_pilares["score_comp"],
+        "porcentaje_datos_duros": consolidado_pilares["porcentaje_datos_duros"],
+        "pilares": pilares_snapshot,
         "total_criterios": total_criterios_puesto,
         "criterios_evaluados": total_eval_puesto,
         "detalles": detalles_norm,
@@ -748,6 +957,18 @@ def _match_calidad_pdf(emp: Mapping[str, Any], calidad_pdf_map: Mapping[str, Map
     return None
 
 
+def _periodo_previo(periodo: str) -> str:
+    p = str(periodo or "").strip()
+    if not re.match(r"^\d{4}-\d{2}$", p):
+        return ""
+    y, m = int(p[:4]), int(p[5:7])
+    m -= 1
+    if m <= 0:
+        m = 12
+        y -= 1
+    return f"{y:04d}-{m:02d}"
+
+
 def calcular_tablero_multi_puesto(
     *,
     personal: Sequence[Mapping[str, Any]],
@@ -758,6 +979,8 @@ def calcular_tablero_multi_puesto(
     calidad_pdf_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
     overrides_by_pp: Optional[Mapping[Tuple[int, int], Mapping[int, Mapping[str, Any]]]] = None,
     delegaciones_by_eval: Optional[Mapping[int, Sequence[Mapping[str, Any]]]] = None,
+    all_evaluaciones_historicas: Optional[Sequence[Mapping[str, Any]]] = None,
+    telemetria_by_personal: Optional[Mapping[int, Mapping[str, Any]]] = None,
     periodo: Optional[str] = None,
     puesto_id: Optional[int] = None,
     area: Optional[str] = None,
@@ -765,7 +988,8 @@ def calcular_tablero_multi_puesto(
 ) -> Dict[str, Any]:
     """
     Consolida el tablero multi-puesto manteniendo separados los resultados y ramas de cada puesto,
-    y calculando la cobertura real `puestos_evaluados / puestos_asignados` por colaborador y global.
+    los 3 Pilares Data-Driven (`AUTO_ERP`, `NUMERICO_META`, `COMPETENCIA_NR`), Índice de Objetividad,
+    tendencia de 6 meses y cobertura real `puestos_evaluados / puestos_asignados`.
     """
     puestos_by_id = {int(p["id"]): dict(p) for p in puestos if p.get("activo", True)}
     all_puestos_by_id = {int(p["id"]): dict(p) for p in puestos}
@@ -773,10 +997,21 @@ def calcular_tablero_multi_puesto(
     per_filter = str(periodo or "").strip()
     if per_filter.lower() in ("", "todos", "all"):
         per_filter = ""
+    per_ref_6m = per_filter or ahora_mexico_naive().strftime("%Y-%m")
+    meses_6 = _ultimos_6_meses(per_ref_6m)
+    mes_anterior = _periodo_previo(per_ref_6m) if per_filter else ""
     area_filter = normalizar_nombre_clave(area or "")
     if area_filter in ("todas", "todas las areas", "all"):
         area_filter = ""
     q_norm = normalizar_nombre_clave(q)
+
+    # Histórico de evaluaciones por (personal_id, periodo) para tendencia 6 meses y delta mes anterior
+    hist_src = all_evaluaciones_historicas if all_evaluaciones_historicas is not None else evaluaciones
+    hist_by_emp_per: Dict[Tuple[int, str], List[Mapping[str, Any]]] = {}
+    for hev in hist_src or []:
+        if hev.get("personal_id") is None or not hev.get("periodo"):
+            continue
+        hist_by_emp_per.setdefault((int(hev["personal_id"]), str(hev["periodo"]).strip()), []).append(hev)
 
     # Agrupar asignaciones por personal_id
     asig_by_emp: Dict[int, List[Dict[str, Any]]] = {}
@@ -853,6 +1088,7 @@ def calcular_tablero_multi_puesto(
 
         puestos_detalle: List[Dict[str, Any]] = []
         evaluados_list: List[Dict[str, Any]] = []
+        tel_emp = (telemetria_by_personal or {}).get(eid)
 
         for pid in puestos_ids_emp:
             if puesto_id is not None and pid != int(puesto_id):
@@ -862,6 +1098,14 @@ def calcular_tablero_multi_puesto(
                 continue
             if area_filter and normalizar_nombre_clave(p_meta.get("area") or "") != area_filter:
                 continue
+
+            def_pe, def_pn, def_pc = pesos_pilares_default_puesto(
+                str(p_meta.get("nombre") or ""),
+                str(p_meta.get("area") or ""),
+            )
+            w_erp = float(p_meta["peso_pilar_erp"]) if p_meta.get("peso_pilar_erp") is not None else def_pe
+            w_num = float(p_meta["peso_pilar_numerico"]) if p_meta.get("peso_pilar_numerico") is not None else def_pn
+            w_cmp = float(p_meta["peso_pilar_competencias"]) if p_meta.get("peso_pilar_competencias") is not None else def_pc
 
             ramas_eff = resolver_ramas_efectivas_colaborador(
                 p_meta.get("ramas") or [],
@@ -876,7 +1120,7 @@ def calcular_tablero_multi_puesto(
                 n_ev = len(evs)
                 prom_g = round(sum(float(x.get("promedio_global") or 0.0) for x in evs) / n_ev, 2)
                 pct_c = round(sum(float(x.get("porcentaje_cumplimiento") or 0.0) for x in evs) / n_ev, 2)
-                sem_p = calcular_semaforo_matriz(
+                sem_p = str(latest.get("semaforo") or "") or calcular_semaforo_matriz(
                     pct_c,
                     meta_verde=float(p_meta.get("meta_verde") or 100.0),
                     meta_amarillo=float(p_meta.get("meta_amarillo") or 85.0),
@@ -887,12 +1131,28 @@ def calcular_tablero_multi_puesto(
                         ramas_snap = json.loads(str(latest.get("promedios_ramas_json") or "[]"))
                     except Exception:
                         ramas_snap = []
+                pilares_snap = latest.get("pilares")
+                if not isinstance(pilares_snap, dict):
+                    try:
+                        pilares_snap = json.loads(str(latest.get("pilares_json") or "{}"))
+                    except Exception:
+                        pilares_snap = {}
                 det_crit = list((detalles_by_eval or {}).get(int(latest["id"]), []))
+
+                s_erp = float(latest["score_erp"]) if latest.get("score_erp") is not None else None
+                s_num = float(latest["score_numerico"]) if latest.get("score_numerico") is not None else None
+                s_cmp = float(latest["score_comp"]) if latest.get("score_comp") is not None else pct_c
+                pct_duros = float(latest.get("porcentaje_datos_duros") or 0.0)
+                if pct_duros <= 0.0 and (s_erp is not None or s_num is not None):
+                    pct_duros = float(pilares_snap.get("porcentaje_datos_duros") or 0.0)
 
                 item_p = {
                     "puesto_id": pid,
                     "puesto_nombre": str(p_meta.get("nombre") or ""),
                     "area": str(p_meta.get("area") or ""),
+                    "peso_pilar_erp": w_erp,
+                    "peso_pilar_numerico": w_num,
+                    "peso_pilar_competencias": w_cmp,
                     "es_principal": pid in principal_set,
                     "peso_en_perfil": peso_map.get(pid, 0.0),
                     "estado": "EVALUADO",
@@ -901,10 +1161,16 @@ def calcular_tablero_multi_puesto(
                     "fecha": str(latest.get("fecha") or ""),
                     "evaluador_nombre": str(latest.get("evaluador_nombre") or ""),
                     "observaciones": str(latest.get("observaciones") or ""),
+                    "plan_accion": str(latest.get("plan_accion") or ""),
                     "promedio_global": prom_g,
                     "promedio_nr_global": float(latest.get("promedio_nr_global") or 4.0),
                     "porcentaje_cumplimiento": pct_c,
                     "semaforo": sem_p,
+                    "score_erp": s_erp,
+                    "score_numerico": s_num,
+                    "score_comp": s_cmp,
+                    "porcentaje_datos_duros": round(pct_duros, 1),
+                    "pilares": pilares_snap,
                     "ramas_desglose": ramas_snap,
                     "detalles_criterios": det_crit,
                     "criterios_resumen": crit_res,
@@ -912,10 +1178,18 @@ def calcular_tablero_multi_puesto(
                 }
                 evaluados_list.append(item_p)
             else:
+                s_erp_live = (
+                    float(tel_emp["score_erp"])
+                    if (tel_emp and tel_emp.get("score_erp") is not None and w_erp > 0.0)
+                    else None
+                )
                 item_p = {
                     "puesto_id": pid,
                     "puesto_nombre": str(p_meta.get("nombre") or ""),
                     "area": str(p_meta.get("area") or ""),
+                    "peso_pilar_erp": w_erp,
+                    "peso_pilar_numerico": w_num,
+                    "peso_pilar_competencias": w_cmp,
                     "es_principal": pid in principal_set,
                     "peso_en_perfil": peso_map.get(pid, 0.0),
                     "estado": "PENDIENTE",
@@ -924,10 +1198,16 @@ def calcular_tablero_multi_puesto(
                     "fecha": "",
                     "evaluador_nombre": "",
                     "observaciones": "",
+                    "plan_accion": "",
                     "promedio_global": 0.0,
                     "promedio_nr_global": 4.0,
                     "porcentaje_cumplimiento": 0.0,
                     "semaforo": "SIN_DATOS",
+                    "score_erp": s_erp_live,
+                    "score_numerico": None,
+                    "score_comp": None,
+                    "porcentaje_datos_duros": 0.0,
+                    "pilares": {},
                     "ramas_desglose": [],
                     "detalles_criterios": [],
                     "criterios_resumen": crit_res,
@@ -954,11 +1234,66 @@ def calcular_tablero_multi_puesto(
             else:
                 prom_con = round(sum(x["promedio_global"] for x in evaluados_list) / n_eval, 2)
                 pct_con = round(sum(x["porcentaje_cumplimiento"] for x in evaluados_list) / n_eval, 2)
-            sem_con = calcular_semaforo_matriz(pct_con, 100.0, 85.0)
+            has_hard_data = any((x.get("porcentaje_datos_duros") or 0.0) > 0.0 for x in evaluados_list)
+            sem_con = calcular_semaforo_matriz(
+                pct_con,
+                90.0 if has_hard_data else 100.0,
+                75.0 if has_hard_data else 85.0,
+            )
+            erps_v = [float(x["score_erp"]) for x in evaluados_list if x.get("score_erp") is not None]
+            nums_v = [float(x["score_numerico"]) for x in evaluados_list if x.get("score_numerico") is not None]
+            cmps_v = [float(x["score_comp"]) for x in evaluados_list if x.get("score_comp") is not None]
+            duros_v = [float(x.get("porcentaje_datos_duros") or 0.0) for x in evaluados_list]
+            score_erp_emp: Optional[float] = round(sum(erps_v) / len(erps_v), 2) if erps_v else (
+                round(float(tel_emp["score_erp"]), 2) if tel_emp and tel_emp.get("score_erp") is not None else None
+            )
+            score_num_emp: Optional[float] = round(sum(nums_v) / len(nums_v), 2) if nums_v else None
+            score_cmp_emp: Optional[float] = round(sum(cmps_v) / len(cmps_v), 2) if cmps_v else None
+            pct_duros_emp = round(sum(duros_v) / len(duros_v), 1) if duros_v else 0.0
         else:
             prom_con = 0.0
             pct_con = 0.0
             sem_con = "SIN_DATOS"
+            score_erp_emp = round(float(tel_emp["score_erp"]), 2) if tel_emp and tel_emp.get("score_erp") is not None else None
+            score_num_emp = None
+            score_cmp_emp = None
+            pct_duros_emp = 0.0
+
+        # Tendencia 6 meses y delta vs mes anterior
+        tendencia_6m: List[Dict[str, Any]] = []
+        for m in meses_6:
+            evs_m = hist_by_emp_per.get((eid, m), [])
+            if evs_m:
+                sg = round(sum(float(x.get("porcentaje_cumplimiento") or 0.0) for x in evs_m) / len(evs_m), 1)
+                erps_m = [float(x["score_erp"]) for x in evs_m if x.get("score_erp") is not None]
+                nums_m = [float(x["score_numerico"]) for x in evs_m if x.get("score_numerico") is not None]
+                cmps_m = [float(x["score_comp"]) for x in evs_m if x.get("score_comp") is not None]
+                tendencia_6m.append({
+                    "periodo": m,
+                    "label": _label_mes_corto(m),
+                    "score_global": sg,
+                    "score_erp": round(sum(erps_m) / len(erps_m), 1) if erps_m else None,
+                    "score_numerico": round(sum(nums_m) / len(nums_m), 1) if nums_m else None,
+                    "score_comp": round(sum(cmps_m) / len(cmps_m), 1) if cmps_m else sg,
+                    "tiene_datos": True,
+                })
+            else:
+                tendencia_6m.append({
+                    "periodo": m,
+                    "label": _label_mes_corto(m),
+                    "score_global": None,
+                    "score_erp": None,
+                    "score_numerico": None,
+                    "score_comp": None,
+                    "tiene_datos": False,
+                })
+
+        delta_mes: Optional[float] = None
+        if n_eval > 0 and mes_anterior:
+            prev_evs = hist_by_emp_per.get((eid, mes_anterior), [])
+            if prev_evs:
+                prev_pct = sum(float(x.get("porcentaje_cumplimiento") or 0.0) for x in prev_evs) / len(prev_evs)
+                delta_mes = round(pct_con - prev_pct, 1)
 
         evals_emp_del = [dict(d) for d in (delegaciones_by_eval or {}).get(eid, [])]
         ranking.append({
@@ -973,6 +1308,12 @@ def calcular_tablero_multi_puesto(
             "promedio_consolidado": prom_con,
             "cumplimiento_consolidado": pct_con,
             "semaforo_consolidado": sem_con,
+            "score_erp": score_erp_emp,
+            "score_numerico": score_num_emp,
+            "score_comp": score_cmp_emp,
+            "porcentaje_datos_duros": pct_duros_emp,
+            "delta_mes_anterior": delta_mes,
+            "tendencia_6m": tendencia_6m,
             "calidad_pdf_porcentaje": _match_calidad_pdf(emp, calidad_pdf_map or {}),
         })
 
@@ -1008,6 +1349,12 @@ def calcular_tablero_multi_puesto(
         lideres = []
         mejor_txt = "Sin evaluaciones"
 
+    erp_team_vals = [float(r["score_erp"]) for r in ranking if r.get("score_erp") is not None]
+    num_team_vals = [float(r["score_numerico"]) for r in evaluados_rows if r.get("score_numerico") is not None]
+    cmp_team_vals = [float(r["score_comp"]) for r in evaluados_rows if r.get("score_comp") is not None]
+    duros_team_vals = [float(r.get("porcentaje_datos_duros") or 0.0) for r in evaluados_rows]
+    deltas_team_vals = [float(r["delta_mes_anterior"]) for r in evaluados_rows if r.get("delta_mes_anterior") is not None]
+
     puestos_act = [p for p in puestos if p.get("activo", True)]
     meta_v_ref = round(sum(float(p.get("meta_verde") or 100.0) for p in puestos_act) / len(puestos_act), 1) if puestos_act else 100.0
     meta_a_ref = round(sum(float(p.get("meta_amarillo") or 85.0) for p in puestos_act) / len(puestos_act), 1) if puestos_act else 85.0
@@ -1017,6 +1364,11 @@ def calcular_tablero_multi_puesto(
         "kpis": {
             "promedio_cumplimiento": prom_equipo,
             "promedio_escala": prom_escala_equipo,
+            "cumplimiento_erp_promedio": round(sum(erp_team_vals) / len(erp_team_vals), 1) if erp_team_vals else None,
+            "cumplimiento_numerico_promedio": round(sum(num_team_vals) / len(num_team_vals), 1) if num_team_vals else None,
+            "cumplimiento_competencias_promedio": round(sum(cmp_team_vals) / len(cmp_team_vals), 1) if cmp_team_vals else None,
+            "indice_objetividad": round(sum(duros_team_vals) / len(duros_team_vals), 1) if duros_team_vals else 0.0,
+            "delta_equipo_mes_anterior": round(sum(deltas_team_vals) / len(deltas_team_vals), 1) if deltas_team_vals else None,
             "mejor_desempeno": {"texto": mejor_txt, "cumplimiento": best_pct, "lideres": lideres},
             "cobertura_puestos": {
                 "evaluados": total_eval_puestos_global,
@@ -1073,21 +1425,41 @@ def construir_estado_colaborador(
     for a in emp_asigs:
         pid = int(a["puesto_id"])
         p_full = puestos_map[pid]
+        def_pe, def_pn, def_pc = pesos_pilares_default_puesto(
+            str(p_full.get("nombre") or ""),
+            str(p_full.get("area") or ""),
+        )
+        w_erp = float(p_full["peso_pilar_erp"]) if p_full.get("peso_pilar_erp") is not None else def_pe
+        w_num = float(p_full["peso_pilar_numerico"]) if p_full.get("peso_pilar_numerico") is not None else def_pn
+        w_cmp = float(p_full["peso_pilar_competencias"]) if p_full.get("peso_pilar_competencias") is not None else def_pc
+
         ev = ev_by_puesto.get(pid)
         estado_ev = None
         if ev is not None:
             eid_ev = int(ev["id"])
+            pil_raw = ev.get("pilares")
+            if not isinstance(pil_raw, dict):
+                try:
+                    pil_raw = json.loads(str(ev.get("pilares_json") or "{}"))
+                except Exception:
+                    pil_raw = {}
             estado_ev = {
                 "id": eid_ev,
                 "periodo": str(ev.get("periodo") or periodo),
                 "fecha": str(ev.get("fecha") or ""),
                 "folio_referencia": str(ev.get("folio_referencia") or ""),
                 "observaciones": str(ev.get("observaciones") or ""),
+                "plan_accion": str(ev.get("plan_accion") or ""),
                 "evaluador_nombre": str(ev.get("evaluador_nombre") or ""),
                 "promedio_global": float(ev.get("promedio_global") or 0.0),
                 "promedio_nr_global": float(ev.get("promedio_nr_global") or 4.0),
                 "porcentaje_cumplimiento": float(ev.get("porcentaje_cumplimiento") or 0.0),
                 "semaforo": str(ev.get("semaforo") or "ROJO"),
+                "score_erp": float(ev["score_erp"]) if ev.get("score_erp") is not None else None,
+                "score_numerico": float(ev["score_numerico"]) if ev.get("score_numerico") is not None else None,
+                "score_comp": float(ev["score_comp"]) if ev.get("score_comp") is not None else None,
+                "porcentaje_datos_duros": float(ev.get("porcentaje_datos_duros") or 0.0),
+                "pilares": pil_raw,
                 "promedios_ramas": json.loads(str(ev.get("promedios_ramas_json") or "[]"))
                 if not isinstance(ev.get("promedios_ramas"), list)
                 else ev["promedios_ramas"],
@@ -1102,6 +1474,9 @@ def construir_estado_colaborador(
             "escala_max": float(p_full.get("escala_max") or 5.0),
             "meta_verde": float(p_full.get("meta_verde") or 100.0),
             "meta_amarillo": float(p_full.get("meta_amarillo") or 85.0),
+            "peso_pilar_erp": w_erp,
+            "peso_pilar_numerico": w_num,
+            "peso_pilar_competencias": w_cmp,
             "es_principal": bool(a.get("es_principal")),
             "peso_en_perfil": float(a.get("peso_en_perfil") or 0.0),
             "estado": "EVALUADO" if ev is not None else "PENDIENTE",
@@ -1158,6 +1533,10 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
     """,
     "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS reporta_a TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS nivel_riesgo TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS peso_pilar_erp DOUBLE PRECISION NOT NULL DEFAULT 50.0",
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS peso_pilar_numerico DOUBLE PRECISION NOT NULL DEFAULT 30.0",
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS peso_pilar_competencias DOUBLE PRECISION NOT NULL DEFAULT 20.0",
+    "ALTER TABLE kpi_matriz_puestos ADD COLUMN IF NOT EXISTS pilares_inicializados BOOLEAN NOT NULL DEFAULT FALSE",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_ramas (
         id           SERIAL PRIMARY KEY,
@@ -1181,6 +1560,12 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         peso_criterio   DOUBLE PRECISION NOT NULL DEFAULT 0.0,
         meta_referencia TEXT NOT NULL DEFAULT '',
         personal_id     INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        tipo_medicion   TEXT NOT NULL DEFAULT 'COMPETENCIA_NR',
+        clave_telemetria TEXT NOT NULL DEFAULT '',
+        unidad_medida   TEXT NOT NULL DEFAULT '',
+        meta_numerica   DOUBLE PRECISION,
+        direccion_meta  TEXT NOT NULL DEFAULT 'MAYOR_MEJOR',
+        requiere_evidencia BOOLEAN NOT NULL DEFAULT TRUE,
         rubrica_json    TEXT NOT NULL DEFAULT '{}',
         orden           INTEGER NOT NULL DEFAULT 0,
         activo          BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1189,6 +1574,12 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
     """,
     "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS meta_referencia TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS personal_id INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS tipo_medicion TEXT NOT NULL DEFAULT 'COMPETENCIA_NR'",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS clave_telemetria TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS unidad_medida TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS meta_numerica DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS direccion_meta TEXT NOT NULL DEFAULT 'MAYOR_MEJOR'",
+    "ALTER TABLE kpi_matriz_criterios ADD COLUMN IF NOT EXISTS requiere_evidencia BOOLEAN NOT NULL DEFAULT TRUE",
     """
     CREATE TABLE IF NOT EXISTS kpi_personal_puestos (
         id             SERIAL PRIMARY KEY,
@@ -1236,6 +1627,12 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         CONSTRAINT uq_kpi_per_crit_ov UNIQUE (personal_id, puesto_id, criterio_id)
     )
     """,
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS tipo_medicion_override TEXT",
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS clave_telemetria_override TEXT",
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS unidad_medida_override TEXT",
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS meta_numerica_override DOUBLE PRECISION",
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS direccion_meta_override TEXT",
+    "ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN IF NOT EXISTS requiere_evidencia_override BOOLEAN",
     "CREATE INDEX IF NOT EXISTS idx_kpi_per_crit_ov_pp ON kpi_global_personal_criterio_overrides(personal_id, puesto_id)",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_evaluaciones (
@@ -1253,10 +1650,22 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         promedio_global         DOUBLE PRECISION NOT NULL DEFAULT 0.0,
         porcentaje_cumplimiento DOUBLE PRECISION NOT NULL DEFAULT 0.0,
         semaforo                TEXT NOT NULL DEFAULT 'ROJO',
+        score_erp               DOUBLE PRECISION,
+        score_numerico          DOUBLE PRECISION,
+        score_comp              DOUBLE PRECISION,
+        porcentaje_datos_duros  DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        pilares_json            TEXT NOT NULL DEFAULT '{}',
+        plan_accion             TEXT NOT NULL DEFAULT '',
         created_at              TIMESTAMP DEFAULT NOW(),
         updated_at              TIMESTAMP DEFAULT NOW()
     )
     """,
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS score_erp DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS score_numerico DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS score_comp DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS porcentaje_datos_duros DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS pilares_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN IF NOT EXISTS plan_accion TEXT NOT NULL DEFAULT ''",
     """
     CREATE TABLE IF NOT EXISTS kpi_matriz_evaluacion_detalles (
         id                     SERIAL PRIMARY KEY,
@@ -1267,9 +1676,33 @@ DDL_MATRIZ_PG: Tuple[str, ...] = (
         nivel_requerido_snap   DOUBLE PRECISION NOT NULL DEFAULT 4.0,
         porcentaje_equivalente DOUBLE PRECISION,
         comentario             TEXT NOT NULL DEFAULT '',
+        valor_real             DOUBLE PRECISION,
+        valor_meta             DOUBLE PRECISION,
+        evidencia_texto        TEXT NOT NULL DEFAULT '',
+        fuente_datos           TEXT NOT NULL DEFAULT 'EVALUACION_NR',
+        detalle_folios_json    TEXT,
         CONSTRAINT uq_kpi_matriz_det_eval_crit UNIQUE (evaluacion_id, criterio_id)
     )
     """,
+    "ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN IF NOT EXISTS valor_real DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN IF NOT EXISTS valor_meta DOUBLE PRECISION",
+    "ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN IF NOT EXISTS evidencia_texto TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN IF NOT EXISTS fuente_datos TEXT NOT NULL DEFAULT 'EVALUACION_NR'",
+    "ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN IF NOT EXISTS detalle_folios_json TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_excepciones_erp (
+        id               SERIAL PRIMARY KEY,
+        personal_id      INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        periodo          TEXT NOT NULL,
+        clave_telemetria TEXT NOT NULL,
+        folio            TEXT NOT NULL,
+        motivo           TEXT NOT NULL,
+        aprobado_por     TEXT NOT NULL DEFAULT '',
+        created_at       TIMESTAMP NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_kpi_exc_erp UNIQUE (personal_id, periodo, clave_telemetria, folio)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kpi_excepciones_personal_periodo ON kpi_global_excepciones_erp (personal_id, periodo)",
     "CREATE INDEX IF NOT EXISTS idx_kpi_m_eval_per_puesto ON kpi_matriz_evaluaciones (personal_id, puesto_id, periodo)",
     "CREATE INDEX IF NOT EXISTS idx_kpi_m_eval_periodo ON kpi_matriz_evaluaciones (periodo, fecha DESC)",
     "CREATE INDEX IF NOT EXISTS idx_kpi_m_det_eval ON kpi_matriz_evaluacion_detalles (evaluacion_id)",
@@ -1315,6 +1748,10 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         escala_max REAL NOT NULL DEFAULT 5.0,
         meta_verde REAL NOT NULL DEFAULT 100.0,
         meta_amarillo REAL NOT NULL DEFAULT 85.0,
+        peso_pilar_erp REAL NOT NULL DEFAULT 50.0,
+        peso_pilar_numerico REAL NOT NULL DEFAULT 30.0,
+        peso_pilar_competencias REAL NOT NULL DEFAULT 20.0,
+        pilares_inicializados INTEGER NOT NULL DEFAULT 0,
         orden INTEGER NOT NULL DEFAULT 0,
         activo INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -1343,6 +1780,12 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         peso_criterio REAL NOT NULL DEFAULT 0.0,
         meta_referencia TEXT NOT NULL DEFAULT '',
         personal_id INTEGER REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        tipo_medicion TEXT NOT NULL DEFAULT 'COMPETENCIA_NR',
+        clave_telemetria TEXT NOT NULL DEFAULT '',
+        unidad_medida TEXT NOT NULL DEFAULT '',
+        meta_numerica REAL,
+        direccion_meta TEXT NOT NULL DEFAULT 'MAYOR_MEJOR',
+        requiere_evidencia INTEGER NOT NULL DEFAULT 1,
         rubrica_json TEXT NOT NULL DEFAULT '{}',
         orden INTEGER NOT NULL DEFAULT 0,
         activo INTEGER NOT NULL DEFAULT 1,
@@ -1387,6 +1830,12 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         nivel_requerido_override REAL,
         peso_criterio_override REAL,
         meta_referencia_override TEXT,
+        tipo_medicion_override TEXT,
+        clave_telemetria_override TEXT,
+        unidad_medida_override TEXT,
+        meta_numerica_override REAL,
+        direccion_meta_override TEXT,
+        requiere_evidencia_override INTEGER,
         rubrica_json_override TEXT,
         activo INTEGER NOT NULL DEFAULT 1,
         updated_by TEXT NOT NULL DEFAULT '',
@@ -1410,6 +1859,12 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         promedio_global REAL NOT NULL DEFAULT 0.0,
         porcentaje_cumplimiento REAL NOT NULL DEFAULT 0.0,
         semaforo TEXT NOT NULL DEFAULT 'ROJO',
+        score_erp REAL,
+        score_numerico REAL,
+        score_comp REAL,
+        porcentaje_datos_duros REAL NOT NULL DEFAULT 0.0,
+        pilares_json TEXT NOT NULL DEFAULT '{}',
+        plan_accion TEXT NOT NULL DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
@@ -1424,9 +1879,28 @@ DDL_MATRIZ_SQLITE: Tuple[str, ...] = (
         nivel_requerido_snap REAL NOT NULL DEFAULT 4.0,
         porcentaje_equivalente REAL,
         comentario TEXT NOT NULL DEFAULT '',
+        valor_real REAL,
+        valor_meta REAL,
+        evidencia_texto TEXT NOT NULL DEFAULT '',
+        fuente_datos TEXT NOT NULL DEFAULT 'EVALUACION_NR',
+        detalle_folios_json TEXT,
         UNIQUE (evaluacion_id, criterio_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS kpi_global_excepciones_erp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        personal_id INTEGER NOT NULL REFERENCES kpi_global_personal(id) ON DELETE CASCADE,
+        periodo TEXT NOT NULL,
+        clave_telemetria TEXT NOT NULL,
+        folio TEXT NOT NULL,
+        motivo TEXT NOT NULL,
+        aprobado_por TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (personal_id, periodo, clave_telemetria, folio)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_kpi_excepciones_personal_periodo ON kpi_global_excepciones_erp (personal_id, periodo)",
 )
 
 
@@ -1767,6 +2241,37 @@ async def _normalizar_ramas_puestos_existentes_async(db) -> None:
     )
 
 
+async def _backfill_pilares_puestos_async(db) -> None:
+    """Inicializa idempotentemente los pesos de 3 pilares en puestos existentes sin alterar ajustes manuales."""
+    try:
+        rows = await db.fetch(
+            """
+            SELECT id, nombre, area
+            FROM kpi_matriz_puestos
+            WHERE COALESCE(pilares_inicializados, FALSE) = FALSE
+            """
+        )
+    except Exception:
+        return
+    for r in rows:
+        rd = dict(r)
+        pe, pn, pc = pesos_pilares_default_puesto(str(rd.get("nombre") or ""), str(rd.get("area") or ""))
+        try:
+            await db.execute(
+                """
+                UPDATE kpi_matriz_puestos
+                SET peso_pilar_erp = $1,
+                    peso_pilar_numerico = $2,
+                    peso_pilar_competencias = $3,
+                    pilares_inicializados = TRUE
+                WHERE id = $4
+                """,
+                pe, pn, pc, int(rd["id"]),
+            )
+        except Exception:
+            pass
+
+
 _MATRIX_SEED_DONE_PG_ASYNC = False
 
 
@@ -1789,6 +2294,7 @@ async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False)
         _MATRIX_SEED_DONE_PG_ASYNC = True
 
     await _normalizar_ramas_puestos_existentes_async(db)
+    await _backfill_pilares_puestos_async(db)
     stats["backfill_personal"] = await backfill_personal_puestos_async(db)
     return stats
 
@@ -1985,6 +2491,30 @@ def _normalizar_ramas_puestos_existentes_cursor(cur) -> None:
     )
 
 
+def _backfill_pilares_puestos_cursor(cur, dialect: str = "pg") -> None:
+    ph = "%s" if dialect == "pg" else "?"
+    true_v: Any = True if dialect == "pg" else 1
+    false_v: Any = False if dialect == "pg" else 0
+    try:
+        cur.execute(
+            f"SELECT id, nombre, area FROM kpi_matriz_puestos WHERE COALESCE(pilares_inicializados, {false_v}) = {false_v}"
+        )
+        rows = cur.fetchall()
+    except Exception:
+        return
+    for r in rows:
+        pid, nom, ar = int(r[0]), str(r[1] or ""), str(r[2] or "")
+        pe, pn, pc = pesos_pilares_default_puesto(nom, ar)
+        cur.execute(
+            f"""
+            UPDATE kpi_matriz_puestos
+            SET peso_pilar_erp={ph}, peso_pilar_numerico={ph}, peso_pilar_competencias={ph}, pilares_inicializados={ph}
+            WHERE id={ph}
+            """,
+            (pe, pn, pc, true_v, pid),
+        )
+
+
 def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
     """DDL idempotente + seed para PostgreSQL psycopg2."""
     asegurar_tablas_kpi_global_sync(conn)
@@ -2002,6 +2532,7 @@ def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
             seed = cargar_seed_matriz()
             stats = _importar_matriz_desde_parsed_cursor(cur, seed, dialect="pg", actualizar_existentes=False)
         _normalizar_ramas_puestos_existentes_cursor(cur)
+        _backfill_pilares_puestos_cursor(cur, dialect="pg")
         stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="pg")
     conn.commit()
     return stats
@@ -2024,14 +2555,71 @@ def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[st
     ):
         if col_name not in cols_per:
             cur.execute(f"ALTER TABLE kpi_global_personal ADD COLUMN {col_name} {col_ddl}")
+
+    cur.execute("PRAGMA table_info(kpi_matriz_puestos)")
+    cols_p = {str(r[1]).lower() for r in cur.fetchall()}
+    for col_name, col_ddl in (
+        ("peso_pilar_erp", "REAL NOT NULL DEFAULT 50.0"),
+        ("peso_pilar_numerico", "REAL NOT NULL DEFAULT 30.0"),
+        ("peso_pilar_competencias", "REAL NOT NULL DEFAULT 20.0"),
+        ("pilares_inicializados", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col_name not in cols_p:
+            cur.execute(f"ALTER TABLE kpi_matriz_puestos ADD COLUMN {col_name} {col_ddl}")
+
     cur.execute("PRAGMA table_info(kpi_matriz_criterios)")
     cols_cr = {str(r[1]).lower() for r in cur.fetchall()}
     for col_name, col_ddl in (
         ("meta_referencia", "TEXT NOT NULL DEFAULT ''"),
         ("personal_id", "INTEGER"),
+        ("tipo_medicion", "TEXT NOT NULL DEFAULT 'COMPETENCIA_NR'"),
+        ("clave_telemetria", "TEXT NOT NULL DEFAULT ''"),
+        ("unidad_medida", "TEXT NOT NULL DEFAULT ''"),
+        ("meta_numerica", "REAL"),
+        ("direccion_meta", "TEXT NOT NULL DEFAULT 'MAYOR_MEJOR'"),
+        ("requiere_evidencia", "INTEGER NOT NULL DEFAULT 1"),
     ):
         if col_name not in cols_cr:
             cur.execute(f"ALTER TABLE kpi_matriz_criterios ADD COLUMN {col_name} {col_ddl}")
+
+    cur.execute("PRAGMA table_info(kpi_global_personal_criterio_overrides)")
+    cols_ov = {str(r[1]).lower() for r in cur.fetchall()}
+    for col_name, col_ddl in (
+        ("tipo_medicion_override", "TEXT"),
+        ("clave_telemetria_override", "TEXT"),
+        ("unidad_medida_override", "TEXT"),
+        ("meta_numerica_override", "REAL"),
+        ("direccion_meta_override", "TEXT"),
+        ("requiere_evidencia_override", "INTEGER"),
+    ):
+        if col_name not in cols_ov:
+            cur.execute(f"ALTER TABLE kpi_global_personal_criterio_overrides ADD COLUMN {col_name} {col_ddl}")
+
+    cur.execute("PRAGMA table_info(kpi_matriz_evaluaciones)")
+    cols_ev = {str(r[1]).lower() for r in cur.fetchall()}
+    for col_name, col_ddl in (
+        ("score_erp", "REAL"),
+        ("score_numerico", "REAL"),
+        ("score_comp", "REAL"),
+        ("porcentaje_datos_duros", "REAL NOT NULL DEFAULT 0.0"),
+        ("pilares_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("plan_accion", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in cols_ev:
+            cur.execute(f"ALTER TABLE kpi_matriz_evaluaciones ADD COLUMN {col_name} {col_ddl}")
+
+    cur.execute("PRAGMA table_info(kpi_matriz_evaluacion_detalles)")
+    cols_dt = {str(r[1]).lower() for r in cur.fetchall()}
+    for col_name, col_ddl in (
+        ("valor_real", "REAL"),
+        ("valor_meta", "REAL"),
+        ("evidencia_texto", "TEXT NOT NULL DEFAULT ''"),
+        ("fuente_datos", "TEXT NOT NULL DEFAULT 'EVALUACION_NR'"),
+        ("detalle_folios_json", "TEXT"),
+    ):
+        if col_name not in cols_dt:
+            cur.execute(f"ALTER TABLE kpi_matriz_evaluacion_detalles ADD COLUMN {col_name} {col_ddl}")
+
     _asegurar_colaboradores_corporativos_cursor(cur, dialect="sqlite")
     cur.execute("SELECT COUNT(*) FROM kpi_matriz_puestos")
     n_p = int(cur.fetchone()[0] or 0)
@@ -2040,6 +2628,7 @@ def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[st
         data = dict(seed_dict) if seed_dict is not None else cargar_seed_matriz()
         stats = _importar_matriz_desde_parsed_cursor(cur, data, dialect="sqlite", actualizar_existentes=False)
     _normalizar_ramas_puestos_existentes_cursor(cur)
+    _backfill_pilares_puestos_cursor(cur, dialect="sqlite")
     stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="sqlite")
     conn.commit()
     return stats
@@ -2386,6 +2975,36 @@ class KpiMatrizDesktopRepo:
     def sincronizar_delegaciones_organigrama(self, payload: Dict[str, Any], *, periodo: str = "") -> Dict[str, Any]:
         api = self._get_api()
         resp = api.sincronizar_delegaciones_organigrama(payload, periodo=periodo)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def obtener_telemetria(
+        self,
+        personal_id: int,
+        *,
+        periodo: str = "",
+        puesto_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.get_kpi_telemetria(int(personal_id), periodo=periodo, puesto_id=puesto_id)
+        if resp.status_code == 200:
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def crear_excepcion_erp(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.crear_kpi_excepcion_erp(payload)
+        if resp.status_code in (200, 201):
+            return resp.json()
+        self._raise_api_error(resp)
+        return {}
+
+    def eliminar_excepcion_erp(self, excepcion_id: int) -> Dict[str, Any]:
+        api = self._get_api()
+        resp = api.eliminar_kpi_excepcion_erp(int(excepcion_id))
         if resp.status_code == 200:
             return resp.json()
         self._raise_api_error(resp)
