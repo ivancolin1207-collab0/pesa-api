@@ -1122,6 +1122,7 @@ async def _construir_organigrama_payload_async(
         if bool(p.get("es_raiz_organigrama", False)):
             pid = None
         padres_map[eid] = pid
+    referenced_parents = {int(pid) for pid in padres_map.values() if pid is not None}
 
     def _calc_nivel(eid: int) -> int:
         vis: set[int] = set()
@@ -1151,7 +1152,9 @@ async def _construir_organigrama_payload_async(
     for p in personal_activos:
         eid = int(p["id"])
         parent_id = padres_map.get(eid)
-        es_raiz = bool(p.get("es_raiz_organigrama", False))
+        es_raiz_explicit = bool(p.get("es_raiz_organigrama", False))
+        es_raiz_implicita = bool((not es_raiz_explicit) and (parent_id is None) and (eid in referenced_parents))
+        es_raiz = bool(es_raiz_explicit or es_raiz_implicita)
         ubicado = bool(es_raiz or parent_id is not None)
         if ubicado:
             ubicados_count += 1
@@ -1715,6 +1718,7 @@ async def put_organigrama_nodo(
 
     rows = await db.fetch("SELECT id, reporta_a_personal_id, COALESCE(es_raiz_organigrama, FALSE) AS es_raiz FROM kpi_global_personal")
     padres_map = {int(r["id"]): (None if r.get("es_raiz") else r.get("reporta_a_personal_id")) for r in rows}
+    es_raiz_by_id = {int(r["id"]): bool(r.get("es_raiz")) for r in rows}
     parent_id = None if body.es_raiz_organigrama else body.reporta_a_personal_id
     if parent_id is not None:
         parent_id = int(parent_id)
@@ -1744,6 +1748,12 @@ async def put_organigrama_nodo(
         str(body.etiqueta_organigrama or "").strip(),
         eid,
     )
+    # Regla anti-huérfanos: si el superior aún estaba 'Sin ubicar', hacerlo visible como raíz del árbol
+    if parent_id is not None and padres_map.get(parent_id) is None and not es_raiz_by_id.get(parent_id, False):
+        await db.execute(
+            "UPDATE kpi_global_personal SET es_raiz_organigrama = TRUE, nivel_organigrama = 0 WHERE id = $1",
+            parent_id,
+        )
     scope = {"user": current_user, "alcance": await obtener_alcance_kpi_global(current_user, db)}
     return await _construir_organigrama_payload_async(db, scope, periodo=periodo)
 
@@ -1758,8 +1768,10 @@ async def put_organigrama_estructura(
     await asegurar_y_sembrar_kpi_matriz_async(db)
     rows = await db.fetch("SELECT id, reporta_a_personal_id, COALESCE(es_raiz_organigrama, FALSE) AS es_raiz FROM kpi_global_personal")
     padres_map = {int(r["id"]): (None if r.get("es_raiz") else r.get("reporta_a_personal_id")) for r in rows}
+    es_raiz_by_id = {int(r["id"]): bool(r.get("es_raiz")) for r in rows}
 
     updates: List[Dict[str, Any]] = []
+    updates_by_id: Dict[int, Dict[str, Any]] = {}
     for item in (body.nodos or []):
         eid = int(item.personal_id)
         if eid not in padres_map:
@@ -1768,20 +1780,33 @@ async def put_organigrama_estructura(
         if pid is not None and pid not in padres_map:
             raise HTTPException(status_code=400, detail=f"Superior #{pid} no existe.")
         padres_map[eid] = pid
-        updates.append({
+        es_raiz_by_id[eid] = bool(item.es_raiz_organigrama)
+        u_obj = {
             "personal_id": eid,
             "reporta_a_personal_id": pid,
             "es_raiz_organigrama": bool(item.es_raiz_organigrama),
             "nivel_organigrama": 0 if item.es_raiz_organigrama else max(0, int(item.nivel_organigrama or 0)),
             "orden_organigrama": int(item.orden_organigrama or 0),
             "etiqueta_organigrama": item.etiqueta_organigrama,
-        })
+        }
+        updates.append(u_obj)
+        updates_by_id[eid] = u_obj
 
     for eid, pid in padres_map.items():
         try:
             validar_sin_ciclo_organigrama(eid, pid, padres_map)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    referenced_parents = {int(pid) for pid in padres_map.values() if pid is not None}
+    extra_roots: List[int] = []
+    for pid in referenced_parents:
+        if padres_map.get(pid) is None and not es_raiz_by_id.get(pid, False):
+            if pid in updates_by_id:
+                updates_by_id[pid]["es_raiz_organigrama"] = True
+                updates_by_id[pid]["nivel_organigrama"] = 0
+            else:
+                extra_roots.append(pid)
 
     for u in updates:
         if u["etiqueta_organigrama"] is not None:
@@ -1807,6 +1832,12 @@ async def put_organigrama_estructura(
                 u["reporta_a_personal_id"], u["es_raiz_organigrama"],
                 u["nivel_organigrama"], u["orden_organigrama"], u["personal_id"],
             )
+
+    for root_pid in extra_roots:
+        await db.execute(
+            "UPDATE kpi_global_personal SET es_raiz_organigrama = TRUE, nivel_organigrama = 0 WHERE id = $1",
+            root_pid,
+        )
 
     scope = {"user": current_user, "alcance": await obtener_alcance_kpi_global(current_user, db)}
     return await _construir_organigrama_payload_async(db, scope, periodo=periodo)

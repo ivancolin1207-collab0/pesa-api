@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal, QObject, QMarginsF
+from PyQt6.QtCore import QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal, QObject, QMarginsF
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -32,6 +32,7 @@ from PyQt6.QtGui import (
     QPen,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -39,20 +40,53 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGraphicsObject,
     QGraphicsPathItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
+    QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from ui.responsive import fit_dialog_to_screen
+except Exception:  # pragma: no cover
+    def fit_dialog_to_screen(dialog, pref_w: int, pref_h: int, **_kw) -> tuple[int, int]:
+        dialog.resize(pref_w, pref_h)
+        return (pref_w, pref_h)
+
+try:
+    from services.kpi_matriz_engine import validar_sin_ciclo_organigrama as _validar_sin_ciclo
+except Exception:  # pragma: no cover
+    def _validar_sin_ciclo(personal_id: int, nuevo_padre_id: Optional[int], padres_map: Dict[int, Optional[int]]) -> None:
+        if nuevo_padre_id is None:
+            return
+        eid = int(personal_id)
+        pid = int(nuevo_padre_id)
+        if eid == pid:
+            raise ValueError("Un colaborador no puede reportar a sí mismo.")
+        seen = {eid}
+        curr: Optional[int] = pid
+        while curr is not None:
+            if curr == eid or curr in seen:
+                raise ValueError("Ciclo detectado en la jerarquía del organigrama.")
+            seen.add(curr)
+            nxt = padres_map.get(curr)
+            curr = int(nxt) if nxt is not None else None
 
 try:
     from ui.theme import PALETTE, get_palette, theme_manager
@@ -173,6 +207,7 @@ class OrganigramaNodeItem(QGraphicsObject):
         self.node = dict(node)
         self.personal_id = int(node["personal_id"])
         self._selected = bool(selected)
+        self._drop_target = False
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setZValue(2.0)
@@ -180,6 +215,11 @@ class OrganigramaNodeItem(QGraphicsObject):
     def set_selected_flag(self, sel: bool) -> None:
         if self._selected != bool(sel):
             self._selected = bool(sel)
+            self.update()
+
+    def set_drop_target_flag(self, target: bool) -> None:
+        if self._drop_target != bool(target):
+            self._drop_target = bool(target)
             self.update()
 
     def boundingRect(self) -> QRectF:
@@ -208,10 +248,15 @@ class OrganigramaNodeItem(QGraphicsObject):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # Fondo tarjeta
-        bg_col = QColor(tk["surface"])
-        sel_col = QColor("#111827" if theme == "light" else "#F8FAFC")
-        brd_col = sel_col if self._selected else QColor(tk["border"])
-        brd_w = 2.0 if self._selected else 1.0
+        if self._drop_target:
+            bg_col = QColor("#ECFDF5" if theme == "light" else "#102A1E")
+            brd_col = QColor("#16A34A")
+            brd_w = 2.6
+        else:
+            bg_col = QColor(tk["surface"])
+            sel_col = QColor("#111827" if theme == "light" else "#F8FAFC")
+            brd_col = sel_col if self._selected else QColor(tk["border"])
+            brd_w = 2.0 if self._selected else 1.0
         painter.setBrush(QBrush(bg_col))
         painter.setPen(QPen(brd_col, brd_w))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
@@ -301,10 +346,11 @@ class OrganigramaNodeItem(QGraphicsObject):
 
 
 class OrganigramaGraphicsView(QGraphicsView):
-    """Canvas QGraphicsView con layout jerárquico balanceado, zoom y exportación."""
+    """Canvas QGraphicsView con selección directa, drag & drop jerárquico, pan en vacío y exportación."""
 
     node_selected = pyqtSignal(int)
     node_double_clicked = pyqtSignal(int)
+    node_reparent_requested = pyqtSignal(int, int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -312,7 +358,7 @@ class OrganigramaGraphicsView(QGraphicsView):
         self.setScene(self._scene)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -321,8 +367,136 @@ class OrganigramaGraphicsView(QGraphicsView):
         self._zoom = 1.0
         self._selected_id: Optional[int] = None
         self._mostrar_cross = True
+        self._can_edit = False
         self._last_payload: Dict[str, Any] = {}
+
+        # Estado interacción mouse (pan en fondo vs click/drag en nodo)
+        self._panning = False
+        self._pan_start = None
+        self._drag_node_id: Optional[int] = None
+        self._drag_origin = None
+        self._dragging_node = False
+        self._drop_target_id: Optional[int] = None
+        self._drag_ghost: Optional[QGraphicsRectItem] = None
+
         self._apply_bg()
+
+    def set_can_edit(self, editable: bool) -> None:
+        self._can_edit = bool(editable)
+
+    def _find_node_at(self, pos) -> Optional[OrganigramaNodeItem]:
+        for it in self.items(pos):
+            if isinstance(it, OrganigramaNodeItem):
+                return it
+        return None
+
+    def _clear_drag_visuals(self) -> None:
+        if self._drag_ghost is not None:
+            try:
+                if self._drag_ghost.scene() is self._scene:
+                    self._scene.removeItem(self._drag_ghost)
+            except Exception:
+                pass
+            self._drag_ghost = None
+        for item in self._node_items.values():
+            item.set_drop_target_flag(False)
+        self._drop_target_id = None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            node = self._find_node_at(event.pos())
+            if node is not None:
+                self._panning = False
+                self._drag_node_id = int(node.personal_id)
+                self._drag_origin = event.pos()
+                self._dragging_node = False
+                self._drop_target_id = None
+                self.select_node(int(node.personal_id))
+                self.node_selected.emit(int(node.personal_id))
+                event.accept()
+                return
+            self._drag_node_id = None
+            self._dragging_node = False
+            self._panning = True
+            self._pan_start = event.pos()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._panning and self._pan_start is not None:
+            delta = event.pos() - self._pan_start
+            self._pan_start = event.pos()
+            hs = self.horizontalScrollBar()
+            vs = self.verticalScrollBar()
+            if hs is not None:
+                hs.setValue(hs.value() - delta.x())
+            if vs is not None:
+                vs.setValue(vs.value() - delta.y())
+            event.accept()
+            return
+
+        if self._drag_node_id is not None and self._can_edit and self._drag_origin is not None:
+            if not self._dragging_node:
+                if (event.pos() - self._drag_origin).manhattanLength() > 10:
+                    self._dragging_node = True
+                    self.setCursor(Qt.CursorShape.DragMoveCursor)
+                    ghost = QGraphicsRectItem(0.0, 0.0, NODE_W, NODE_H)
+                    g_pen = QPen(QColor("#16A34A"), 2.0, Qt.PenStyle.DashLine)
+                    ghost.setPen(g_pen)
+                    ghost.setBrush(QBrush(QColor(22, 163, 74, 28)))
+                    ghost.setZValue(10.0)
+                    self._scene.addItem(ghost)
+                    self._drag_ghost = ghost
+            if self._dragging_node:
+                if self._drag_ghost is not None:
+                    sc_pt = self.mapToScene(event.pos())
+                    self._drag_ghost.setPos(sc_pt.x() - NODE_W / 2.0, sc_pt.y() - NODE_H / 2.0)
+                tgt = self._find_node_at(event.pos())
+                new_tgt_id = int(tgt.personal_id) if (tgt is not None and int(tgt.personal_id) != int(self._drag_node_id)) else None
+                if new_tgt_id != self._drop_target_id:
+                    self._drop_target_id = new_tgt_id
+                    for pid, item in self._node_items.items():
+                        item.set_drop_target_flag(new_tgt_id is not None and int(pid) == int(new_tgt_id))
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._panning and event.button() == Qt.MouseButton.LeftButton:
+            self._panning = False
+            self._pan_start = None
+            self.unsetCursor()
+            event.accept()
+            return
+
+        if self._drag_node_id is not None and event.button() == Qt.MouseButton.LeftButton:
+            drag_id = int(self._drag_node_id)
+            tgt = self._find_node_at(event.pos())
+            tgt_id = self._drop_target_id
+            if tgt_id is None and tgt is not None and int(tgt.personal_id) != drag_id:
+                tgt_id = int(tgt.personal_id)
+            was_drag = bool(self._dragging_node)
+            self._clear_drag_visuals()
+            self._drag_node_id = None
+            self._drag_origin = None
+            self._dragging_node = False
+            self.unsetCursor()
+            if was_drag and tgt_id is not None and int(tgt_id) != drag_id:
+                self.node_reparent_requested.emit(drag_id, int(tgt_id))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            node = self._find_node_at(event.pos())
+            if node is not None:
+                self.node_double_clicked.emit(int(node.personal_id))
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def _apply_bg(self) -> None:
         _, tk = _org_tokens()
@@ -372,18 +546,38 @@ class OrganigramaGraphicsView(QGraphicsView):
         return dict(self._node_items)
 
     def render_organigrama(self, payload: Dict[str, Any], *, fit: bool = True) -> None:
+        self._clear_drag_visuals()
         self._apply_bg()
         self._last_payload = dict(payload or {})
         self._scene.clear()
         self._node_items.clear()
 
         theme, tk = _org_tokens()
-        nodos = [dict(n) for n in (payload.get("nodos") or []) if bool(n.get("ubicado", False))]
+        all_by_id = {int(n["personal_id"]): dict(n) for n in (payload.get("nodos") or [])}
+        by_id: Dict[int, Dict[str, Any]] = {
+            pid: dict(n) for pid, n in all_by_id.items() if bool(n.get("ubicado", False))
+        }
+        # Anti-huérfanos defensivo: asegurar que cualquier superior referenciado se dibuje en el árbol
+        changed = True
+        while changed:
+            changed = False
+            for pid, n in list(by_id.items()):
+                par = n.get("reporta_a_personal_id")
+                if par is not None and not bool(n.get("es_raiz_organigrama", False)):
+                    par_i = int(par)
+                    if par_i in all_by_id and par_i not in by_id:
+                        pn = dict(all_by_id[par_i])
+                        pn["ubicado"] = True
+                        if pn.get("reporta_a_personal_id") is None:
+                            pn["es_raiz_organigrama"] = True
+                        by_id[par_i] = pn
+                        changed = True
+
+        nodos = list(by_id.values())
         if not nodos:
             self._scene.setSceneRect(QRectF(0, 0, 600, 320))
             return
 
-        by_id = {int(n["personal_id"]): n for n in nodos}
         children: Dict[int, List[int]] = {pid: [] for pid in by_id}
         roots: List[int] = []
 
@@ -659,8 +853,296 @@ class _SyncDelegacionesOrgDialog(QDialog):
         }
 
 
+class _UnplacedRowCard(QFrame):
+    """Fila 100% clicable en 'Sin ubicar' con elipsis segura sin desborde horizontal."""
+
+    clicked = pyqtSignal(int)
+
+    def __init__(
+        self,
+        personal_id: int,
+        nombre: str,
+        puestos_resumen: str,
+        *,
+        is_adm: bool,
+        selected: bool,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.personal_id = int(personal_id)
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        theme, tk = _org_tokens()
+        if selected:
+            bg = "#F1F5F9" if theme == "light" else "#1E2533"
+            brd = "#111827" if theme == "light" else "#F8FAFC"
+            bw = "1.5px"
+        else:
+            bg = tk["surface_alt"]
+            brd = tk["border"]
+            bw = "1px"
+        self.setStyleSheet(
+            f"QFrame {{ background: {bg}; border: {bw} solid {brd}; border-radius: 8px; }}"
+        )
+
+        rl = QHBoxLayout(self)
+        rl.setContentsMargins(9, 6, 8, 6)
+        rl.setSpacing(6)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(1)
+        nm = QLabel(nombre)
+        nm.setMinimumWidth(0)
+        nm.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        nm.setToolTip(f"{nombre} — {puestos_resumen}")
+        nm.setStyleSheet(f"color: {tk['text']}; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+        sb = QLabel(puestos_resumen)
+        sb.setMinimumWidth(0)
+        sb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sb.setToolTip(puestos_resumen)
+        sb.setStyleSheet(f"color: {tk['muted']}; font-size: 10px; border: none; background: transparent;")
+        col.addWidget(nm)
+        col.addWidget(sb)
+        rl.addLayout(col, 1)
+
+        self.btn_pick = QPushButton("+ Ubicar" if is_adm else "Ver")
+        self.btn_pick.setFixedSize(66, 24)
+        self.btn_pick.setObjectName("orgToolBtn")
+        self.btn_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pick.clicked.connect(lambda _=False: self.clicked.emit(self.personal_id))
+        rl.addWidget(self.btn_pick, 0)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.personal_id)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ArmarOrganigramaRapidoDialog(QDialog):
+    """Modal para configurar a todos los colaboradores del organigrama de una sola vez."""
+
+    def __init__(self, nodos: List[Dict[str, Any]], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Armar Estructura Rápida del Organigrama")
+        self.setModal(True)
+        self.setProperty("pesa_skip_qss_adapt", True)
+        self.setMinimumSize(680, 440)
+        fit_dialog_to_screen(self, 920, 600)
+
+        self._nodos = sorted([dict(n) for n in (nodos or [])], key=lambda x: str(x.get("nombre_completo") or "").lower())
+        self._rows_controls: Dict[int, Dict[str, Any]] = {}
+        self._valid = False
+
+        _, tk = _org_tokens()
+        self.setStyleSheet(
+            f"QDialog {{ background: {tk['bg']}; color: {tk['text']}; }}"
+            f"QLabel {{ color: {tk['text']}; background: transparent; }}"
+            f"QTableWidget {{ background: {tk['surface']}; color: {tk['text']}; border: 1px solid {tk['border']}; border-radius: 10px; }}"
+            f"QHeaderView::section {{ background: {tk['surface_alt']}; color: {tk['muted']}; border: none; border-bottom: 1px solid {tk['border']}; padding: 7px 6px; font-size: 10.5px; font-weight: 700; }}"
+            f"QTableWidget::item {{ border-bottom: 1px solid {tk['border']}; padding: 2px 6px; }}"
+            f"QComboBox, QLineEdit, QSpinBox {{ background: {tk['surface']}; color: {tk['text']}; border: 1px solid {tk['border']}; border-radius: 6px; padding: 3px 8px; font-size: 11.5px; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        lbl_t = QLabel("Armar Organigrama Completo")
+        lbl_t.setStyleSheet("font-size: 16px; font-weight: 700;")
+        lbl_s = QLabel("Define en un solo paso quién es Raíz y a quién reporta cada colaborador. Si asignas un superior sin ubicar, pasará automáticamente al mapa.")
+        lbl_s.setWordWrap(True)
+        lbl_s.setStyleSheet(f"font-size: 12px; color: {tk['muted']};")
+        root.addWidget(lbl_t)
+        root.addWidget(lbl_s)
+
+        self._tbl = QTableWidget(len(self._nodos), 5)
+        self._tbl.setHorizontalHeaderLabels([
+            "COLABORADOR", "RAÍZ", "REPORTA A (JEFE INMEDIATO)", "CARGO VISIBLE (OPCIONAL)", "ORDEN",
+        ])
+        self._tbl.verticalHeader().setVisible(False)
+        self._tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl.setShowGrid(False)
+        hh = self._tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self._tbl.setColumnWidth(1, 64)
+        self._tbl.setColumnWidth(3, 180)
+        self._tbl.setColumnWidth(4, 72)
+
+        for r_i, n in enumerate(self._nodos):
+            pid = int(n["personal_id"])
+            self._tbl.setRowHeight(r_i, 46)
+
+            col_w = QWidget()
+            col_w.setStyleSheet("background: transparent;")
+            cl = QVBoxLayout(col_w)
+            cl.setContentsMargins(6, 3, 6, 3)
+            cl.setSpacing(1)
+            lb_n = QLabel(str(n.get("nombre_completo") or ""))
+            lb_n.setStyleSheet("font-size: 12px; font-weight: 700;")
+            lb_p = QLabel(str(n.get("puesto_principal") or n.get("puestos_resumen") or "Sin puesto"))
+            lb_p.setStyleSheet(f"font-size: 10px; color: {tk['muted']};")
+            cl.addWidget(lb_n)
+            cl.addWidget(lb_p)
+            self._tbl.setCellWidget(r_i, 0, col_w)
+
+            chk_w = QWidget()
+            chk_w.setStyleSheet("background: transparent;")
+            chl = QHBoxLayout(chk_w)
+            chl.setContentsMargins(0, 0, 0, 0)
+            chl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chk_r = QCheckBox()
+            is_r = bool(n.get("es_raiz_organigrama", False))
+            chk_r.setChecked(is_r)
+            chl.addWidget(chk_r)
+            self._tbl.setCellWidget(r_i, 1, chk_w)
+
+            cmb_p = QComboBox()
+            cmb_p.setFixedHeight(28)
+            cmb_p.setMinimumWidth(0)
+            cmb_p.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cmb_p.addItem("— Sin ubicar —", None)
+            for oth in self._nodos:
+                oid = int(oth["personal_id"])
+                if oid != pid:
+                    cmb_p.addItem(str(oth.get("nombre_completo") or ""), oid)
+            par_v = n.get("reporta_a_personal_id")
+            if par_v is not None and not is_r:
+                idx = cmb_p.findData(int(par_v))
+                if idx >= 0:
+                    cmb_p.setCurrentIndex(idx)
+            cmb_p.setEnabled(not is_r)
+            self._tbl.setCellWidget(r_i, 2, cmb_p)
+
+            inp_e = QLineEdit(str(n.get("etiqueta_organigrama") or ""))
+            inp_e.setFixedHeight(28)
+            inp_e.setPlaceholderText("Cargo opcional...")
+            self._tbl.setCellWidget(r_i, 3, inp_e)
+
+            sp_o = QSpinBox()
+            sp_o.setRange(0, 99)
+            sp_o.setFixedHeight(28)
+            sp_o.setValue(int(n.get("orden_organigrama") or 0))
+            self._tbl.setCellWidget(r_i, 4, sp_o)
+
+            self._rows_controls[pid] = {
+                "nombre": str(n.get("nombre_completo") or ""),
+                "chk_raiz": chk_r,
+                "cmb_parent": cmb_p,
+                "inp_etiqueta": inp_e,
+                "sp_orden": sp_o,
+            }
+
+            chk_r.toggled.connect(lambda checked, x_cmb=cmb_p: (x_cmb.setEnabled(not bool(checked)), x_cmb.setCurrentIndex(0) if checked else None, self._validate_live()))
+            cmb_p.currentIndexChanged.connect(lambda _idx: self._validate_live())
+
+        root.addWidget(self._tbl, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        self._lbl_val_status = QLabel("")
+        self._lbl_val_status.setWordWrap(True)
+        foot.addWidget(self._lbl_val_status, 1)
+
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setFixedHeight(34)
+        btn_cancel.setStyleSheet(f"QPushButton {{ background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 8px; padding: 0 14px; color: {tk['text']}; font-weight: 600; }}")
+        btn_cancel.clicked.connect(self.reject)
+
+        self._btn_save_all = QPushButton("Guardar Todo el Organigrama")
+        self._btn_save_all.setFixedHeight(34)
+        self._btn_save_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_save_all.setStyleSheet(
+            "QPushButton { background: #C8102E; color: #FFFFFF; border: none; border-radius: 8px; padding: 0 16px; font-weight: 700; }"
+            "QPushButton:hover { background: #A60D26; }"
+            f"QPushButton:disabled {{ background: {tk['border']}; color: {tk['muted']}; }}"
+        )
+        self._btn_save_all.clicked.connect(self._on_accept)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(self._btn_save_all)
+        root.addLayout(foot)
+
+        self._validate_live()
+
+    def _validate_live(self) -> bool:
+        padres_map: Dict[int, Optional[int]] = {}
+        raices = 0
+        for pid, ctrls in self._rows_controls.items():
+            is_r = bool(ctrls["chk_raiz"].isChecked())
+            par = None if is_r else ctrls["cmb_parent"].currentData()
+            padres_map[pid] = int(par) if par is not None else None
+            if is_r:
+                raices += 1
+
+        try:
+            for pid, par in padres_map.items():
+                _validar_sin_ciclo(pid, par, padres_map)
+        except ValueError as exc:
+            self._valid = False
+            self._lbl_val_status.setText(f"Error de jerarquía: {exc}")
+            self._lbl_val_status.setStyleSheet("color: #DC2626; font-size: 11.5px; font-weight: 700;")
+            self._btn_save_all.setEnabled(False)
+            return False
+
+        refs = {int(par) for par in padres_map.values() if par is not None}
+        ubic = sum(1 for pid, par in padres_map.items() if par is not None or self._rows_controls[pid]["chk_raiz"].isChecked() or pid in refs)
+        self._valid = True
+        self._lbl_val_status.setText(f"Estructura válida · {ubic} de {len(padres_map)} ubicados en el mapa")
+        self._lbl_val_status.setStyleSheet("color: #16A34A; font-size: 11.5px; font-weight: 600;")
+        self._btn_save_all.setEnabled(True)
+        return True
+
+    def build_nodos_payload(self) -> List[Dict[str, Any]]:
+        padres_map: Dict[int, Optional[int]] = {}
+        for pid, ctrls in self._rows_controls.items():
+            is_r = bool(ctrls["chk_raiz"].isChecked())
+            par = None if is_r else ctrls["cmb_parent"].currentData()
+            padres_map[pid] = int(par) if par is not None else None
+        refs = {int(par) for par in padres_map.values() if par is not None}
+
+        out: List[Dict[str, Any]] = []
+        for n in self._nodos:
+            pid = int(n["personal_id"])
+            ctrls = self._rows_controls[pid]
+            is_r = bool(ctrls["chk_raiz"].isChecked())
+            par = padres_map[pid]
+            if not is_r and par is None and pid in refs:
+                is_r = True
+            out.append({
+                "personal_id": pid,
+                "es_raiz_organigrama": is_r,
+                "reporta_a_personal_id": None if is_r else par,
+                "etiqueta_organigrama": ctrls["inp_etiqueta"].text().strip(),
+                "orden_organigrama": int(ctrls["sp_orden"].value()),
+                "nivel_organigrama": 0,
+            })
+        return out
+
+    def _on_accept(self) -> None:
+        if self._validate_live():
+            self.accept()
+
+
+class _NoHScrollBody(QWidget):
+    """Contenedor interno de QScrollArea cuyo ancho mínimo nunca fuerza scroll horizontal."""
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
+
+
 class OrganigramaTabWidget(QWidget):
-    """Pestaña completa de Organigrama para KpiGlobalTab (Master Canvas + Panel 340 px)."""
+    """Pestaña completa de Organigrama para KpiGlobalTab (Master Canvas + Inspector sin recortes)."""
 
     evaluar_solicitado = pyqtSignal(int, int)
     ver_tablero_solicitado = pyqtSignal(int)
@@ -673,7 +1155,7 @@ class OrganigramaTabWidget(QWidget):
         self._nodos_by_id: Dict[int, Dict[str, Any]] = {}
         self._selected_id: Optional[int] = None
         self._periodo = ""
-        self._inspector_width = 340
+        self._inspector_width = 360
         self._resize_fit_timer = QTimer(self)
         self._resize_fit_timer.setSingleShot(True)
         self._resize_fit_timer.setInterval(120)
@@ -689,57 +1171,89 @@ class OrganigramaTabWidget(QWidget):
         root.setContentsMargins(0, 6, 0, 0)
         root.setSpacing(8)
 
-        # Toolbar superior limpio
+        # Toolbar superior adaptativo (1 fila en Standard/Ultrawide; 2 filas limpias en Compact)
         bar = QFrame()
         bar.setObjectName("orgToolbar")
-        bl = QHBoxLayout(bar)
+        bl = QGridLayout(bar)
         self._toolbar_lay = bl
         bl.setContentsMargins(10, 6, 10, 6)
-        bl.setSpacing(6)
+        bl.setHorizontalSpacing(8)
+        bl.setVerticalSpacing(5)
 
         self._lbl_summary = QLabel("Cargando organigrama...")
-        bl.addWidget(self._lbl_summary)
-        bl.addStretch()
+        self._lbl_summary.setMinimumWidth(0)
+        self._lbl_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        self._chk_cross = QCheckBox("Delegaciones cruzadas")
+        self._tb_grp_view = QWidget()
+        self._tb_grp_view.setStyleSheet("background: transparent;")
+        gv_l = QHBoxLayout(self._tb_grp_view)
+        gv_l.setContentsMargins(0, 0, 0, 0)
+        gv_l.setSpacing(5)
+        self._chk_cross = QCheckBox("Delegaciones")
+        self._chk_cross.setToolTip("Mostrar líneas de delegaciones cruzadas")
         self._chk_cross.setChecked(True)
         self._chk_cross.toggled.connect(lambda checked: self._canvas.set_mostrar_delegaciones(checked))
-        bl.addWidget(self._chk_cross)
+        gv_l.addWidget(self._chk_cross)
 
-        for lbl, slot in (("-", lambda: self._canvas.zoom_out()), ("100%", lambda: self._canvas.zoom_reset()), ("+", lambda: self._canvas.zoom_in()), ("Ajustar vista", lambda: self._canvas.fit_view())):
+        for lbl, slot, fw in (
+            ("-", lambda: self._canvas.zoom_out(), 26),
+            ("100%", lambda: self._canvas.zoom_reset(), 44),
+            ("+", lambda: self._canvas.zoom_in(), 26),
+            ("Ajustar vista", lambda: self._canvas.fit_view(), 0),
+        ):
             b = QPushButton(lbl)
             b.setFixedHeight(28)
+            if fw > 0:
+                b.setFixedWidth(fw)
             b.setObjectName("orgToolBtn")
             b.clicked.connect(slot)
-            bl.addWidget(b)
+            gv_l.addWidget(b)
+
+        self._tb_grp_actions = QWidget()
+        self._tb_grp_actions.setStyleSheet("background: transparent;")
+        ga_l = QHBoxLayout(self._tb_grp_actions)
+        ga_l.setContentsMargins(0, 0, 0, 0)
+        ga_l.setSpacing(5)
 
         self._btn_toggle_insp = QPushButton("Ocultar inspector")
         self._btn_toggle_insp.setFixedHeight(28)
         self._btn_toggle_insp.setObjectName("orgToolBtn")
         self._btn_toggle_insp.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_toggle_insp.clicked.connect(self._toggle_inspector)
-        bl.addWidget(self._btn_toggle_insp)
+        ga_l.addWidget(self._btn_toggle_insp)
 
         self._btn_png = QPushButton("PNG")
         self._btn_png.setFixedHeight(28)
         self._btn_png.setObjectName("orgToolBtn")
         self._btn_png.clicked.connect(self._on_export_png)
-        bl.addWidget(self._btn_png)
+        ga_l.addWidget(self._btn_png)
 
         self._btn_pdf = QPushButton("PDF")
         self._btn_pdf.setFixedHeight(28)
         self._btn_pdf.setObjectName("orgToolBtn")
         self._btn_pdf.clicked.connect(self._on_export_pdf)
-        bl.addWidget(self._btn_pdf)
+        ga_l.addWidget(self._btn_pdf)
+
+        self._btn_armar_rapido = QPushButton("Armar Estructura Rápida")
+        self._btn_armar_rapido.setFixedHeight(28)
+        self._btn_armar_rapido.setObjectName("orgToolBtn")
+        self._btn_armar_rapido.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_armar_rapido.clicked.connect(self._on_armar_estructura_rapida)
+        ga_l.addWidget(self._btn_armar_rapido)
 
         self._btn_sync_del = QPushButton("Sincronizar permisos")
         self._btn_sync_del.setFixedHeight(28)
         self._btn_sync_del.setObjectName("orgPrimaryBtn")
         self._btn_sync_del.clicked.connect(self._on_sync_delegaciones)
-        bl.addWidget(self._btn_sync_del)
+        ga_l.addWidget(self._btn_sync_del)
+
+        bl.addWidget(self._lbl_summary, 0, 0)
+        bl.addWidget(self._tb_grp_view, 0, 1, Qt.AlignmentFlag.AlignRight)
+        bl.addWidget(self._tb_grp_actions, 0, 2, Qt.AlignmentFlag.AlignRight)
+        bl.setColumnStretch(0, 1)
         root.addWidget(bar)
 
-        # Split Canvas + Panel Derecho 340px
+        # Split Canvas + Panel Derecho fijo en ancho (sin scroll horizontal ni recortes)
         self._split = QSplitter(Qt.Orientation.Horizontal)
         self._split.setChildrenCollapsible(False)
 
@@ -751,145 +1265,276 @@ class OrganigramaTabWidget(QWidget):
         self._canvas = OrganigramaGraphicsView()
         self._canvas.node_selected.connect(self._select_colaborador)
         self._canvas.node_double_clicked.connect(self._on_double_click_node)
+        self._canvas.node_reparent_requested.connect(self._on_drag_reparent)
         lbl_left.addWidget(self._canvas, 1)
 
         self._empty_banner = QFrame()
         self._empty_banner.setObjectName("orgEmptyBanner")
         ebl = QHBoxLayout(self._empty_banner)
         ebl.setContentsMargins(14, 10, 14, 10)
-        self._lbl_empty = QLabel("Aún no hay nodos ubicados en el organigrama. Selecciona un colaborador en 'Sin ubicar' a la derecha y asígnale si es Raíz o a quién reporta.")
+        self._lbl_empty = QLabel("Aún no hay nodos ubicados en el organigrama. Selecciona un colaborador arriba o en 'Sin ubicar' a la derecha y asígnale si es Raíz o a quién reporta.")
         self._lbl_empty.setWordWrap(True)
         ebl.addWidget(self._lbl_empty, 1)
         lbl_left.addWidget(self._empty_banner)
         self._empty_banner.setVisible(False)
         self._split.addWidget(left_box)
 
-        # Panel Derecho adaptable (290 px en COMPACT / 340 px en STANDARD/ULTRAWIDE)
+        # Panel Derecho (Selector directo fijo arriba + Scroll vertical sin desborde horizontal + Footer fijo abajo)
+        right_panel = QFrame()
+        self._right_panel = right_panel
+        right_panel.setObjectName("orgRightPanel")
+        right_panel.setMinimumWidth(340)
+        right_panel.setMaximumWidth(380)
+        rp_lay = QVBoxLayout(right_panel)
+        rp_lay.setContentsMargins(0, 0, 0, 0)
+        rp_lay.setSpacing(6)
+
+        # Top Bar FIJO fuera del scroll: selector rápido de cualquiera de los colaboradores
+        jump_bar = QFrame()
+        jump_bar.setObjectName("orgPanelCard")
+        jump_bar.setMinimumWidth(0)
+        jbl = QVBoxLayout(jump_bar)
+        jbl.setContentsMargins(12, 8, 12, 8)
+        jbl.setSpacing(4)
+        lbl_jmp = QLabel("Colaborador activo")
+        lbl_jmp.setMinimumWidth(0)
+        lbl_jmp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_jmp.setStyleSheet("font-size: 11px; font-weight: 700;")
+        self._cmb_jump_colab = QComboBox()
+        self._cmb_jump_colab.setMinimumWidth(0)
+        self._cmb_jump_colab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._cmb_jump_colab.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cmb_jump_colab.setMinimumContentsLength(8)
+        self._cmb_jump_colab.setFixedHeight(30)
+        self._cmb_jump_colab.currentIndexChanged.connect(self._on_jump_colab_changed)
+        jbl.addWidget(lbl_jmp)
+        jbl.addWidget(self._cmb_jump_colab)
+        rp_lay.addWidget(jump_bar)
+
+        # Scroll vertical estricto SIN desborde horizontal
         right_scroll = QScrollArea()
         self._right_scroll = right_scroll
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right_scroll.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        right_scroll.setMinimumWidth(280)
-        right_scroll.setMaximumWidth(370)
 
-        right_w = QWidget()
+        right_w = _NoHScrollBody()
+        right_w.setMinimumWidth(0)
+        right_w.setStyleSheet("background: transparent;")
         rl = QVBoxLayout(right_w)
-        rl.setContentsMargins(8, 2, 8, 10)
-        rl.setSpacing(10)
+        rl.setContentsMargins(0, 0, 2, 4)
+        rl.setSpacing(8)
 
-        # 1. Sin ubicar
+        # 1. Sin ubicar (con scroll propio acotado para no empujar el Inspector)
         self._card_unplaced = QFrame()
         self._card_unplaced.setObjectName("orgPanelCard")
+        self._card_unplaced.setMinimumWidth(0)
         ucl = QVBoxLayout(self._card_unplaced)
         ucl.setContentsMargins(12, 10, 12, 10)
         ucl.setSpacing(6)
         self._lbl_unplaced_title = QLabel("Sin ubicar en el árbol (0)")
-        self._lbl_unplaced_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self._lbl_unplaced_title.setMinimumWidth(0)
+        self._lbl_unplaced_title.setWordWrap(True)
+        self._lbl_unplaced_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_unplaced_title.setStyleSheet("font-size: 12.5px; font-weight: 700;")
         ucl.addWidget(self._lbl_unplaced_title)
-        self._unplaced_list_lay = QVBoxLayout()
+
+        self._unplaced_scroll = QScrollArea()
+        self._unplaced_scroll.setWidgetResizable(True)
+        self._unplaced_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._unplaced_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._unplaced_scroll.setMaximumHeight(190)
+        unp_host = _NoHScrollBody()
+        unp_host.setMinimumWidth(0)
+        unp_host.setStyleSheet("background: transparent;")
+        self._unplaced_list_lay = QVBoxLayout(unp_host)
+        self._unplaced_list_lay.setContentsMargins(0, 0, 2, 0)
         self._unplaced_list_lay.setSpacing(5)
-        ucl.addLayout(self._unplaced_list_lay)
+        self._unplaced_scroll.setWidget(unp_host)
+        ucl.addWidget(self._unplaced_scroll)
         rl.addWidget(self._card_unplaced)
 
         # 2. Inspector
         self._card_insp = QFrame()
         self._card_insp.setObjectName("orgPanelCard")
+        self._card_insp.setMinimumWidth(0)
         il = QVBoxLayout(self._card_insp)
         il.setContentsMargins(12, 12, 12, 12)
-        il.setSpacing(8)
+        il.setSpacing(7)
         self._lbl_insp_hdr = QLabel("Inspector del Colaborador")
-        self._lbl_insp_hdr.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self._lbl_insp_hdr.setMinimumWidth(0)
+        self._lbl_insp_hdr.setWordWrap(True)
+        self._lbl_insp_hdr.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_insp_hdr.setStyleSheet("font-size: 12px; font-weight: 700;")
         il.addWidget(self._lbl_insp_hdr)
 
         self._lbl_insp_name = QLabel("Selecciona un colaborador")
         self._lbl_insp_name.setWordWrap(True)
+        self._lbl_insp_name.setMinimumWidth(0)
+        self._lbl_insp_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_insp_name.setStyleSheet("font-size: 14px; font-weight: 700;")
         il.addWidget(self._lbl_insp_name)
 
         self._lbl_insp_meta = QLabel("Toca un nodo en el mapa o en la lista 'Sin ubicar'.")
         self._lbl_insp_meta.setWordWrap(True)
+        self._lbl_insp_meta.setMinimumWidth(0)
+        self._lbl_insp_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         il.addWidget(self._lbl_insp_meta)
 
         self._lbl_insp_kpi = QLabel("")
         self._lbl_insp_kpi.setWordWrap(True)
+        self._lbl_insp_kpi.setMinimumWidth(0)
+        self._lbl_insp_kpi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         il.addWidget(self._lbl_insp_kpi)
 
         qrow = QHBoxLayout()
+        qrow.setSpacing(6)
         self._btn_eval_now = QPushButton("Evaluar ahora")
         self._btn_eval_now.setFixedHeight(30)
-        self._btn_eval_now.setObjectName("orgPrimaryBtn")
+        self._btn_eval_now.setMinimumWidth(0)
+        self._btn_eval_now.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._btn_eval_now.setObjectName("orgSecondaryDarkBtn")
+        self._btn_eval_now.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_eval_now.clicked.connect(self._on_eval_now)
         self._btn_ver_tab = QPushButton("Ver en Tablero")
         self._btn_ver_tab.setFixedHeight(30)
+        self._btn_ver_tab.setMinimumWidth(0)
+        self._btn_ver_tab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._btn_ver_tab.setObjectName("orgToolBtn")
+        self._btn_ver_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_ver_tab.clicked.connect(self._on_ver_tablero)
-        qrow.addWidget(self._btn_eval_now)
-        qrow.addWidget(self._btn_ver_tab)
+        qrow.addWidget(self._btn_eval_now, 1)
+        qrow.addWidget(self._btn_ver_tab, 1)
         il.addLayout(qrow)
 
         # Editor de Jerarquía (Admin Only)
         self._admin_box = QFrame()
         self._admin_box.setObjectName("orgAdminEditor")
+        self._admin_box.setMinimumWidth(0)
         al = QVBoxLayout(self._admin_box)
-        al.setContentsMargins(0, 8, 0, 0)
+        al.setContentsMargins(0, 6, 0, 0)
         al.setSpacing(6)
 
-        lbl_ed = QLabel("Ubicación Jerárquica (Admin)")
+        lbl_ed = QLabel("Jerarquía (Admin)")
+        lbl_ed.setMinimumWidth(0)
+        lbl_ed.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl_ed.setStyleSheet("font-size: 11px; font-weight: 700;")
         al.addWidget(lbl_ed)
 
-        self._chk_raiz = QCheckBox("Es nodo raíz (Dirección General)")
+        # Barra contextual rápida del nodo seleccionado: + Subordinado y orden ← →
+        ctx_bar = QHBoxLayout()
+        ctx_bar.setSpacing(4)
+        self._btn_add_sub = QPushButton("+ Subordinado")
+        self._btn_add_sub.setFixedHeight(28)
+        self._btn_add_sub.setMinimumWidth(0)
+        self._btn_add_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._btn_add_sub.setObjectName("orgToolBtn")
+        self._btn_add_sub.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_add_sub.setToolTip("Asignar a alguien para que reporte directamente a este colaborador")
+        self._btn_add_sub.clicked.connect(self._on_menu_add_subordinado)
+
+        self._btn_order_left = QPushButton("←")
+        self._btn_order_left.setFixedSize(32, 28)
+        self._btn_order_left.setObjectName("orgToolBtn")
+        self._btn_order_left.setToolTip("Mover a la izquierda entre hermanos")
+        self._btn_order_left.clicked.connect(lambda: self._nudge_sibling_order(-1))
+
+        self._btn_order_right = QPushButton("→")
+        self._btn_order_right.setFixedSize(32, 28)
+        self._btn_order_right.setObjectName("orgToolBtn")
+        self._btn_order_right.setToolTip("Mover a la derecha entre hermanos")
+        self._btn_order_right.clicked.connect(lambda: self._nudge_sibling_order(1))
+
+        ctx_bar.addWidget(self._btn_add_sub, 1)
+        ctx_bar.addWidget(self._btn_order_left)
+        ctx_bar.addWidget(self._btn_order_right)
+        al.addLayout(ctx_bar)
+
+        self._chk_raiz = QCheckBox("Es nodo raíz (Dirección)")
+        self._chk_raiz.setToolTip("Es nodo raíz (Dirección General)")
+        self._chk_raiz.setMinimumWidth(0)
+        self._chk_raiz.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._chk_raiz.toggled.connect(self._on_raiz_toggled)
         al.addWidget(self._chk_raiz)
 
-        al.addWidget(QLabel("Reporta a:"))
+        lbl_rep = QLabel("Reporta a:")
+        lbl_rep.setMinimumWidth(0)
+        lbl_rep.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        al.addWidget(lbl_rep)
         self._cmb_parent = QComboBox()
+        self._cmb_parent.setMinimumWidth(0)
+        self._cmb_parent.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._cmb_parent.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cmb_parent.setMinimumContentsLength(8)
+        self._cmb_parent.setFixedHeight(30)
         al.addWidget(self._cmb_parent)
 
-        al.addWidget(QLabel("Etiqueta de puesto en el organigrama:"))
+        lbl_etq = QLabel("Cargo en organigrama:")
+        lbl_etq.setMinimumWidth(0)
+        lbl_etq.setWordWrap(True)
+        lbl_etq.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        al.addWidget(lbl_etq)
         self._inp_etiqueta = QLineEdit()
-        self._inp_etiqueta.setPlaceholderText("Opcional (ej. Gerente de Operaciones)")
+        self._inp_etiqueta.setMinimumWidth(0)
+        self._inp_etiqueta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._inp_etiqueta.setPlaceholderText("Opcional (ej. Gerente)")
         al.addWidget(self._inp_etiqueta)
 
         orow = QHBoxLayout()
         orow.addWidget(QLabel("Orden:"))
         self._sp_orden = QSpinBox()
         self._sp_orden.setRange(0, 999)
+        self._sp_orden.setFixedWidth(68)
         orow.addWidget(self._sp_orden)
         orow.addStretch()
         al.addLayout(orow)
-
-        abrow = QHBoxLayout()
-        self._btn_save_node = QPushButton("Guardar posición")
-        self._btn_save_node.setFixedHeight(30)
-        self._btn_save_node.setObjectName("orgPrimaryBtn")
-        self._btn_save_node.clicked.connect(self._on_save_node)
-        self._btn_unplace = QPushButton("Quitar")
-        self._btn_unplace.setFixedHeight(30)
-        self._btn_unplace.setObjectName("orgToolBtn")
-        self._btn_unplace.clicked.connect(self._on_unplace_node)
-        abrow.addWidget(self._btn_save_node, 1)
-        abrow.addWidget(self._btn_unplace)
-        al.addLayout(abrow)
 
         il.addWidget(self._admin_box)
         rl.addWidget(self._card_insp)
         rl.addStretch()
 
         right_scroll.setWidget(right_w)
-        self._split.addWidget(right_scroll)
+        rp_lay.addWidget(right_scroll, 1)
+
+        # Footer ANCLADO FUERA del scroll: Guardar ubicación + Quitar del árbol siempre visibles
+        self._footer_actions = QFrame()
+        self._footer_actions.setObjectName("orgFooterBar")
+        fl_act = QHBoxLayout(self._footer_actions)
+        fl_act.setContentsMargins(12, 8, 12, 8)
+        fl_act.setSpacing(8)
+        self._btn_save_node = QPushButton("Guardar ubicación")
+        self._btn_save_node.setFixedHeight(32)
+        self._btn_save_node.setMinimumWidth(0)
+        self._btn_save_node.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._btn_save_node.setObjectName("orgPrimaryBtn")
+        self._btn_save_node.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_save_node.clicked.connect(self._on_save_node)
+
+        self._btn_unplace = QPushButton("Quitar del árbol")
+        self._btn_unplace.setFixedHeight(32)
+        self._btn_unplace.setMinimumWidth(0)
+        self._btn_unplace.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._btn_unplace.setObjectName("orgToolBtn")
+        self._btn_unplace.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_unplace.clicked.connect(self._on_unplace_node)
+
+        fl_act.addWidget(self._btn_save_node, 1)
+        fl_act.addWidget(self._btn_unplace, 0)
+        rp_lay.addWidget(self._footer_actions)
+
+        self._split.addWidget(right_panel)
         self._split.setStretchFactor(0, 1)
         self._split.setStretchFactor(1, 0)
-        self._split.setSizes([860, 340])
+        self._split.setSizes([860, 360])
         root.addWidget(self._split, 1)
         self.apply_theme()
 
     def _toggle_inspector(self) -> None:
-        if not hasattr(self, "_right_scroll") or self._right_scroll is None:
+        if not hasattr(self, "_right_panel") or self._right_panel is None:
             return
-        will_show = not self._right_scroll.isVisible()
-        self._right_scroll.setVisible(will_show)
+        will_show = not self._right_panel.isVisible()
+        self._right_panel.setVisible(will_show)
         if hasattr(self, "_btn_toggle_insp") and self._btn_toggle_insp is not None:
             self._btn_toggle_insp.setText("Ocultar inspector" if will_show else "Mostrar inspector")
         QTimer.singleShot(50, self._on_resize_fit_view)
@@ -909,29 +1554,56 @@ class OrganigramaTabWidget(QWidget):
     def apply_responsive_profile(self, profile: str) -> None:
         from ui.responsive import ResponsiveProfile
         is_compact = (profile == ResponsiveProfile.COMPACT)
-        self._inspector_width = 290 if is_compact else 340
+        self._inspector_width = 305 if is_compact else 360
         if hasattr(self, "_toolbar_lay") and self._toolbar_lay is not None:
-            self._toolbar_lay.setContentsMargins(8 if is_compact else 10, 5 if is_compact else 6, 8 if is_compact else 10, 5 if is_compact else 6)
-            self._toolbar_lay.setSpacing(4 if is_compact else 8)
-        if hasattr(self, "_right_scroll") and self._right_scroll is not None:
-            self._right_scroll.setMinimumWidth(275 if is_compact else 310)
-            self._right_scroll.setMaximumWidth(315 if is_compact else 370)
-            if self._right_scroll.isVisible():
+            bl = self._toolbar_lay
+            bl.setContentsMargins(8 if is_compact else 10, 5 if is_compact else 6, 8 if is_compact else 10, 5 if is_compact else 6)
+            bl.setHorizontalSpacing(4 if is_compact else 8)
+            for w_tb in (self._lbl_summary, self._tb_grp_view, self._tb_grp_actions):
+                bl.removeWidget(w_tb)
+            if is_compact:
+                bl.addWidget(self._lbl_summary, 0, 0)
+                bl.addWidget(self._tb_grp_view, 0, 1, Qt.AlignmentFlag.AlignRight)
+                bl.addWidget(self._tb_grp_actions, 1, 0, 1, 2, Qt.AlignmentFlag.AlignRight)
+                bl.setColumnStretch(0, 1)
+                bl.setColumnStretch(1, 0)
+                bl.setColumnStretch(2, 0)
+            else:
+                bl.addWidget(self._lbl_summary, 0, 0)
+                bl.addWidget(self._tb_grp_view, 0, 1, Qt.AlignmentFlag.AlignRight)
+                bl.addWidget(self._tb_grp_actions, 0, 2, Qt.AlignmentFlag.AlignRight)
+                bl.setColumnStretch(0, 1)
+                bl.setColumnStretch(1, 0)
+                bl.setColumnStretch(2, 0)
+        if hasattr(self, "_right_panel") and self._right_panel is not None:
+            self._right_panel.setMinimumWidth(300 if is_compact else 340)
+            self._right_panel.setMaximumWidth(320 if is_compact else 380)
+            if self._right_panel.isVisible():
                 tot_w = max(900, self._split.width() or 1200)
                 self._split.setSizes([max(500, tot_w - self._inspector_width), self._inspector_width])
         QTimer.singleShot(60, self._on_resize_fit_view)
 
     def apply_theme(self, is_dark: Optional[bool] = None) -> None:
         self.setProperty("pesa_skip_qss_adapt", True)
-        _, tk = _org_tokens(is_dark)
+        theme, tk = _org_tokens(is_dark)
+        dark_btn_bg = "#F8FAFC" if theme == "dark" else "#18181B"
+        dark_btn_fg = "#0F172A" if theme == "dark" else "#FFFFFF"
+        dark_btn_hv = "#E2E8F0" if theme == "dark" else "#27272A"
         self.setStyleSheet(
-            f"QFrame#orgToolbar, QFrame#orgPanelCard, QFrame#orgEmptyBanner {{"
+            f"QFrame#orgToolbar, QFrame#orgPanelCard, QFrame#orgEmptyBanner, QFrame#orgFooterBar {{"
             f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 12px;"
             f"}}"
+            f"QFrame#orgRightPanel {{ background: transparent; border: none; }}"
             f"QPushButton#orgToolBtn {{"
-            f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 7px; padding: 0 10px; color: {tk['text']}; font-size: 11px; font-weight: 600;"
+            f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 7px; padding: 0 9px; color: {tk['text']}; font-size: 11px; font-weight: 600;"
             f"}}"
             f"QPushButton#orgToolBtn:hover {{ background: {tk['surface_alt']}; border-color: {tk['border_strong']}; }}"
+            f"QPushButton#orgToolBtn:disabled {{ color: {tk['muted']}; }}"
+            f"QPushButton#orgSecondaryDarkBtn {{"
+            f"  background: {dark_btn_bg}; color: {dark_btn_fg}; border: none; border-radius: 7px; padding: 0 10px; font-size: 11px; font-weight: 700;"
+            f"}}"
+            f"QPushButton#orgSecondaryDarkBtn:hover {{ background: {dark_btn_hv}; }}"
+            f"QPushButton#orgSecondaryDarkBtn:disabled {{ background: {tk['border']}; color: {tk['muted']}; }}"
             f"QPushButton#orgPrimaryBtn {{"
             f"  background: #C8102E; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 12px; font-size: 11px; font-weight: 700;"
             f"}}"
@@ -946,6 +1618,7 @@ class OrganigramaTabWidget(QWidget):
         self._canvas._apply_bg()
         if self._payload:
             self._canvas.render_organigrama(self._payload, fit=False)
+            self._poblar_sin_ubicar()
 
     def cargar(self, *, periodo: str = "", force: bool = True) -> None:
         self._periodo = str(periodo or "").strip()
@@ -960,29 +1633,74 @@ class OrganigramaTabWidget(QWidget):
 
     def render_payload(self, payload: Dict[str, Any], *, fit: bool = True) -> None:
         self._payload = dict(payload or {})
-        nodos = list(self._payload.get("nodos") or [])
-        self._nodos_by_id = {int(n["personal_id"]): dict(n) for n in nodos}
-        ub = int(self._payload.get("ubicados_count") or 0)
-        su = int(self._payload.get("sin_ubicar_count") or 0)
+        raw_nodos = [dict(n) for n in (self._payload.get("nodos") or [])]
+
+        # Consistencia defensiva anti-huérfanos en cliente también
+        by_id_raw = {int(n["personal_id"]): n for n in raw_nodos}
+        refs = {
+            int(n["reporta_a_personal_id"])
+            for n in raw_nodos
+            if n.get("reporta_a_personal_id") is not None and not bool(n.get("es_raiz_organigrama", False))
+        }
+        for n in raw_nodos:
+            pid = int(n["personal_id"])
+            if not bool(n.get("es_raiz_organigrama", False)) and n.get("reporta_a_personal_id") is None and pid in refs:
+                n["es_raiz_organigrama"] = True
+                n["ubicado"] = True
+                n["nivel_organigrama"] = 0
+            elif n.get("reporta_a_personal_id") is not None and int(n["reporta_a_personal_id"]) in by_id_raw:
+                n["ubicado"] = True
+
+        self._nodos_by_id = {int(n["personal_id"]): n for n in raw_nodos}
+        self._payload["nodos"] = raw_nodos
+        ub = sum(1 for n in raw_nodos if bool(n.get("ubicado", False)))
+        su = len(raw_nodos) - ub
+        self._payload["ubicados_count"] = ub
+        self._payload["sin_ubicar_count"] = su
+
         dc = len([d for d in (self._payload.get("delegaciones_cruzadas") or []) if d.get("es_cruzada", True)])
         self._lbl_summary.setText(f"{ub} ubicados · {su} sin ubicar · {dc} delegaciones cruzadas")
 
         is_adm = bool(self._payload.get("puede_editar", False))
+        self._canvas.set_can_edit(is_adm)
         self._btn_sync_del.setVisible(is_adm)
+        self._btn_armar_rapido.setVisible(is_adm)
         self._admin_box.setVisible(is_adm)
+        self._footer_actions.setVisible(is_adm)
         self._empty_banner.setVisible(ub == 0)
 
         self._canvas.render_organigrama(self._payload, fit=fit)
+        self._poblar_combo_colaboradores()
         self._poblar_sin_ubicar()
 
         if self._selected_id is None or self._selected_id not in self._nodos_by_id:
-            if nodos:
-                placed_first = next((int(n["personal_id"]) for n in nodos if n.get("ubicado")), int(nodos[0]["personal_id"]))
+            if raw_nodos:
+                placed_first = next((int(n["personal_id"]) for n in raw_nodos if n.get("ubicado")), int(raw_nodos[0]["personal_id"]))
                 self._select_colaborador(placed_first)
             else:
                 self._actualizar_inspector()
         else:
             self._select_colaborador(self._selected_id)
+
+    def _poblar_combo_colaboradores(self) -> None:
+        if not hasattr(self, "_cmb_jump_colab"):
+            return
+        self._cmb_jump_colab.blockSignals(True)
+        self._cmb_jump_colab.clear()
+        for n in sorted(self._nodos_by_id.values(), key=lambda x: str(x.get("nombre_completo") or "").lower()):
+            pid = int(n["personal_id"])
+            dot = "●" if bool(n.get("ubicado", False)) else "○"
+            self._cmb_jump_colab.addItem(f"{dot} {n.get('nombre_completo') or ''}", pid)
+        if self._selected_id is not None:
+            idx = self._cmb_jump_colab.findData(int(self._selected_id))
+            if idx >= 0:
+                self._cmb_jump_colab.setCurrentIndex(idx)
+        self._cmb_jump_colab.blockSignals(False)
+
+    def _on_jump_colab_changed(self, _idx: int) -> None:
+        pid = self._cmb_jump_colab.currentData()
+        if pid is not None and int(pid) != int(self._selected_id or -1):
+            self._select_colaborador(int(pid))
 
     def _on_worker_done(self, mode: str, payload: object) -> None:
         if mode == "error":
@@ -991,7 +1709,7 @@ class OrganigramaTabWidget(QWidget):
             return
         if isinstance(payload, dict):
             org_data = payload.get("organigrama") if isinstance(payload.get("organigrama"), dict) else payload
-            self.render_payload(org_data, fit=(mode == "loaded"))
+            self.render_payload(org_data, fit=(mode in ("loaded", "estructura_saved")))
             if mode == "synced":
                 self.delegaciones_sincronizadas.emit()
                 proc = int(payload.get("procesadas") or 0)
@@ -1011,6 +1729,7 @@ class OrganigramaTabWidget(QWidget):
         if not unplaced:
             ok_lbl = QLabel("Todo el personal activo ya está ubicado en el organigrama.")
             ok_lbl.setWordWrap(True)
+            ok_lbl.setMinimumWidth(0)
             ok_lbl.setStyleSheet(f"font-size: 11px; color: {tk['muted']};")
             self._unplaced_list_lay.addWidget(ok_lbl)
             return
@@ -1018,31 +1737,27 @@ class OrganigramaTabWidget(QWidget):
         is_adm = bool(self._payload.get("puede_editar", False))
         for n in unplaced:
             pid = int(n["personal_id"])
-            row = QFrame()
-            row.setStyleSheet(f"QFrame {{ background: {tk['surface_alt']}; border: 1px solid {tk['border']}; border-radius: 8px; }}")
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(8, 6, 8, 6)
-            rl.setSpacing(6)
-            col = QVBoxLayout()
-            col.setSpacing(1)
-            nm = QLabel(str(n.get("nombre_completo") or ""))
-            nm.setStyleSheet("font-size: 12px; font-weight: 600; border: none; background: transparent;")
-            sb = QLabel(str(n.get("puestos_resumen") or "Sin perfil"))
-            sb.setStyleSheet(f"font-size: 10px; color: {tk['muted']}; border: none; background: transparent;")
-            col.addWidget(nm)
-            col.addWidget(sb)
-            rl.addLayout(col, 1)
-
-            btn_pick = QPushButton("Ubicar" if is_adm else "Ver")
-            btn_pick.setFixedHeight(24)
-            btn_pick.setObjectName("orgToolBtn")
-            btn_pick.clicked.connect(lambda _, eid=pid: self._select_colaborador(eid))
-            rl.addWidget(btn_pick)
-            self._unplaced_list_lay.addWidget(row)
+            card = _UnplacedRowCard(
+                pid,
+                str(n.get("nombre_completo") or ""),
+                str(n.get("puestos_resumen") or "Sin perfil"),
+                is_adm=is_adm,
+                selected=(self._selected_id is not None and pid == int(self._selected_id)),
+                parent=self._card_unplaced,
+            )
+            card.clicked.connect(self._select_colaborador)
+            self._unplaced_list_lay.addWidget(card)
 
     def _select_colaborador(self, personal_id: int) -> None:
         self._selected_id = int(personal_id)
         self._canvas.select_node(self._selected_id)
+        if hasattr(self, "_cmb_jump_colab"):
+            idx = self._cmb_jump_colab.findData(self._selected_id)
+            if idx >= 0 and self._cmb_jump_colab.currentIndex() != idx:
+                self._cmb_jump_colab.blockSignals(True)
+                self._cmb_jump_colab.setCurrentIndex(idx)
+                self._cmb_jump_colab.blockSignals(False)
+        self._poblar_sin_ubicar()
         self._actualizar_inspector()
 
     def _actualizar_inspector(self) -> None:
@@ -1056,6 +1771,9 @@ class OrganigramaTabWidget(QWidget):
             self._btn_ver_tab.setEnabled(False)
             self._btn_save_node.setEnabled(False)
             self._btn_unplace.setEnabled(False)
+            self._btn_add_sub.setEnabled(False)
+            self._btn_order_left.setEnabled(False)
+            self._btn_order_right.setEnabled(False)
             return
 
         pid = int(node["personal_id"])
@@ -1092,7 +1810,8 @@ class OrganigramaTabWidget(QWidget):
         for other in sorted(self._nodos_by_id.values(), key=lambda x: str(x.get("nombre_completo") or "").lower()):
             oid = int(other["personal_id"])
             if oid != pid:
-                self._cmb_parent.addItem(str(other.get("nombre_completo") or ""), oid)
+                dot_o = "● " if bool(other.get("ubicado", False)) else "○ "
+                self._cmb_parent.addItem(f"{dot_o}{other.get('nombre_completo') or ''}", oid)
         par_id = node.get("reporta_a_personal_id")
         if par_id is not None:
             idx = self._cmb_parent.findData(int(par_id))
@@ -1103,7 +1822,156 @@ class OrganigramaTabWidget(QWidget):
         self._inp_etiqueta.setText(str(node.get("etiqueta_organigrama") or ""))
         self._sp_orden.setValue(int(node.get("orden_organigrama") or 0))
         self._btn_save_node.setEnabled(True)
-        self._btn_unplace.setEnabled(bool(node.get("ubicado", False)))
+        ubic = bool(node.get("ubicado", False))
+        self._btn_unplace.setEnabled(ubic)
+        self._btn_add_sub.setEnabled(True)
+        siblings = self._get_sorted_siblings(pid)
+        self._btn_order_left.setEnabled(ubic and len(siblings) > 1 and int(siblings[0]["personal_id"]) != pid)
+        self._btn_order_right.setEnabled(ubic and len(siblings) > 1 and int(siblings[-1]["personal_id"]) != pid)
+
+    def _padres_map_actual(self) -> Dict[int, Optional[int]]:
+        return {
+            int(pid): (
+                None if bool(n.get("es_raiz_organigrama")) else (int(n["reporta_a_personal_id"]) if n.get("reporta_a_personal_id") is not None else None)
+            )
+            for pid, n in self._nodos_by_id.items()
+        }
+
+    def _get_sorted_siblings(self, pid: int) -> List[Dict[str, Any]]:
+        node = self._nodos_by_id.get(int(pid))
+        if not node or not bool(node.get("ubicado", False)):
+            return []
+        is_r = bool(node.get("es_raiz_organigrama", False))
+        par = None if is_r else node.get("reporta_a_personal_id")
+        sibs = [
+            n for n in self._nodos_by_id.values()
+            if bool(n.get("ubicado", False))
+            and bool(n.get("es_raiz_organigrama", False)) == is_r
+            and (n.get("reporta_a_personal_id") if not is_r else None) == par
+        ]
+        sibs.sort(key=lambda x: (int(x.get("orden_organigrama") or 0), str(x.get("nombre_completo") or "").lower()))
+        return sibs
+
+    def _nudge_sibling_order(self, delta: int) -> None:
+        if self._selected_id is None:
+            return
+        pid = int(self._selected_id)
+        sibs = self._get_sorted_siblings(pid)
+        idx = next((i for i, s in enumerate(sibs) if int(s["personal_id"]) == pid), -1)
+        nxt = idx + int(delta)
+        if idx < 0 or nxt < 0 or nxt >= len(sibs):
+            return
+        sibs[idx], sibs[nxt] = sibs[nxt], sibs[idx]
+        nodos_payload = [
+            {
+                "personal_id": int(s["personal_id"]),
+                "es_raiz_organigrama": bool(s.get("es_raiz_organigrama", False)),
+                "reporta_a_personal_id": None if bool(s.get("es_raiz_organigrama", False)) else s.get("reporta_a_personal_id"),
+                "orden_organigrama": i,
+                "nivel_organigrama": int(s.get("nivel_organigrama") or 0),
+            }
+            for i, s in enumerate(sibs)
+        ]
+        QThreadPool.globalInstance().start(
+            _OrgAsyncWorker(
+                self._signals,
+                "updated",
+                lambda: self._repo.guardar_estructura_organigrama({"nodos": nodos_payload}, periodo=self._periodo),
+            )
+        )
+
+    def _on_menu_add_subordinado(self) -> None:
+        if self._selected_id is None:
+            return
+        parent_id = int(self._selected_id)
+        parent_node = self._nodos_by_id.get(parent_id)
+        if not parent_node:
+            return
+        padres_map = self._padres_map_actual()
+
+        candidatos_unp: List[Dict[str, Any]] = []
+        candidatos_loc: List[Dict[str, Any]] = []
+        for other in sorted(self._nodos_by_id.values(), key=lambda x: str(x.get("nombre_completo") or "").lower()):
+            cid = int(other["personal_id"])
+            if cid == parent_id:
+                continue
+            if padres_map.get(cid) == parent_id and not bool(other.get("es_raiz_organigrama", False)):
+                continue
+            test_map = dict(padres_map)
+            test_map[cid] = parent_id
+            try:
+                _validar_sin_ciclo(cid, parent_id, test_map)
+            except ValueError:
+                continue
+            if not bool(other.get("ubicado", False)):
+                candidatos_unp.append(other)
+            else:
+                candidatos_loc.append(other)
+
+        if not candidatos_unp and not candidatos_loc:
+            QMessageBox.information(self, "Sin candidatos", "No hay colaboradores disponibles para asignar debajo de este nodo sin crear un ciclo.")
+            return
+
+        menu = QMenu(self)
+        for cand in candidatos_unp:
+            cid = int(cand["personal_id"])
+            act = menu.addAction(f"○ {cand.get('nombre_completo')} ({cand.get('puesto_principal') or 'Sin perfil'})")
+            act.triggered.connect(lambda _=False, x_cid=cid: self._assign_child_to_parent(x_cid, parent_id))
+        if candidatos_unp and candidatos_loc:
+            menu.addSeparator()
+        for cand in candidatos_loc:
+            cid = int(cand["personal_id"])
+            act = menu.addAction(f"● Mover: {cand.get('nombre_completo')}")
+            act.triggered.connect(lambda _=False, x_cid=cid: self._assign_child_to_parent(x_cid, parent_id))
+
+        pos = self._btn_add_sub.mapToGlobal(self._btn_add_sub.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _assign_child_to_parent(self, child_id: int, parent_id: int) -> None:
+        child = self._nodos_by_id.get(int(child_id)) or {}
+        payload = {
+            "es_raiz_organigrama": False,
+            "reporta_a_personal_id": int(parent_id),
+            "etiqueta_organigrama": str(child.get("etiqueta_organigrama") or "").strip(),
+            "orden_organigrama": int(child.get("orden_organigrama") or 0),
+            "nivel_organigrama": 0,
+        }
+        QThreadPool.globalInstance().start(
+            _OrgAsyncWorker(
+                self._signals,
+                "updated",
+                lambda: self._repo.guardar_nodo_organigrama(int(child_id), payload, periodo=self._periodo),
+            )
+        )
+
+    def _on_drag_reparent(self, dragged_id: int, target_id: int) -> None:
+        if not bool(self._payload.get("puede_editar", False)):
+            return
+        if int(dragged_id) == int(target_id):
+            return
+        padres_map = self._padres_map_actual()
+        padres_map[int(dragged_id)] = int(target_id)
+        try:
+            _validar_sin_ciclo(int(dragged_id), int(target_id), padres_map)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Movimiento no permitido", str(exc))
+            return
+        self._assign_child_to_parent(int(dragged_id), int(target_id))
+
+    def _on_armar_estructura_rapida(self) -> None:
+        nodos = list(self._nodos_by_id.values())
+        if not nodos:
+            return
+        dlg = ArmarOrganigramaRapidoDialog(nodos, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            nodos_payload = dlg.build_nodos_payload()
+            QThreadPool.globalInstance().start(
+                _OrgAsyncWorker(
+                    self._signals,
+                    "estructura_saved",
+                    lambda: self._repo.guardar_estructura_organigrama({"nodos": nodos_payload}, periodo=self._periodo),
+                )
+            )
 
     def _on_raiz_toggled(self, checked: bool) -> None:
         self._cmb_parent.setEnabled(not bool(checked))
