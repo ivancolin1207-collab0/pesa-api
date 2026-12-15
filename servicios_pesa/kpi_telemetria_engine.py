@@ -151,7 +151,11 @@ def es_puesto_recepcion(nombre_puesto: str, area: str = "") -> bool:
 def es_puesto_operativo_erp(nombre_puesto: str, area: str = "") -> bool:
     """True para puestos cuya operación diaria vive en OS / PDF / Informes / Recepción ERP."""
     txt = normalizar_nombre_clave(f"{nombre_puesto} {area}")
-    if any(tok in txt for tok in ("programador", "ventas", "compras", "contabilidad", "recursos humanos", "direccion general", "gerencia administrativa", "jefe administrativo")):
+    if any(tok in txt for tok in (
+        "programador", "ventas", "compras", "contabilidad", "recursos humanos",
+        "direccion general", "gerencia administrativa", "jefe administrativo",
+        "transporte",
+    )):
         return False
     return any(tok in txt for tok in (
         "tecnico", "calibrac", "auxiliar", "inspector", "servicio",
@@ -161,6 +165,9 @@ def es_puesto_operativo_erp(nombre_puesto: str, area: str = "") -> bool:
 
 def pesos_pilares_default_puesto(nombre_puesto: str, area: str = "") -> Tuple[float, float, float]:
     """Retorna `(peso_erp, peso_numerico, peso_competencias)` sumando 100.0."""
+    p_low = normalizar_nombre_clave(nombre_puesto)
+    if "transporte" in p_low:
+        return (0.0, 70.0, 30.0)
     if es_puesto_operativo_erp(nombre_puesto, area):
         return (50.0, 30.0, 20.0)
     return (0.0, 60.0, 40.0)
@@ -263,11 +270,13 @@ def calcular_kpi_numerico(
         if real_f <= meta_f:
             pct = 100.0
             formula_txt = f"{real_f:g} ≤ {meta_f:g} (meta) = 100.0%"
+        elif meta_f <= 0.0:
+            pct = max(0.0, 100.0 - (real_f * 40.0))
+            formula_txt = f"máx(0%, 100 - ({real_f:g} × 40)) = {pct:.1f}%"
         else:
-            denom = max(meta_f, 1.0)
-            pen = ((real_f - meta_f) / denom) * 50.0
+            pen = ((real_f - meta_f) / meta_f) * 50.0
             pct = max(0.0, 100.0 - pen)
-            formula_txt = f"máx(0%, 100 - (({real_f:g} - {meta_f:g}) / {denom:g}) × 50) = {pct:.1f}%"
+            formula_txt = f"máx(0%, 100 - (({real_f:g} - {meta_f:g}) / {meta_f:g}) × 50) = {pct:.1f}%"
 
     pct_r = round(float(pct), 2)
     pct_cap_100 = min(100.0, max(0.0, pct_r))

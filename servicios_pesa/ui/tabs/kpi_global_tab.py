@@ -3713,6 +3713,9 @@ class KpiGlobalTab(QWidget):
                         "lbl_rub": lbl_rub_live,
                     }
                     sp_real.valueChanged.connect(lambda val, x_cid=cid: self._on_num_criterio_changed(x_cid, float(val)))
+                    sp_real.editingFinished.connect(
+                        lambda x_cid=cid, x_sp=sp_real: self._on_num_criterio_changed(x_cid, float(x_sp.value()))
+                    )
                     self._refresh_num_criterio_badge(cid)
                     self._refresh_evidencia_req_style(cid)
                 else:
@@ -4191,7 +4194,8 @@ class KpiGlobalTab(QWidget):
             return
 
         real_v = float(info["valor_real"])
-        meta_v = float(info.get("meta_numerica") or 95.0)
+        raw_meta = info.get("meta_numerica")
+        meta_v = float(raw_meta) if raw_meta is not None else 95.0
         dir_m = str(info.get("direccion_meta") or "MAYOR_MEJOR")
         unidad = str(info.get("unidad_medida") or "%")
         if _calc_kpi_numerico is not None:

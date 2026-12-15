@@ -1954,6 +1954,7 @@ async def post_sincronizar_delegaciones_organigrama(
 
 
 @router.get("/matriz", summary="Matriz completa de puestos, ramas, criterios, rúbricas y personal multi-puesto")
+@router.get("/matriz/estructura", include_in_schema=False)
 async def get_kpi_matriz(
     db=Depends(get_db),
     scope: dict = _KPI_SCOPE,

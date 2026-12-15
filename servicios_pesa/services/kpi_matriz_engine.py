@@ -61,6 +61,361 @@ COLABORADORES_CORPORATIVOS_SEED: Tuple[Tuple[str, str], ...] = (
 )
 
 
+PUESTO_OPERADOR_TRANSPORTE_SPEC: Dict[str, Any] = {
+    "codigo": "OPERADOR_TRANSPORTE",
+    "nombre": "Operador de Transporte",
+    "area": "Operaciones",
+    "reporta_a": "Gerencia de Operaciones",
+    "nivel_riesgo": "Alto",
+    "descripcion": (
+        "Operador de camión con pesas patrón de 500 kg · "
+        "Traslado, maniobra segura y mantenimiento preventivo de unidad"
+    ),
+    "escala_max": 5.0,
+    "meta_verde": 90.0,
+    "meta_amarillo": 75.0,
+    "peso_pilar_erp": 0.0,
+    "peso_pilar_numerico": 70.0,
+    "peso_pilar_competencias": 30.0,
+    "orden": 16,
+    "ramas": [
+        {
+            "codigo": "DESEMPENO",
+            "nombre": "Desempeño / KPIs (Real vs. Meta)",
+            "tipo_captura": "ESCALA_1_5",
+            "peso_rama": 70.0,
+            "orden": 1,
+            "criterios": [
+                {
+                    "codigo": "OP_TRANSP_PUNTUALIDAD",
+                    "nombre": "Puntualidad de llegada a planta con camión de pesas de 500 kg",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 25.0,
+                    "tipo_medicion": "NUMERICO_META",
+                    "unidad_medida": "%",
+                    "meta_numerica": 95.0,
+                    "direccion_meta": "MAYOR_MEJOR",
+                    "meta_referencia": "≥ 95% puntualidad en planta",
+                    "requiere_evidencia": True,
+                    "orden": 1,
+                    "rubrica": {
+                        "1": "< 80% de llegadas puntuales; retrasos recurrentes en ventanas de calibración con clientes.",
+                        "2": "80% a 87%; demoras frecuentes por salida tardía o mala planeación de ruta.",
+                        "3": "88% a 94%; cumple mayoría de arribos con desviaciones menores avisadas.",
+                        "4": "95% a 98%; llega puntual con pesas de 500 kg listas al inicio de cada servicio.",
+                        "5": "99% a 100%; puntualidad ejemplar anticipando tráfico, accesos y pesajes de entrada.",
+                        "objetivo": "Garantizar la llegada puntual del camión con pesas patrón de 500 kg para iniciar calibraciones sin tiempos muertos.",
+                        "formula": "(Arribos puntuales a planta en ventana programada / Total de viajes programados) × 100",
+                        "evidencia": "Bitácora de salida/llegada GPS, pases de acceso en planta y confirmación del técnico líder.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "≥ 95% (NR: 5)",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_MANIOBRA_PESAS",
+                    "nombre": "Cero incidentes o daños en carga, traslado y maniobra de pesas patrón de 500 kg",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 25.0,
+                    "tipo_medicion": "NUMERICO_META",
+                    "unidad_medida": "incidentes",
+                    "meta_numerica": 0.0,
+                    "direccion_meta": "MENOR_MEJOR",
+                    "meta_referencia": "≤ 0 incidentes en maniobra",
+                    "requiere_evidencia": True,
+                    "orden": 2,
+                    "rubrica": {
+                        "1": "3 o más incidentes/golpes a pesas de 500 kg, grúa o instalaciones durante maniobra.",
+                        "2": "2 incidentes de sujeción, desplazamiento de carga o riesgo grave en descarga.",
+                        "3": "1 incidente menor sin daño estructural ni lesión, pero con falla de procedimiento.",
+                        "4": "0 incidentes con ejecución estándar; observaciones menores en estiba corregidas en sitio.",
+                        "5": "0 incidentes; sujeción impecable con eslingas/cadenas, cero golpes a pesas y protección total de carga.",
+                        "objetivo": "Eliminar daños físicos a las pesas patrón de 500 kg, unidad, grúa e instalaciones del cliente durante izaje y traslado.",
+                        "formula": "Conteo total de incidentes, golpes, caídas o daños reportados en maniobra de pesas patrón.",
+                        "evidencia": "Reportes de viaje, inspección visual de pesas de 500 kg y bitácora de seguridad/supervisión.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "≤ 0 incidentes (NR: 5)",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_CHECKLIST",
+                    "nombre": "Cumplimiento de checklist pre-viaje (unidad, frenos, llantas, eslingas, grúa y documentos)",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 20.0,
+                    "tipo_medicion": "NUMERICO_META",
+                    "unidad_medida": "%",
+                    "meta_numerica": 100.0,
+                    "direccion_meta": "MAYOR_MEJOR",
+                    "meta_referencia": "100% checklist pre-viaje",
+                    "requiere_evidencia": True,
+                    "orden": 3,
+                    "rubrica": {
+                        "1": "< 80% de checklists entregados; sale a ruta sin revisar frenos, grúa, amarres o documentación.",
+                        "2": "80% a 89%; llenado incompleto o posterior a la salida.",
+                        "3": "90% a 96%; cumple la mayoría de inspecciones con omisiones menores de registro.",
+                        "4": "97% a 99%; checklist pre-viaje verificado antes de arrancar en casi la totalidad de salidas.",
+                        "5": "100%; cada salida cuenta con checklist firmado (frenos, llantas, niveles, grúa, eslingas y póliza/licencia).",
+                        "objetivo": "Asegurar condiciones mecánicas, hidráulicas y documentales antes de movilizar el camión con carga pesada.",
+                        "formula": "(Salidas con checklist pre-viaje completo y firmado / Total de salidas) × 100",
+                        "evidencia": "Checklists pre-viaje diarios digitales o físicos archivados con firma.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "100% (NR: 5)",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_SEGURIDAD_VIAL",
+                    "nombre": "Cero infracciones viales, siniestros o paros evitables en ruta",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 15.0,
+                    "tipo_medicion": "NUMERICO_META",
+                    "unidad_medida": "eventos",
+                    "meta_numerica": 0.0,
+                    "direccion_meta": "MENOR_MEJOR",
+                    "meta_referencia": "≤ 0 eventos viales",
+                    "requiere_evidencia": True,
+                    "orden": 4,
+                    "rubrica": {
+                        "1": "3 o más multas, infracciones por exceso de velocidad/carga o percances viales.",
+                        "2": "2 eventos viales o retenciones por incumplimiento documental/tránsito.",
+                        "3": "1 infracción o desvío menor sin siniestro.",
+                        "4": "0 infracciones y 0 siniestros cumpliendo velocidades permitidas con carga pesada.",
+                        "5": "0 eventos viales; conducción defensiva ejemplar, respeto estricto a límites y documentación vigente.",
+                        "objetivo": "Mantener cero infracciones de tránsito, cero accidentes viales y cero detenciones evitables en carretera.",
+                        "formula": "Suma de infracciones, siniestros y paros evitables atribuibles al operador en el periodo.",
+                        "evidencia": "Historial GPS de velocidad/ruta, boletas de tránsito, reportes de casetas y bitácora operativa.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "≤ 0 eventos (NR: 5)",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_MANTENIMIENTO",
+                    "nombre": "Cumplimiento de mantenimiento preventivo, reporte de fallas y limpieza del camión",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 15.0,
+                    "tipo_medicion": "NUMERICO_META",
+                    "unidad_medida": "%",
+                    "meta_numerica": 95.0,
+                    "direccion_meta": "MAYOR_MEJOR",
+                    "meta_referencia": "≥ 95% mantenimiento preventivo",
+                    "requiere_evidencia": True,
+                    "orden": 5,
+                    "rubrica": {
+                        "1": "< 75%; omite reportar fallas mecánicas/hidráulicas y mantiene cabina y plataforma en mal estado.",
+                        "2": "75% a 84%; reportes tardíos de anomalías y retrasos en llevar la unidad a servicio.",
+                        "3": "85% a 94%; cumple programa básico de limpieza y reporta fallas cuando ya son visibles.",
+                        "4": "95% a 98%; mantiene unidad limpia, en orden y coordina oportunamente mantenimientos preventivos.",
+                        "5": "99% a 100%; detección temprana de desgastes en grúa/llantas/frenos, unidad impecable y cero paros correctivos evitables.",
+                        "objetivo": "Preservar la disponibilidad, seguridad mecánica y buena imagen corporativa del camión de pesas patrón.",
+                        "formula": "(Actividades preventivas, reportes oportunos y revisiones de limpieza cumplidas / Programadas) × 100",
+                        "evidencia": "Órdenes de mantenimiento, bitácora de taller, fotos de limpieza e inspecciones semanales.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "≥ 95% (NR: 4)",
+                        "nr": 4.0,
+                    },
+                },
+            ],
+        },
+        {
+            "codigo": "HABILIDADES",
+            "nombre": "Habilidades (NR)",
+            "tipo_captura": "ESCALA_1_5",
+            "peso_rama": 15.0,
+            "orden": 2,
+            "criterios": [
+                {
+                    "codigo": "OP_TRANSP_HAB_SEGURIDAD",
+                    "nombre": "Conducción defensiva y seguridad en maniobra de carga pesada (500 kg)",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 1,
+                    "rubrica": {
+                        "1": "Maniobra apresurada sin delimitar área de riesgo, sin calzas o sin verificar centro de gravedad de la carga.",
+                        "2": "Requiere recordatorios constantes para usar estabilizadores, calzas, conos y guardar distancia de frenado.",
+                        "3": "Conduce con precaución estándar y sigue pasos básicos de maniobra en terreno plano.",
+                        "4": "Anticipa riesgos en ruta y rampas, nivela estabilizadores y asegura carga con doble verificación.",
+                        "5": "Referente en conducción defensiva y maniobras críticas de 500 kg; corrige condiciones inseguras antes de operar.",
+                        "objetivo": "Aplicar hábitos de conducción defensiva y control de riesgos durante el izaje y traslado de pesas de 500 kg.",
+                        "formula": "Evaluación de desempeño en campo (1–5)",
+                        "evidencia": "Supervisión en ruta/planta y checklists de seguridad.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 5",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_HAB_COORD",
+                    "nombre": "Coordinación en planta con el técnico de calibración (posicionamiento ágil y preciso de pesas)",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 2,
+                    "rubrica": {
+                        "1": "Descoordinación frecuente; posiciona la unidad o pesas lejos del punto de prueba generando retrabajos.",
+                        "2": "Requiere indicaciones repetidas del técnico para cada movimiento de descarga o retiro.",
+                        "3": "Atiende instrucciones del técnico y coloca las pesas en posición funcional sin contratiempos mayores.",
+                        "4": "Se coordina con fluidez mediante señas estándar y posiciona pesas ágilmente optimizando tiempos.",
+                        "5": "Anticipa la secuencia de excentricidad/linealidad junto al técnico, acelerando el cierre en planta sin perder precisión.",
+                        "objetivo": "Optimizar el tiempo en planta trabajando sincronizadamente con el equipo de calibración.",
+                        "formula": "Evaluación de coordinación en sitio (1–5)",
+                        "evidencia": "Retroalimentación del técnico titular / Jefe de Servicio y tiempos de servicio en planta.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 4",
+                        "nr": 4.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_HAB_BITACORA",
+                    "nombre": "Organización de equipo de amarre/eslingas y llenado de bitácoras de viaje y combustible",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 3,
+                    "rubrica": {
+                        "1": "Eslingas/grilletes desordenados o extraviados; omite tickets, odómetros o bitácoras de diésel y viaje.",
+                        "2": "Entrega comprobantes y bitácoras incompletos o con retraso superior a 48 h.",
+                        "3": "Mantiene el equipo básico y entrega bitácoras legibles con aclaraciones ocasionales.",
+                        "4": "Resguarda ordenadamente eslingas, calzas y bitácoras diarias con rendimientos claros de combustible y casetas.",
+                        "5": "Control administrativo y de aparejos impecable; lleva inventario actualizado y detección inmediata de variaciones de consumo.",
+                        "objetivo": "Garantizar la integridad de accesorios de sujeción y la trazabilidad de viajes, kilometraje y combustible.",
+                        "formula": "Auditoría de bitácoras e inventario de unidad (1–5)",
+                        "evidencia": "Bitácora de viaje/combustible, tickets de carga e inspección de caja de herramientas.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 4",
+                        "nr": 4.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_HAB_PROTOCOLO",
+                    "nombre": "Trato respetuoso, imagen y cumplimiento de protocolos de seguridad en planta del cliente",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 4,
+                    "rubrica": {
+                        "1": "Incumple reglas internas de plantas (límites, portón, horarios o trato brusco) generando llamadas de atención.",
+                        "2": "Olvida requisitos de acceso o vestimenta corporativa y requiere correcciones del vigilante/cliente.",
+                        "3": "Trato cordial y acata indicaciones básicas de acceso en planta del cliente.",
+                        "4": "Excelente presentación, trato amable y cumplimiento puntual de inducción y seguridad patrimonial del cliente.",
+                        "5": "Embajador de la imagen Básculas PESA; recibe felicitaciones por orden, respeto y disciplina en plantas industriales.",
+                        "objetivo": "Asegurar una atención profesional, ordenada y alineada a los reglamentos internos de cada cliente.",
+                        "formula": "Evaluación de imagen y protocolo en cliente (1–5)",
+                        "evidencia": "Encuestas/comentarios de clientes y reportes de incidencias de acceso.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 4",
+                        "nr": 4.0,
+                    },
+                },
+            ],
+        },
+        {
+            "codigo": "CONOCIMIENTOS",
+            "nombre": "Conocimientos (NR)",
+            "tipo_captura": "ESCALA_1_5",
+            "peso_rama": 15.0,
+            "orden": 3,
+            "criterios": [
+                {
+                    "codigo": "OP_TRANSP_CON_TRANSITO",
+                    "nombre": "Reglamento de tránsito federal/estatal y normativa de carga pesada",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 1,
+                    "rubrica": {
+                        "1": "Desconoce pesos/dimensiones autorizados, restricciones de circulación o documentos obligatorios en carretera.",
+                        "2": "Conocimiento superficial; comete errores en señalización de carga o carriles/horarios restringidos.",
+                        "3": "Conoce reglas generales de circulación y portación básica de licencia/tarjeta de circulación.",
+                        "4": "Domina reglamento estatal y federal de autotransporte de carga, límites de velocidad y documentación vigente.",
+                        "5": "Dominio integral de normativa SCT/NOM-012 de carga y sujeción; resuelve inspecciones carreteras sin observaciones.",
+                        "objetivo": "Asegurar conocimiento estricto del marco legal de tránsito para unidades pesadas.",
+                        "formula": "Verificación teórica y cumplimiento en ruta (1–5)",
+                        "evidencia": "Evaluación normativa, vigencia de licencia federal/estatal y cero observaciones en ruta.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 5",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_CON_GRUA",
+                    "nombre": "Operación segura del camión, sistema hidráulico/grúa y sujeción de pesas de 500 kg",
+                    "nivel_requerido": 5.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 2,
+                    "rubrica": {
+                        "1": "Opera mandos hidráulicos/grúa sin conocer tabla de cargas, ángulos de eslinga ni límites de presión.",
+                        "2": "Duda en toma de fuerza, nivelación de gatos estabilizadores o puntos seguros de amarre para bloques de 500 kg.",
+                        "3": "Opera correctamente la grúa y amarres en maniobras rutinarias sin complejidad adicional.",
+                        "4": "Domina diagrama de capacidad, inspección de eslingas/grilletes y balanceo de cargas de 500 kg.",
+                        "5": "Experto en izaje hidráulico y amarre multipunto de pesas de 500 kg; detecta fatiga en cables/mangueras al instante.",
+                        "objetivo": "Garantizar operación técnica exacta del sistema de levante, estabilización hidráulica y trincado de pesas.",
+                        "formula": "Evaluación práctica de operación hidráulica y estiba (1–5)",
+                        "evidencia": "Prueba práctica de izaje/descarga y revisión de plataforma.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 5",
+                        "nr": 5.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_CON_METROLOGIA",
+                    "nombre": "Cuidados metrológicos básicos de pesas patrón de 500 kg (prevención de golpes, humedad y contaminación)",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 3,
+                    "rubrica": {
+                        "1": "Trata las pesas patrón como chatarra; las arrastra sobre concreto, las expone a lluvia o permite contacto con grasa.",
+                        "2": "Desconoce por qué un golpe, lodo o corrosión altera el valor nominal de calibración de una pesa de 500 kg.",
+                        "3": "Evita golpes directos y mantiene tapadas las pesas durante traslados normales.",
+                        "4": "Aplica calzas de goma/madera, cubre contra humedad/polvo, revisa cavidad de ajuste y vigila la limpieza al estibar.",
+                        "5": "Domina buenas prácticas de resguardo metrológico para patrones de masa y protege su trazabilidad en todo momento.",
+                        "objetivo": "Conservar la estabilidad metrológica y estado superficial/etiquetado de las pesas patrón de 500 kg.",
+                        "formula": "Evaluación de cuidado metrológico de patrones (1–5)",
+                        "evidencia": "Inspección periódica de estado físico de pesas de 500 kg y reportes de metrología.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 4",
+                        "nr": 4.0,
+                    },
+                },
+                {
+                    "codigo": "OP_TRANSP_CON_MECANICA_EPP",
+                    "nombre": "Mecánica preventiva básica y uso correcto de EPP industrial",
+                    "nivel_requerido": 4.0,
+                    "peso_criterio": 0.0,
+                    "tipo_medicion": "COMPETENCIA_NR",
+                    "requiere_evidencia": True,
+                    "orden": 4,
+                    "rubrica": {
+                        "1": "No identifica fallas básicas de aire/frenos/niveles y omite botas dieléctricas, casco, chaleco o guantes en maniobra.",
+                        "2": "Uso intermitente de EPP o incapacidad para diagnosticar alertas simples del tablero y llantas.",
+                        "3": "Usa EPP completo al ser supervisado y revisa niveles básicos de aceite, agua y presión de llantas.",
+                        "4": "Porta EPP industrial al 100% en planta/maniobra e identifica a tiempo fugas hidráulicas, desgaste de balatas y anomalías.",
+                        "5": "Alto dominio preventivo mecánico/hidráulico y cultura cero riesgo en uso de EPP y señalización de maniobra.",
+                        "objetivo": "Prevenir fallas graves mediante inspección básica de unidad y proteger la integridad física con EPP adecuado.",
+                        "formula": "Evaluación técnica de mecánica preventiva y EPP (1–5)",
+                        "evidencia": "Auditorías de EPP en planta y reportes preventivos de unidad.",
+                        "frecuencia": "Mensual | Gerencia de Operaciones",
+                        "meta": "NR: 4",
+                        "nr": 4.0,
+                    },
+                },
+            ],
+        },
+    ],
+}
+
+
 # ---------------------------------------------------------------------------
 # Helpers puros de texto, rutas y resolución del JSON semilla
 # ---------------------------------------------------------------------------
@@ -660,6 +1015,7 @@ def calcular_evaluacion_puesto(
     comp_escs: List[float] = []
     comp_nrs: List[float] = []
     num_pcts: List[float] = []
+    num_weighted: List[Tuple[float, float]] = []
     erp_pcts: List[float] = []
     num_detalles_snap: List[Dict[str, Any]] = []
 
@@ -738,7 +1094,9 @@ def calcular_evaluacion_puesto(
                 val_esc = calc_num["nivel_1_5"]
                 val_num = pct_eq if tipo == "PORCENTAJE_0_100" else val_esc
                 fuente_out = "CAPTURA_NUMERICA"
+                crit_w = max(0.0, float(crit.get("peso_criterio") or 0.0))
                 num_pcts.append(pct_eq)
+                num_weighted.append((pct_eq, crit_w))
                 num_detalles_snap.append({
                     "criterio_id": cid,
                     "nombre": str(crit.get("nombre") or ""),
@@ -775,7 +1133,9 @@ def calcular_evaluacion_puesto(
                     pct_eq = round((val_num / nr) * 100.0, 2) if nr > 0 else 0.0
                 if tipo_med == "NUMERICO_META":
                     fuente_out = "CAPTURA_NUMERICA"
+                    crit_w = max(0.0, float(crit.get("peso_criterio") or 0.0))
                     num_pcts.append(pct_eq)
+                    num_weighted.append((pct_eq, crit_w))
                 elif tipo_med == "AUTO_ERP":
                     fuente_out = "AUTO_ERP"
                     erp_pcts.append(pct_eq)
@@ -866,7 +1226,14 @@ def calcular_evaluacion_puesto(
     elif erp_pcts:
         score_erp_final = round(sum(erp_pcts) / len(erp_pcts), 2)
 
-    score_num_final: Optional[float] = round(sum(num_pcts) / len(num_pcts), 2) if num_pcts else None
+    score_num_final: Optional[float] = None
+    if num_weighted:
+        if sum(w for _, w in num_weighted) > 0.0:
+            eff_nw = [(p, (w if w > 0.0 else 1.0)) for p, w in num_weighted]
+            tot_nw = sum(w for _, w in eff_nw) or 1.0
+            score_num_final = round(sum(p * w for p, w in eff_nw) / tot_nw, 2)
+        else:
+            score_num_final = round(sum(p for p, _ in num_weighted) / len(num_weighted), 2)
 
     score_comp_final: Optional[float] = None
     prom_comp_1_5_val: Optional[float] = None
@@ -2273,11 +2640,249 @@ async def _backfill_pilares_puestos_async(db) -> None:
 
 
 _MATRIX_SEED_DONE_PG_ASYNC = False
+_OP_TRANSPORTE_SEED_DONE_PG_ASYNC = False
+
+
+async def _asegurar_operador_transporte_y_asignacion_async(db) -> Dict[str, Any]:
+    """
+    Siembra idempotentemente el puesto `Operador de Transporte` (camión con pesas patrón de 500 kg)
+    con sus 3 ramas (5 medidores `NUMERICO_META` + 4 `HABILIDADES` + 4 `CONOCIMIENTOS` = 13 criterios)
+    y lo asigna como puesto principal (`es_principal = TRUE`) a `Jose Angel Rosales` preservando sus puestos
+    secundarios (ej. `Auxiliar Técnico`) y su ubicación en el Organigrama.
+    """
+    spec = PUESTO_OPERADOR_TRANSPORTE_SPEC
+    now_dt = ahora_mexico_naive()
+
+    area_row = await db.fetchrow(
+        """
+        SELECT area FROM kpi_matriz_puestos
+        WHERE LOWER(TRIM(area)) IN ('operaciones', 'servicio')
+        ORDER BY CASE WHEN LOWER(TRIM(area)) = 'operaciones' THEN 0 ELSE 1 END, id ASC
+        LIMIT 1
+        """
+    )
+    area_name = str(area_row["area"]).strip() if (area_row and str(area_row.get("area") or "").strip()) else str(spec["area"])
+
+    p_row = await db.fetchrow(
+        "SELECT id, COALESCE(pilares_inicializados, FALSE) AS pil_init FROM kpi_matriz_puestos "
+        "WHERE codigo = $1 OR LOWER(TRIM(nombre)) = LOWER(TRIM($2)) LIMIT 1",
+        spec["codigo"],
+        spec["nombre"],
+    )
+    if p_row:
+        puesto_id = int(p_row["id"])
+        if not bool(p_row.get("pil_init")):
+            await db.execute(
+                """
+                UPDATE kpi_matriz_puestos
+                SET peso_pilar_erp = $1,
+                    peso_pilar_numerico = $2,
+                    peso_pilar_competencias = $3,
+                    meta_verde = $4,
+                    meta_amarillo = $5,
+                    pilares_inicializados = TRUE,
+                    updated_at = $6
+                WHERE id = $7
+                """,
+                float(spec["peso_pilar_erp"]),
+                float(spec["peso_pilar_numerico"]),
+                float(spec["peso_pilar_competencias"]),
+                float(spec["meta_verde"]),
+                float(spec["meta_amarillo"]),
+                now_dt,
+                puesto_id,
+            )
+    else:
+        ins_p = await db.fetchrow(
+            """
+            INSERT INTO kpi_matriz_puestos (
+                codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
+                escala_max, meta_verde, meta_amarillo,
+                peso_pilar_erp, peso_pilar_numerico, peso_pilar_competencias,
+                pilares_inicializados, orden, activo, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, $13, TRUE, $14)
+            ON CONFLICT (codigo) DO UPDATE SET updated_at = EXCLUDED.updated_at
+            RETURNING id
+            """,
+            spec["codigo"],
+            spec["nombre"],
+            area_name,
+            spec["reporta_a"],
+            spec["nivel_riesgo"],
+            spec["descripcion"],
+            float(spec["escala_max"]),
+            float(spec["meta_verde"]),
+            float(spec["meta_amarillo"]),
+            float(spec["peso_pilar_erp"]),
+            float(spec["peso_pilar_numerico"]),
+            float(spec["peso_pilar_competencias"]),
+            int(spec["orden"]),
+            now_dt,
+        )
+        puesto_id = int(ins_p["id"])
+
+    criterios_seeded = 0
+    for r_spec in spec["ramas"]:
+        r_row = await db.fetchrow(
+            "SELECT id FROM kpi_matriz_ramas WHERE puesto_id = $1 AND codigo = $2 LIMIT 1",
+            puesto_id,
+            r_spec["codigo"],
+        )
+        if r_row:
+            rama_id = int(r_row["id"])
+        else:
+            ins_r = await db.fetchrow(
+                """
+                INSERT INTO kpi_matriz_ramas (puesto_id, codigo, nombre, tipo_captura, peso_rama, orden, activo)
+                VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                ON CONFLICT (puesto_id, codigo) DO NOTHING
+                RETURNING id
+                """,
+                puesto_id,
+                r_spec["codigo"],
+                r_spec["nombre"],
+                r_spec["tipo_captura"],
+                float(r_spec["peso_rama"]),
+                int(r_spec["orden"]),
+            )
+            if ins_r and ins_r.get("id") is not None:
+                rama_id = int(ins_r["id"])
+            else:
+                r_row2 = await db.fetchrow(
+                    "SELECT id FROM kpi_matriz_ramas WHERE puesto_id = $1 AND codigo = $2 LIMIT 1",
+                    puesto_id,
+                    r_spec["codigo"],
+                )
+                rama_id = int(r_row2["id"])
+
+        for c_spec in r_spec["criterios"]:
+            rub_json = json.dumps(c_spec.get("rubrica") or {}, ensure_ascii=False)
+            await db.execute(
+                """
+                INSERT INTO kpi_matriz_criterios (
+                    rama_id, codigo, nombre, nivel_requerido, peso_criterio,
+                    meta_referencia, tipo_medicion, clave_telemetria, unidad_medida,
+                    meta_numerica, direccion_meta, requiere_evidencia, rubrica_json,
+                    orden, activo
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, $10, $11, $12, $13, TRUE)
+                ON CONFLICT (rama_id, codigo) DO NOTHING
+                """,
+                rama_id,
+                c_spec["codigo"],
+                c_spec["nombre"],
+                float(c_spec["nivel_requerido"]),
+                float(c_spec.get("peso_criterio") or 0.0),
+                str(c_spec.get("meta_referencia") or ""),
+                str(c_spec.get("tipo_medicion") or "COMPETENCIA_NR"),
+                str(c_spec.get("unidad_medida") or ""),
+                float(c_spec["meta_numerica"]) if c_spec.get("meta_numerica") is not None else None,
+                str(c_spec.get("direccion_meta") or "MAYOR_MEJOR"),
+                bool(c_spec.get("requiere_evidencia", True)),
+                rub_json,
+                int(c_spec["orden"]),
+            )
+            criterios_seeded += 1
+
+    # Localizar o crear a Jose Angel Rosales sin duplicar
+    target_name = "Jose Angel Rosales"
+    target_norm = normalizar_nombre_clave(target_name)
+    existentes = [
+        dict(r)
+        for r in await db.fetch("SELECT id, nombre_completo, codigo_empleado, usuario_id, activo FROM kpi_global_personal ORDER BY id ASC")
+    ]
+    jose_row = next(
+        (r for r in existentes if normalizar_nombre_clave(r.get("nombre_completo") or "") == target_norm),
+        None,
+    )
+    if jose_row is None:
+        jose_row = next(
+            (r for r in existentes if _nombre_coincide_inequivocamente(target_name, str(r.get("nombre_completo") or ""))),
+            None,
+        )
+
+    if jose_row is None:
+        ar_row = await db.fetchrow(
+            """
+            SELECT id FROM kpi_global_areas
+            WHERE LOWER(TRIM(nombre)) IN ('operaciones', 'servicio')
+            ORDER BY CASE WHEN LOWER(TRIM(nombre)) = 'operaciones' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1
+            """
+        )
+        if not ar_row:
+            ar_row = await db.fetchrow("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+        if not ar_row:
+            ar_row = await db.fetchrow(
+                "INSERT INTO kpi_global_areas (nombre, descripcion, activa) VALUES ('Servicio', 'Soporte técnico y servicio', TRUE) RETURNING id"
+            )
+        area_id = int(ar_row["id"]) if ar_row else 1
+
+        used_uids = {int(r["usuario_id"]) for r in existentes if r.get("usuario_id") is not None}
+        uid_match: Optional[int] = None
+        try:
+            for cu in await db.fetch("SELECT id, nombre_completo FROM cat_tecnicos WHERE COALESCE(activo, TRUE) = TRUE"):
+                uid = int(cu["id"])
+                if uid in used_uids:
+                    continue
+                cu_nom = str(cu.get("nombre_completo") or "").strip()
+                if normalizar_nombre_clave(cu_nom) == target_norm or _nombre_coincide_inequivocamente(target_name, cu_nom):
+                    uid_match = uid
+                    break
+        except Exception:
+            uid_match = None
+
+        ins_jose = await db.fetchrow(
+            """
+            INSERT INTO kpi_global_personal (
+                area_id, codigo_empleado, nombre_completo, puesto, usuario_id, puestos_confirmados_admin, activo
+            )
+            VALUES ($1, 'EMP-JOSE-AR', $2, $3, $4, TRUE, TRUE)
+            ON CONFLICT (codigo_empleado) DO UPDATE SET nombre_completo = EXCLUDED.nombre_completo
+            RETURNING id
+            """,
+            area_id,
+            target_name,
+            spec["nombre"],
+            uid_match,
+        )
+        jose_id = int(ins_jose["id"])
+    else:
+        jose_id = int(jose_row["id"])
+
+    ex_link = await db.fetchrow(
+        "SELECT id FROM kpi_personal_puestos WHERE personal_id = $1 AND puesto_id = $2 LIMIT 1",
+        jose_id,
+        puesto_id,
+    )
+    if not ex_link:
+        await db.execute(
+            "UPDATE kpi_personal_puestos SET es_principal = FALSE WHERE personal_id = $1",
+            jose_id,
+        )
+        await db.execute(
+            """
+            INSERT INTO kpi_personal_puestos (personal_id, puesto_id, es_principal, peso_en_perfil, activo, asignado_at)
+            VALUES ($1, $2, TRUE, 0.0, TRUE, $3)
+            ON CONFLICT (personal_id, puesto_id) DO NOTHING
+            """,
+            jose_id,
+            puesto_id,
+            now_dt,
+        )
+        await db.execute(
+            "UPDATE kpi_global_personal SET puestos_confirmados_admin = TRUE, puesto = $1, activo = TRUE WHERE id = $2",
+            spec["nombre"],
+            jose_id,
+        )
+
+    return {"puesto_id": puesto_id, "jose_id": jose_id, "criterios": criterios_seeded}
 
 
 async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False) -> Dict[str, Any]:
-    """DDL idempotente + seed de los 15 puestos + 5 colaboradores corporativos + sync personal (asyncpg)."""
-    global _MATRIX_SEED_DONE_PG_ASYNC
+    """DDL idempotente + seed de puestos oficiales + Operador de Transporte + 5 colaboradores corporativos."""
+    global _MATRIX_SEED_DONE_PG_ASYNC, _OP_TRANSPORTE_SEED_DONE_PG_ASYNC
     await asegurar_tablas_kpi_global_async(db)
 
     for ddl in DDL_MATRIZ_PG:
@@ -2296,6 +2901,9 @@ async def asegurar_y_sembrar_kpi_matriz_async(db, *, force_reseed: bool = False)
     await _normalizar_ramas_puestos_existentes_async(db)
     await _backfill_pilares_puestos_async(db)
     stats["backfill_personal"] = await backfill_personal_puestos_async(db)
+    if force_reseed or not _OP_TRANSPORTE_SEED_DONE_PG_ASYNC:
+        await _asegurar_operador_transporte_y_asignacion_async(db)
+        _OP_TRANSPORTE_SEED_DONE_PG_ASYNC = True
     return stats
 
 
@@ -2515,6 +3123,256 @@ def _backfill_pilares_puestos_cursor(cur, dialect: str = "pg") -> None:
         )
 
 
+def _asegurar_operador_transporte_y_asignacion_cursor(cur, dialect: str = "pg") -> Dict[str, Any]:
+    """Versión sincrónica idempotente para psycopg2 (`pg`) y sqlite3 (`sqlite`)."""
+    ph = "%s" if dialect == "pg" else "?"
+    true_v: Any = True if dialect == "pg" else 1
+    false_v: Any = False if dialect == "pg" else 0
+    spec = PUESTO_OPERADOR_TRANSPORTE_SPEC
+    now_str = ahora_mexico_naive().isoformat(timespec="seconds")
+
+    cur.execute(
+        """
+        SELECT area FROM kpi_matriz_puestos
+        WHERE LOWER(TRIM(area)) IN ('operaciones', 'servicio')
+        ORDER BY CASE WHEN LOWER(TRIM(area)) = 'operaciones' THEN 0 ELSE 1 END, id ASC
+        LIMIT 1
+        """
+    )
+    row_a = cur.fetchone()
+    area_name = str(row_a[0]).strip() if (row_a and str(row_a[0] or "").strip()) else str(spec["area"])
+
+    cur.execute(
+        f"SELECT id, COALESCE(pilares_inicializados, {false_v}) FROM kpi_matriz_puestos "
+        f"WHERE codigo = {ph} OR LOWER(TRIM(nombre)) = LOWER(TRIM({ph})) LIMIT 1",
+        (spec["codigo"], spec["nombre"]),
+    )
+    p_row = cur.fetchone()
+    if p_row:
+        puesto_id = int(p_row[0])
+        if not bool(p_row[1]):
+            cur.execute(
+                f"""
+                UPDATE kpi_matriz_puestos
+                SET peso_pilar_erp={ph}, peso_pilar_numerico={ph}, peso_pilar_competencias={ph},
+                    meta_verde={ph}, meta_amarillo={ph}, pilares_inicializados={ph}, updated_at={ph}
+                WHERE id={ph}
+                """,
+                (
+                    float(spec["peso_pilar_erp"]),
+                    float(spec["peso_pilar_numerico"]),
+                    float(spec["peso_pilar_competencias"]),
+                    float(spec["meta_verde"]),
+                    float(spec["meta_amarillo"]),
+                    true_v,
+                    now_str,
+                    puesto_id,
+                ),
+            )
+    else:
+        cur.execute(
+            f"""
+            INSERT INTO kpi_matriz_puestos (
+                codigo, nombre, area, reporta_a, nivel_riesgo, descripcion,
+                escala_max, meta_verde, meta_amarillo,
+                peso_pilar_erp, peso_pilar_numerico, peso_pilar_competencias,
+                pilares_inicializados, orden, activo, updated_at
+            )
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            """,
+            (
+                spec["codigo"],
+                spec["nombre"],
+                area_name,
+                spec["reporta_a"],
+                spec["nivel_riesgo"],
+                spec["descripcion"],
+                float(spec["escala_max"]),
+                float(spec["meta_verde"]),
+                float(spec["meta_amarillo"]),
+                float(spec["peso_pilar_erp"]),
+                float(spec["peso_pilar_numerico"]),
+                float(spec["peso_pilar_competencias"]),
+                true_v,
+                int(spec["orden"]),
+                true_v,
+                now_str,
+            ),
+        )
+        if dialect == "pg":
+            cur.execute(f"SELECT id FROM kpi_matriz_puestos WHERE codigo = {ph}", (spec["codigo"],))
+            puesto_id = int(cur.fetchone()[0])
+        else:
+            puesto_id = int(cur.lastrowid)
+
+    criterios_seeded = 0
+    for r_spec in spec["ramas"]:
+        cur.execute(
+            f"SELECT id FROM kpi_matriz_ramas WHERE puesto_id={ph} AND codigo={ph} LIMIT 1",
+            (puesto_id, r_spec["codigo"]),
+        )
+        r_row = cur.fetchone()
+        if r_row:
+            rama_id = int(r_row[0])
+        else:
+            cur.execute(
+                f"""
+                INSERT INTO kpi_matriz_ramas (puesto_id, codigo, nombre, tipo_captura, peso_rama, orden, activo)
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                """,
+                (
+                    puesto_id,
+                    r_spec["codigo"],
+                    r_spec["nombre"],
+                    r_spec["tipo_captura"],
+                    float(r_spec["peso_rama"]),
+                    int(r_spec["orden"]),
+                    true_v,
+                ),
+            )
+            if dialect == "pg":
+                cur.execute(
+                    f"SELECT id FROM kpi_matriz_ramas WHERE puesto_id={ph} AND codigo={ph}",
+                    (puesto_id, r_spec["codigo"]),
+                )
+                rama_id = int(cur.fetchone()[0])
+            else:
+                rama_id = int(cur.lastrowid)
+
+        for c_spec in r_spec["criterios"]:
+            cur.execute(
+                f"SELECT id FROM kpi_matriz_criterios WHERE rama_id={ph} AND codigo={ph} LIMIT 1",
+                (rama_id, c_spec["codigo"]),
+            )
+            if cur.fetchone():
+                continue
+            rub_json = json.dumps(c_spec.get("rubrica") or {}, ensure_ascii=False)
+            cur.execute(
+                f"""
+                INSERT INTO kpi_matriz_criterios (
+                    rama_id, codigo, nombre, nivel_requerido, peso_criterio,
+                    meta_referencia, tipo_medicion, clave_telemetria, unidad_medida,
+                    meta_numerica, direccion_meta, requiere_evidencia, rubrica_json,
+                    orden, activo
+                )
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, '', {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                """,
+                (
+                    rama_id,
+                    c_spec["codigo"],
+                    c_spec["nombre"],
+                    float(c_spec["nivel_requerido"]),
+                    float(c_spec.get("peso_criterio") or 0.0),
+                    str(c_spec.get("meta_referencia") or ""),
+                    str(c_spec.get("tipo_medicion") or "COMPETENCIA_NR"),
+                    str(c_spec.get("unidad_medida") or ""),
+                    float(c_spec["meta_numerica"]) if c_spec.get("meta_numerica") is not None else None,
+                    str(c_spec.get("direccion_meta") or "MAYOR_MEJOR"),
+                    true_v if bool(c_spec.get("requiere_evidencia", True)) else false_v,
+                    rub_json,
+                    int(c_spec["orden"]),
+                    true_v,
+                ),
+            )
+            criterios_seeded += 1
+
+    target_name = "Jose Angel Rosales"
+    target_norm = normalizar_nombre_clave(target_name)
+    cur.execute("SELECT id, nombre_completo, codigo_empleado, usuario_id, activo FROM kpi_global_personal ORDER BY id ASC")
+    existentes = [
+        {"id": r[0], "nombre_completo": r[1], "codigo_empleado": r[2], "usuario_id": r[3], "activo": bool(r[4])}
+        for r in cur.fetchall()
+    ]
+    jose_row = next(
+        (r for r in existentes if normalizar_nombre_clave(r.get("nombre_completo") or "") == target_norm),
+        None,
+    )
+    if jose_row is None:
+        jose_row = next(
+            (r for r in existentes if _nombre_coincide_inequivocamente(target_name, str(r.get("nombre_completo") or ""))),
+            None,
+        )
+
+    if jose_row is None:
+        cur.execute(
+            """
+            SELECT id FROM kpi_global_areas
+            WHERE LOWER(TRIM(nombre)) IN ('operaciones', 'servicio')
+            ORDER BY CASE WHEN LOWER(TRIM(nombre)) = 'operaciones' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1
+            """
+        )
+        ar = cur.fetchone()
+        if not ar:
+            cur.execute("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+            ar = cur.fetchone()
+        if not ar:
+            cur.execute(
+                f"INSERT INTO kpi_global_areas (nombre, descripcion, activa) VALUES ({ph}, {ph}, {ph})",
+                ("Servicio", "Soporte técnico y servicio", true_v),
+            )
+            cur.execute("SELECT id FROM kpi_global_areas ORDER BY id ASC LIMIT 1")
+            ar = cur.fetchone()
+        area_id = int(ar[0]) if ar else 1
+
+        used_uids = {int(r["usuario_id"]) for r in existentes if r.get("usuario_id") is not None}
+        uid_match: Optional[int] = None
+        try:
+            cur.execute(f"SELECT id, nombre_completo FROM cat_tecnicos WHERE COALESCE(activo, {true_v}) = {true_v}")
+            for cu in cur.fetchall():
+                if cu[0] is None:
+                    continue
+                uid = int(cu[0])
+                if uid in used_uids:
+                    continue
+                cu_nom = str(cu[1] or "").strip()
+                if normalizar_nombre_clave(cu_nom) == target_norm or _nombre_coincide_inequivocamente(target_name, cu_nom):
+                    uid_match = uid
+                    break
+        except Exception:
+            uid_match = None
+
+        cur.execute(
+            f"""
+            INSERT INTO kpi_global_personal (
+                area_id, codigo_empleado, nombre_completo, puesto, usuario_id, puestos_confirmados_admin, activo
+            )
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            """,
+            (area_id, "EMP-JOSE-AR", target_name, spec["nombre"], uid_match, true_v, true_v),
+        )
+        if dialect == "pg":
+            cur.execute("SELECT id FROM kpi_global_personal WHERE codigo_empleado = %s", ("EMP-JOSE-AR",))
+            jose_id = int(cur.fetchone()[0])
+        else:
+            jose_id = int(cur.lastrowid)
+    else:
+        jose_id = int(jose_row["id"])
+
+    cur.execute(
+        f"SELECT id FROM kpi_personal_puestos WHERE personal_id={ph} AND puesto_id={ph} LIMIT 1",
+        (jose_id, puesto_id),
+    )
+    if not cur.fetchone():
+        cur.execute(
+            f"UPDATE kpi_personal_puestos SET es_principal={ph} WHERE personal_id={ph}",
+            (false_v, jose_id),
+        )
+        cur.execute(
+            f"""
+            INSERT INTO kpi_personal_puestos (personal_id, puesto_id, es_principal, peso_en_perfil, activo, asignado_at)
+            VALUES ({ph}, {ph}, {ph}, 0.0, {ph}, {ph})
+            """,
+            (jose_id, puesto_id, true_v, true_v, now_str),
+        )
+        cur.execute(
+            f"UPDATE kpi_global_personal SET puestos_confirmados_admin={ph}, puesto={ph}, activo={ph} WHERE id={ph}",
+            (true_v, spec["nombre"], true_v, jose_id),
+        )
+
+    return {"puesto_id": puesto_id, "jose_id": jose_id, "criterios": criterios_seeded}
+
+
 def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
     """DDL idempotente + seed para PostgreSQL psycopg2."""
     asegurar_tablas_kpi_global_sync(conn)
@@ -2534,6 +3392,7 @@ def asegurar_y_sembrar_kpi_matriz_sync(conn) -> Dict[str, Any]:
         _normalizar_ramas_puestos_existentes_cursor(cur)
         _backfill_pilares_puestos_cursor(cur, dialect="pg")
         stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="pg")
+        _asegurar_operador_transporte_y_asignacion_cursor(cur, dialect="pg")
     conn.commit()
     return stats
 
@@ -2630,6 +3489,7 @@ def asegurar_y_sembrar_kpi_matriz_sqlite(conn, *, seed_dict: Optional[Mapping[st
     _normalizar_ramas_puestos_existentes_cursor(cur)
     _backfill_pilares_puestos_cursor(cur, dialect="sqlite")
     stats["backfill_personal"] = _backfill_personal_cursor(cur, dialect="sqlite")
+    _asegurar_operador_transporte_y_asignacion_cursor(cur, dialect="sqlite")
     conn.commit()
     return stats
 
