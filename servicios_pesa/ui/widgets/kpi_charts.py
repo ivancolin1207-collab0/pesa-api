@@ -31,7 +31,8 @@ logger = logging.getLogger(__name__)
 def _is_dark_theme() -> bool:
     try:
         from ui.theme import theme_manager
-        return bool(theme_manager.is_dark())
+        prop = getattr(theme_manager, "is_dark", False)
+        return bool(prop() if callable(prop) else prop)
     except Exception:
         return False
 
@@ -115,21 +116,22 @@ def _short_month_label(periodo: str) -> str:
 class KpiTrendChartWidget(QWidget):
     """Gráfica de tendencia histórica a 6 meses con curva suavizada y tooltip interactivo."""
 
-    def __init__(self, height_px: int = 162, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, height_px: int = 130, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._points: list[dict[str, Any]] = []
         self._meta_pct: float = 90.0
         self._hover_idx: int = -1
         self._node_positions: list[tuple[int, QPointF]] = []
         self._compact: bool = False
+        self._base_height_px: int = max(118, int(height_px))
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumHeight(134)
-        self.setFixedHeight(max(134, int(height_px)))
+        self.setMinimumHeight(118)
+        self.setFixedHeight(self._base_height_px)
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
-        self.setFixedHeight(136 if self._compact else 162)
+        self.setFixedHeight(min(122, self._base_height_px) if self._compact else self._base_height_px)
         self.update()
 
     def apply_theme(self, _is_dark: bool = False) -> None:

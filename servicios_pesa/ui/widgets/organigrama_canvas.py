@@ -55,12 +55,12 @@ from PyQt6.QtWidgets import (
 )
 
 try:
-    from ui.theme import get_current_theme, get_palette
+    from ui.theme import PALETTE, get_palette, theme_manager
 except Exception:  # pragma: no cover
-    def get_current_theme() -> str:
-        return "light"
+    PALETTE = {}
+    theme_manager = None
 
-    def get_palette(theme: str = "light") -> Dict[str, str]:
+    def get_palette(modo: Optional[str] = None) -> Dict[str, str]:
         return {}
 
 
@@ -71,29 +71,39 @@ V_GAP = 64.0
 TREE_GAP = 56.0
 
 
-def _org_tokens() -> tuple[str, Dict[str, str]]:
-    t = str(get_current_theme() or "light").lower()
-    p = get_palette(t) if callable(get_palette) else {}
-    if t == "dark":
+def _org_tokens(is_dark: Optional[bool] = None) -> tuple[str, Dict[str, str]]:
+    if is_dark is None:
+        try:
+            prop = getattr(theme_manager, "is_dark", False) if theme_manager is not None else False
+            dark = bool(prop() if callable(prop) else prop)
+        except Exception:
+            dark = False
+    else:
+        dark = bool(is_dark)
+    t = "dark" if dark else "light"
+    p = get_palette(t) if callable(get_palette) else (PALETTE if isinstance(PALETTE, dict) else {})
+    if dark:
         return "dark", {
-            "bg": p.get("bg", "#14161A"),
-            "canvas": "#161920",
-            "surface": p.get("surface", "#1C1F26"),
-            "surface_alt": p.get("surface_alt", "#232730"),
-            "border": p.get("border", "#2E333D"),
-            "text": p.get("text", "#F3F4F6"),
-            "muted": p.get("text_muted", "#9CA3AF"),
-            "line": "#475569",
+            "bg": p.get("canvas", "#0E1117"),
+            "canvas": p.get("canvas", "#0E1117"),
+            "surface": p.get("surface", "#151922"),
+            "surface_alt": p.get("surface_elevated", "#1C2230"),
+            "border": p.get("border", "#232938"),
+            "border_strong": p.get("border_strong", "#334155"),
+            "text": p.get("text_primary", "#F3F4F6"),
+            "muted": p.get("text_secondary", "#9CA3AF"),
+            "line": "#334155",
             "cross": "#60A5FA",
         }
     return "light", {
-        "bg": p.get("bg", "#F6F7F9"),
-        "canvas": "#F9FAFB",
+        "bg": p.get("canvas", "#F5F6F9"),
+        "canvas": p.get("canvas", "#F5F6F9"),
         "surface": p.get("surface", "#FFFFFF"),
-        "surface_alt": p.get("surface_alt", "#F3F4F6"),
-        "border": p.get("border", "#E5E7EB"),
-        "text": p.get("text", "#111827"),
-        "muted": p.get("text_muted", "#6B7280"),
+        "surface_alt": p.get("surface_elevated", "#F8FAFC"),
+        "border": p.get("border", "#E6E8EF"),
+        "border_strong": p.get("border_strong", "#CBD5E1"),
+        "text": p.get("text_primary", "#111827"),
+        "muted": p.get("text_secondary", "#64748B"),
         "line": "#CBD5E1",
         "cross": "#2563EB",
     }
@@ -199,8 +209,9 @@ class OrganigramaNodeItem(QGraphicsObject):
 
         # Fondo tarjeta
         bg_col = QColor(tk["surface"])
-        brd_col = QColor("#C8102E") if self._selected else QColor(tk["border"])
-        brd_w = 2.2 if self._selected else 1.0
+        sel_col = QColor("#111827" if theme == "light" else "#F8FAFC")
+        brd_col = sel_col if self._selected else QColor(tk["border"])
+        brd_w = 2.0 if self._selected else 1.0
         painter.setBrush(QBrush(bg_col))
         painter.setPen(QPen(brd_col, brd_w))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
@@ -910,19 +921,21 @@ class OrganigramaTabWidget(QWidget):
                 self._split.setSizes([max(500, tot_w - self._inspector_width), self._inspector_width])
         QTimer.singleShot(60, self._on_resize_fit_view)
 
-    def apply_theme(self) -> None:
-        _, tk = _org_tokens()
+    def apply_theme(self, is_dark: Optional[bool] = None) -> None:
+        self.setProperty("pesa_skip_qss_adapt", True)
+        _, tk = _org_tokens(is_dark)
         self.setStyleSheet(
             f"QFrame#orgToolbar, QFrame#orgPanelCard, QFrame#orgEmptyBanner {{"
-            f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 10px;"
+            f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 12px;"
             f"}}"
             f"QPushButton#orgToolBtn {{"
             f"  background: {tk['surface']}; border: 1px solid {tk['border']}; border-radius: 7px; padding: 0 10px; color: {tk['text']}; font-size: 11px; font-weight: 600;"
             f"}}"
-            f"QPushButton#orgToolBtn:hover {{ background: {tk['surface_alt']}; }}"
+            f"QPushButton#orgToolBtn:hover {{ background: {tk['surface_alt']}; border-color: {tk['border_strong']}; }}"
             f"QPushButton#orgPrimaryBtn {{"
             f"  background: #C8102E; color: #FFFFFF; border: none; border-radius: 7px; padding: 0 12px; font-size: 11px; font-weight: 700;"
             f"}}"
+            f"QPushButton#orgPrimaryBtn:hover {{ background: #A60D26; }}"
             f"QPushButton#orgPrimaryBtn:disabled {{ background: {tk['border']}; color: {tk['muted']}; }}"
             f"QLabel {{ color: {tk['text']}; }}"
             f"QCheckBox {{ color: {tk['text']}; font-size: 12px; }}"
