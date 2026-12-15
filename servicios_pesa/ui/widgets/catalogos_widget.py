@@ -77,7 +77,12 @@ class _TecnicoEditDialog(QDialog):
         self._data   = data or {}
         title = "Nuevo T\u00e9cnico / Usuario" if is_new else "Editar T\u00e9cnico / Usuario"
         self.setWindowTitle(title)
-        self.setMinimumWidth(460)
+        try:
+            from ui.responsive import fit_dialog_to_screen, make_vertical_scroll
+            fit_dialog_to_screen(self, 520, 600)
+        except Exception:
+            self.setMinimumWidth(460)
+            make_vertical_scroll = None
         self.setModal(True)
         self._usuario_manually_edited = False
 
@@ -130,10 +135,11 @@ class _TecnicoEditDialog(QDialog):
             existing_roles = _parse_roles(self._data.get("rol") or "Técnico")
 
         root = QVBoxLayout(self)
-        root.setSpacing(14)
-        root.setContentsMargins(20, 20, 20, 20)
+        root.setSpacing(12)
+        root.setContentsMargins(18, 16, 18, 16)
 
-        form = QFormLayout()
+        form_host = QWidget()
+        form = QFormLayout(form_host)
         form.setSpacing(10)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -223,7 +229,10 @@ class _TecnicoEditDialog(QDialog):
             self._inp_email.setText(str(self._data["email"]))
         form.addRow("Email:", self._inp_email)
 
-        root.addLayout(form)
+        if callable(make_vertical_scroll):
+            root.addWidget(make_vertical_scroll(form_host), 1)
+        else:
+            root.addWidget(form_host, 1)
 
         if not is_new:
             note = QLabel("Si dejas la contraseña en blanco, se conserva la actual.")
@@ -324,7 +333,11 @@ class _EditDialog(QDialog):
     def __init__(self, title: str, fields: list[tuple[str, str, str]], data: dict = None, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle(title)
-        self.setMinimumWidth(420)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 440, 320)
+        except Exception:
+            self.setMinimumWidth(420)
         self._fields: dict[str, QLineEdit] = {}
         layout = QVBoxLayout(self)
         form   = QFormLayout()
@@ -584,7 +597,11 @@ class _FusionClientesDialog(QDialog):
     def __init__(self, clientes: list[dict], parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle("Fusionar Clientes Duplicados")
-        self.setMinimumSize(640, 500)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 640, 500)
+        except Exception:
+            self.setMinimumSize(560, 440)
         self.setModal(True)
         self._clientes = clientes
         self._canonico_id: int | None = None
@@ -706,7 +723,11 @@ class _FusionSucursalesDialog(QDialog):
     def __init__(self, sucursales: list[dict], cliente_nombre: str, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle("Fusionar Sucursales Duplicadas")
-        self.setMinimumSize(580, 440)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 580, 440)
+        except Exception:
+            self.setMinimumSize(520, 400)
         self.setModal(True)
         self._sucursales = sucursales
         self._cliente_nombre = cliente_nombre
@@ -799,7 +820,11 @@ class _SucursalEditDialog(QDialog):
         self._data = data or {}
         is_new = not bool(data)
         self.setWindowTitle("Nueva Sucursal / Planta" if is_new else "Editar Sucursal / Planta")
-        self.setMinimumWidth(480)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 500, 380)
+        except Exception:
+            self.setMinimumWidth(460)
         self.setModal(True)
 
         root = QVBoxLayout(self)
@@ -889,7 +914,11 @@ class _EquipoEditDialog(QDialog):
         self._data = data or {}
         is_new = not bool(data)
         self.setWindowTitle("Dar de Alta Equipo" if is_new else "Editar Equipo / Báscula")
-        self.setMinimumWidth(500)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 520, 520)
+        except Exception:
+            self.setMinimumWidth(480)
         self.setModal(True)
 
         root = QVBoxLayout(self)
@@ -1938,6 +1967,7 @@ class CatalogosWidget(QWidget):
         self.setObjectName("catalogos_root")
         self.setProperty("canvas", True)
         root = QVBoxLayout(self)
+        self._root_lay = root
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
 
@@ -1954,6 +1984,7 @@ class CatalogosWidget(QWidget):
         root.addWidget(title)
 
         note_frame = QFrame()
+        self._note_frame = note_frame
         note_frame.setProperty("subCard", True)
         note_lay = QHBoxLayout(note_frame)
         note_lay.setContentsMargins(14, 10, 14, 10)
@@ -2010,4 +2041,13 @@ class CatalogosWidget(QWidget):
             tabs.addTab(PatronesPesasTab(rol=_role, parent=self), "Patrones / Pesas")
         except Exception as _pat_err:
             logger.debug("PatronesPesasTab no pudo montarse: %s", _pat_err)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        is_compact = (profile == "COMPACT")
+        if hasattr(self, "_root_lay") and self._root_lay is not None:
+            m = 12 if is_compact else 20
+            self._root_lay.setContentsMargins(m, 10 if is_compact else 18, m, 12 if is_compact else 20)
+            self._root_lay.setSpacing(8 if is_compact else 14)
+        if hasattr(self, "_note_frame") and self._note_frame is not None:
+            self._note_frame.setVisible(not is_compact)
 

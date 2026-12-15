@@ -276,8 +276,8 @@ FOLIO_TIPOS: dict[str, str] = {
 # ══════════════════════════════════════════════════════════════════════════════
 # INTERFAZ DE USUARIO
 # ══════════════════════════════════════════════════════════════════════════════
-WINDOW_MIN_WIDTH  = 900
-WINDOW_MIN_HEIGHT = 700
+WINDOW_MIN_WIDTH  = 860
+WINDOW_MIN_HEIGHT = 620
 WINDOW_TITLE      = f"{APP_NAME}  —  v{APP_VERSION}"
 
 

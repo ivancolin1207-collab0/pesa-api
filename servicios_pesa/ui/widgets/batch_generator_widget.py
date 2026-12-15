@@ -65,7 +65,11 @@ class _SelectorBasculasDialog(QDialog):
         self._catalog = list(catalog or [])
         self._selected: list[dict] = []
         self.setWindowTitle("Seleccionar Básculas del Cliente")
-        self.resize(760, 520)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 760, 520)
+        except Exception:
+            self.resize(760, 520)
         self._build()
 
     @staticmethod
@@ -1960,11 +1964,14 @@ class BatchGeneratorWidget(QWidget):
 
         # Scroll exterior
         scroll = QScrollArea()
+        self._outer_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
+        self._inner_widget = inner
         inner.setProperty("canvas", True)
         self._main_lay = QVBoxLayout(inner)
         self._main_lay.setContentsMargins(28, 24, 28, 40)
@@ -2364,7 +2371,7 @@ class BatchGeneratorWidget(QWidget):
         col_tipo_serv.addWidget(_field_label("Tipo de Servicio", required=True))
         self.cmb_tipo_servicio = QComboBox()
         self.cmb_tipo_servicio.setView(QListView())
-        self.cmb_tipo_servicio.setMinimumWidth(340)
+        self.cmb_tipo_servicio.setMinimumWidth(220)
         self.cmb_tipo_servicio.setPlaceholderText("— Selecciona el tipo de servicio —")
         self.cmb_tipo_servicio.currentIndexChanged.connect(self._on_params_changed)
         self.cmb_tipo_servicio.currentIndexChanged.connect(self._on_tipo_servicio_changed)
@@ -6423,3 +6430,18 @@ class BatchGeneratorWidget(QWidget):
     def _reset(self) -> None:
         """Alias hacia reiniciar_formulario() para compatibilidad."""
         self.reiniciar_formulario()
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        is_uw = (profile == ResponsiveProfile.ULTRAWIDE)
+        tokens = get_density_tokens(profile)
+        p = tokens["page_pad"]
+        if hasattr(self, "_main_lay") and self._main_lay is not None:
+            self._main_lay.setContentsMargins(p, max(12, p), p, 24 if is_compact else 36)
+            self._main_lay.setSpacing(12 if is_compact else 20)
+        if hasattr(self, "_lbl_sub") and self._lbl_sub is not None:
+            self._lbl_sub.setVisible(not is_compact)
+        if hasattr(self, "_inner_widget") and self._inner_widget is not None:
+            self._inner_widget.setMaximumWidth(1240 if is_uw else 16777215)

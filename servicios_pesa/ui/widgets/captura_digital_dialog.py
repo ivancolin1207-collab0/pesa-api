@@ -96,7 +96,11 @@ class CapturaDigitalDialog(QDialog):
         self._pruebas_widget = None
 
         self.setWindowTitle(f"Captura Digital — {folio}")
-        self.setMinimumSize(980, 720)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 980, 660)
+        except Exception:
+            self.setMinimumSize(840, 600)
         self.setWindowFlags(
             Qt.WindowType.Dialog |
             Qt.WindowType.WindowCloseButtonHint |

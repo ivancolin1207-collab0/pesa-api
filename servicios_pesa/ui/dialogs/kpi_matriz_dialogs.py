@@ -117,9 +117,13 @@ class AsignarPuestosRamasDialog(QDialog):
 
         nom = str(self._colab.get("nombre_completo") or self._colab.get("nombre") or "Colaborador").strip()
         self.setWindowTitle(f"Asignar Puestos y Ramas — {nom}")
-        self.setMinimumSize(660, 520)
-        self.resize(760, 600)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 760, 590)
+        except Exception:
+            self.setMinimumSize(620, 480)
+            self.resize(760, 600)
         self._build_ui(nom)
         self.setStyleSheet(_base_dialog_css())
 
@@ -386,9 +390,13 @@ class PersonalPuestosDialog(QDialog):
         self._rows_controls: Dict[int, Dict[str, Any]] = {}
 
         self.setWindowTitle("Editar Puestos y Datos del Colaborador" if self._item else "Nuevo Colaborador Multi-Puesto")
-        self.setMinimumSize(680, 580)
-        self.resize(740, 640)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 740, 620)
+        except Exception:
+            self.setMinimumSize(640, 520)
+            self.resize(740, 640)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
 
@@ -614,8 +622,12 @@ class PuestoDialog(QDialog):
         self._payload: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Editar Puesto" if self._item else "Nuevo Puesto en Matriz")
-        self.setMinimumSize(520, 420)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 520, 420)
+        except Exception:
+            self.setMinimumSize(500, 400)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
 
@@ -740,8 +752,12 @@ class RamaDialog(QDialog):
         self._payload: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Editar Rama" if self._item else "Nueva Rama del Puesto")
-        self.setMinimumSize(460, 320)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 460, 320)
+        except Exception:
+            self.setMinimumSize(440, 300)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
 
@@ -830,9 +846,13 @@ class CriterioRubricaDialog(QDialog):
         self._payload: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Editar Criterio y Rúbricas 1–5" if self._item else "Nuevo Criterio / Indicador")
-        self.setMinimumSize(680, 560)
-        self.resize(740, 620)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 740, 610)
+        except Exception:
+            self.setMinimumSize(640, 520)
+            self.resize(740, 620)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
 
@@ -1017,9 +1037,13 @@ class MedidorFormDialog(QDialog):
         self._payload: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Editar Métrica / Medidor" if self._item else "Agregar Medidor / Criterio")
-        self.setMinimumSize(640, 560)
-        self.resize(700, 620)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 700, 610)
+        except Exception:
+            self.setMinimumSize(620, 520)
+            self.resize(700, 620)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
 
@@ -1245,9 +1269,13 @@ class GestionarMetricasDialog(QDialog):
         self._signals.finished.connect(self._on_worker_done)
 
         self.setWindowTitle(f"Gestionar Métricas y Medidores — {self._colab_nom}")
-        self.setMinimumSize(820, 560)
-        self.resize(900, 620)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 900, 610)
+        except Exception:
+            self.setMinimumSize(780, 520)
+            self.resize(900, 620)
         self._build_ui()
         self.setStyleSheet(_base_dialog_css())
         self.cargar_metricas()

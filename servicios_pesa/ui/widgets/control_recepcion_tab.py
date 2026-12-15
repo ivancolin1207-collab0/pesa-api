@@ -1357,8 +1357,12 @@ class _EditarCampoRecepcionDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle(titulo)
-        self.setMinimumWidth(420)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 440, 290)
+        except Exception:
+            self.setMinimumWidth(420)
         self._valor_final = valor_actual
 
         root = QVBoxLayout(self)
@@ -1446,8 +1450,12 @@ class _DetalleEnBlancoDialog(QDialog):
         detalle = fila.get("detalle_no_utilizadas") or []
 
         self.setWindowTitle(f"Detalle de OS en blanco — {folios_lbl}")
-        self.setMinimumWidth(500)
-        self.setMaximumHeight(540)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 540, 480)
+        except Exception:
+            self.setMinimumWidth(500)
+            self.setMaximumHeight(540)
         self.setStyleSheet(
             f"QDialog {{ background-color: {_P['surface']}; color: {_P['text_primary']}; }}"
         )
@@ -1549,6 +1557,7 @@ class _KpiFilterCard(QFrame):
         super().__init__(parent)
         self._key = key
         self._active = False
+        self._compact = False
         self._value = 0
         self.setObjectName(f"kpi_rec_{key}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1557,6 +1566,7 @@ class _KpiFilterCard(QFrame):
         self.setToolTip(f"Clic para filtrar por: {title}")
 
         outer = QHBoxLayout(self)
+        self._outer_lay = outer
         outer.setContentsMargins(10, 10, 14, 10)
         outer.setSpacing(10)
 
@@ -1601,6 +1611,18 @@ class _KpiFilterCard(QFrame):
         self._active = bool(active)
         self.apply_theme()
 
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+        if self._compact:
+            self.setFixedHeight(64)
+            self._outer_lay.setContentsMargins(8, 6, 10, 6)
+            self._outer_lay.setSpacing(8)
+        else:
+            self.setFixedHeight(86)
+            self._outer_lay.setContentsMargins(10, 10, 14, 10)
+            self._outer_lay.setSpacing(10)
+        self.apply_theme()
+
     def apply_theme(self, _is_dark: bool = False) -> None:
         from ui.theme import PALETTE as _P
 
@@ -1631,11 +1653,11 @@ class _KpiFilterCard(QFrame):
             f"QFrame#kpi_bar_{self._key} {{ background-color: {accent}; border-radius: 2px; border: none; }}"
         )
         self._lbl_title.setStyleSheet(
-            f"font-size: 10px; font-weight: 600; letter-spacing: 0.45px;"
+            f"font-size: {'9.5px' if self._compact else '10px'}; font-weight: 600; letter-spacing: 0.45px;"
             f" color: {_P['text_secondary']}; background: transparent; border: none;"
         )
         self._lbl_val.setStyleSheet(
-            f"font-size: 22px; font-weight: 700; color: {accent};"
+            f"font-size: {'19px' if self._compact else '22px'}; font-weight: 700; color: {accent};"
             f" background: transparent; border: none;"
         )
         self._lbl_sub.setStyleSheet(
@@ -1676,9 +1698,13 @@ class DescargarLoteDialog(QDialog):
 
         empresa = str(fila.get("empresa") or "Lote").strip()
         self.setWindowTitle(f"Descargar Lote — {empresa}")
-        self.setMinimumSize(580, 440)
-        self.resize(660, 490)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 660, 490)
+        except Exception:
+            self.setMinimumSize(580, 440)
+            self.resize(660, 490)
         self._build()
 
     def _build(self) -> None:
@@ -2579,7 +2605,11 @@ class ControlRecepcionTab(QWidget):
             QTimer.singleShot(40, self.refresh)
 
     def _build_ui(self) -> None:
+        self._is_compact = False
+        self._col_widths_map = dict(_FIXED_COL_WIDTHS)
+        self._min_stretch_map = dict(_MIN_STRETCH_WIDTHS)
         root_outer = QVBoxLayout(self)
+        self._root_outer_lay = root_outer
         root_outer.setContentsMargins(20, 16, 20, 14)
         root_outer.setSpacing(10)
 
@@ -2667,11 +2697,13 @@ class ControlRecepcionTab(QWidget):
         # Página 0: Seguimiento Operativo (mismo layout operativo original)
         self._page_seguimiento = QWidget()
         root = QVBoxLayout(self._page_seguimiento)
+        self._seg_lay = root
         root.setContentsMargins(0, 2, 0, 0)
         root.setSpacing(12)
 
         # ── 2. Barra de 4 KPIs clicables monocromáticos ───────────────────────
         kpi_row = QHBoxLayout()
+        self._kpi_row_lay = kpi_row
         kpi_row.setSpacing(10)
         self._kpi_cards: dict[str, _KpiFilterCard] = {
             "factura": _KpiFilterCard("factura", "Pendientes de Factura", self),
@@ -2688,6 +2720,7 @@ class ControlRecepcionTab(QWidget):
         self._filter_bar = QFrame()
         self._filter_bar.setObjectName("control_rec_filter_bar")
         fb = QHBoxLayout(self._filter_bar)
+        self._fb_lay = fb
         fb.setContentsMargins(12, 8, 12, 8)
         fb.setSpacing(8)
 
@@ -3213,6 +3246,13 @@ class ControlRecepcionTab(QWidget):
         self._btn_fact_next.setFixedHeight(30)
         self._btn_fact_next.clicked.connect(self._on_fact_next_page)
         f_pag.addWidget(self._btn_fact_next)
+
+        self._btn_fact_toggle_det = QPushButton("Ocultar detalle")
+        self._btn_fact_toggle_det.setProperty("variant", "secondary")
+        self._btn_fact_toggle_det.setFixedHeight(30)
+        self._btn_fact_toggle_det.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_fact_toggle_det.clicked.connect(self._toggle_fact_detail_pane)
+        f_pag.addWidget(self._btn_fact_toggle_det)
         fl_lay.addLayout(f_pag)
 
         # Panel Derecho: Detalle de Factura + Órdenes vinculadas
@@ -3256,7 +3296,9 @@ class ControlRecepcionTab(QWidget):
         if hasattr(self, "_table"):
             hdr = self._table.horizontalHeader()
             vp_w = self._table.viewport().width() if self._table.viewport() else self.width()
-            total_min_need = sum(_FIXED_COL_WIDTHS.values()) + sum(_MIN_STRETCH_WIDTHS.values())
+            cw_map = getattr(self, "_col_widths_map", _FIXED_COL_WIDTHS)
+            ms_map = getattr(self, "_min_stretch_map", _MIN_STRETCH_WIDTHS)
+            total_min_need = sum(cw_map.values()) + sum(ms_map.values())
             use_stretch = vp_w >= total_min_need
 
             for col_i in range(len(_HEADERS)):
@@ -3267,11 +3309,11 @@ class ControlRecepcionTab(QWidget):
                     else:
                         if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Interactive:
                             hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Interactive)
-                        self._table.setColumnWidth(col_i, _MIN_STRETCH_WIDTHS[col_i])
+                        self._table.setColumnWidth(col_i, ms_map[col_i])
                 else:
                     if hdr.sectionResizeMode(col_i) != QHeaderView.ResizeMode.Fixed:
                         hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)
-                    self._table.setColumnWidth(col_i, _FIXED_COL_WIDTHS[col_i])
+                    self._table.setColumnWidth(col_i, cw_map[col_i])
             hdr.resizeSections()
 
         if hasattr(self, "_hist_table"):
@@ -5400,3 +5442,71 @@ class ControlRecepcionTab(QWidget):
         task.signals.finished.connect(_ok)
         task.signals.error.connect(_err)
         self._pool.start(task)
+
+    def _toggle_fact_detail_pane(self) -> None:
+        if not hasattr(self, "_fact_detail_frame") or self._fact_detail_frame is None:
+            return
+        will_show = not self._fact_detail_frame.isVisible()
+        self._fact_detail_frame.setVisible(will_show)
+        if hasattr(self, "_btn_fact_toggle_det") and self._btn_fact_toggle_det is not None:
+            self._btn_fact_toggle_det.setText("Ocultar detalle" if will_show else "Mostrar detalle")
+        QTimer.singleShot(0, self._distribute_column_widths)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        self._is_compact = is_compact
+        tokens = get_density_tokens(profile)
+
+        if hasattr(self, "_root_outer_lay") and self._root_outer_lay is not None:
+            p = tokens["page_pad"]
+            self._root_outer_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._root_outer_lay.setSpacing(6 if is_compact else 10)
+        if hasattr(self, "_lbl_sub") and self._lbl_sub is not None:
+            self._lbl_sub.setVisible(not is_compact)
+        for btn_attr in ("_btn_refresh", "_btn_export"):
+            b = getattr(self, btn_attr, None)
+            if b is not None:
+                b.setFixedHeight(30 if is_compact else 36)
+        if hasattr(self, "_seg_lay") and self._seg_lay is not None:
+            self._seg_lay.setSpacing(8 if is_compact else 12)
+        for card in getattr(self, "_kpi_cards", {}).values():
+            if hasattr(card, "set_compact"):
+                card.set_compact(is_compact)
+        if hasattr(self, "_fb_lay") and self._fb_lay is not None:
+            self._fb_lay.setContentsMargins(8 if is_compact else 12, 6 if is_compact else 8, 8 if is_compact else 12, 6 if is_compact else 8)
+            self._fb_lay.setSpacing(6 if is_compact else 8)
+        if hasattr(self, "_combo_criterio_fecha"):
+            self._combo_criterio_fecha.setMinimumWidth(140 if is_compact else 168)
+        if hasattr(self, "_combo_tecnico"):
+            self._combo_tecnico.setMinimumWidth(135 if is_compact else 165)
+
+        if is_compact:
+            self._col_widths_map = {
+                _COL_CANT: 46,
+                _COL_FACTURA: 100,
+                _COL_CERT_BS: 96,
+                _COL_CONF_OS: 78,
+                _COL_ESCANEADA: 74,
+                _COL_REALIZADAS: 58,
+                _COL_EN_BLANCO: 66,
+                _COL_FECHAS: 150,
+                _COL_DESCARGA: 154,
+            }
+            self._min_stretch_map = {
+                _COL_EMPRESA: 140,
+                _COL_SERVICIO: 105,
+                _COL_FOLIOS: 135,
+                _COL_RESP: 100,
+            }
+        else:
+            self._col_widths_map = dict(_FIXED_COL_WIDTHS)
+            self._min_stretch_map = dict(_MIN_STRETCH_WIDTHS)
+
+        if hasattr(self, "_fact_detail_frame") and self._fact_detail_frame is not None:
+            self._fact_detail_frame.setMinimumWidth(290 if is_compact else 330)
+        if hasattr(self, "_fact_splitter") and self._fact_splitter is not None:
+            self._fact_splitter.setSizes([680, 410] if is_compact else [720, 480])
+
+        self._distribute_column_widths()

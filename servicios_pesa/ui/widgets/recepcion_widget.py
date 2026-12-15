@@ -161,7 +161,11 @@ class LoteEditDialog(QDialog):
         self._lote = lote or {}
         self._is_edit = bool(lote)
         self.setWindowTitle("Editar Lote de Recepción" if self._is_edit else "Nuevo Lote de Recepción")
-        self.setMinimumWidth(620)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 640, 520)
+        except Exception:
+            self.setMinimumWidth(560)
         self.setModal(True)
         self._build_ui()
         if self._is_edit:

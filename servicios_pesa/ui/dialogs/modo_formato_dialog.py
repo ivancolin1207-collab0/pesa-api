@@ -72,8 +72,12 @@ class ModoFormatoDialog(QDialog):
 
         self.setWindowTitle(f"Nueva {self._TIPO_LABELS.get(tipo_formato, tipo_formato)} — Modo de Trabajo")
         self.setModal(True)
-        self.setMinimumSize(540, 540)
-        self.resize(560, 580)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 560, 560)
+        except Exception:
+            self.setMinimumSize(500, 480)
+            self.resize(560, 580)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
 
         self._build_ui()

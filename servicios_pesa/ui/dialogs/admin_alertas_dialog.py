@@ -265,9 +265,13 @@ class EnviarAlertaOsDialog(QDialog):
         self._signals.sent.connect(self._on_send_done)
 
         self.setWindowTitle("Enviar OS Concluida al Cliente")
-        self.setMinimumSize(650, 560)
-        self.resize(700, 610)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 700, 590)
+        except Exception:
+            self.setMinimumSize(650, 560)
+            self.resize(700, 610)
 
         self._build_ui()
         self.apply_theme()
@@ -484,8 +488,12 @@ class AdminAlertasEnvioDialog(QDialog):
         self._signals.pdf_ready.connect(self._on_pdf_ready)
 
         self.setWindowTitle("Centro de Pendientes — OS Concluidas sin Enviar")
-        self.setMinimumSize(970, 580)
-        self.resize(1100, 660)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 1080, 640)
+        except Exception:
+            self.setMinimumSize(970, 580)
+            self.resize(1100, 660)
 
         self._build_ui()
         self.apply_theme()

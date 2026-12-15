@@ -37,7 +37,11 @@ class PatronDialog(QDialog):
         super().__init__(parent)
         self._patron = patron or {}
         self.setWindowTitle("Editar Patrón de Referencia" if patron else "Nuevo Patrón de Referencia")
-        self.setMinimumWidth(480)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 500, 420)
+        except Exception:
+            self.setMinimumWidth(460)
         self._build_ui()
         self._apply_theme()
 

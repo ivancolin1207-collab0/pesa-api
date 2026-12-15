@@ -411,7 +411,11 @@ class PesaSignatureDialog(QDialog):
 
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumSize(560, 390)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 580, 440)
+        except Exception:
+            self.setMinimumSize(520, 380)
         self.setObjectName("pesa_signature_dialog")
 
         root = QVBoxLayout(self)
@@ -578,12 +582,20 @@ class FirmaWidget(QWidget):
         QThreadPool.globalInstance().start(_AsyncFnTask(fn, sig))
 
     def _setup_ui(self):
+        from ui.responsive import make_vertical_scroll
         self.setObjectName("firma_widget_root")
         self.setProperty("canvas", True)
 
-        main_lay = QVBoxLayout(self)
-        main_lay.setContentsMargins(32, 28, 32, 32)
-        main_lay.setSpacing(18)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._body = QWidget()
+        self._body.setProperty("canvas", True)
+        main_lay = QVBoxLayout(self._body)
+        self._main_lay = main_lay
+        main_lay.setContentsMargins(24, 20, 24, 24)
+        main_lay.setSpacing(14)
 
         hdr = QLabel("Mi Firma Digital")
         hdr.setProperty("role", "pageTitle")
@@ -747,6 +759,10 @@ class FirmaWidget(QWidget):
         card_lay.addLayout(btn_lay)
         main_lay.addWidget(card)
         main_lay.addStretch()
+
+        scroll = make_vertical_scroll(self._body)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        outer.addWidget(scroll, 1)
 
     def showEvent(self, event):
         self._is_closed = False
@@ -1149,3 +1165,16 @@ class FirmaWidget(QWidget):
             except Exception:
                 pass
         QMessageBox.information(self, "Firma Digital", msg)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        is_uw = (profile == ResponsiveProfile.ULTRAWIDE)
+        p = get_density_tokens(profile)["page_pad"]
+        if hasattr(self, "_main_lay") and self._main_lay is not None:
+            self._main_lay.setContentsMargins(p, max(10, p), p, max(12, p))
+            self._main_lay.setSpacing(10 if is_compact else 16)
+        if hasattr(self, "_body") and self._body is not None:
+            self._body.setMaximumWidth(1080 if is_uw else 16777215)
+        if hasattr(self, "_img_preview") and self._img_preview is not None:
+            self._img_preview.setMinimumHeight(165 if is_compact else 210)

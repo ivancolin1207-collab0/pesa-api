@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import QDate, QObject, QRectF, QRunnable, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtCore import QDate, QEvent, QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -247,9 +247,10 @@ class _KpiSummaryCard(QFrame):
     def __init__(self, titulo: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setProperty("pesa_skip_qss_adapt", True)
-        self.setFixedHeight(86)
+        self.setFixedHeight(84)
 
         lay = QHBoxLayout(self)
+        self._lay = lay
         lay.setContentsMargins(0, 0, 14, 0)
         lay.setSpacing(12)
 
@@ -258,6 +259,7 @@ class _KpiSummaryCard(QFrame):
         lay.addWidget(self._accent)
 
         body = QVBoxLayout()
+        self._body_lay = body
         body.setContentsMargins(0, 10, 0, 10)
         body.setSpacing(2)
 
@@ -270,7 +272,24 @@ class _KpiSummaryCard(QFrame):
         body.addWidget(self._lbl_sub)
         lay.addLayout(body, 1)
 
+        self._compact = False
         self._accent_color = "#6E6E73"
+        self.apply_theme()
+
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+        if self._compact:
+            self.setFixedHeight(66)
+            self._lay.setContentsMargins(0, 0, 10, 0)
+            self._lay.setSpacing(8)
+            self._body_lay.setContentsMargins(0, 6, 0, 6)
+            self._body_lay.setSpacing(1)
+        else:
+            self.setFixedHeight(84)
+            self._lay.setContentsMargins(0, 0, 14, 0)
+            self._lay.setSpacing(12)
+            self._body_lay.setContentsMargins(0, 10, 0, 10)
+            self._body_lay.setSpacing(2)
         self.apply_theme()
 
     def set_data(self, value: str, subtitle: str = "", accent_color: str = "#6E6E73") -> None:
@@ -288,14 +307,17 @@ class _KpiSummaryCard(QFrame):
             f"background-color: {self._accent_color}; border: none;"
             " border-top-left-radius: 10px; border-bottom-left-radius: 10px;"
         )
+        t_fs = "9.5px" if self._compact else "10px"
+        v_fs = "16px" if self._compact else "18px"
+        s_fs = "10px" if self._compact else "11px"
         self._lbl_title.setStyleSheet(
-            f"color: {c['ts']}; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; border: none; background: transparent;"
+            f"color: {c['ts']}; font-size: {t_fs}; font-weight: 700; letter-spacing: 0.4px; border: none; background: transparent;"
         )
         self._lbl_value.setStyleSheet(
-            f"color: {c['tp']}; font-size: 18px; font-weight: 700; border: none; background: transparent;"
+            f"color: {c['tp']}; font-size: {v_fs}; font-weight: 700; border: none; background: transparent;"
         )
         self._lbl_sub.setStyleSheet(
-            f"color: {c['ts']}; font-size: 11px; border: none; background: transparent;"
+            f"color: {c['ts']}; font-size: {s_fs}; border: none; background: transparent;"
         )
 
 
@@ -538,6 +560,10 @@ class KpiGlobalTab(QWidget):
         self._eval_advance_next_pending: bool = False
         self._pending_select_puesto_id: Optional[int] = None
         self._pending_load_details: Optional[Dict[int, Dict[str, Any]]] = None
+        self._responsive_profile: str = "standard"
+        self._is_compact: bool = False
+        self._detail_lbl_name: Optional[QLabel] = None
+        self._detail_ring: Optional[_ComplianceRingWidget] = None
 
         self._build_ui()
         self.apply_theme()
@@ -604,12 +630,14 @@ class KpiGlobalTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(12)
+        self._root_lay = root
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
 
         # Cabecera de 1 fila limpia
         hdr = QHBoxLayout()
-        hdr.setSpacing(10)
+        self._hdr_lay = hdr
+        hdr.setSpacing(8)
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self._lbl_title = QLabel("KPI Global")
@@ -737,33 +765,36 @@ class KpiGlobalTab(QWidget):
     def _build_tab_tablero(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(0, 10, 0, 0)
-        lay.setSpacing(10)
+        self._tablero_lay = lay
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(8)
 
         # Filtros compactos
         filt = QFrame()
         filt.setObjectName("kg_filt_bar")
         fl = QHBoxLayout(filt)
-        fl.setContentsMargins(12, 8, 12, 8)
+        self._tablero_filt_lay = fl
+        fl.setContentsMargins(10, 6, 10, 6)
         fl.setSpacing(8)
 
         self._cmb_t_periodo = QComboBox()
         self._cmb_t_periodo.setFixedHeight(32)
-        self._cmb_t_periodo.setMinimumWidth(140)
+        self._cmb_t_periodo.setMinimumWidth(120)
         self._cmb_t_periodo.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
 
         self._cmb_t_puesto = QComboBox()
         self._cmb_t_puesto.setFixedHeight(32)
-        self._cmb_t_puesto.setMinimumWidth(195)
+        self._cmb_t_puesto.setMinimumWidth(155)
         self._cmb_t_puesto.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
 
         self._cmb_t_area = QComboBox()
         self._cmb_t_area.setFixedHeight(32)
-        self._cmb_t_area.setMinimumWidth(140)
+        self._cmb_t_area.setMinimumWidth(120)
         self._cmb_t_area.currentIndexChanged.connect(lambda _i: self._cargar_tablero_async())
 
         self._inp_t_buscar = QLineEdit()
         self._inp_t_buscar.setFixedHeight(32)
+        self._inp_t_buscar.setMinimumWidth(120)
         self._inp_t_buscar.setPlaceholderText("Buscar colaborador o puesto...")
         self._inp_t_buscar.returnPressed.connect(self._cargar_tablero_async)
 
@@ -784,7 +815,8 @@ class KpiGlobalTab(QWidget):
 
         # 4 Tarjetas KPI ejecutivas (exclusivamente en Tablero)
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(10)
+        self._tablero_kpi_row = kpi_row
+        kpi_row.setSpacing(8)
         self._card_prom = _KpiSummaryCard("Cumplimiento Equipo")
         self._card_mejor = _KpiSummaryCard("Mejor Desempeño")
         self._card_cob = _KpiSummaryCard("Cobertura Evaluaciones")
@@ -793,10 +825,12 @@ class KpiGlobalTab(QWidget):
             kpi_row.addWidget(crd, 1)
         lay.addLayout(kpi_row)
 
-        # Master-Detail 58% / 42%
+        # Master-Detail 58% / 42% (64% / 36% en COMPACT)
         split = QSplitter(Qt.Orientation.Horizontal)
+        self._tab_tablero_split = split
         split.setChildrenCollapsible(False)
         split.setHandleWidth(8)
+        split.splitterMoved.connect(lambda _pos, _idx: self._ajustar_columnas_tablero())
 
         # Tabla izquierda
         self._tbl_ranking = QTableWidget(0, 7)
@@ -811,9 +845,11 @@ class KpiGlobalTab(QWidget):
         self._tbl_ranking.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._tbl_ranking.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._tbl_ranking.itemSelectionChanged.connect(self._on_ranking_selection_changed)
+        self._adj_cols_busy: bool = False
+        self._tbl_ranking.viewport().installEventFilter(self)
 
         hh = self._tbl_ranking.horizontalHeader()
-        hh.setMinimumSectionSize(42)
+        hh.setMinimumSectionSize(38)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
@@ -821,29 +857,33 @@ class KpiGlobalTab(QWidget):
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self._tbl_ranking.setColumnWidth(0, 42)
-        self._tbl_ranking.setColumnWidth(1, 255)
-        self._tbl_ranking.setColumnWidth(2, 220)
-        self._tbl_ranking.setColumnWidth(3, 122)
-        self._tbl_ranking.setColumnWidth(4, 112)
-        self._tbl_ranking.setColumnWidth(5, 106)
-        self._tbl_ranking.setColumnWidth(6, 114)
+        self._tbl_ranking.setColumnWidth(0, 40)
+        self._tbl_ranking.setColumnWidth(1, 245)
+        self._tbl_ranking.setColumnWidth(2, 215)
+        self._tbl_ranking.setColumnWidth(3, 118)
+        self._tbl_ranking.setColumnWidth(4, 108)
+        self._tbl_ranking.setColumnWidth(5, 102)
+        self._tbl_ranking.setColumnWidth(6, 112)
 
-        # Panel derecho (Detail en QScrollArea)
+        # Panel derecho (Detail en QScrollArea alineado ARRIBA para evitar recorte superior)
         self._detail_card = QFrame()
         self._detail_card.setObjectName("kg_detail_card")
-        self._detail_card.setMinimumWidth(380)
+        self._detail_card.setMinimumWidth(315)
         self._detail_card.setMaximumWidth(560)
         dc_lay = QVBoxLayout(self._detail_card)
         dc_lay.setContentsMargins(0, 0, 0, 0)
         dc_lay.setSpacing(0)
 
         det_scroll = QScrollArea()
+        self._det_scroll = det_scroll
         det_scroll.setWidgetResizable(True)
         det_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        det_scroll.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         det_body = QWidget()
+        self._detail_body = det_body
         self._detail_root_lay = QVBoxLayout(det_body)
-        self._detail_root_lay.setContentsMargins(16, 14, 16, 14)
+        self._detail_root_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._detail_root_lay.setContentsMargins(14, 12, 14, 12)
         self._detail_root_lay.setSpacing(10)
         det_scroll.setWidget(det_body)
         dc_lay.addWidget(det_scroll)
@@ -872,16 +912,18 @@ class KpiGlobalTab(QWidget):
         ctx_lay.setContentsMargins(14, 12, 14, 12)
         ctx_lay.setSpacing(10)
 
-        # A) Fila compacta de 4 controles acotados (sin estiramiento en ultrawide)
-        hdr_row = QHBoxLayout()
-        hdr_row.setSpacing(12)
+        # A) Cabecera adaptativa: 1 fila en STANDARD/ULTRAWIDE, 2 filas en COMPACT
+        hdr_grid = QGridLayout()
+        self._eval_hdr_grid = hdr_grid
+        hdr_grid.setHorizontalSpacing(10)
+        hdr_grid.setVerticalSpacing(6)
 
         def _make_field(label_txt: str, widget: QWidget) -> QWidget:
             box = QWidget()
             box.setStyleSheet("background: transparent;")
             bl = QVBoxLayout(box)
             bl.setContentsMargins(0, 0, 0, 0)
-            bl.setSpacing(4)
+            bl.setSpacing(3)
             lb = QLabel(label_txt)
             lb.setStyleSheet("font-size: 11px; font-weight: 700;")
             bl.addWidget(lb)
@@ -889,14 +931,15 @@ class KpiGlobalTab(QWidget):
             return box
 
         self._cmb_e_colab = QComboBox()
-        self._cmb_e_colab.setMinimumWidth(260)
+        self._cmb_e_colab.setMinimumWidth(200)
         self._cmb_e_colab.setMaximumWidth(360)
-        self._cmb_e_colab.setFixedHeight(36)
+        self._cmb_e_colab.setFixedHeight(34)
         self._cmb_e_colab.currentIndexChanged.connect(lambda _i: self._on_eval_colab_changed())
 
         self._cmb_e_periodo = QComboBox()
-        self._cmb_e_periodo.setFixedWidth(130)
-        self._cmb_e_periodo.setFixedHeight(36)
+        self._cmb_e_periodo.setMinimumWidth(115)
+        self._cmb_e_periodo.setMaximumWidth(145)
+        self._cmb_e_periodo.setFixedHeight(34)
         self._cmb_e_periodo.setEditable(True)
         self._cmb_e_periodo.currentTextChanged.connect(lambda _t: self._on_eval_periodo_changed())
 
@@ -904,21 +947,27 @@ class KpiGlobalTab(QWidget):
         self._date_e.setCalendarPopup(True)
         self._date_e.setDisplayFormat("yyyy-MM-dd")
         self._date_e.setDate(QDate.currentDate())
-        self._date_e.setFixedWidth(145)
-        self._date_e.setFixedHeight(36)
+        self._date_e.setMinimumWidth(120)
+        self._date_e.setMaximumWidth(155)
+        self._date_e.setFixedHeight(34)
 
         self._inp_e_folio = QLineEdit()
-        self._inp_e_folio.setMinimumWidth(220)
+        self._inp_e_folio.setMinimumWidth(180)
         self._inp_e_folio.setMaximumWidth(340)
-        self._inp_e_folio.setFixedHeight(36)
+        self._inp_e_folio.setFixedHeight(34)
         self._inp_e_folio.setPlaceholderText("Ej. OS-26-921 o Evaluación Mensual")
 
-        hdr_row.addWidget(_make_field("Colaborador *", self._cmb_e_colab))
-        hdr_row.addWidget(_make_field("Periodo", self._cmb_e_periodo))
-        hdr_row.addWidget(_make_field("Fecha", self._date_e))
-        hdr_row.addWidget(_make_field("Folio / Referencia (opcional)", self._inp_e_folio))
-        hdr_row.addStretch(1)
-        ctx_lay.addLayout(hdr_row)
+        self._e_box_colab = _make_field("Colaborador *", self._cmb_e_colab)
+        self._e_box_periodo = _make_field("Periodo", self._cmb_e_periodo)
+        self._e_box_fecha = _make_field("Fecha", self._date_e)
+        self._e_box_folio = _make_field("Folio / Referencia (opcional)", self._inp_e_folio)
+
+        hdr_grid.addWidget(self._e_box_colab, 0, 0)
+        hdr_grid.addWidget(self._e_box_periodo, 0, 1)
+        hdr_grid.addWidget(self._e_box_fecha, 0, 2)
+        hdr_grid.addWidget(self._e_box_folio, 0, 3)
+        hdr_grid.setColumnStretch(4, 1)
+        ctx_lay.addLayout(hdr_grid)
 
         # B) Franja Paso 1: título + pill confirmación + botón Definir / Editar Puestos (ADMIN)
         paso1_hdr = QHBoxLayout()
@@ -1574,8 +1623,11 @@ class KpiGlobalTab(QWidget):
         )
 
     def _on_subtab_changed(self, idx: int) -> None:
-        if idx == 0 and not self._tablero_data:
-            self._cargar_tablero_async()
+        if idx == 0:
+            if not self._tablero_data:
+                self._cargar_tablero_async()
+            self._ajustar_columnas_tablero()
+            QTimer.singleShot(0, self._ajustar_columnas_tablero)
         elif idx == 1 and self._estado_colab is None:
             self._cargar_estado_colab_async()
         elif idx == 2:
@@ -1802,7 +1854,7 @@ class KpiGlobalTab(QWidget):
         n_ev_p = int(cob.get("evaluados") or 0)
         n_as_p = int(cob.get("asignados") or 0)
         self._card_cob.set_data(
-            f"{n_ev_p} / {n_as_p}",
+            f"{n_ev_p} / {n_as_p} puestos",
             f"{int(cob.get('colaboradores_evaluados') or 0)} de {int(cob.get('total_colaboradores') or 0)} colaboradores evaluados",
             c["green"] if n_as_p > 0 and n_ev_p >= n_as_p else c["amber"],
         )
@@ -1953,43 +2005,85 @@ class KpiGlobalTab(QWidget):
         self._selected_detail_puesto_id = puesto_id
         self._render_detail_panel()
 
+    def eventFilter(self, watched, event) -> bool:
+        try:
+            if (
+                hasattr(self, "_tbl_ranking")
+                and self._tbl_ranking is not None
+                and watched is self._tbl_ranking.viewport()
+                and event is not None
+                and event.type() in (QEvent.Type.Resize, QEvent.Type.Show)
+            ):
+                self._ajustar_columnas_tablero()
+        except Exception:
+            pass
+        return super().eventFilter(watched, event)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._ajustar_columnas_tablero()
 
     def _ajustar_columnas_tablero(self) -> None:
-        if not hasattr(self, "_tbl_ranking"):
+        if not hasattr(self, "_tbl_ranking") or self._tbl_ranking is None:
             return
+        if getattr(self, "_adj_cols_busy", False):
+            return
+        self._adj_cols_busy = True
+        try:
+            self._ajustar_columnas_tablero_impl()
+        finally:
+            self._adj_cols_busy = False
+
+    def _ajustar_columnas_tablero_impl(self) -> None:
         hh = self._tbl_ranking.horizontalHeader()
         fm_h = hh.fontMetrics()
+        is_compact = bool(getattr(self, "_is_compact", False))
+        self._tbl_ranking.setColumnHidden(4, is_compact)
+
         def _need(col_i: int, base_w: int, pad: int = 20) -> int:
             it = self._tbl_ranking.horizontalHeaderItem(col_i)
             txt = it.text() if it is not None else ""
             return max(base_w, fm_h.horizontalAdvance(txt) + pad)
 
-        w0 = _need(0, 42, 16)
-        w1 = max(_need(1, 245, 24), self._tbl_ranking.columnWidth(1))
-        w2_min = _need(2, 220, 24)
-        w3 = _need(3, 118, 20)
-        w4 = _need(4, 108, 20)
-        w5 = _need(5, 102, 20)
-        w6 = _need(6, 112, 20)
+        w0 = _need(0, 36 if is_compact else 42, 14)
+        w3 = _need(3, 88 if is_compact else 114, 18)
+        w4 = _need(4, 102, 18)
+        w5 = _need(5, 78 if is_compact else 98, 18)
+        w6 = _need(6, 88 if is_compact else 108, 18)
 
         self._tbl_ranking.setColumnWidth(0, w0)
-        self._tbl_ranking.setColumnWidth(1, w1)
         self._tbl_ranking.setColumnWidth(3, w3)
-        self._tbl_ranking.setColumnWidth(4, w4)
+        if not is_compact:
+            self._tbl_ranking.setColumnWidth(4, w4)
         self._tbl_ranking.setColumnWidth(5, w5)
         self._tbl_ranking.setColumnWidth(6, w6)
 
-        vp_w = self._tbl_ranking.viewport().width()
-        fixed_sum = w0 + w1 + w3 + w4 + w5 + w6
-        avail = (vp_w - fixed_sum) if vp_w > 0 else w2_min
-        if avail >= w2_min and vp_w > 0:
+        vp_w = self._tbl_ranking.viewport().width() if self._tbl_ranking.isVisible() else 0
+        fixed_sum = w0 + w3 + (0 if is_compact else w4) + w5 + w6
+        rem = (vp_w - fixed_sum) if vp_w > 0 else (400 if is_compact else 460)
+        w1_base = _need(1, 185 if is_compact else 235, 24)
+        w2_base = _need(2, 165 if is_compact else 210, 24)
+
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        if vp_w > 0 and rem >= (w1_base + w2_base):
+            w1 = max(w1_base, min(280, int(rem * 0.48), rem - w2_base))
+            self._tbl_ranking.setColumnWidth(1, w1)
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            self._tbl_ranking.setColumnWidth(2, max(w2_base, rem - w1))
             hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         else:
             hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-            self._tbl_ranking.setColumnWidth(2, w2_min)
+            self._tbl_ranking.setColumnWidth(1, w1_base)
+            self._tbl_ranking.setColumnWidth(2, w2_base)
+
+    def _reset_detail_scroll_top(self) -> None:
+        try:
+            if hasattr(self, "_det_scroll") and self._det_scroll is not None:
+                sb = self._det_scroll.verticalScrollBar()
+                if sb is not None:
+                    sb.setValue(0)
+        except Exception:
+            pass
 
     @staticmethod
     def _iniciales_nombre(nombre: str) -> str:
@@ -2002,6 +2096,8 @@ class KpiGlobalTab(QWidget):
 
     def _render_detail_panel(self) -> None:
         _clear_layout(self._detail_root_lay)
+        self._detail_lbl_name = None
+        self._detail_ring = None
         c = _theme_colors()
         row = self._selected_ranking_row
         if not row:
@@ -2011,6 +2107,7 @@ class KpiGlobalTab(QWidget):
             empty.setStyleSheet(f"color: {c['ts']}; font-size: 12.5px; padding: 32px;")
             self._detail_root_lay.addWidget(empty)
             self._detail_root_lay.addStretch()
+            self._reset_detail_scroll_top()
             return
 
         eid = int(row["personal_id"])
@@ -2041,7 +2138,8 @@ class KpiGlobalTab(QWidget):
         info_col.setSpacing(3)
         lbl_nom = QLabel(str(row.get("nombre") or ""))
         lbl_nom.setWordWrap(True)
-        lbl_nom.setStyleSheet(f"color: {c['tp']}; font-size: 16px; font-weight: 700;")
+        lbl_nom.setStyleSheet(f"color: {c['tp']}; font-size: {'14.5px' if getattr(self, '_is_compact', False) else '16px'}; font-weight: 700;")
+        self._detail_lbl_name = lbl_nom
         info_col.addWidget(lbl_nom)
 
         rcob = row.get("cobertura_puestos") or {}
@@ -2067,7 +2165,9 @@ class KpiGlobalTab(QWidget):
             lbl_pdf.setStyleSheet(f"color: {c['ts']}; font-size: 11.5px; font-weight: 600;")
             info_col.addWidget(lbl_pdf)
 
-        ring = _ComplianceRingWidget(92, self._detail_card)
+        ring_sz = 76 if getattr(self, "_is_compact", False) else 90
+        ring = _ComplianceRingWidget(ring_sz, getattr(self, "_detail_body", self._detail_card))
+        self._detail_ring = ring
         if active_pd is not None:
             if active_pd.get("estado") == "EVALUADO":
                 ring.set_value(
@@ -2335,6 +2435,8 @@ class KpiGlobalTab(QWidget):
                 self._detail_root_lay.addLayout(ed_row)
 
         self._detail_root_lay.addStretch()
+        self._reset_detail_scroll_top()
+        QTimer.singleShot(0, self._reset_detail_scroll_top)
 
     # ── Flujo Pestaña 2: Evaluar Personal Multi-Puesto / Multi-Rama ──────────
 
@@ -3860,3 +3962,113 @@ class KpiGlobalTab(QWidget):
         self._render_admin_personal()
         self._render_admin_matriz_puesto()
         self._ajustar_columnas_tablero()
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        """Adapta márgenes, tarjetas KPI, tabla ranking, Evaluar Personal y Organigrama al ancho activo."""
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        self._responsive_profile = profile
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        self._is_compact = is_compact
+        tokens = get_density_tokens(profile)
+
+        if hasattr(self, "_root_lay") and self._root_lay is not None:
+            p = tokens["page_pad"]
+            self._root_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._root_lay.setSpacing(6 if is_compact else 10)
+
+        if hasattr(self, "_lbl_subtitle") and self._lbl_subtitle is not None:
+            self._lbl_subtitle.setVisible(not is_compact)
+
+        btn_h = 30 if is_compact else 34
+        for attr in ("_btn_exp_pdf", "_btn_exp_xlsx", "_btn_new_eval"):
+            b = getattr(self, attr, None)
+            if b is not None:
+                b.setFixedHeight(btn_h)
+
+        if hasattr(self, "_tablero_lay") and self._tablero_lay is not None:
+            self._tablero_lay.setSpacing(6 if is_compact else 10)
+        if hasattr(self, "_tablero_filt_lay") and self._tablero_filt_lay is not None:
+            self._tablero_filt_lay.setContentsMargins(8 if is_compact else 12, 6 if is_compact else 8, 8 if is_compact else 12, 6 if is_compact else 8)
+            self._tablero_filt_lay.setSpacing(6 if is_compact else 8)
+        for attr, w_c, w_s in (
+            ("_cmb_t_periodo", 105, 130),
+            ("_cmb_t_puesto", 135, 180),
+            ("_cmb_t_area", 105, 130),
+            ("_cmb_h_periodo", 105, 135),
+            ("_cmb_h_colab", 135, 180),
+            ("_cmb_h_puesto", 135, 180),
+        ):
+            w_cmb = getattr(self, attr, None)
+            if w_cmb is not None:
+                w_cmb.setMinimumWidth(w_c if is_compact else w_s)
+
+        for crd in (
+            getattr(self, "_card_prom", None),
+            getattr(self, "_card_mejor", None),
+            getattr(self, "_card_cob", None),
+            getattr(self, "_card_sem", None),
+        ):
+            if crd is not None and hasattr(crd, "set_compact"):
+                crd.set_compact(is_compact)
+
+        if hasattr(self, "_detail_card") and self._detail_card is not None:
+            self._detail_card.setMinimumWidth(315 if is_compact else 380)
+            self._detail_card.setMaximumWidth(450 if is_compact else 560)
+        if hasattr(self, "_tab_tablero_split") and self._tab_tablero_split is not None:
+            if is_compact:
+                self._tab_tablero_split.setStretchFactor(0, 64)
+                self._tab_tablero_split.setStretchFactor(1, 36)
+                self._tab_tablero_split.setSizes([740, 420])
+            else:
+                self._tab_tablero_split.setStretchFactor(0, 58)
+                self._tab_tablero_split.setStretchFactor(1, 42)
+                self._tab_tablero_split.setSizes([760, 520])
+
+        # Reacomodo de cabecera Evaluar Personal (2 filas en COMPACT, 1 fila en STANDARD/ULTRAWIDE)
+        if hasattr(self, "_eval_hdr_grid") and self._eval_hdr_grid is not None:
+            grid = self._eval_hdr_grid
+            boxes = [
+                getattr(self, "_e_box_colab", None),
+                getattr(self, "_e_box_periodo", None),
+                getattr(self, "_e_box_fecha", None),
+                getattr(self, "_e_box_folio", None),
+            ]
+            for bx in boxes:
+                if bx is not None:
+                    grid.removeWidget(bx)
+            if is_compact:
+                if boxes[0] is not None:
+                    grid.addWidget(boxes[0], 0, 0, 1, 2)
+                if boxes[1] is not None:
+                    grid.addWidget(boxes[1], 0, 2, 1, 1)
+                if boxes[2] is not None:
+                    grid.addWidget(boxes[2], 1, 0, 1, 1)
+                if boxes[3] is not None:
+                    grid.addWidget(boxes[3], 1, 1, 1, 2)
+                grid.setColumnStretch(0, 1)
+                grid.setColumnStretch(1, 1)
+                grid.setColumnStretch(2, 1)
+                grid.setColumnStretch(4, 0)
+            else:
+                for ci, bx in enumerate(boxes):
+                    if bx is not None:
+                        grid.addWidget(bx, 0, ci, 1, 1)
+                grid.setColumnStretch(0, 0)
+                grid.setColumnStretch(1, 0)
+                grid.setColumnStretch(2, 0)
+                grid.setColumnStretch(4, 1)
+
+        if hasattr(self, "_live_card") and self._live_card is not None:
+            self._live_card.setMinimumWidth(300 if is_compact else 350)
+        if hasattr(self, "_eval_split") and self._eval_split is not None:
+            self._eval_split.setSizes([740, 410] if is_compact else [860, 460])
+
+        if hasattr(self, "_tab_organigrama") and self._tab_organigrama is not None:
+            if hasattr(self._tab_organigrama, "apply_responsive_profile"):
+                self._tab_organigrama.apply_responsive_profile(profile)
+
+        self._ajustar_columnas_tablero()
+        if self._selected_ranking_row is not None:
+            self._render_detail_panel()
+        QTimer.singleShot(0, self._ajustar_columnas_tablero)

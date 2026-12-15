@@ -458,8 +458,15 @@ class WordWrapTextDelegate(QStyledItemDelegate):
     """
     Pinta celdas de texto multilínea real (CLIENTE, SUCURSAL / PLANTA, TÉCNICO)
     con salto de línea automático sin recortar con '...' y respetando el fondo de fila.
-    Soporta subtítulo discreto en segunda línea para 'Recaba firma: ...'.
+    Soporta subtítulo discreto en segunda línea para 'Recaba firma: ...' o Sucursal en modo COMPACT.
     """
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._combine_sucursal_col: Optional[int] = None
+
+    def set_combine_sucursal_col(self, col_idx: Optional[int]) -> None:
+        self._combine_sucursal_col = col_idx
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
 
@@ -469,9 +476,37 @@ class WordWrapTextDelegate(QStyledItemDelegate):
 
         _paint_dash_row_bg(painter, option, index, _P)
 
-        if text:
+        suc_combined = ""
+        if self._combine_sucursal_col is not None and index.column() == 3:
+            s_idx = index.siblingAtColumn(int(self._combine_sucursal_col))
+            if s_idx.isValid():
+                suc_combined = str(s_idx.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+
+        if text or suc_combined:
             rect = option.rect.adjusted(10, 5, -8, -5)
-            if "\nRecaba firma:" in text:
+            if suc_combined and "\nRecaba firma:" not in text:
+                f1 = QFont(option.font)
+                f1.setPixelSize(11)
+                f1.setWeight(QFont.Weight.DemiBold)
+                fm1 = QFontMetrics(f1)
+                h1 = fm1.height() + 2
+                painter.setFont(f1)
+                painter.setPen(QColor(_P["text_primary"]))
+                painter.drawText(
+                    QRect(rect.left(), rect.top(), rect.width(), h1),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fm1.elidedText(text, Qt.TextElideMode.ElideRight, rect.width()),
+                )
+                f2 = QFont(option.font)
+                f2.setPixelSize(10)
+                painter.setFont(f2)
+                painter.setPen(QColor(_P["text_secondary"]))
+                painter.drawText(
+                    QRect(rect.left(), rect.top() + h1 + 2, rect.width(), max(14, rect.height() - h1 - 2)),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    suc_combined,
+                )
+            elif "\nRecaba firma:" in text:
                 line1, line2 = text.split("\n", 1)
                 f1 = QFont(option.font)
                 f1.setPixelSize(12)
@@ -509,6 +544,12 @@ class WordWrapTextDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+        if self._combine_sucursal_col is not None and index.column() == 3:
+            s_idx = index.siblingAtColumn(int(self._combine_sucursal_col))
+            if s_idx.isValid():
+                suc_t = str(s_idx.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+                if suc_t:
+                    text = f"{text}\n{suc_t}" if text else suc_t
         folio_idx = index.siblingAtColumn(1)
         dyn_h = folio_idx.data(FolioInstrumentoDelegate.ROLE_ROW_HEIGHT) if folio_idx.isValid() else None
         base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 50
@@ -1128,7 +1169,11 @@ class QuickEditOSDialog(QDialog):
     def __init__(self, os_id: int, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle("Editar Orden de Servicio")
-        self.setMinimumWidth(520)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 540, 540)
+        except Exception:
+            self.setMinimumWidth(500)
         self.os_id = os_id
 
         can_edit_servicio = _session_has_role("admin", "logistica")
@@ -1389,7 +1434,11 @@ class AsignarRecabarFirmaDialog(QDialog):
     ) -> None:
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setWindowTitle(f"Asignar para recabar firma — {titulo_objetivo}")
-        self.setMinimumWidth(460)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 480, 320)
+        except Exception:
+            self.setMinimumWidth(460)
         self.setModal(True)
 
         lay = QVBoxLayout(self)
@@ -1480,6 +1529,7 @@ class KPICard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         lay = QVBoxLayout(self)
+        self._lay = lay
         lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(4)
 
@@ -1495,6 +1545,7 @@ class KPICard(QFrame):
 
         lbl_title = QLabel(title.upper())
         lbl_title.setObjectName("kpi_title")
+        self._lbl_title = lbl_title
         head_row.addWidget(lbl_title)
         head_row.addStretch()
 
@@ -1508,13 +1559,33 @@ class KPICard(QFrame):
         self.lbl_value.setObjectName("kpi_value")
         lay.addWidget(self.lbl_value)
 
+        self._lbl_sub: Optional[QLabel] = None
         if subtitle:
             lbl_sub = QLabel(subtitle)
             lbl_sub.setObjectName("kpi_subtitle")
+            self._lbl_sub = lbl_sub
             lay.addWidget(lbl_sub)
 
         lay.addStretch()
         self._apply_card_style()
+
+    def set_compact(self, compact: bool) -> None:
+        if compact:
+            self.setMinimumSize(100, 64)
+            self.setFixedHeight(64)
+            self._lay.setContentsMargins(12, 8, 12, 8)
+            self._lay.setSpacing(1)
+            self.lbl_value.setStyleSheet("font-size: 20px; font-weight: 700; background: transparent; border: none;")
+            if self._lbl_sub is not None:
+                self._lbl_sub.setStyleSheet("font-size: 10px; background: transparent; border: none;")
+        else:
+            self.setMinimumSize(115, 90)
+            self.setFixedHeight(92)
+            self._lay.setContentsMargins(18, 14, 18, 14)
+            self._lay.setSpacing(4)
+            self.lbl_value.setStyleSheet("")
+            if self._lbl_sub is not None:
+                self._lbl_sub.setStyleSheet("")
 
     def _apply_card_style(self) -> None:
         self.setProperty("active", bool(self._active))
@@ -2179,7 +2250,11 @@ class EditarActividadDialog(QDialog):
         self._tecnicos: list[tuple[int, str]] = []
 
         self.setWindowTitle(f"Editar Actividad — {folio}")
-        self.setMinimumWidth(480)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 480, 420)
+        except Exception:
+            self.setMinimumWidth(460)
         self.setModal(True)
 
         self._build_ui()
@@ -2665,6 +2740,7 @@ class DashboardWidget(QWidget):
         self._inner_lay = QVBoxLayout(inner)
         self._inner_lay.setContentsMargins(18, 16, 18, 20)
         self._inner_lay.setSpacing(12)
+        self._responsive_profile = "standard"
 
         # 1. Header de bienvenida
         self._inner_lay.addWidget(self._build_header())
@@ -2676,6 +2752,7 @@ class DashboardWidget(QWidget):
 
         # 2. KPI Cards (4 tarjetas interactivas con filtro rápido al clic)
         kpi_row = QHBoxLayout()
+        self._kpi_row_lay = kpi_row
         kpi_row.setSpacing(12)
         self._card_total    = KPICard("Total Periodo",    "--", subtitle="del periodo seleccionado", value_color="#1D1D1F", filter_key="all")
         self._card_proceso  = KPICard("En Proceso",       "--", subtitle="activos actualmente",      value_color="#1D1D1F", filter_key="proceso",  dot_color="#FF9500")
@@ -2698,8 +2775,13 @@ class DashboardWidget(QWidget):
         # 3. Barra de filtros unificada
         self._inner_lay.addWidget(self._build_filter_bar())
 
-        # 4. Barra de estado de conexion / sync
-        self._inner_lay.addWidget(self._build_sync_bar())
+        # Barra de conexión duplicada eliminada: el estado vive en la TopBar;
+        # el contador local pendiente solo aparece en cabecera de tabla si aplica.
+        self._pending_count_timer = QTimer(self)
+        self._pending_count_timer.setSingleShot(True)
+        self._pending_count_timer.setInterval(150)
+        self._pending_count_timer.timeout.connect(self._refresh_pending_count)
+        self._pending_count_timer.start()
 
         # 4b. Banner inline de error real de API Render / red (sin popups engañosos)
         self._dash_err_banner = QFrame()
@@ -2823,6 +2905,7 @@ class DashboardWidget(QWidget):
         lbl_title = QLabel("Resumen Operativo de Servicios")
         lbl_title.setProperty("role", "pageTitle")
         lbl_title.setMinimumWidth(0)
+        self._lbl_dash_title = lbl_title
         col.addWidget(lbl_title)
 
         sub_text = "Órdenes de Servicio, Remisiones, Revisiones y Levantamientos"
@@ -2835,6 +2918,7 @@ class DashboardWidget(QWidget):
         lbl_sub.setStyleSheet(
             "font-size: 13px; color: #86868B; background: transparent;"
         )
+        self._lbl_dash_sub = lbl_sub
         col.addWidget(lbl_sub)
 
         lay.addLayout(col, stretch=1)
@@ -2850,6 +2934,7 @@ class DashboardWidget(QWidget):
         btn_refresh_header.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_refresh_header.setProperty("variant", "secondary")
         btn_refresh_header.clicked.connect(self._on_refresh_clicked)
+        self._btn_refresh_header = btn_refresh_header
         lay.addWidget(btn_refresh_header)
 
         btn_sync_header = QPushButton("Sincronizar todo")
@@ -3233,8 +3318,10 @@ class DashboardWidget(QWidget):
         bar.setGraphicsEffect(sh)
 
         outer_lay = QVBoxLayout(bar)
+        self._filter_bar_lay = outer_lay
         outer_lay.setContentsMargins(12, 10, 12, 10)
         outer_lay.setSpacing(8)
+        self._filter_bar_frame = bar
 
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
@@ -3258,6 +3345,7 @@ class DashboardWidget(QWidget):
         _presets = [("Hoy", "hoy"), ("Esta Semana", "semana"),
                     ("Este Mes", "mes"), ("Todo", "todo")]
 
+        self._dash_seg_btns = []
         for lbl_txt, key in _presets:
             b = QPushButton(lbl_txt)
             b.setObjectName("seg_btn")
@@ -3269,6 +3357,7 @@ class DashboardWidget(QWidget):
             b.clicked.connect(lambda _, k=key: self._on_preset_clicked(k))
             self._btn_grp_preset.addButton(b)
             seg_lay.addWidget(b)
+            self._dash_seg_btns.append(b)
 
         row1.addWidget(seg)
 
@@ -3462,14 +3551,27 @@ class DashboardWidget(QWidget):
 
         # -- Cabecera del panel -----------------------------------------------
         thead = QWidget()
+        self._thead_bar = thead
         thead.setProperty("tableHeaderBar", True)
         thead_lay = QHBoxLayout(thead)
+        self._thead_lay = thead_lay
         thead_lay.setContentsMargins(20, 12, 16, 12)
         thead_lay.setSpacing(10)
 
         lbl_tit = QLabel("Registros del Periodo")
         lbl_tit.setProperty("role", "sectionTitle")
         thead_lay.addWidget(lbl_tit)
+
+        self._lbl_pending_count = QLabel()
+        self._lbl_pending_count.setProperty("role", "warningText")
+        self._lbl_pending_count.setVisible(False)
+        thead_lay.addWidget(self._lbl_pending_count)
+
+        self._lbl_loading = QLabel("Actualizando datos…")
+        self._lbl_loading.setProperty("role", "muted")
+        self._lbl_loading.setVisible(False)
+        thead_lay.addWidget(self._lbl_loading)
+
         thead_lay.addStretch()
 
         # Botón Descargar Selección (.zip / .rar)
@@ -3521,13 +3623,16 @@ class DashboardWidget(QWidget):
         self._table = QTreeWidget()
         from PyQt6.QtWidgets import QSizePolicy
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._table.setMinimumHeight(240)
         self._configure_table(self._table)
         lay.addWidget(self._table)
 
         # -- Barra de paginación Apple (Anterior | Página X de Y | Siguiente) --
         pbar = QWidget()
+        self._pbar_widget = pbar
         pbar.setProperty("tableHeaderBar", True)
         pbar_lay = QHBoxLayout(pbar)
+        self._pbar_lay = pbar_lay
         pbar_lay.setContentsMargins(16, 8, 16, 8)
         pbar_lay.setSpacing(10)
 
@@ -4926,8 +5031,8 @@ class DashboardWidget(QWidget):
         tec = str(item.text(self._COL_TECNICO) or "").strip()
 
         indent_px = self._table.indentation() if is_child else 0
-        w_folio_col = max(335, self._table.columnWidth(self._COL_FOLIO))
-        w_folio_text = max(180, w_folio_col - indent_px - 20)
+        w_folio_col = max(205, self._table.columnWidth(self._COL_FOLIO))
+        w_folio_text = max(165, w_folio_col - indent_px - 20)
 
         h_specs_part = 0
         if specs:
@@ -4965,9 +5070,14 @@ class DashboardWidget(QWidget):
             br = fm_cell.boundingRect(QRect(0, 0, cw, 1000), Qt.TextFlag.TextWordWrap, txt)
             return br.height() + 18
 
-        h_suc = _h_col(suc, self._COL_SUCURSAL, 150)
-        h_cli = _h_col(cli, self._COL_CLIENTE, 130)
-        h_tec = _h_col(tec, self._COL_TECNICO, 100)
+        if self._table.isColumnHidden(self._COL_SUCURSAL):
+            combined_cli = f"{cli}\n{suc}" if (cli and suc) else (cli or suc)
+            h_suc = 48
+            h_cli = _h_col(combined_cli, self._COL_CLIENTE, 130)
+        else:
+            h_suc = _h_col(suc, self._COL_SUCURSAL, 150)
+            h_cli = _h_col(cli, self._COL_CLIENTE, 130)
+        h_tec = _h_col(tec, self._COL_TECNICO, 90)
 
         if specs and info_mail:
             min_base = 88
@@ -5732,14 +5842,14 @@ class DashboardWidget(QWidget):
         container.setObjectName("dash_action_cell")
         container.setStyleSheet("QWidget#dash_action_cell { background: transparent; border: none; }")
         lay = QHBoxLayout(container)
-        lay.setContentsMargins(6, 0, 4, 0)
-        lay.setSpacing(6)
+        lay.setContentsMargins(5, 0, 4, 0)
+        lay.setSpacing(4)
 
         # 1. Acción primaria 1: [ PDF ]
         btn_pdf_lote = QPushButton("PDF")
         btn_pdf_lote.setObjectName("btn_action_pdf")
         btn_pdf_lote.setProperty("variant", "tableBtn")
-        btn_pdf_lote.setFixedSize(56, 28)
+        btn_pdf_lote.setFixedSize(48, 28)
         btn_pdf_lote.setCursor(Qt.CursorShape.PointingHandCursor)
         fi = folio_inicio or (all_folios[0] if all_folios else "")
         ff = folio_fin or (all_folios[-1] if all_folios else "")
@@ -5767,7 +5877,7 @@ class DashboardWidget(QWidget):
         btn_mail_lote = QPushButton("Lote Enviado" if lote_email_enviado else "Enviar Lote")
         btn_mail_lote.setObjectName("btn_action_mail_lote")
         btn_mail_lote.setProperty("variant", "tableBtn")
-        btn_mail_lote.setFixedSize(112, 28)
+        btn_mail_lote.setFixedSize(104, 28)
         btn_mail_lote.setCursor(Qt.CursorShape.PointingHandCursor)
         if lote_email_enviado:
             es_ent_tt = any(str(f_it or "").strip().upper().startswith("ENT-") for f_it in (all_folios or []))
@@ -5791,7 +5901,7 @@ class DashboardWidget(QWidget):
         # 3. Menú contextual discreto [ ⋯ ] con población lazy (aboutToShow)
         btn_more = _OverflowMenuButton() if _OverflowMenuButton else QPushButton("⋯")
         btn_more.setObjectName("btn_action_more")
-        btn_more.setFixedSize(30, 28)
+        btn_more.setFixedSize(28, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(self)
 
@@ -6072,8 +6182,9 @@ class DashboardWidget(QWidget):
         widget tiene ancho fijo = ancho de la columna, así que nunca invade
         columnas vecinas.
         """
-        action_widget.setFixedWidth(self._W_ACCIONES)
-        action_widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        action_widget.setMinimumWidth(188)
+        action_widget.setMaximumWidth(228)
+        action_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lay = action_widget.layout()
         if lay is not None:
             lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -6092,8 +6203,8 @@ class DashboardWidget(QWidget):
         container.setObjectName("dash_action_cell")
         container.setStyleSheet("QWidget#dash_action_cell { background: transparent; border: none; }")
         lay = QHBoxLayout(container)
-        lay.setContentsMargins(6, 0, 4, 0)
-        lay.setSpacing(6)
+        lay.setContentsMargins(5, 0, 4, 0)
+        lay.setSpacing(4)
 
         is_canc_row = str(estado or "").strip().upper() in ("CANCELADA", "CANCELADO") or self._is_row_cancelada(row_data)
         has_real_pdf = False if is_canc_row else self._check_real_has_pdf(folio, row_data)
@@ -6102,7 +6213,7 @@ class DashboardWidget(QWidget):
 
         # ── Acción 1: [ PDF ] ─────────────────────────────────────────────────
         btn_pdf = QPushButton("PDF")
-        btn_pdf.setFixedSize(56, 28)
+        btn_pdf.setFixedSize(48, 28)
         btn_pdf.setProperty("variant", "tableBtn")
         if has_real_pdf or is_osob_folio:
             btn_pdf.setObjectName("btn_action_pdf")
@@ -6120,7 +6231,7 @@ class DashboardWidget(QWidget):
         if is_canc_row:
             btn_canc_st = QPushButton("Reactivar" if self._is_admin() else "No usada")
             btn_canc_st.setObjectName("btn_action_reactivar" if self._is_admin() else "btn_action_cancelled")
-            btn_canc_st.setFixedSize(92, 28)
+            btn_canc_st.setFixedSize(88, 28)
             btn_canc_st.setProperty("variant", "tableBtn")
             if self._is_admin():
                 btn_canc_st.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -6135,7 +6246,7 @@ class DashboardWidget(QWidget):
             btn_dl = QPushButton("Descargar")
             btn_dl.setObjectName("btn_action_download")
             btn_dl.setProperty("variant", "tableBtn")
-            btn_dl.setFixedSize(92, 28)
+            btn_dl.setFixedSize(88, 28)
             btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_dl.setToolTip(f"Descargar PDF de {folio} al disco")
             btn_dl.clicked.connect(
@@ -6154,7 +6265,7 @@ class DashboardWidget(QWidget):
                 "QPushButton#btn_action_capturar:hover { background-color: #A60D26; border-color: #A60D26; color: #FFFFFF; }"
                 "QPushButton#btn_action_capturar:pressed { background-color: #880B20; border-color: #880B20; color: #FFFFFF; }"
             )
-            btn_cap.setFixedSize(92, 28)
+            btn_cap.setFixedSize(88, 28)
             btn_cap.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_cap.setToolTip(f"Capturar datos metrológicos de {folio}")
             btn_cap.clicked.connect(
@@ -6171,7 +6282,7 @@ class DashboardWidget(QWidget):
 
         btn_more = _OverflowMenuButton() if _OverflowMenuButton else QPushButton("⋯")
         btn_more.setObjectName("btn_action_more")
-        btn_more.setFixedSize(30, 28)
+        btn_more.setFixedSize(28, 28)
         btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_more = QMenu(self)
 
@@ -9717,6 +9828,104 @@ class DashboardWidget(QWidget):
     def get_active_table(self):
         """Retorna la tabla activa (compatibilidad con MainWindow)."""
         return self._table if hasattr(self, "_table") else None
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        """Adapta densidad, tarjetas KPI, barra de filtros y columnas según ancho (COMPACT/STANDARD/ULTRAWIDE)."""
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        self._responsive_profile = profile
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        tokens = get_density_tokens(profile)
+
+        if hasattr(self, "_inner_lay") and self._inner_lay is not None:
+            pad = tokens["page_pad"]
+            self._inner_lay.setContentsMargins(pad, max(8, pad - 4), pad, max(10, pad))
+            self._inner_lay.setSpacing(6 if is_compact else 10)
+
+        if hasattr(self, "_lbl_dash_sub") and self._lbl_dash_sub is not None:
+            self._lbl_dash_sub.setVisible(not is_compact)
+        for btn_attr in ("_btn_refresh_header", "_btn_sync", "btn_nueva_os"):
+            b = getattr(self, btn_attr, None)
+            if b is not None:
+                b.setFixedHeight(30 if is_compact else 34)
+        if hasattr(self, "btn_nueva_os") and self.btn_nueva_os is not None:
+            self.btn_nueva_os.setText("+ Nuevo" if is_compact else "+ Nuevo Documento")
+
+        for btn_attr in ("_btn_seg_operacion", "_btn_seg_entrenamiento", "_btn_limpiar_pruebas"):
+            b = getattr(self, btn_attr, None)
+            if b is not None:
+                b.setFixedHeight(26 if is_compact else 32)
+
+        if hasattr(self, "_kpi_row_lay") and self._kpi_row_lay is not None:
+            self._kpi_row_lay.setSpacing(8 if is_compact else 12)
+        for card in getattr(self, "_kpi_cards", {}).values():
+            if hasattr(card, "set_compact"):
+                card.set_compact(is_compact)
+
+        if hasattr(self, "_filter_bar_lay") and self._filter_bar_lay is not None:
+            self._filter_bar_lay.setContentsMargins(10 if is_compact else 12, 6 if is_compact else 10, 10 if is_compact else 12, 6 if is_compact else 10)
+            self._filter_bar_lay.setSpacing(6 if is_compact else 8)
+        ctrl_h = 28 if is_compact else 34
+        for w_attr in (
+            "_combo_criterio_fecha", "_dte_desde", "_dte_hasta", "_search_global",
+            "_combo_modal_bar", "_combo_tec_bar", "_combo_estado_global", "_combo_tipo_servicio_bar",
+        ):
+            w_ctl = getattr(self, w_attr, None)
+            if w_ctl is not None:
+                w_ctl.setFixedHeight(ctrl_h)
+        if hasattr(self, "_combo_criterio_fecha") and self._combo_criterio_fecha is not None:
+            self._combo_criterio_fecha.setMinimumWidth(155 if is_compact else 196)
+        for b_seg in getattr(self, "_dash_seg_btns", []):
+            b_seg.setFixedHeight(24 if is_compact else 28)
+
+        if hasattr(self, "_thead_lay") and self._thead_lay is not None:
+            self._thead_lay.setContentsMargins(14 if is_compact else 20, 6 if is_compact else 12, 12 if is_compact else 16, 6 if is_compact else 12)
+        if hasattr(self, "_pbar_lay") and self._pbar_lay is not None:
+            self._pbar_lay.setContentsMargins(12 if is_compact else 16, 5 if is_compact else 8, 12 if is_compact else 16, 5 if is_compact else 8)
+
+        if hasattr(self, "_table") and self._table is not None:
+            tbl = self._table
+            hdr = tbl.header()
+            hdr.setFixedHeight(34 if is_compact else 40)
+            if is_compact:
+                self._W_ACCIONES = 200
+                tbl.setColumnHidden(self._COL_SUCURSAL, True)
+                tbl.setColumnHidden(self._COL_MODAL, True)
+                if hasattr(self, "_wrap_delegate"):
+                    self._wrap_delegate.set_combine_sucursal_col(self._COL_SUCURSAL)
+                hdr.setSectionResizeMode(self._COL_CLIENTE, QHeaderView.ResizeMode.Stretch)
+                hdr.setSectionResizeMode(self._COL_SUCURSAL, QHeaderView.ResizeMode.Interactive)
+                tbl.setColumnWidth(self._COL_CHK, 28)
+                tbl.setColumnWidth(self._COL_FOLIO, 206)
+                tbl.setColumnWidth(self._COL_FECHA, 146)
+                tbl.setColumnWidth(self._COL_TECNICO, 96)
+                tbl.setColumnWidth(self._COL_SERVICIO, 110)
+                tbl.setColumnWidth(self._COL_ESTADO, 88)
+                tbl.setColumnWidth(self._COL_SYNC, 76)
+                tbl.setColumnWidth(self._COL_DESCARGA, 86)
+                tbl.setColumnWidth(self._COL_ACCIONES, self._W_ACCIONES)
+            else:
+                self._W_ACCIONES = 228
+                tbl.setColumnHidden(self._COL_SUCURSAL, False)
+                tbl.setColumnHidden(self._COL_MODAL, False)
+                if hasattr(self, "_wrap_delegate"):
+                    self._wrap_delegate.set_combine_sucursal_col(None)
+                hdr.setSectionResizeMode(self._COL_CLIENTE, QHeaderView.ResizeMode.Interactive)
+                hdr.setSectionResizeMode(self._COL_SUCURSAL, QHeaderView.ResizeMode.Stretch)
+                tbl.setColumnWidth(self._COL_CHK, 32)
+                tbl.setColumnWidth(self._COL_FOLIO, 290)
+                tbl.setColumnWidth(self._COL_FECHA, 174)
+                tbl.setColumnWidth(self._COL_CLIENTE, 152)
+                tbl.setColumnWidth(self._COL_SUCURSAL, 200)
+                tbl.setColumnWidth(self._COL_TECNICO, 128)
+                tbl.setColumnWidth(self._COL_SERVICIO, 156)
+                tbl.setColumnWidth(self._COL_MODAL, 94)
+                tbl.setColumnWidth(self._COL_ESTADO, 110)
+                tbl.setColumnWidth(self._COL_SYNC, self._W_SYNC)
+                tbl.setColumnWidth(self._COL_DESCARGA, self._W_DESCARGA)
+                tbl.setColumnWidth(self._COL_ACCIONES, self._W_ACCIONES)
+            if hasattr(self, "_resize_debounce_timer"):
+                self._resize_debounce_timer.start()
 
     def closeEvent(self, event) -> None:
         try:

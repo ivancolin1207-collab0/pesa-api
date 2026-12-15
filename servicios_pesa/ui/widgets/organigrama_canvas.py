@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, QRunnable, Qt, QThreadPool, pyqtSignal, QObject, QMarginsF
+from PyQt6.QtCore import QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal, QObject, QMarginsF
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -583,8 +583,12 @@ class _SyncDelegacionesOrgDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Sincronizar Permisos desde Organigrama")
-        self.setMinimumWidth(460)
         self.setModal(True)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 480, 320)
+        except Exception:
+            self.setMinimumWidth(460)
         _, tk = _org_tokens()
         self.setStyleSheet(
             f"QDialog {{ background: {tk['bg']}; color: {tk['text']}; }}"
@@ -658,6 +662,11 @@ class OrganigramaTabWidget(QWidget):
         self._nodos_by_id: Dict[int, Dict[str, Any]] = {}
         self._selected_id: Optional[int] = None
         self._periodo = ""
+        self._inspector_width = 340
+        self._resize_fit_timer = QTimer(self)
+        self._resize_fit_timer.setSingleShot(True)
+        self._resize_fit_timer.setInterval(120)
+        self._resize_fit_timer.timeout.connect(self._on_resize_fit_view)
         self._signals = _OrgWorkerSignals(self)
         self._signals.done.connect(self._on_worker_done)
 
@@ -673,8 +682,9 @@ class OrganigramaTabWidget(QWidget):
         bar = QFrame()
         bar.setObjectName("orgToolbar")
         bl = QHBoxLayout(bar)
+        self._toolbar_lay = bl
         bl.setContentsMargins(10, 6, 10, 6)
-        bl.setSpacing(8)
+        bl.setSpacing(6)
 
         self._lbl_summary = QLabel("Cargando organigrama...")
         bl.addWidget(self._lbl_summary)
@@ -691,6 +701,13 @@ class OrganigramaTabWidget(QWidget):
             b.setObjectName("orgToolBtn")
             b.clicked.connect(slot)
             bl.addWidget(b)
+
+        self._btn_toggle_insp = QPushButton("Ocultar inspector")
+        self._btn_toggle_insp.setFixedHeight(28)
+        self._btn_toggle_insp.setObjectName("orgToolBtn")
+        self._btn_toggle_insp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_toggle_insp.clicked.connect(self._toggle_inspector)
+        bl.addWidget(self._btn_toggle_insp)
 
         self._btn_png = QPushButton("PNG")
         self._btn_png.setFixedHeight(28)
@@ -736,13 +753,14 @@ class OrganigramaTabWidget(QWidget):
         self._empty_banner.setVisible(False)
         self._split.addWidget(left_box)
 
-        # Panel Derecho (340px)
+        # Panel Derecho adaptable (290 px en COMPACT / 340 px en STANDARD/ULTRAWIDE)
         right_scroll = QScrollArea()
+        self._right_scroll = right_scroll
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        right_scroll.setMinimumWidth(320)
+        right_scroll.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        right_scroll.setMinimumWidth(280)
         right_scroll.setMaximumWidth(370)
-        right_scroll.setFixedWidth(340)
 
         right_w = QWidget()
         rl = QVBoxLayout(right_w)
@@ -852,8 +870,45 @@ class OrganigramaTabWidget(QWidget):
         self._split.addWidget(right_scroll)
         self._split.setStretchFactor(0, 1)
         self._split.setStretchFactor(1, 0)
+        self._split.setSizes([860, 340])
         root.addWidget(self._split, 1)
         self.apply_theme()
+
+    def _toggle_inspector(self) -> None:
+        if not hasattr(self, "_right_scroll") or self._right_scroll is None:
+            return
+        will_show = not self._right_scroll.isVisible()
+        self._right_scroll.setVisible(will_show)
+        if hasattr(self, "_btn_toggle_insp") and self._btn_toggle_insp is not None:
+            self._btn_toggle_insp.setText("Ocultar inspector" if will_show else "Mostrar inspector")
+        QTimer.singleShot(50, self._on_resize_fit_view)
+
+    def _on_resize_fit_view(self) -> None:
+        try:
+            if self._payload and (self._payload.get("ubicados_count") or 0) > 0:
+                self._canvas.fit_view()
+        except Exception:
+            pass
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_resize_fit_timer") and self._resize_fit_timer is not None:
+            self._resize_fit_timer.start()
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        self._inspector_width = 290 if is_compact else 340
+        if hasattr(self, "_toolbar_lay") and self._toolbar_lay is not None:
+            self._toolbar_lay.setContentsMargins(8 if is_compact else 10, 5 if is_compact else 6, 8 if is_compact else 10, 5 if is_compact else 6)
+            self._toolbar_lay.setSpacing(4 if is_compact else 8)
+        if hasattr(self, "_right_scroll") and self._right_scroll is not None:
+            self._right_scroll.setMinimumWidth(275 if is_compact else 310)
+            self._right_scroll.setMaximumWidth(315 if is_compact else 370)
+            if self._right_scroll.isVisible():
+                tot_w = max(900, self._split.width() or 1200)
+                self._split.setSizes([max(500, tot_w - self._inspector_width), self._inspector_width])
+        QTimer.singleShot(60, self._on_resize_fit_view)
 
     def apply_theme(self) -> None:
         _, tk = _org_tokens()

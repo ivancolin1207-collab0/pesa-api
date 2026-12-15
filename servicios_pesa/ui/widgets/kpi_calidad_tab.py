@@ -192,6 +192,7 @@ class KpiCalidadTab(QWidget):
     def _build_ui(self) -> None:
         self.setProperty("canvas", True)
         root = QVBoxLayout(self)
+        self._root_lay = root
         root.setContentsMargins(20, 16, 20, 14)
         root.setSpacing(10)
 
@@ -237,6 +238,8 @@ class KpiCalidadTab(QWidget):
         # 4 Tarjetas KPI Globales
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
+        self._kpi_cards: List[QFrame] = []
+        self._kpi_card_lays: List[QVBoxLayout] = []
         self._kpi_vals: Dict[str, QLabel] = {}
         self._kpi_subs: Dict[str, QLabel] = {}
         for key_k, title_k, sub_k in (
@@ -262,6 +265,8 @@ class KpiCalidadTab(QWidget):
             cl.addWidget(lb_v)
             cl.addWidget(lb_s)
             kpi_row.addWidget(card, 1)
+            self._kpi_cards.append(card)
+            self._kpi_card_lays.append(cl)
             self._kpi_vals[key_k] = lb_v
             self._kpi_subs[key_k] = lb_s
         root.addLayout(kpi_row)
@@ -1028,3 +1033,23 @@ class KpiCalidadTab(QWidget):
                         break
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"No se pudo guardar la auditoría:\n{exc}")
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        tokens = get_density_tokens(profile)
+        p = tokens["page_pad"]
+        if hasattr(self, "_root_lay") and self._root_lay is not None:
+            self._root_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._root_lay.setSpacing(6 if is_compact else 10)
+        if hasattr(self, "lbl_sub") and self.lbl_sub is not None:
+            self.lbl_sub.setVisible(not is_compact)
+        for crd in getattr(self, "_kpi_cards", []):
+            crd.setFixedHeight(66 if is_compact else 84)
+        for cl in getattr(self, "_kpi_card_lays", []):
+            cl.setContentsMargins(10 if is_compact else 14, 6 if is_compact else 10, 10 if is_compact else 14, 6 if is_compact else 10)
+        if hasattr(self, "tbl_tecnicos") and self.tbl_tecnicos is not None:
+            self.tbl_tecnicos.setMaximumHeight(112 if is_compact else 168)
+        if hasattr(self, "splitter") and self.splitter is not None:
+            self.splitter.setSizes([450, 710] if is_compact else [540, 660])

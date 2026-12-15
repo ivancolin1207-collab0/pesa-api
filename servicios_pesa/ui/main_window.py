@@ -34,6 +34,13 @@ from PyQt6.QtWidgets import (
 )
 
 from config import APP_NAME, APP_VERSION, WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT
+from ui.responsive import (
+    ResponsiveProfile,
+    clamp_window_to_screen,
+    get_density_tokens,
+    install_global_dialog_fitter,
+    responsive_manager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,16 +244,18 @@ class VectorNavIcon(QWidget):
 class SidebarNavButton(QPushButton):
     """
     Botón de navegación minimalista corporativo (#FFFFFF / #FFF1F2 + #C8102E).
+    Soporta estado expandido y colapsado (solo ícono centrado + tooltip).
     """
     def __init__(self, icon: str, label: str, tooltip: str, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
-        self._icon    = icon
-        self._label   = label
-        self._active  = False
+        self._icon = icon
+        self._label = label
+        self._tooltip = tooltip or label
+        self._active = False
         self._collapsed = False
 
         self.setToolTip("")
-        self.setFixedHeight(40)
+        self.setFixedHeight(38)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -258,6 +267,7 @@ class SidebarNavButton(QPushButton):
         self._lay = lay
         lay.setContentsMargins(12, 0, 10, 0)
         lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self._lbl_icon = VectorNavIcon(self._icon, "#475569", self)
         lay.addWidget(self._lbl_icon)
@@ -268,13 +278,25 @@ class SidebarNavButton(QPushButton):
         lay.addWidget(self._lbl_text, stretch=1)
 
     def set_collapsed(self, collapsed: bool) -> None:
-        self._collapsed = collapsed
-        if collapsed:
+        self._collapsed = bool(collapsed)
+        if self._collapsed:
             self._lbl_text.hide()
-            self._lay.setContentsMargins(9, 0, 9, 0)
+            self._lay.setContentsMargins(0, 0, 0, 0)
+            self._lay.setSpacing(0)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tip = (
+                self._label
+                if not self._tooltip or self._tooltip == self._label
+                else f"{self._label} — {self._tooltip}"
+            )
+            self.setToolTip(tip)
         else:
             self._lbl_text.show()
             self._lay.setContentsMargins(12, 0, 10, 0)
+            self._lay.setSpacing(10)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.setToolTip("")
+        self.apply_theme()
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -291,13 +313,14 @@ class SidebarNavButton(QPushButton):
 
     def _apply_active(self):
         from ui.theme import PALETTE as _P
+        m_h = 6 if self._collapsed else 8
         self.setStyleSheet(f"""
             QPushButton {{
                 background-color: {_P['surface_muted']};
                 border: none;
                 border-left: 3px solid {_P['brand_accent']};
                 border-radius: 10px;
-                margin: 2px 8px;
+                margin: 2px {m_h}px;
             }}
         """)
         self._lbl_icon.set_color(_P["brand_accent"])
@@ -307,13 +330,14 @@ class SidebarNavButton(QPushButton):
 
     def _apply_inactive(self):
         from ui.theme import PALETTE as _P
+        m_h = 6 if self._collapsed else 8
         self.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
                 border: none;
                 border-left: 3px solid transparent;
                 border-radius: 10px;
-                margin: 2px 8px;
+                margin: 2px {m_h}px;
             }}
             QPushButton:hover {{
                 background-color: {_P['surface_hover']};
@@ -347,27 +371,33 @@ class UserChip(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self.setObjectName("user_chip")
-        self.setFixedHeight(56)
+        self.setFixedHeight(52)
+        self._user_nombre = "—"
+        self._user_role = ""
+        self._collapsed = False
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
+        self._lay = lay
+        lay.setContentsMargins(10, 6, 10, 6)
         lay.setSpacing(10)
 
         # Avatar circular
         self._avatar = QLabel("·")
-        self._avatar.setFixedSize(34, 34)
+        self._avatar.setFixedSize(32, 32)
         self._avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._avatar.setStyleSheet("""
             background-color: #E63946;
             color: white;
-            font-size: 14px;
+            font-size: 13px;
             font-weight: 700;
-            border-radius: 17px;
+            border-radius: 16px;
         """)
         lay.addWidget(self._avatar)
 
         # Nombre + rol
-        info_lay = QVBoxLayout()
+        self._info_widget = QWidget()
+        self._info_widget.setStyleSheet("background: transparent;")
+        info_lay = QVBoxLayout(self._info_widget)
         info_lay.setSpacing(1)
         info_lay.setContentsMargins(0, 0, 0, 0)
 
@@ -379,17 +409,27 @@ class UserChip(QFrame):
 
         info_lay.addWidget(self._lbl_name)
         info_lay.addWidget(self._lbl_role)
-        lay.addLayout(info_lay, stretch=1)
+        lay.addWidget(self._info_widget, stretch=1)
 
         self._update_frame_style()
 
     def set_collapsed(self, collapsed: bool) -> None:
-        if collapsed:
-            self._lbl_name.hide()
-            self._lbl_role.hide()
+        self._collapsed = bool(collapsed)
+        if self._collapsed:
+            self._info_widget.hide()
+            self.setFixedHeight(44)
+            self._lay.setContentsMargins(4, 5, 4, 5)
+            self._lay.setSpacing(0)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tip = f"{self._user_nombre} ({self._user_role})" if self._user_role else self._user_nombre
+            self.setToolTip(tip)
         else:
-            self._lbl_name.show()
-            self._lbl_role.show()
+            self._info_widget.show()
+            self.setFixedHeight(52)
+            self._lay.setContentsMargins(10, 6, 10, 6)
+            self._lay.setSpacing(10)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.setToolTip("")
 
     def _update_frame_style(self):
         from ui.theme import PALETTE as _P
@@ -414,18 +454,20 @@ class UserChip(QFrame):
     def update_user(self, nombre: str, role: str) -> None:
         """Actualiza el chip con los datos del usuario autenticado."""
         from ui.theme import PALETTE as _P
-        initials = "".join(p[0].upper() for p in nombre.split() if p)[:2] or "US"
+        self._user_nombre = str(nombre or "—")
+        self._user_role = str(role or "")
+        initials = "".join(p[0].upper() for p in self._user_nombre.split() if p)[:2] or "US"
         color, _bg = self._ROLE_COLORS.get(role, ("#C8102E", _P["surface_elevated"]))
 
         self._avatar.setText(initials)
         self._avatar.setStyleSheet(f"""
             background-color: {color};
             color: white;
-            font-size: 13px;
+            font-size: 12.5px;
             font-weight: 700;
-            border-radius: 17px;
+            border-radius: 16px;
         """)
-        self._lbl_name.setText(nombre)
+        self._lbl_name.setText(self._user_nombre)
         self._lbl_name.setStyleSheet(
             f"font-size: 12px; font-weight: 600; color: {_P['text_primary']}; background: transparent;"
         )
@@ -434,10 +476,13 @@ class UserChip(QFrame):
             "admin": "Administrador", "logistica": "Logística",
             "servicio": "Técnico de Campo", "recepcion": "Recepción",
         }
-        self._lbl_role.setText(role_labels.get(role, role.title()))
+        role_txt = role_labels.get(role, role.title())
+        self._lbl_role.setText(role_txt)
         self._lbl_role.setStyleSheet(
             f"font-size: 10.5px; color: {_P['text_secondary']}; font-weight: 500; background: transparent;"
         )
+        if self._collapsed:
+            self.setToolTip(f"{self._user_nombre} ({role_txt})")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -447,8 +492,11 @@ class ConnectionIndicator(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._connected: Optional[bool] = None
+        self._collapsed = False
+        self.setFixedHeight(22)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 4, 14, 4)
+        self._lay = lay
+        lay.setContentsMargins(14, 2, 14, 2)
         lay.setSpacing(6)
 
         self._dot = QLabel()
@@ -460,10 +508,17 @@ class ConnectionIndicator(QWidget):
         self.set_status(None)
 
     def set_collapsed(self, collapsed: bool) -> None:
-        if collapsed:
+        self._collapsed = bool(collapsed)
+        if self._collapsed:
             self._lbl.hide()
+            self._lay.setContentsMargins(0, 2, 0, 2)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setToolTip(self._lbl.text())
         else:
             self._lbl.show()
+            self._lay.setContentsMargins(14, 2, 14, 2)
+            self._lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.setToolTip("")
 
     def apply_theme(self, _is_dark: bool = False) -> None:
         self.set_status(self._connected)
@@ -483,6 +538,8 @@ class ConnectionIndicator(QWidget):
         else:
             self._dot.setStyleSheet(f"background-color: {_P['dot_amber']}; border-radius: 3px;")
             self._lbl.setText("Verificando…")
+        if self._collapsed:
+            self.setToolTip(self._lbl.text())
 
 
 class _MainBgSignals(QObject):
@@ -705,7 +762,14 @@ class MainWindow(QMainWindow):
         self._nav_buttons: dict[str, SidebarNavButton] = {}
         self._current_key: str = ""
         self._page_meta:   dict[str, tuple[str, str, str]] = {}  # key → (icon, label, tooltip)
+        self._sidebar: Optional[QWidget] = None
         self._sidebar_collapsed: bool = False
+        self._sidebar_expanded_width: int = 215
+        self._sidebar_user_override: Optional[bool] = None
+        self._last_compact_band: Optional[bool] = None
+        self._screen_signals_connected: bool = False
+        self._connected_screen = None
+        self._anim_group = None
         self._restored_session = restored_session
         self._db_initialized = False
         self._conn_busy = False
@@ -721,9 +785,16 @@ class MainWindow(QMainWindow):
         self._bg_signals.session_checked.connect(self._on_session_verify_done)
         self._bg_signals.admin_alertas_loaded.connect(self._on_admin_alertas_bg_done)
 
+        self._resize_debounce = QTimer(self)
+        self._resize_debounce.setSingleShot(True)
+        self._resize_debounce.setInterval(100)
+        self._resize_debounce.timeout.connect(self._on_resize_debounced)
+
         self._alertas_timer = QTimer(self)
         self._alertas_timer.setInterval(180_000)
         self._alertas_timer.timeout.connect(self._poll_admin_alertas_bg)
+
+        install_global_dialog_fitter(QApplication.instance())
 
         self._setup_window()
         self._setup_ui()
@@ -737,6 +808,9 @@ class MainWindow(QMainWindow):
             self.apply_theme(theme_manager.is_dark)
         except Exception:
             pass
+
+        self.showMaximized()
+        QTimer.singleShot(0, lambda: self._apply_current_responsive_profile(force=True))
 
         # Aplicar permisos y diferir navegación + warmup al event loop (0 bloqueo en arranque)
         QTimer.singleShot(0, self.aplicar_permisos_rol)
@@ -767,8 +841,6 @@ class MainWindow(QMainWindow):
                 self.move(geo.left(), geo.top())
         else:
             self.resize(1440, 900)
-
-        self.showMaximized()
 
     def _setup_ui(self) -> None:
         central = QWidget()
@@ -836,59 +908,76 @@ class MainWindow(QMainWindow):
                 avail_w = int(scr.availableGeometry().width() or 1366)
         except Exception:
             avail_w = 1366
-        self._sidebar_expanded_width = 210 if avail_w <= 1440 else 224
+        self._sidebar_expanded_width = 224 if avail_w >= 1800 else 215
         sb.setFixedWidth(self._sidebar_expanded_width)
 
         lay = QVBoxLayout(sb)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # ── Logo / Marca ───────────────────────────────────────────────────────
+        # ── Bloque superior fijo: Logo / Marca (60 px limpios) ────────────────
         self._brand_widget = QWidget()
         self._brand_widget.setObjectName("sidebar_brand")
-        self._brand_widget.setFixedHeight(72)
-        bl = QVBoxLayout(self._brand_widget)
-        bl.setContentsMargins(16, 18, 14, 8)
-        bl.setSpacing(2)
+        self._brand_widget.setFixedHeight(60)
+        bl = QHBoxLayout(self._brand_widget)
+        self._brand_row = bl
+        bl.setContentsMargins(14, 10, 14, 10)
+        bl.setSpacing(10)
+        bl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
-
-        icon_box = QFrame()
-        icon_box.setObjectName("sidebar_brand_box")
-        icon_box.setStyleSheet("""
+        self._icon_box = QFrame()
+        self._icon_box.setObjectName("sidebar_brand_box")
+        self._icon_box.setStyleSheet("""
             QFrame#sidebar_brand_box {
                 background: #C8102E;
                 border: 1px solid #C8102E;
                 border-radius: 8px;
             }
         """)
-        icon_box.setFixedSize(34, 34)
-        ib_lay = QHBoxLayout(icon_box)
+        self._icon_box.setFixedSize(34, 34)
+        ib_lay = QHBoxLayout(self._icon_box)
         ib_lay.setContentsMargins(0, 0, 0, 0)
         ib_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ib_lay.addWidget(VectorNavIcon("brand", "#FFFFFF", icon_box))
-        brand_row.addWidget(icon_box)
+        ib_lay.addWidget(VectorNavIcon("brand", "#FFFFFF", self._icon_box))
+        bl.addWidget(self._icon_box)
 
-        name_lay = QVBoxLayout()
+        self._brand_text_widget = QWidget()
+        self._brand_text_widget.setStyleSheet("background: transparent;")
+        name_lay = QVBoxLayout(self._brand_text_widget)
+        name_lay.setContentsMargins(0, 0, 0, 0)
         name_lay.setSpacing(0)
         self._lbl_brand_name = QLabel("Básculas PESA")
         self._lbl_brand_sub = QLabel("ERP Metrológico")
         name_lay.addWidget(self._lbl_brand_name)
         name_lay.addWidget(self._lbl_brand_sub)
-        brand_row.addLayout(name_lay, stretch=1)
-        bl.addLayout(brand_row)
+        bl.addWidget(self._brand_text_widget, stretch=1)
+
         lay.addWidget(self._brand_widget)
 
-        # Separador fino
+        # Separador fino bajo marca
         self._sep_top = self._hsep()
         lay.addWidget(self._sep_top)
-        lay.addSpacing(8)
 
-        # ── Navegación ────────────────────────────────────────────────────────
+        # ── Cabecera de sección MENÚ (altura fija: 0 solapamiento con logo) ─
         self._sec_nav_label = QLabel("MENÚ")
         self._sec_nav_label.setObjectName("sidebar_section")
+        self._sec_nav_label.setFixedHeight(26)
         lay.addWidget(self._sec_nav_label)
+
+        # ── Lista central desplazable sin bordes (QScrollArea) ───────────────
+        self._nav_scroll = QScrollArea()
+        self._nav_scroll.setObjectName("sidebar_nav_scroll")
+        self._nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._nav_scroll.setWidgetResizable(True)
+        self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._nav_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        self._nav_container = QWidget()
+        self._nav_container.setObjectName("sidebar_nav_container")
+        nav_lay = QVBoxLayout(self._nav_container)
+        nav_lay.setContentsMargins(0, 2, 0, 4)
+        nav_lay.setSpacing(1)
 
         for key, icon, label, tip, roles in _NAV_ITEMS:
             icon_char = _ICON_MAP.get(key, icon)
@@ -896,63 +985,75 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _=False, k=key: self._navigate(k))
             self._nav_buttons[key] = btn
             self._page_meta[key] = (icon_char, label, tip)
-            lay.addWidget(btn)
+            nav_lay.addWidget(btn)
             btn.setVisible(False)
 
-        lay.addStretch()
-        self._sep_bot = self._hsep()
-        lay.addWidget(self._sep_bot)
-        lay.addSpacing(8)
+        nav_lay.addStretch(1)
+        self._nav_scroll.setWidget(self._nav_container)
+        lay.addWidget(self._nav_scroll, stretch=1)
 
-        # ── Chip de usuario ────────────────────────────────────────────────────
+        # ── Footer fijo (jamás se aplasta ni se encima incluso a 720px alto) ─
+        self._sidebar_footer = QWidget()
+        self._sidebar_footer.setObjectName("sidebar_footer")
+        self._sidebar_footer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        foot_lay = QVBoxLayout(self._sidebar_footer)
+        foot_lay.setContentsMargins(0, 0, 0, 6)
+        foot_lay.setSpacing(4)
+
+        self._sep_bot = self._hsep()
+        foot_lay.addWidget(self._sep_bot)
+
+        # Chip de usuario
         self._user_chip = UserChip()
         if _HAS_SESSION and _session and _session.is_authenticated:
             self._user_chip.update_user(_session.nombre_completo, _session.role)
         else:
             self._user_chip.update_user("Sin sesión", "—")
 
-        chip_wrapper = QWidget()
-        chip_wrapper.setStyleSheet("background: transparent;")
-        cw = QHBoxLayout(chip_wrapper)
-        cw.setContentsMargins(8, 4, 8, 4)
-        cw.addWidget(self._user_chip)
-        lay.addWidget(chip_wrapper)
+        self._chip_wrapper = QWidget()
+        self._chip_wrapper.setStyleSheet("background: transparent;")
+        self._chip_wrapper_lay = QHBoxLayout(self._chip_wrapper)
+        self._chip_wrapper_lay.setContentsMargins(8, 4, 8, 2)
+        self._chip_wrapper_lay.addWidget(self._user_chip)
+        foot_lay.addWidget(self._chip_wrapper)
 
-        # ── Botón compacto de cambio rápido de tema (Sol / Luna) ───────────────
+        # Botón compacto de cambio rápido de tema (Sol / Luna)
         self._btn_theme_toggle = QPushButton()
         self._btn_theme_toggle.setObjectName("btn_theme_toggle")
-        self._btn_theme_toggle.setFixedHeight(32)
+        self._btn_theme_toggle.setFixedHeight(30)
         self._btn_theme_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_theme_toggle.setToolTip("Alternar entre Modo Claro y Modo Oscuro")
         tt_lay = QHBoxLayout(self._btn_theme_toggle)
+        self._theme_tt_lay = tt_lay
         tt_lay.setContentsMargins(10, 0, 10, 0)
         tt_lay.setSpacing(8)
+        tt_lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._theme_icon = VectorNavIcon("moon", "#6E6E73", self._btn_theme_toggle)
         self._theme_lbl = QLabel("Modo Oscuro")
         self._theme_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         tt_lay.addWidget(self._theme_icon)
         tt_lay.addWidget(self._theme_lbl, stretch=1)
         self._btn_theme_toggle.clicked.connect(self._on_toggle_theme)
-        lay.addWidget(self._btn_theme_toggle)
+        foot_lay.addWidget(self._btn_theme_toggle)
 
-        # ── Botón Cerrar Sesión ────────────────────────────────────────────────
+        # Botón Cerrar Sesión
         self._btn_logout = QPushButton("Cerrar Sesión")
         self._btn_logout.setObjectName("btn_logout")
-        self._btn_logout.setFixedHeight(32)
+        self._btn_logout.setFixedHeight(30)
         self._btn_logout.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_logout.setToolTip("")
+        self._btn_logout.setToolTip("Cerrar Sesión")
         self._btn_logout.clicked.connect(self._on_cerrar_sesion)
-        lay.addWidget(self._btn_logout)
+        foot_lay.addWidget(self._btn_logout)
 
-        # ── Indicador de conexión + Versión (sin superposición) ───────────────
+        # Indicador de conexión + Versión
         self._conn_indicator = ConnectionIndicator()
-        lay.addWidget(self._conn_indicator)
+        foot_lay.addWidget(self._conn_indicator)
 
-        lay.addSpacing(2)
-
-        # Versión — color muy discreto, no compite con el resto
         self._ver_label = QLabel(f"v{APP_VERSION}")
-        lay.addWidget(self._ver_label)
+        self._ver_label.setFixedHeight(16)
+        foot_lay.addWidget(self._ver_label)
+
+        lay.addWidget(self._sidebar_footer)
 
         return sb
 
@@ -1005,8 +1106,36 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_sec_nav_label"):
             self._sec_nav_label.setStyleSheet(
                 f"color: {tt}; font-size: 10px; font-weight: 700; "
-                "letter-spacing: 1.2px; padding-left: 16px; padding-bottom: 4px;"
+                "letter-spacing: 1.2px; padding: 8px 16px 2px 16px;"
             )
+        if hasattr(self, "_nav_scroll"):
+            self._nav_scroll.setStyleSheet(f"""
+                QScrollArea#sidebar_nav_scroll {{
+                    background: transparent;
+                    border: none;
+                }}
+                QScrollArea#sidebar_nav_scroll > QWidget > QWidget {{
+                    background: transparent;
+                }}
+                QScrollArea#sidebar_nav_scroll QScrollBar:vertical {{
+                    width: 4px;
+                    background: transparent;
+                    margin: 2px 0;
+                }}
+                QScrollArea#sidebar_nav_scroll QScrollBar::handle:vertical {{
+                    background: {border};
+                    border-radius: 2px;
+                    min-height: 24px;
+                }}
+                QScrollArea#sidebar_nav_scroll QScrollBar::add-line:vertical,
+                QScrollArea#sidebar_nav_scroll QScrollBar::sub-line:vertical {{
+                    height: 0px;
+                }}
+            """)
+        if hasattr(self, "_nav_container"):
+            self._nav_container.setStyleSheet("QWidget#sidebar_nav_container { background: transparent; }")
+        if hasattr(self, "_sidebar_footer"):
+            self._sidebar_footer.setStyleSheet("QWidget#sidebar_footer { background: transparent; }")
         for sep_attr in ("_sep_top", "_sep_bot"):
             sep = getattr(self, sep_attr, None)
             if sep is not None:
@@ -1057,7 +1186,7 @@ class MainWindow(QMainWindow):
             """)
         if hasattr(self, "_ver_label"):
             self._ver_label.setStyleSheet(
-                f"color: {tt}; font-size: 9px; padding-left: 16px; padding-bottom: 10px;"
+                f"color: {tt}; font-size: 9px; padding-left: 16px; padding-bottom: 2px;"
             )
 
         if hasattr(self, "_header"):
@@ -1071,9 +1200,26 @@ class MainWindow(QMainWindow):
                     background-color: transparent;
                 }}
             """)
+        if hasattr(self, "_btn_sidebar_toggle") and self._btn_sidebar_toggle is not None:
+            self._btn_sidebar_toggle.setStyleSheet(f"""
+                QPushButton#btn_sidebar_toggle {{
+                    background-color: {elevated};
+                    color: {tp};
+                    border: 1px solid {border};
+                    border-radius: 7px;
+                    font-size: 14px;
+                    font-weight: 700;
+                    padding: 0px;
+                }}
+                QPushButton#btn_sidebar_toggle:hover {{
+                    background-color: {hover};
+                    border-color: {ts};
+                }}
+            """)
         if hasattr(self, "_lbl_breadcrumb"):
+            _fs_bc = 14 if responsive_manager.current_profile == ResponsiveProfile.COMPACT else 15
             self._lbl_breadcrumb.setStyleSheet(
-                f"color: {tp}; font-size: 15px; font-weight: 700; letter-spacing: -0.2px; background: transparent;"
+                f"color: {tp}; font-size: {_fs_bc}px; font-weight: 700; letter-spacing: -0.2px; background: transparent;"
             )
         if hasattr(self, "_header_role_chip"):
             self._header_role_chip.setStyleSheet(f"""
@@ -1110,78 +1256,126 @@ class MainWindow(QMainWindow):
             self._conn_indicator.apply_theme(is_dark)
 
     def _toggle_sidebar(self) -> None:
-        """Alterna el menú lateral entre modo expandido (220px), riel compacto (54px) y oculto (0px) con QPropertyAnimation."""
-        if not hasattr(self, "_sidebar_mode"):
-            self._sidebar_mode = 0  # 0: 220px, 1: 54px, 2: 0px
+        """Alterna el menú lateral entre expandido (215/224 px) y colapsado solo íconos (64 px)."""
+        self.set_sidebar_collapsed(not self._sidebar_collapsed, animate=True, user_triggered=True)
 
-        self._sidebar_mode = (self._sidebar_mode + 1) % 3
-        
-        target_w = getattr(self, "_sidebar_expanded_width", 210)
-        if self._sidebar_mode == 1:
-            target_w = 54
-        elif self._sidebar_mode == 2:
-            target_w = 0
+    def set_sidebar_collapsed(
+        self,
+        collapsed: bool,
+        *,
+        animate: bool = False,
+        user_triggered: bool = False,
+    ) -> None:
+        """Aplica el estado colapsado/expandido del sidebar garantizando alineación limpia y tooltips."""
+        if getattr(self, "_sidebar", None) is None:
+            return
+        collapsed = bool(collapsed)
+        if user_triggered:
+            self._sidebar_user_override = collapsed
 
-        self._sidebar_collapsed = (self._sidebar_mode != 0)
-        is_hidden = (self._sidebar_mode == 2)
+        self._sidebar_collapsed = collapsed
+        expanded_w = int(getattr(self, "_sidebar_expanded_width", 215) or 215)
+        target_w = 64 if collapsed else expanded_w
 
-        start_w = self._sidebar.width()
+        if self._anim_group is not None:
+            try:
+                self._anim_group.stop()
+            except Exception:
+                pass
+            self._anim_group = None
 
-        # Animación QPropertyAnimation sobre maximumWidth y minimumWidth
-        self._anim_group = QParallelAnimationGroup(self)
+        self._sidebar.setVisible(True)
+        if hasattr(self, "_brand_text_widget"):
+            self._brand_text_widget.setVisible(not collapsed)
+        if hasattr(self, "_brand_row"):
+            if collapsed:
+                self._brand_row.setContentsMargins(0, 10, 0, 10)
+                self._brand_row.setSpacing(0)
+                self._brand_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            else:
+                self._brand_row.setContentsMargins(14, 10, 14, 10)
+                self._brand_row.setSpacing(10)
+                self._brand_row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if hasattr(self, "_sec_nav_label"):
+            self._sec_nav_label.setVisible(not collapsed)
+        if hasattr(self, "_ver_label"):
+            self._ver_label.setVisible(not collapsed)
+        if hasattr(self, "_chip_wrapper_lay"):
+            self._chip_wrapper_lay.setContentsMargins(6 if collapsed else 8, 4, 6 if collapsed else 8, 2)
+        if hasattr(self, "_btn_logout"):
+            self._btn_logout.setText("Salir" if collapsed else "Cerrar Sesión")
+        if hasattr(self, "_theme_lbl"):
+            self._theme_lbl.setVisible(not collapsed)
+        if hasattr(self, "_theme_tt_lay"):
+            if collapsed:
+                self._theme_tt_lay.setContentsMargins(0, 0, 0, 0)
+                self._theme_tt_lay.setSpacing(0)
+                self._theme_tt_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            else:
+                self._theme_tt_lay.setContentsMargins(10, 0, 10, 0)
+                self._theme_tt_lay.setSpacing(8)
+                self._theme_tt_lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if hasattr(self, "_user_chip"):
+            self._user_chip.set_collapsed(collapsed)
+        if hasattr(self, "_conn_indicator"):
+            self._conn_indicator.set_collapsed(collapsed)
+        if hasattr(self, "_btn_sidebar_toggle") and self._btn_sidebar_toggle is not None:
+            self._btn_sidebar_toggle.setText("≡" if collapsed else "«")
+            self._btn_sidebar_toggle.setToolTip(
+                "Expandir menú lateral" if collapsed else "Colapsar menú lateral"
+            )
 
+        for btn in self._nav_buttons.values():
+            btn.set_collapsed(collapsed)
+
+        if not animate or not self.isVisible():
+            self._sidebar.setMinimumWidth(target_w)
+            self._sidebar.setMaximumWidth(target_w)
+            self._sidebar.setFixedWidth(target_w)
+            return
+
+        start_w = max(0, self._sidebar.width())
+        if start_w == target_w:
+            self._sidebar.setFixedWidth(target_w)
+            return
+
+        grp = QParallelAnimationGroup(self)
         anim_max = QPropertyAnimation(self._sidebar, b"maximumWidth")
-        anim_max.setDuration(220)
+        anim_max.setDuration(160)
         anim_max.setStartValue(start_w)
         anim_max.setEndValue(target_w)
         anim_max.setEasingCurve(QEasingCurve.Type.InOutCubic)
 
         anim_min = QPropertyAnimation(self._sidebar, b"minimumWidth")
-        anim_min.setDuration(220)
+        anim_min.setDuration(160)
         anim_min.setStartValue(start_w)
         anim_min.setEndValue(target_w)
         anim_min.setEasingCurve(QEasingCurve.Type.InOutCubic)
 
-        self._anim_group.addAnimation(anim_max)
-        self._anim_group.addAnimation(anim_min)
-
-        # Actualizar visibilidad
-        if is_hidden:
-            self._sidebar.setVisible(False)
-        else:
-            self._sidebar.setVisible(True)
-
-        if hasattr(self, "_lbl_brand_name"):
-            self._lbl_brand_name.setVisible(not self._sidebar_collapsed)
-        if hasattr(self, "_lbl_brand_sub"):
-            self._lbl_brand_sub.setVisible(not self._sidebar_collapsed)
-        if hasattr(self, "_sec_nav_label"):
-            self._sec_nav_label.setVisible(not self._sidebar_collapsed)
-        if hasattr(self, "_ver_label"):
-            self._ver_label.setVisible(not self._sidebar_collapsed)
-        if hasattr(self, "_btn_logout"):
-            self._btn_logout.setText("Salir" if self._sidebar_collapsed else "Cerrar Sesión")
-        if hasattr(self, "_theme_lbl"):
-            self._theme_lbl.setVisible(not self._sidebar_collapsed)
-        if hasattr(self, "_user_chip"):
-            self._user_chip.set_collapsed(self._sidebar_collapsed)
-        if hasattr(self, "_conn_indicator"):
-            self._conn_indicator.set_collapsed(self._sidebar_collapsed)
-
-        for btn in self._nav_buttons.values():
-            btn.set_collapsed(self._sidebar_collapsed)
-
-        self._anim_group.start()
+        grp.addAnimation(anim_max)
+        grp.addAnimation(anim_min)
+        grp.finished.connect(lambda w=target_w: self._sidebar.setFixedWidth(w))
+        self._anim_group = grp
+        grp.start()
 
     def _build_header(self) -> QWidget:
-        """TopBar (56px) estilo macOS con título de vista, estado discreto de PostgreSQL y acción primaria."""
+        """TopBar (48/56px) estilo macOS con botón colapsar, título, estado BD y acción primaria."""
         header = QWidget()
         header.setObjectName("content_header")
         header.setFixedHeight(56)
 
         lay = QHBoxLayout(header)
+        self._header_lay = lay
         lay.setContentsMargins(16, 0, 16, 0)
         lay.setSpacing(8)
+
+        self._btn_sidebar_toggle = QPushButton("«")
+        self._btn_sidebar_toggle.setObjectName("btn_sidebar_toggle")
+        self._btn_sidebar_toggle.setFixedSize(30, 30)
+        self._btn_sidebar_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_sidebar_toggle.setToolTip("Colapsar menú lateral")
+        self._btn_sidebar_toggle.clicked.connect(self._toggle_sidebar)
+        lay.addWidget(self._btn_sidebar_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Título / Breadcrumb de la vista activa
         self._lbl_breadcrumb = QLabel("Dashboard")
@@ -1299,9 +1493,7 @@ class MainWindow(QMainWindow):
                 self._header_role_chip.setText(_role_upper)
                 self._header_role_chip.setVisible(True)
 
-            if hasattr(self, "_btn_header_nuevo") and self._btn_header_nuevo is not None:
-                can_create = "lote" in allowed
-                self._btn_header_nuevo.setVisible(can_create and self._current_key not in ("dashboard", "lote"))
+            self._update_header_nuevo_visibility(self._current_key, allowed)
 
         self._sync_admin_alertas_rbac()
 
@@ -1338,6 +1530,11 @@ class MainWindow(QMainWindow):
                     retheme_widget_tree(widget, theme_manager.is_dark)
                 except Exception:
                     pass
+                if hasattr(widget, "apply_responsive_profile"):
+                    try:
+                        widget.apply_responsive_profile(responsive_manager.current_profile)
+                    except Exception as exc_resp:
+                        logger.debug("apply_responsive_profile(%s) omitido: %s", key, exc_resp)
 
         if key in self._pages:
             page = self._pages[key]
@@ -1363,10 +1560,138 @@ class MainWindow(QMainWindow):
             # Actualizar breadcrumb y visibilidad del botón rápido de cabecera
             meta = self._page_meta.get(key, ("", key.replace("_", " ").title(), ""))
             self._lbl_breadcrumb.setText(meta[1])
-            if hasattr(self, "_btn_header_nuevo") and self._btn_header_nuevo is not None:
-                self._btn_header_nuevo.setVisible(("lote" in allowed) and key not in ("dashboard", "lote"))
+            self._update_header_nuevo_visibility(key, allowed)
             self.statusBar().showMessage("Listo")
             logger.info("[PERF] Navegación UI a '%s' completada en %.1f ms", key, (time.perf_counter() - t_nav0) * 1000.0)
+
+    def _update_header_nuevo_visibility(self, key: str, allowed: Optional[set[str]] = None) -> None:
+        if not hasattr(self, "_btn_header_nuevo") or self._btn_header_nuevo is None:
+            return
+        if allowed is None:
+            allowed = self._get_allowed_nav_keys()
+        pages_con_cta_propio = {
+            "dashboard", "lote", "nueva_os", "nuevo_lp", "nuevo_lv",
+            "kpi_global", "informes_ajuste",
+        }
+        visible = ("lote" in allowed) and (key not in pages_con_cta_propio)
+        self._btn_header_nuevo.setVisible(visible)
+
+    # ── Hooks Responsive Multi-Monitor y Multi-DPI ────────────────────────────
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_resize_debounce") and self._resize_debounce is not None:
+            self._resize_debounce.start()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._connect_screen_signals()
+        if getattr(self, "_sidebar", None) is None:
+            return
+        clamp_window_to_screen(self)
+        self._apply_current_responsive_profile(force=True)
+
+    def _connect_screen_signals(self) -> None:
+        if self._screen_signals_connected:
+            return
+        try:
+            wh = self.windowHandle()
+            if wh is not None:
+                wh.screenChanged.connect(self._on_screen_changed)
+                self._screen_signals_connected = True
+            scr = self.screen()
+            if scr is not None:
+                self._bind_screen_dpi_signal(scr)
+        except Exception:
+            pass
+
+    def _bind_screen_dpi_signal(self, screen) -> None:
+        if screen is None or screen is self._connected_screen:
+            return
+        if self._connected_screen is not None:
+            try:
+                self._connected_screen.logicalDotsPerInchChanged.disconnect(self._on_dpi_changed)
+            except Exception:
+                pass
+        self._connected_screen = screen
+        try:
+            screen.logicalDotsPerInchChanged.connect(self._on_dpi_changed)
+        except Exception:
+            pass
+
+    def _on_screen_changed(self, screen) -> None:
+        self._bind_screen_dpi_signal(screen)
+        clamp_window_to_screen(self)
+        self._apply_current_responsive_profile(force=True)
+
+    def _on_dpi_changed(self, _dpi: float) -> None:
+        clamp_window_to_screen(self)
+        self._apply_current_responsive_profile(force=True)
+
+    def _on_resize_debounced(self) -> None:
+        self._apply_current_responsive_profile(force=False)
+
+    def _apply_current_responsive_profile(self, force: bool = False) -> None:
+        if self._closing:
+            return
+        w = int(self.width() or 0)
+        if w <= 0:
+            try:
+                scr = self.screen() or QApplication.primaryScreen()
+                if scr is not None:
+                    w = int(scr.availableGeometry().width() or 1366)
+            except Exception:
+                w = 1366
+        prev = responsive_manager.current_profile
+        profile = responsive_manager.update_for_width(w, force=force)
+        if force or profile != prev or self._last_compact_band is None:
+            self.apply_responsive_profile(profile)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        """Ajusta densidad de Shell, Sidebar, TopBar y propaga a todos los tabs cargados."""
+        if getattr(self, "_sidebar", None) is None:
+            return
+        tokens = get_density_tokens(profile)
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        self._sidebar_expanded_width = tokens["sidebar_expanded_w"]
+
+        band_changed = (self._last_compact_band is None) or (is_compact != self._last_compact_band)
+        self._last_compact_band = is_compact
+        if band_changed:
+            self._sidebar_user_override = None
+
+        if self._sidebar_user_override is None:
+            target_collapsed = is_compact
+        else:
+            target_collapsed = bool(self._sidebar_user_override)
+
+        if target_collapsed != self._sidebar_collapsed or not hasattr(self, "_sidebar_initialized_width"):
+            self._sidebar_initialized_width = True
+            self.set_sidebar_collapsed(target_collapsed, animate=False, user_triggered=False)
+        elif not self._sidebar_collapsed:
+            self._sidebar.setFixedWidth(self._sidebar_expanded_width)
+
+        if hasattr(self, "_header") and self._header is not None:
+            self._header.setFixedHeight(tokens["topbar_height"])
+        if hasattr(self, "_header_lay") and self._header_lay is not None:
+            pad_h = 12 if is_compact else 16
+            self._header_lay.setContentsMargins(pad_h, 0, pad_h, 0)
+        if hasattr(self, "_lbl_breadcrumb") and self._lbl_breadcrumb is not None:
+            from ui.theme import PALETTE as _P
+            fs = 14 if is_compact else 15
+            self._lbl_breadcrumb.setStyleSheet(
+                f"color: {_P['text_primary']}; font-size: {fs}px; font-weight: 700; letter-spacing: -0.2px; background: transparent;"
+            )
+        if hasattr(self, "_btn_header_nuevo") and self._btn_header_nuevo is not None:
+            self._btn_header_nuevo.setFixedHeight(30 if is_compact else 34)
+            self._btn_header_nuevo.setText("+ Nuevo" if is_compact else "+ Nuevo Documento")
+
+        for key, page in list(self._pages.items()):
+            if page is not None and hasattr(page, "apply_responsive_profile"):
+                try:
+                    page.apply_responsive_profile(profile)
+                except Exception as exc_tab:
+                    logger.debug("Error en apply_responsive_profile('%s'): %s", key, exc_tab)
 
     def _create_page(self, key: str) -> Optional[QWidget]:
         """Instancia la página del módulo (lazy load)."""
@@ -2165,6 +2490,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._closing = True
         try:
+            if hasattr(self, "_resize_debounce") and self._resize_debounce is not None:
+                self._resize_debounce.stop()
+        except Exception:
+            pass
+        try:
             if hasattr(self, "_conn_timer") and self._conn_timer is not None:
                 self._conn_timer.stop()
         except Exception:
@@ -2210,6 +2540,11 @@ class MainWindow(QMainWindow):
             w = self._create_page("lote")
             self._pages["lote"] = w
             self._stack.addWidget(w)
+            if hasattr(w, "apply_responsive_profile"):
+                try:
+                    w.apply_responsive_profile(responsive_manager.current_profile)
+                except Exception:
+                    pass
         return self._pages.get("lote")
 
     def ir_a_generar_formato(self, tipo_documento: str) -> None:

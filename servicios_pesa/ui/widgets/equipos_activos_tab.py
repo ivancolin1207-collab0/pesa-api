@@ -201,7 +201,11 @@ class _EditarEquipoDialog(QDialog):
         super().__init__(parent if isinstance(parent, QWidget) else None)
         self._eq = dict(eq or {})
         self.setWindowTitle("Editar Ficha Técnica de Báscula")
-        self.setMinimumWidth(640)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 640, 600)
+        except Exception:
+            self.setMinimumWidth(520)
         self._build()
 
     def _build(self) -> None:
@@ -300,7 +304,11 @@ class ExpedienteEquipoDialog(QDialog):
         self._is_admin = bool(is_admin)
         self._eq_data: dict[str, Any] = {}
         self.setWindowTitle("Expediente Maestro de Báscula")
-        self.resize(940, 660)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 940, 640)
+        except Exception:
+            self.resize(940, 640)
         self._build_shell()
         self._cargar_detalle()
 

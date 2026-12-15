@@ -219,6 +219,8 @@ def _apply_primary_action_btn_style(btn: QPushButton, *, height: int = 34, min_w
 
 def _patron_key(p: Dict[str, Any]) -> str:
     """Retorna la clave estable de un juego de pesas patrón (certificado o id)."""
+    if not isinstance(p, dict):
+        return ""
     cert = str(p.get("numero_certificado") or p.get("certificado") or "").strip()
     if cert:
         return cert
@@ -356,7 +358,11 @@ class ConsecutivoConfigDialog(QDialog):
         self._es_entrenamiento = bool(es_entrenamiento)
         self.resultado: Optional[Dict[str, Any]] = None
         self.setWindowTitle("Configurar Consecutivo de Informes")
-        self.resize(440, 290)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 440, 290)
+        except Exception:
+            self.resize(440, 290)
         self._cfg = self._repo.obtener_consecutivo_config(es_entrenamiento=self._es_entrenamiento)
         self._build_ui()
         self._apply_theme()
@@ -792,8 +798,12 @@ class EnviarInformesCorreoDialog(QDialog):
             if self._lote_origen_id and self._codigo_lote
             else "Enviar Informes de Ajuste por Correo"
         )
-        self.setMinimumSize(660, 650)
-        self.resize(700, 680)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 680, 620)
+        except Exception:
+            self.setMinimumSize(600, 560)
+            self.resize(680, 620)
         self._build_ui()
         self._prefill_fields()
         theme_manager.subscribe(lambda _m: self._safe_apply_theme())
@@ -846,7 +856,7 @@ class EnviarInformesCorreoDialog(QDialog):
         self.lbl_lista_informes = QLabel(f"Informes incluidos en este lote ({n_sel}):")
         self.lbl_lista_informes.setProperty("role", "fieldLabel")
         self.lst_informes = QListWidget()
-        self.lst_informes.setFixedHeight(120)
+        self.lst_informes.setFixedHeight(88)
         self.lst_informes.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.lst_informes.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.lst_informes.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -899,8 +909,8 @@ class EnviarInformesCorreoDialog(QDialog):
         self.lbl_mensaje = QLabel("Mensaje")
         self.lbl_mensaje.setProperty("role", "fieldLabel")
         self.ed_mensaje = QPlainTextEdit()
-        self.ed_mensaje.setMinimumHeight(95)
-        self.ed_mensaje.setMaximumHeight(130)
+        self.ed_mensaje.setMinimumHeight(64)
+        self.ed_mensaje.setMaximumHeight(120)
         self.ed_mensaje.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         lay.addLayout(self._wrap_field(self.lbl_mensaje, self.ed_mensaje), 1)
 
@@ -1108,8 +1118,12 @@ class DetalleLoteEnvioDialog(QDialog):
 
         cod = str(self._lote.get("codigo_lote") or "Lote")
         self.setWindowTitle(f"Detalle de Envío · {cod}")
-        self.setMinimumSize(780, 520)
-        self.resize(860, 580)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 860, 580)
+        except Exception:
+            self.setMinimumSize(780, 520)
+            self.resize(860, 580)
         self._build_ui()
         theme_manager.subscribe(lambda _m: self._safe_apply_theme())
         self._apply_theme()
@@ -1315,7 +1329,11 @@ class SeleccionarOSDailog(QDialog):
         self._bridge.os_err.connect(self._on_error)
         self.folio_elegido: Optional[str] = None
         self.setWindowTitle("Generar Informe de Ajuste desde OS")
-        self.resize(820, 480)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 820, 480)
+        except Exception:
+            self.resize(820, 480)
         self._build_ui()
         self._apply_theme()
         self._load_async()
@@ -1461,7 +1479,11 @@ class EsperandoFirmaTabletDialog(QDialog):
         self._closed: bool = False
 
         self.setWindowTitle("Firma requerida en Tablet")
-        self.setMinimumWidth(480)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 500, 320)
+        except Exception:
+            self.setMinimumWidth(480)
         self.setModal(True)
 
         lay = QVBoxLayout(self)
@@ -1696,6 +1718,7 @@ class InformesAjusteTab(QWidget):
         page = QWidget()
         page.setProperty("canvas", True)
         lay = QVBoxLayout(page)
+        self._bandeja_lay = lay
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(12)
 
@@ -2060,9 +2083,12 @@ class InformesAjusteTab(QWidget):
         return page
 
     def _build_workspace_view(self) -> QWidget:
+        from ui.responsive import make_vertical_scroll
+
         page = QWidget()
         page.setProperty("canvas", True)
         lay = QVBoxLayout(page)
+        self._ws_lay = lay
         lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(10)
 
@@ -2070,8 +2096,9 @@ class InformesAjusteTab(QWidget):
         topbar = QFrame()
         topbar.setProperty("card", True)
         tb = QHBoxLayout(topbar)
+        self._ws_topbar_lay = tb
         tb.setContentsMargins(12, 8, 12, 8)
-        tb.setSpacing(10)
+        tb.setSpacing(8)
 
         self.btn_volver = QPushButton("← Volver a Bandeja")
         self.btn_volver.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2085,6 +2112,29 @@ class InformesAjusteTab(QWidget):
         self.lbl_ws_estado = QLabel("● Borrador")
         self.lbl_ws_estado.setProperty("role", "chip")
         tb.addWidget(self.lbl_ws_estado)
+
+        # Switch rápido de vista del workspace (útil en COMPACT 1280x720 / 1366x768)
+        ws_seg = QFrame()
+        ws_seg.setProperty("segmented", True)
+        ws_seg_l = QHBoxLayout(ws_seg)
+        ws_seg_l.setContentsMargins(2, 2, 2, 2)
+        ws_seg_l.setSpacing(2)
+        self._ws_view_mode = "split"
+        self._grp_ws_view = QButtonGroup(self)
+        self._grp_ws_view.setExclusive(True)
+        self._ws_view_btns: Dict[str, QPushButton] = {}
+        for lbl_v, mode_v in (("Dividido", "split"), ("Solo Formulario", "form"), ("Solo Preview PDF", "pdf")):
+            bv = QPushButton(lbl_v)
+            bv.setProperty("segmentBtn", True)
+            bv.setCheckable(True)
+            bv.setChecked(mode_v == "split")
+            bv.setFixedHeight(26)
+            bv.setCursor(Qt.CursorShape.PointingHandCursor)
+            bv.clicked.connect(lambda _c, m=mode_v: self._set_ws_view_mode(m))
+            self._grp_ws_view.addButton(bv)
+            self._ws_view_btns[mode_v] = bv
+            ws_seg_l.addWidget(bv)
+        tb.addWidget(ws_seg)
 
         tb.addStretch()
 
@@ -2157,9 +2207,12 @@ class InformesAjusteTab(QWidget):
         self.ws_splitter.setChildrenCollapsible(False)
 
         self.editor_tabs = QTabWidget()
-        self.editor_tabs.addTab(self._build_subtab_equipo(), "1. Equipo y NOM-010")
-        self.editor_tabs.addTab(self._build_subtab_patrones(), "2. Patrones y Trazabilidad")
-        self.editor_tabs.addTab(self._build_subtab_pruebas(), "3. Pruebas (Antes vs. Después)")
+        self._equipo_scroll_inner = self._build_subtab_equipo()
+        self._patrones_scroll_inner = self._build_subtab_patrones()
+        self._pruebas_scroll_inner = self._build_subtab_pruebas()
+        self.editor_tabs.addTab(make_vertical_scroll(self._equipo_scroll_inner), "1. Equipo y NOM-010")
+        self.editor_tabs.addTab(make_vertical_scroll(self._patrones_scroll_inner), "2. Patrones y Trazabilidad")
+        self.editor_tabs.addTab(make_vertical_scroll(self._pruebas_scroll_inner), "3. Pruebas (Antes vs. Después)")
 
         self.preview_panel = self._build_preview_panel()
 
@@ -2334,7 +2387,7 @@ class InformesAjusteTab(QWidget):
         self.scroll_patrones = QScrollArea()
         self.scroll_patrones.setObjectName("patrones_scroll")
         self.scroll_patrones.setWidgetResizable(True)
-        self.scroll_patrones.setMinimumHeight(240)
+        self.scroll_patrones.setMinimumHeight(140)
         self.scroll_patrones.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self._patrones_container = QWidget()
@@ -5025,6 +5078,57 @@ class InformesAjusteTab(QWidget):
             show_toast(self, f"PDF guardado en {os.path.basename(dest)}", level="success")
         except Exception as exc:
             QMessageBox.warning(self, "Descargar PDF", f"No se pudo guardar el PDF:\n{exc}")
+
+    def _set_ws_view_mode(self, mode: str) -> None:
+        m = mode if mode in ("split", "form", "pdf") else "split"
+        self._ws_view_mode = m
+        for mk, btn in getattr(self, "_ws_view_btns", {}).items():
+            btn.setChecked(mk == m)
+        if hasattr(self, "editor_tabs") and hasattr(self, "preview_panel"):
+            if m == "split":
+                self.editor_tabs.setVisible(True)
+                self.preview_panel.setVisible(True)
+                self.ws_splitter.setSizes([600, 560])
+            elif m == "form":
+                self.editor_tabs.setVisible(True)
+                self.preview_panel.setVisible(False)
+            elif m == "pdf":
+                self.editor_tabs.setVisible(False)
+                self.preview_panel.setVisible(True)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        is_uw = (profile == ResponsiveProfile.ULTRAWIDE)
+        tokens = get_density_tokens(profile)
+        p = tokens["page_pad"]
+
+        if hasattr(self, "_bandeja_lay") and self._bandeja_lay is not None:
+            self._bandeja_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._bandeja_lay.setSpacing(6 if is_compact else 12)
+        if hasattr(self, "lbl_sub") and self.lbl_sub is not None:
+            self.lbl_sub.setVisible(not is_compact)
+        if hasattr(self, "_ws_lay") and self._ws_lay is not None:
+            self._ws_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._ws_lay.setSpacing(6 if is_compact else 10)
+        if hasattr(self, "_ws_topbar_lay") and self._ws_topbar_lay is not None:
+            self._ws_topbar_lay.setContentsMargins(8 if is_compact else 12, 6 if is_compact else 8, 8 if is_compact else 12, 6 if is_compact else 8)
+            self._ws_topbar_lay.setSpacing(6 if is_compact else 8)
+        if hasattr(self, "_lote_detail_card") and self._lote_detail_card is not None:
+            self._lote_detail_card.setMinimumWidth(300 if is_compact else 370)
+        if hasattr(self, "_lotes_splitter") and self._lotes_splitter is not None:
+            self._lotes_splitter.setSizes([660, 420] if is_compact else [720, 520])
+        if hasattr(self, "ws_splitter") and self.ws_splitter is not None and self._ws_view_mode == "split":
+            self.ws_splitter.setSizes([580, 560] if is_compact else [660, 610])
+        max_form = 1120 if is_uw else 16777215
+        for sub_w in (
+            getattr(self, "_equipo_scroll_inner", None),
+            getattr(self, "_patrones_scroll_inner", None),
+            getattr(self, "_pruebas_scroll_inner", None),
+        ):
+            if sub_w is not None:
+                sub_w.setMaximumWidth(max_form)
 
 
 def _safe_float_cell_txt(raw: str) -> Optional[float]:

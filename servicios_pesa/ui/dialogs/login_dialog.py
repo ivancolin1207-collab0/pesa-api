@@ -158,7 +158,11 @@ class LoginDialog(QDialog):
     def _build_ui(self) -> None:
         self.setWindowTitle("Servicios PESA — Acceso Corporativo")
         self.setModal(True)
-        self.setFixedSize(480, 620)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 480, 610)
+        except Exception:
+            self.resize(480, 610)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 

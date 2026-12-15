@@ -901,6 +901,11 @@ class TomDigitalDialog(QDialog):
         self._os_id    = os_id
 
         self.setWindowTitle(f"Formulario Táctil — {folio_os}")
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 1180, 700)
+        except Exception:
+            pass
         self.setWindowState(Qt.WindowState.WindowMaximized)
         self.setProperty("canvas", True)
 

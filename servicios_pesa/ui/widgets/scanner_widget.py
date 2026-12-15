@@ -43,11 +43,19 @@ class ScannerWidget(QWidget):
         self._search_os()
 
     def _setup_ui(self) -> None:
+        from ui.responsive import make_vertical_scroll
         self.setObjectName("scanner_root")
         self.setProperty("canvas", True)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 28)
-        root.setSpacing(18)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._body = QWidget()
+        self._body.setProperty("canvas", True)
+        root = QVBoxLayout(self._body)
+        self._root_lay = root
+        root.setContentsMargins(24, 18, 24, 24)
+        root.setSpacing(14)
 
         # Título
         title = QLabel("Adjuntar Escaneo a Orden de Servicio")
@@ -159,6 +167,11 @@ class ScannerWidget(QWidget):
 
         root.addWidget(step3)
         root.addStretch()
+
+        scroll = make_vertical_scroll(self._body)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self._scroll = scroll
+        outer.addWidget(scroll, 1)
 
     # ── Métodos ───────────────────────────────────────────────────────────────
 
@@ -292,3 +305,14 @@ class ScannerWidget(QWidget):
             self._btn_adjuntar.setEnabled(True)
             logger.error(f"Error al adjuntar escaneo: {exc}")
             QMessageBox.critical(self, "Error al Adjuntar", str(exc))
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        is_uw = (profile == ResponsiveProfile.ULTRAWIDE)
+        p = get_density_tokens(profile)["page_pad"]
+        if hasattr(self, "_root_lay") and self._root_lay is not None:
+            self._root_lay.setContentsMargins(p, max(10, p), p, max(14, p))
+            self._root_lay.setSpacing(10 if is_compact else 16)
+        if hasattr(self, "_body") and self._body is not None:
+            self._body.setMaximumWidth(1080 if is_uw else 16777215)

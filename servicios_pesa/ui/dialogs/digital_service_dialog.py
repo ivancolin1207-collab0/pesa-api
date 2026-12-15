@@ -536,8 +536,12 @@ class DigitalServiceDialog(QDialog):
         self.setModal(True)
 
         # ── Pantalla completa / maximizado ────────────────────────────────────
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 1180, 700)
+        except Exception:
+            self.setMinimumSize(860, 600)
         self.showMaximized()
-        self.setMinimumSize(1000, 700)
 
         self._build_ui()
         self._apply_styles()
@@ -796,7 +800,7 @@ class DigitalServiceDialog(QDialog):
                 l_all.addWidget(self._pruebas_widget)
                 tabs.addTab(wrap_all, "Pruebas")
 
-            tabs.setMinimumHeight(420)
+            tabs.setMinimumHeight(280)
             lay.addWidget(tabs)
 
         else:

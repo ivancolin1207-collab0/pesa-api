@@ -229,16 +229,22 @@ class EditarBasculaDialog(QDialog):
         self._eq = eq
         self.saved_data: Optional[dict[str, Any]] = None
         self.setWindowTitle("Editar Ficha de Báscula y Celdas")
-        self.setMinimumWidth(540)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 560, 580)
+        except Exception:
+            self.setMinimumWidth(480)
         self._build_ui()
         self._apply_theme()
 
     def _build_ui(self) -> None:
+        from ui.responsive import make_vertical_scroll
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
-        form = QFormLayout()
+        body = QWidget()
+        form = QFormLayout(body)
         form.setSpacing(8)
         self.ed_id = QLineEdit(str(self._eq.get("id_equipo") or ""))
         self.ed_ns = QLineEdit(str(self._eq.get("numero_serie") or ""))
@@ -276,7 +282,7 @@ class EditarBasculaDialog(QDialog):
         form.addRow("Caja Sumas Marca:", self.ed_caja_m)
         form.addRow("Caja Sumas Modelo:", self.ed_caja_mod)
         form.addRow("Observaciones:", self.ed_obs)
-        root.addLayout(form)
+        root.addWidget(make_vertical_scroll(body), 1)
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -333,12 +339,17 @@ class ExpedienteBasculaDialog(QDialog):
         self.setWindowTitle(
             f"Expediente — {equipo_det.get('id_equipo') or equipo_det.get('numero_serie') or 'Báscula'}"
         )
-        self.resize(920, 680)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 920, 640)
+        except Exception:
+            self.resize(920, 640)
         self._build_ui()
         self._apply_theme()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        self._root_lay = root
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
@@ -554,6 +565,7 @@ class BasculasCeldasTab(QWidget):
         self.setProperty("canvas", True)
         self.setObjectName("basculas_celdas_tab")
         root = QVBoxLayout(self)
+        self._root_lay = root
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
@@ -832,3 +844,11 @@ class BasculasCeldasTab(QWidget):
             self.btn_reconstruir.setEnabled(True)
             self.btn_reconstruir.setText("Reconstruir historial")
         QMessageBox.critical(self, "Reconstruir Historial", err)
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        p = get_density_tokens(profile)["page_pad"]
+        if hasattr(self, "_root_lay") and self._root_lay is not None:
+            self._root_lay.setContentsMargins(p, max(8, p - 4), p, max(8, p - 4))
+            self._root_lay.setSpacing(8 if is_compact else 12)

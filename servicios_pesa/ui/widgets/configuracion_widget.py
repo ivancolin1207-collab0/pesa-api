@@ -135,10 +135,12 @@ class ConfiguracionWidget(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
         self._inner = QWidget()
         self._inner.setObjectName("cfg_inner")
         lay = QVBoxLayout(self._inner)
+        self._cfg_lay = lay
         lay.setContentsMargins(28, 24, 28, 40)
         lay.setSpacing(20)
         scroll.setWidget(self._inner)
@@ -818,3 +820,14 @@ class ConfiguracionWidget(QWidget):
         self._lbl_conn_status.setStyleSheet(
             f"font-size: 13px; color: {_DARK if ok else _GRAY}; background: transparent;"
         )
+
+    def apply_responsive_profile(self, profile: str) -> None:
+        from ui.responsive import ResponsiveProfile, get_density_tokens
+        is_compact = (profile == ResponsiveProfile.COMPACT)
+        is_uw = (profile == ResponsiveProfile.ULTRAWIDE)
+        p = get_density_tokens(profile)["page_pad"]
+        if hasattr(self, "_cfg_lay") and self._cfg_lay is not None:
+            self._cfg_lay.setContentsMargins(p, max(12, p), p, 24 if is_compact else 36)
+            self._cfg_lay.setSpacing(12 if is_compact else 18)
+        if hasattr(self, "_inner") and self._inner is not None:
+            self._inner.setMaximumWidth(1080 if is_uw else 16777215)

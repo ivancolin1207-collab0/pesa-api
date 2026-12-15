@@ -123,7 +123,11 @@ class OsoccDigitalDialog(QDialog):
         self._dictamen_radios: dict[str, QRadioButton] = {}
 
         self.setWindowTitle(f"Diagnóstico y Revisión de Celdas de Carga ({self._folio}) — OSOCC DIGITAL")
-        self.setMinimumSize(1040, 780)
+        try:
+            from ui.responsive import fit_dialog_to_screen
+            fit_dialog_to_screen(self, 1040, 680)
+        except Exception:
+            self.setMinimumSize(860, 600)
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.WindowCloseButtonHint
