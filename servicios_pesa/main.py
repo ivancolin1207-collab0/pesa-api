@@ -32,17 +32,27 @@ def _bootstrap() -> None:
     _frozen = getattr(sys, "frozen", False)
 
     # ─ 1. sys.path: añadir las raíces de módulos ──────────────────────────────
+    # IMPORTANTE: en modo frozen (_MEIPASS), la raíz `_MEIPASS` debe estar
+    # siempre en `sys.path[0]` ANTES que cualquier subcarpeta, evitando que
+    # módulos internos sombreen paquetes top-level (`services`, `ui`, etc.).
     if _frozen:
-        # Módulos del proyecto están en _MEIPASS
         meipass = Path(sys._MEIPASS)  # type: ignore[attr-defined]
-        for p in [meipass, meipass / "servicios_pesa"]:
-            if str(p) not in sys.path:
-                sys.path.insert(0, str(p))
+        mp_str = str(meipass)
+        while mp_str in sys.path:
+            sys.path.remove(mp_str)
+        sys.path.insert(0, mp_str)
+        _sub_sp = meipass / "servicios_pesa"
+        if _sub_sp.is_dir():
+            _sub_str = str(_sub_sp)
+            if _sub_str not in sys.path:
+                sys.path.append(_sub_str)
     else:
         # Modo desarrollo: añadir la carpeta servicios_pesa/
         _root = Path(__file__).resolve().parent
-        if str(_root) not in sys.path:
-            sys.path.insert(0, str(_root))
+        _root_str = str(_root)
+        while _root_str in sys.path:
+            sys.path.remove(_root_str)
+        sys.path.insert(0, _root_str)
 
     # ─ 2. Directorio de datos de usuario (escritura garantizada) ───────────
     _sistema = platform.system()
@@ -351,6 +361,193 @@ def _show_login_safe(app, logger: logging.Logger) -> bool:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+def _open_self_test_streams():
+    """Prepara stdout/stderr en Windows GUI (`console=False`) para `--self-test-imports`."""
+    attached_handle = None
+    if sys.stdout is None and platform.system() == "Windows":
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.AttachConsole(-1):
+                attached_handle = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+                sys.stdout = attached_handle
+                sys.stderr = attached_handle
+        except Exception:
+            attached_handle = None
+    for s_name in ("stdout", "stderr"):
+        st = getattr(sys, s_name, None)
+        if st is not None and hasattr(st, "reconfigure"):
+            try:
+                st.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    return attached_handle
+
+
+def _run_self_test_imports() -> int:
+    """
+    Valida todas las importaciones de las 12 pestañas del sidebar y módulos core
+    sin abrir ventanas ni tocar la BD ni la configuración del usuario.
+    """
+    import importlib
+
+    if not os.environ.get("QT_QPA_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+    attached = _open_self_test_streams()
+    lines: list[str] = []
+
+    def _emit(msg: str) -> None:
+        lines.append(msg)
+        for stream in (sys.stdout, attached):
+            if stream is None:
+                continue
+            try:
+                stream.write(msg + "\n")
+                stream.flush()
+            except Exception:
+                pass
+            break
+
+    _frozen = bool(getattr(sys, "frozen", False))
+    _emit(f"=== SERVICIOS PESA SELF-TEST IMPORTS (FROZEN={_frozen}) ===")
+    if _frozen:
+        _emit(f"_MEIPASS={getattr(sys, '_MEIPASS', '')}")
+    _emit(f"sys.path[:4]={sys.path[:4]}")
+
+    try:
+        from PyQt6.QtWidgets import QApplication
+        _app = QApplication.instance() or QApplication(sys.argv)
+    except Exception:
+        _emit("[FAIL] PyQt6.QtWidgets.QApplication initialization failed:\n" + traceback.format_exc())
+        return 1
+
+    tabs_checks: list[tuple[str, str, str]] = [
+        ("1. Dashboard (dashboard)", "ui.widgets.dashboard_widget", "DashboardWidget"),
+        ("2. Control de Recepción (control_recepcion)", "ui.widgets.control_recepcion_tab", "ControlRecepcionTab"),
+        ("3. KPI Revisión Formatos (kpi_calidad)", "ui.widgets.kpi_calidad_tab", "KpiCalidadTab"),
+        ("4. KPI Global (kpi_global)", "ui.widgets.kpi_global_tab", "KpiGlobalTab"),
+        ("5. Informes de Ajuste (informes_ajuste)", "ui.widgets.informes_ajuste_tab", "InformesAjusteTab"),
+        ("6. Básculas y Celdas (basculas_celdas)", "ui.widgets.basculas_celdas_tab", "BasculasCeldasTab"),
+        ("7. Mi Firma (mi_firma)", "ui.tabs.mi_firma_tab", "MiFirmaTab"),
+        ("8. Generar Formatos (lote)", "ui.widgets.batch_generator_widget", "BatchGeneratorWidget"),
+        ("9. Buscar / Historial (buscar_os)", "ui.widgets.dashboard_widget", "DashboardWidget"),
+        ("10. Adjuntar Escaneo (escaneos)", "ui.widgets.scanner_widget", "ScannerWidget"),
+        ("11. Catálogos (catalogos)", "ui.widgets.catalogos_widget", "CatalogosWidget"),
+        ("12. Configuración (configuracion)", "ui.widgets.configuracion_widget", "ConfiguracionWidget"),
+    ]
+
+    ok_tabs = 0
+    for label, mod_name, attr_name in tabs_checks:
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, attr_name)
+            _emit(f"[OK]   TAB  {label:<44} -> {mod_name}.{cls.__name__}")
+            ok_tabs += 1
+        except Exception as exc:
+            _emit(f"[FAIL] TAB  {label:<44} -> {type(exc).__name__}: {exc}")
+            _emit(traceback.format_exc())
+
+    core_checks: list[tuple[str, str | None]] = [
+        ("ui.main_window", "MainWindow"),
+        ("ui.responsive", "responsive_manager"),
+        ("ui.theme", "theme_manager"),
+        ("ui.tabs.dashboard_tab", "DashboardTab"),
+        ("ui.tabs.informes_ajuste_tab", "InformesAjusteTab"),
+        ("ui.widgets.kpi_charts", "KpiTrendChartWidget"),
+        ("ui.widgets.organigrama_canvas", None),
+        ("ui.dialogs.kpi_matriz_dialogs", "EvidenciaFoliosErpDialog"),
+        ("ui.dialogs.admin_alertas_dialog", "AdminAlertasEnvioDialog"),
+        ("ui.dialogs.login_dialog", "LoginDialog"),
+        ("services.metrology", "decimals_from_d"),
+        ("services.api_client", "api_client"),
+        ("services.catalog_cache", "catalog_cache"),
+        ("services.equipo_service", None),
+        ("services.informe_ajuste_service", None),
+        ("services.control_recepcion_service", None),
+        ("services.kpi_calidad_service", None),
+        ("services.kpi_global_service", None),
+        ("services.kpi_matriz_engine", None),
+        ("services.admin_alertas_service", None),
+        ("services.pdf_service", None),
+        ("kpi_telemetria_engine", None),
+        ("kpi_matriz_export", None),
+        ("informe_ajuste_pdf", None),
+        ("nom010_engine", None),
+        ("sync_manager", None),
+        ("database.connection", None),
+        ("auth.session_context", None),
+        ("auth.session_store", None),
+    ]
+
+    ok_core = 0
+    total_core = len(core_checks) + 2  # +2: services origin check & seed JSON asset check
+    for mod_name, attr_name in core_checks:
+        try:
+            mod = importlib.import_module(mod_name)
+            if attr_name:
+                getattr(mod, attr_name)
+            _emit(f"[OK]   CORE {mod_name}" + (f".{attr_name}" if attr_name else ""))
+            ok_core += 1
+        except Exception as exc:
+            _emit(f"[FAIL] CORE {mod_name}" + (f".{attr_name}" if attr_name else "") + f" -> {type(exc).__name__}: {exc}")
+            _emit(traceback.format_exc())
+
+    # Verificar que `services` no esté envenenado por `servicios_pesa.services`
+    try:
+        srv_mod = sys.modules.get("services") or importlib.import_module("services")
+        srv_origin = str(
+            getattr(srv_mod, "__file__", None)
+            or getattr(getattr(srv_mod, "__spec__", None), "origin", "")
+            or ""
+        )
+        assert srv_mod.__name__ == "services", f"services.__name__={srv_mod.__name__}"
+        assert "servicios_pesa.services" not in srv_origin, f"origin envenenado: {srv_origin}"
+        _emit(f"[OK]   PKG  services -> __name__={srv_mod.__name__} origin={srv_origin}")
+        ok_core += 1
+    except Exception as exc:
+        _emit(f"[FAIL] PKG  services -> {type(exc).__name__}: {exc}")
+        _emit(traceback.format_exc())
+
+    # Verificar recurso data/kpi_matriz_seed.json
+    try:
+        base_root = Path(getattr(sys, "_MEIPASS", _PROJECT_ROOT))
+        seed_path = base_root / "data" / "kpi_matriz_seed.json"
+        if not seed_path.is_file() and not _frozen:
+            seed_path = _PROJECT_ROOT / "data" / "kpi_matriz_seed.json"
+        assert seed_path.is_file(), f"No existe {seed_path}"
+        _emit(f"[OK]   DATA {seed_path}")
+        ok_core += 1
+    except Exception as exc:
+        _emit(f"[FAIL] DATA kpi_matriz_seed.json -> {type(exc).__name__}: {exc}")
+        _emit(traceback.format_exc())
+
+    summary = f"SELF_TEST_IMPORTS: {ok_tabs}/12 TABS OK | {ok_core}/{total_core} CORE OK | FROZEN={_frozen}"
+    _emit(summary)
+
+    # Guardar reporte también en %LOCALAPPDATA%\Servicios_PESA\self_test_imports.log (y --self-test-output si aplica)
+    try:
+        _log_dir = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())) / "Servicios_PESA"
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        (_log_dir / "self_test_imports.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        if "--self-test-output" in sys.argv:
+            idx = sys.argv.index("--self-test-output")
+            if idx + 1 < len(sys.argv):
+                Path(sys.argv[idx + 1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+    if attached is not None:
+        try:
+            attached.close()
+        except Exception:
+            pass
+
+    return 0 if (ok_tabs == 12 and ok_core == total_core) else 1
+
+
 def main() -> int:
     """
     Función principal con manejo de errores en cada etapa.
@@ -362,6 +559,8 @@ def main() -> int:
         5. Login (tolerante a fallos de BD)
         6. MainWindow
     """
+    if "--self-test-imports" in sys.argv:
+        return _run_self_test_imports()
     # ── Crear QApplication PRIMERO (antes de cualquier widget o import de UI) ──
     # IMPORTANTE: QApplication debe existir antes de cualquier QMessageBox/QDialog
     from PyQt6.QtWidgets import QApplication, QMessageBox

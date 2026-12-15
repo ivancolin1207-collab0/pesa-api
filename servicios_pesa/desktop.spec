@@ -1,4 +1,10 @@
+import os
+import sys
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+
+_SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
+if _SPEC_DIR not in sys.path:
+    sys.path.insert(0, _SPEC_DIR)
 
 hidden_reportlab = collect_submodules('reportlab')
 datas_reportlab  = collect_data_files('reportlab')
@@ -13,10 +19,17 @@ hidden_models    = collect_submodules('models')
 
 all_hidden = sorted(list(set(
     hidden_ui + hidden_services + hidden_database + hidden_auth + hidden_models + hidden_reportlab + hidden_openpyxl + [
+        'config',
         'ui',
         'ui.theme',
         'ui.responsive',
         'ui.main_window',
+        'ui.tabs',
+        'ui.tabs.dashboard_tab',
+        'ui.tabs.informes_ajuste_tab',
+        'ui.tabs.kpi_calidad_tab',
+        'ui.tabs.kpi_global_tab',
+        'ui.tabs.mi_firma_tab',
         'ui.widgets',
         'ui.widgets.dashboard_widget',
         'ui.widgets.batch_generator_widget',
@@ -33,6 +46,15 @@ all_hidden = sorted(list(set(
         'ui.widgets.equipo_search_widget',
         'ui.widgets.re_form_widget',
         'ui.widgets.rma_form_widget',
+        'ui.widgets.captura_digital_dialog',
+        'ui.widgets.firma_widget',
+        'ui.widgets.informes_ajuste_tab',
+        'ui.widgets.kpi_calidad_tab',
+        'ui.widgets.kpi_charts',
+        'ui.widgets.kpi_global_tab',
+        'ui.widgets.organigrama_canvas',
+        'ui.widgets.basculas_celdas_tab',
+        'ui.widgets.patrones_pesas_tab',
         'ui.dialogs',
         'ui.dialogs.digital_service_dialog',
         'ui.dialogs.osob_digital_dialog',
@@ -40,6 +62,8 @@ all_hidden = sorted(list(set(
         'ui.dialogs.login_dialog',
         'ui.dialogs.modo_formato_dialog',
         'ui.dialogs.toma_digital_dialog',
+        'ui.dialogs.kpi_matriz_dialogs',
+        'ui.dialogs.admin_alertas_dialog',
         'services',
         'services.batch_pdf_generator',
         'services.folio_service',
@@ -48,6 +72,8 @@ all_hidden = sorted(list(set(
         'services.metrology',
         'services.catalog_cache',
         'services.os_pdf_generator',
+        'services.osocc_utils',
+        'services.file_naming',
         'services.pdf_generator',
         'services.pdf_router',
         'services.pdf_service',
@@ -60,28 +86,17 @@ all_hidden = sorted(list(set(
         'services.kpi_calidad_service',
         'services.kpi_global_service',
         'services.kpi_matriz_engine',
-        'kpi_telemetria_engine',
-        'kpi_global_pdf',
-        'kpi_matriz_export',
-        'ui.widgets.kpi_charts',
-        'ui.dialogs.kpi_matriz_dialogs',
         'services.entrenamiento_utils',
         'services.admin_alertas_service',
-        'ui.dialogs.admin_alertas_dialog',
         'services.tipo_servicio_rules',
         'services.http_client',
         'services.api_client',
         'services.ui_perf',
+        'kpi_telemetria_engine',
+        'kpi_global_pdf',
+        'kpi_matriz_export',
         'nom010_engine',
         'informe_ajuste_pdf',
-        'ui.widgets.informes_ajuste_tab',
-        'ui.widgets.kpi_calidad_tab',
-        'ui.tabs.kpi_calidad_tab',
-        'ui.widgets.kpi_global_tab',
-    'ui.widgets.organigrama_canvas',
-        'ui.tabs.kpi_global_tab',
-        'ui.widgets.basculas_celdas_tab',
-        'ui.widgets.patrones_pesas_tab',
         'database',
         'database.connection',
         'auth',
@@ -108,7 +123,7 @@ all_hidden = sorted(list(set(
 
 a = Analysis(
     ['main.py'],
-    pathex=['.'],
+    pathex=[_SPEC_DIR],
     binaries=[],
     datas=[
         ('Img', 'Img'),
@@ -123,7 +138,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['sqlalchemy', 'pandas', 'numpy', 'scipy', 'matplotlib'],
+    excludes=['sqlalchemy', 'pandas', 'numpy', 'scipy', 'matplotlib', 'servicios_pesa', 'pesa_api'],
     noarchive=False,
     optimize=0,
 )
