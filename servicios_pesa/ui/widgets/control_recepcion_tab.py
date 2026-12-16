@@ -46,6 +46,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -293,6 +294,47 @@ def _estado_descarga_fila(fila: dict[str, Any]) -> tuple[str, int, int]:
         return ("none", 0, len(con_pdf))
 
     return ("full", tot_con_pdf, tot_con_pdf) if row_dl else ("none", 0, tot_con_pdf)
+
+
+def clasificar_estado_descarga_grupo(grupo: dict[str, Any]) -> str:
+    """
+    Clasifica en tiempo real un grupo/orden de Control de Recepción:
+      - 'SIN_PDF': pdfs_disponibles == 0
+      - 'NO_DESCARGADA': pdfs_disponibles >= 1 y descargados == 0
+      - 'PARCIAL': lote con pdfs_disponibles >= 2 y 0 < descargados < pdfs_disponibles
+      - 'DESCARGADA': todos los PDFs disponibles descargados (o lote .zip descargado)
+    """
+    state_raw, desc_cnt, pdfs_disp = _estado_descarga_fila(grupo)
+    if pdfs_disp <= 0:
+        return "SIN_PDF"
+    if state_raw == "none" or desc_cnt <= 0:
+        return "NO_DESCARGADA"
+    if state_raw == "partial" and pdfs_disp > 1 and 0 < desc_cnt < pdfs_disp:
+        return "PARCIAL"
+    return "DESCARGADA"
+
+
+def _resumen_descarga_grupo(grupo: dict[str, Any]) -> tuple[str, int, int, list[dict[str, Any]]]:
+    """Retorna `(estado, descargados_count, pdfs_disponibles, folios_detalle_norm)`."""
+    state_raw, desc_cnt, pdfs_disp = _estado_descarga_fila(grupo)
+    folios_det, _ = _normalize_folios_detalle(grupo)
+    if pdfs_disp <= 0:
+        est = "SIN_PDF"
+    elif state_raw == "none" or desc_cnt <= 0:
+        est = "NO_DESCARGADA"
+    elif state_raw == "partial" and pdfs_disp > 1 and 0 < desc_cnt < pdfs_disp:
+        est = "PARCIAL"
+    else:
+        est = "DESCARGADA"
+    return (est, desc_cnt, pdfs_disp, folios_det)
+
+
+class _NoHScrollBody(QWidget):
+    """Contenedor interno para QScrollArea vertical que garantiza 0 desborde horizontal."""
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
 
 
 def _normalize_folios_detalle(fila: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
@@ -2537,12 +2579,26 @@ class ControlRecepcionTab(QWidget):
         self.setProperty("canvas", True)
 
         self._pool = QThreadPool.globalInstance()
-        self._active_view: str = "seguimiento"  # seguimiento | historial | facturas
+        self._active_view: str = "seguimiento"  # seguimiento | descargas | historial | facturas
         self._all_filas: list[dict[str, Any]] = []
         self._filtered_filas: list[dict[str, Any]] = []
         self._preset_fecha: str = "mes"  # hoy | semana | mes | todo
         self._criterio_fecha: str = "creacion"  # creacion | firmado
         self._active_kpi: str = ""       # "" | factura | cert_bs | confirmacion | escaneo
+        self._dl_filter: str = "todas"   # todas | por_descargar | descargadas | sin_pdf
+        self._desc_compact_pane: str = "pendientes"  # pendientes | descargadas
+        self._desc_incluir_parciales: bool = False
+        self._desc_bulk_downloading: bool = False
+        self._desc_pending_zip_items: list[tuple[dict[str, Any], list[str]]] = []
+        self._desc_counts: dict[str, int] = {
+            "todas": 0,
+            "no_descargadas": 0,
+            "parciales": 0,
+            "descargadas": 0,
+            "sin_pdf": 0,
+            "listos": 0,
+            "completas": 0,
+        }
         self._current_page: int = 1
         self._total_pages: int = 1
         self._loading: bool = False
@@ -2671,6 +2727,14 @@ class ControlRecepcionTab(QWidget):
         self._btn_view_seg.clicked.connect(lambda: self._switch_view("seguimiento"))
         sw_lay.addWidget(self._btn_view_seg)
 
+        self._btn_view_desc = QPushButton("Descargadas / No Descargadas")
+        self._btn_view_desc.setCheckable(True)
+        self._btn_view_desc.setChecked(False)
+        self._btn_view_desc.setFixedHeight(30)
+        self._btn_view_desc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_view_desc.clicked.connect(lambda: self._switch_view("descargas"))
+        sw_lay.addWidget(self._btn_view_desc)
+
         self._btn_view_hist = QPushButton("Historial de Descargas")
         self._btn_view_hist.setCheckable(True)
         self._btn_view_hist.setChecked(False)
@@ -2755,14 +2819,14 @@ class ControlRecepcionTab(QWidget):
         self._combo_tecnico.setFixedHeight(32)
         self._combo_tecnico.setMinimumWidth(165)
         self._combo_tecnico.addItem("Todos los responsables", "")
-        self._combo_tecnico.currentIndexChanged.connect(lambda _: self._apply_local_filters())
+        self._combo_tecnico.currentIndexChanged.connect(self._on_combo_tecnico_changed)
         fb.addWidget(self._combo_tecnico)
 
         self._inp_search = QLineEdit()
         self._inp_search.setFixedHeight(32)
         self._inp_search.setPlaceholderText("Buscar empresa, folio, servicio, factura...")
         self._inp_search.setClearButtonEnabled(True)
-        self._inp_search.textChanged.connect(lambda _: self._search_timer.start())
+        self._inp_search.textChanged.connect(self._on_seg_search_text_changed)
         fb.addWidget(self._inp_search, 1)
 
         root.addWidget(self._filter_bar)
@@ -2792,6 +2856,31 @@ class ControlRecepcionTab(QWidget):
 
         self._error_banner.hide()
         root.addWidget(self._error_banner)
+
+        # ── 3b-bis. Píldoras rápidas de estado de descarga + conteos en vivo ──
+        self._dl_filter_row = QFrame()
+        self._dl_filter_row.setObjectName("control_rec_dl_pills_bar")
+        dlf_lay = QHBoxLayout(self._dl_filter_row)
+        dlf_lay.setContentsMargins(2, 0, 2, 0)
+        dlf_lay.setSpacing(6)
+        self._dl_filter_btns: dict[str, QPushButton] = {}
+        for dk, dlbl in (
+            ("todas", "Todas (0)"),
+            ("por_descargar", "Por descargar (0)"),
+            ("descargadas", "✓ Descargadas (0)"),
+            ("sin_pdf", "Sin PDF (0)"),
+        ):
+            dbtn = QPushButton(dlbl)
+            dbtn.setProperty("pesa_skip_qss_adapt", True)
+            dbtn.setCheckable(True)
+            dbtn.setChecked(dk == self._dl_filter)
+            dbtn.setFixedHeight(28)
+            dbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dbtn.clicked.connect(lambda _=False, k=dk: self._set_dl_filter(k))
+            self._dl_filter_btns[dk] = dbtn
+            dlf_lay.addWidget(dbtn)
+        dlf_lay.addStretch(1)
+        root.addWidget(self._dl_filter_row)
 
         # ── 3c. Leyenda minimalista semántica + indicador de filtro KPI activo ─
         legend_row = QHBoxLayout()
@@ -3283,6 +3372,10 @@ class ControlRecepcionTab(QWidget):
 
         self._stacked.addWidget(self._page_facturas)
 
+        # Página 3: Apartado visual Descargadas / No Descargadas
+        self._page_descargas = self._build_descargas_page()
+        self._stacked.addWidget(self._page_descargas)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._distribute_column_widths()
@@ -3372,6 +3465,7 @@ class ControlRecepcionTab(QWidget):
         from ui.theme import PALETTE as _P
 
         if hasattr(self, "_view_switch_frame"):
+            pad_sw = "0 10px" if getattr(self, "_is_compact", False) else "0 14px"
             self._view_switch_frame.setStyleSheet(
                 f"QFrame#control_rec_view_switch {{"
                 f" background-color: {_P['surface_muted']};"
@@ -3381,6 +3475,7 @@ class ControlRecepcionTab(QWidget):
             )
             for v_key, v_btn in (
                 ("seguimiento", self._btn_view_seg),
+                ("descargas", getattr(self, "_btn_view_desc", None)),
                 ("historial", self._btn_view_hist),
                 ("facturas", getattr(self, "_btn_view_fact", None)),
             ):
@@ -3390,12 +3485,12 @@ class ControlRecepcionTab(QWidget):
                 if active:
                     v_btn.setStyleSheet(
                         f"QPushButton {{ background-color: {_P['brand_accent']}; color: #FFFFFF;"
-                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 700; padding: 0 14px; }}"
+                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 700; padding: {pad_sw}; }}"
                     )
                 else:
                     v_btn.setStyleSheet(
                         f"QPushButton {{ background-color: transparent; color: {_P['text_secondary']};"
-                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 600; padding: 0 14px; }}"
+                        f" border: none; border-radius: 7px; font-size: 12px; font-weight: 600; padding: {pad_sw}; }}"
                         f"QPushButton:hover {{ background-color: {_P['surface_hover']}; color: {_P['text_primary']}; }}"
                     )
 
@@ -3565,12 +3660,38 @@ class ControlRecepcionTab(QWidget):
                 f"<span style='color:{_P['sem_neutral_fg']}; font-weight:600;'>N/A</span> No aplica"
                 f"</span>"
             )
+        if hasattr(self, "_dl_filter_btns"):
+            for dk, dbtn in self._dl_filter_btns.items():
+                d_act = (dk == self._dl_filter)
+                if d_act:
+                    if dk == "descargadas":
+                        bg_p, fg_p, br_p = _P["sem_green_bg"], _P["sem_green_fg"], _P["sem_green_accent"]
+                    elif dk == "por_descargar":
+                        bg_p, fg_p, br_p = _P["sem_blue_bg"], _P["sem_blue_fg"], _P["sem_blue_accent"]
+                    elif dk == "sin_pdf":
+                        bg_p, fg_p, br_p = _P["sem_amber_bg"], _P["sem_amber_fg"], _P["sem_amber_accent"]
+                    else:
+                        bg_p, fg_p, br_p = _P["text_primary"], _P["surface"], _P["text_primary"]
+                    dbtn.setStyleSheet(
+                        f"QPushButton {{ background-color: {bg_p}; color: {fg_p};"
+                        f" border: 1px solid {br_p}; border-radius: 14px;"
+                        f" font-size: 11.5px; font-weight: 700; padding: 0 11px; }}"
+                    )
+                else:
+                    dbtn.setStyleSheet(
+                        f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_secondary']};"
+                        f" border: 1px solid {_P['border']}; border-radius: 14px;"
+                        f" font-size: 11.5px; font-weight: 600; padding: 0 11px; }}"
+                        f"QPushButton:hover {{ background-color: {_P['surface_hover']}; color: {_P['text_primary']}; }}"
+                    )
         if hasattr(self, "_lbl_active_kpi_badge"):
             self._sync_active_kpi_badge()
         if hasattr(self, "_table"):
             self._table.viewport().update()
         if hasattr(self, "_page_facturas"):
             self._apply_facturas_theme(is_dark)
+        if hasattr(self, "_page_descargas"):
+            self._apply_descargas_theme(is_dark)
 
     # ── Rango de fecha y carga asíncrona ──────────────────────────────────────
     def _get_date_range(self) -> tuple[Optional[str], Optional[str]]:
@@ -3589,8 +3710,56 @@ class ControlRecepcionTab(QWidget):
         self._preset_fecha = key
         for k, b in self._preset_btns.items():
             b.setChecked(k == key)
+        if hasattr(self, "_desc_preset_btns"):
+            for k, b in self._desc_preset_btns.items():
+                b.setChecked(k == key)
         self.apply_theme()
         self.refresh()
+
+    def _set_dl_filter(self, key: str) -> None:
+        valid = ("todas", "por_descargar", "descargadas", "sin_pdf")
+        self._dl_filter = key if key in valid else "todas"
+        if hasattr(self, "_dl_filter_btns"):
+            for dk, b in self._dl_filter_btns.items():
+                b.setChecked(dk == self._dl_filter)
+        self._current_page = 1
+        self.apply_theme()
+        self._apply_local_filters()
+
+    def _on_combo_tecnico_changed(self) -> None:
+        tec = str(self._combo_tecnico.currentData() or "")
+        if hasattr(self, "_desc_combo_tecnico"):
+            self._desc_combo_tecnico.blockSignals(True)
+            idx = self._desc_combo_tecnico.findData(tec)
+            self._desc_combo_tecnico.setCurrentIndex(idx if idx >= 0 else 0)
+            self._desc_combo_tecnico.blockSignals(False)
+        self._current_page = 1
+        self._apply_local_filters()
+
+    def _on_desc_combo_tecnico_changed(self) -> None:
+        if not hasattr(self, "_desc_combo_tecnico"):
+            return
+        tec = str(self._desc_combo_tecnico.currentData() or "")
+        self._combo_tecnico.blockSignals(True)
+        idx = self._combo_tecnico.findData(tec)
+        self._combo_tecnico.setCurrentIndex(idx if idx >= 0 else 0)
+        self._combo_tecnico.blockSignals(False)
+        self._current_page = 1
+        self._apply_local_filters()
+
+    def _on_seg_search_text_changed(self, txt: str) -> None:
+        if hasattr(self, "_desc_inp_search") and self._desc_inp_search.text() != txt:
+            self._desc_inp_search.blockSignals(True)
+            self._desc_inp_search.setText(txt)
+            self._desc_inp_search.blockSignals(False)
+        self._search_timer.start()
+
+    def _on_desc_search_text_changed(self, txt: str) -> None:
+        if self._inp_search.text() != txt:
+            self._inp_search.blockSignals(True)
+            self._inp_search.setText(txt)
+            self._inp_search.blockSignals(False)
+        self._search_timer.start()
 
     def _sync_active_kpi_badge(self) -> None:
         from ui.theme import PALETTE as _P
@@ -3666,16 +3835,20 @@ class ControlRecepcionTab(QWidget):
             self._error_banner.hide()
             self._error_banner.setToolTip("")
 
-        # Actualizar combo de responsables preservando selección
+        # Actualizar combo de responsables preservando selección en ambas sub-vistas
         cur_tec = self._combo_tecnico.currentData() or ""
-        self._combo_tecnico.blockSignals(True)
-        self._combo_tecnico.clear()
-        self._combo_tecnico.addItem("Todos los responsables", "")
-        for t in (data.get("tecnicos") or data.get("responsables") or []):
-            self._combo_tecnico.addItem(str(t), str(t))
-        idx = self._combo_tecnico.findData(cur_tec)
-        self._combo_tecnico.setCurrentIndex(idx if idx >= 0 else 0)
-        self._combo_tecnico.blockSignals(False)
+        tec_list = [str(t) for t in (data.get("tecnicos") or data.get("responsables") or [])]
+        for cmb in (self._combo_tecnico, getattr(self, "_desc_combo_tecnico", None)):
+            if cmb is None:
+                continue
+            cmb.blockSignals(True)
+            cmb.clear()
+            cmb.addItem("Todos los responsables", "")
+            for t in tec_list:
+                cmb.addItem(t, t)
+            idx = cmb.findData(cur_tec)
+            cmb.setCurrentIndex(idx if idx >= 0 else 0)
+            cmb.blockSignals(False)
 
         self._update_kpis(data.get("kpis") or calcular_kpis_control_recepcion(self._all_filas))
         self._current_page = 1
@@ -3727,25 +3900,81 @@ class ControlRecepcionTab(QWidget):
         self._kpi_cards["confirmacion"].set_value(kpis.get("sin_confirmar_os", 0))
         self._kpi_cards["escaneo"].set_value(kpis.get("faltan_escaneo", 0))
 
-    def _apply_local_filters(self) -> None:
+    def _apply_local_filters(self, *, preserve_page: bool = False) -> None:
         q = self._inp_search.text().strip()
         solo_pend = self._chk_solo_pend.isChecked()
         tec = str(self._combo_tecnico.currentData() or "")
-        self._filtered_filas = filtrar_filas_control_recepcion(
+        base_filas = filtrar_filas_control_recepcion(
             self._all_filas,
             q=q,
             solo_pendientes=solo_pend,
             tecnico=tec,
             kpi_filter=self._active_kpi,
         )
+        c_por_desc = 0
+        c_desc = 0
+        c_sin_pdf = 0
+        out_dl: list[dict[str, Any]] = []
+        for f in base_filas:
+            est = clasificar_estado_descarga_grupo(f)
+            if est == "NO_DESCARGADA":
+                c_por_desc += 1
+            elif est in ("DESCARGADA", "PARCIAL"):
+                c_desc += 1
+            else:
+                c_sin_pdf += 1
+
+            if self._dl_filter == "por_descargar" and est != "NO_DESCARGADA":
+                continue
+            if self._dl_filter == "descargadas" and est not in ("DESCARGADA", "PARCIAL"):
+                continue
+            if self._dl_filter == "sin_pdf" and est != "SIN_PDF":
+                continue
+            out_dl.append(f)
+
+        if hasattr(self, "_dl_filter_btns"):
+            labels_cnt = {
+                "todas": f"Todas ({len(base_filas)})",
+                "por_descargar": f"Por descargar ({c_por_desc})",
+                "descargadas": f"✓ Descargadas ({c_desc})",
+                "sin_pdf": f"Sin PDF ({c_sin_pdf})",
+            }
+            for dk, txt_lbl in labels_cnt.items():
+                btn_dl = self._dl_filter_btns.get(dk)
+                if btn_dl is not None:
+                    btn_dl.setText(txt_lbl)
+
+        self._filtered_filas = out_dl
         self._total_pages = max(1, math.ceil(len(self._filtered_filas) / self.PAGE_SIZE))
-        if self._current_page > self._total_pages:
+        if not preserve_page:
+            if self._current_page > self._total_pages:
+                self._current_page = self._total_pages
+        elif self._current_page > self._total_pages:
             self._current_page = self._total_pages
+        if self._current_page < 1:
+            self._current_page = 1
         self._render_current_page()
+        self._render_descargas_board()
 
     def set_filas_for_test(self, filas: list[dict[str, Any]]) -> None:
         """Permite inyectar filas en pruebas offscreen sin conexión a PostgreSQL."""
         self._all_filas = list(filas)
+        tecs: list[str] = []
+        seen_t: set[str] = set()
+        for f in self._all_filas:
+            rn = str(f.get("responsable") or "").strip()
+            if rn and rn.lower() not in seen_t:
+                seen_t.add(rn.lower())
+                tecs.append(rn)
+        for cmb in (self._combo_tecnico, getattr(self, "_desc_combo_tecnico", None)):
+            if cmb is None:
+                continue
+            cmb.blockSignals(True)
+            cmb.clear()
+            cmb.addItem("Todos los responsables", "")
+            for t in sorted(tecs):
+                cmb.addItem(t, t)
+            cmb.blockSignals(False)
         self._update_kpis(calcular_kpis_control_recepcion(self._all_filas))
         self._current_page = 1
         self._apply_local_filters()
@@ -4236,8 +4465,8 @@ class ControlRecepcionTab(QWidget):
         self._swr_cache.clear()
         self._last_cache_key = None
         self._hist_swr_cache.clear()
-        if touched and hasattr(self, "_table"):
-            self._render_current_page()
+        if touched:
+            self._apply_local_filters(preserve_page=True)
 
     def _on_descarga_trace_updated(
         self,
@@ -4278,7 +4507,7 @@ class ControlRecepcionTab(QWidget):
         self._hist_swr_cache.clear()
         if saved_filename:
             self._lbl_status.setText(f"✓ Guardado {saved_filename}")
-        self._render_current_page()
+        self._apply_local_filters(preserve_page=True)
         self._table.viewport().update()
         if self._active_view == "historial":
             self.refresh_historial(force_network=True)
@@ -4427,10 +4656,14 @@ class ControlRecepcionTab(QWidget):
             target, idx = "historial", 1
         elif view == "facturas":
             target, idx = "facturas", 2
+        elif view == "descargas":
+            target, idx = "descargas", 3
         else:
             target, idx = "seguimiento", 0
         self._active_view = target
         self._btn_view_seg.setChecked(target == "seguimiento")
+        if hasattr(self, "_btn_view_desc"):
+            self._btn_view_desc.setChecked(target == "descargas")
         self._btn_view_hist.setChecked(target == "historial")
         if hasattr(self, "_btn_view_fact"):
             self._btn_view_fact.setChecked(target == "facturas")
@@ -4441,6 +4674,9 @@ class ControlRecepcionTab(QWidget):
             self.refresh_historial()
         elif target == "facturas" and auto_refresh:
             self.refresh_facturas()
+        elif target == "descargas":
+            self._render_descargas_board()
+            self._sync_desc_responsive_layout()
 
     def abrir_historial_para_fila(self, fila: dict[str, Any]) -> None:
         folios_list = [str(f).strip() for f in (fila.get("folios_lista") or []) if str(f).strip()]
@@ -5018,10 +5254,17 @@ class ControlRecepcionTab(QWidget):
 
     @staticmethod
     def _clear_layout_recursive(lay) -> None:
+        if lay is None:
+            return
         while lay.count():
             child = lay.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
+            if child is None:
+                continue
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
             elif child.layout() is not None:
                 ControlRecepcionTab._clear_layout_recursive(child.layout())
 
@@ -5509,4 +5752,837 @@ class ControlRecepcionTab(QWidget):
         if hasattr(self, "_fact_splitter") and self._fact_splitter is not None:
             self._fact_splitter.setSizes([680, 410] if is_compact else [720, 480])
 
+        if hasattr(self, "_desc_fb_lay") and self._desc_fb_lay is not None:
+            self._desc_fb_lay.setContentsMargins(8 if is_compact else 12, 6 if is_compact else 8, 8 if is_compact else 12, 6 if is_compact else 8)
+            self._desc_fb_lay.setSpacing(6 if is_compact else 8)
+        if hasattr(self, "_desc_combo_tecnico") and self._desc_combo_tecnico is not None:
+            self._desc_combo_tecnico.setMinimumWidth(130 if is_compact else 160)
+        self._sync_desc_responsive_layout()
+
         self._distribute_column_widths()
+
+    # ── Sub-vista Descargadas / No Descargadas ───────────────────────────────
+    def _build_descargas_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(10)
+
+        # Barra de filtros sincronizada (Periodo, Responsable, Buscador, Parciales)
+        self._desc_filter_bar = QFrame()
+        self._desc_filter_bar.setObjectName("desc_rec_filter_bar")
+        dfb = QHBoxLayout(self._desc_filter_bar)
+        self._desc_fb_lay = dfb
+        dfb.setContentsMargins(12, 8, 12, 8)
+        dfb.setSpacing(8)
+
+        self._desc_preset_btns: dict[str, QPushButton] = {}
+        for key, lbl in (("hoy", "Hoy"), ("semana", "Esta Semana"), ("mes", "Este Mes"), ("todo", "Todo")):
+            b = QPushButton(lbl)
+            b.setProperty("pesa_skip_qss_adapt", True)
+            b.setCheckable(True)
+            b.setChecked(key == self._preset_fecha)
+            b.setFixedHeight(30)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self._on_preset_clicked(k))
+            self._desc_preset_btns[key] = b
+            dfb.addWidget(b)
+
+        self._desc_combo_tecnico = QComboBox()
+        self._desc_combo_tecnico.setFixedHeight(30)
+        self._desc_combo_tecnico.setMinimumWidth(160)
+        self._desc_combo_tecnico.addItem("Todos los responsables", "")
+        self._desc_combo_tecnico.currentIndexChanged.connect(self._on_desc_combo_tecnico_changed)
+        dfb.addWidget(self._desc_combo_tecnico)
+
+        self._desc_inp_search = QLineEdit()
+        self._desc_inp_search.setFixedHeight(30)
+        self._desc_inp_search.setPlaceholderText("Buscar empresa, folio, servicio...")
+        self._desc_inp_search.setClearButtonEnabled(True)
+        self._desc_inp_search.textChanged.connect(self._on_desc_search_text_changed)
+        dfb.addWidget(self._desc_inp_search, 1)
+
+        self._chk_desc_incluir_parciales = QCheckBox("Incluir parciales")
+        self._chk_desc_incluir_parciales.setToolTip(
+            "Incluye lotes con descarga parcial (X/Y) también en No Descargadas para completar los PDFs faltantes."
+        )
+        self._chk_desc_incluir_parciales.toggled.connect(self._on_desc_incluir_parciales_changed)
+        dfb.addWidget(self._chk_desc_incluir_parciales)
+        lay.addWidget(self._desc_filter_bar)
+
+        # Barra superior de progreso + sin PDF + descarga masiva .zip
+        self._desc_progress_card = QFrame()
+        self._desc_progress_card.setObjectName("desc_rec_progress_card")
+        pc_lay = QHBoxLayout(self._desc_progress_card)
+        pc_lay.setContentsMargins(14, 10, 14, 10)
+        pc_lay.setSpacing(14)
+
+        p_left = QVBoxLayout()
+        p_left.setSpacing(6)
+        p_top = QHBoxLayout()
+        p_top.setSpacing(8)
+        self._lbl_desc_progress = QLabel("0 de 0 grupos listos ya descargados · 0%")
+        self._lbl_desc_progress.setMinimumWidth(0)
+        self._lbl_desc_progress.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_desc_progress.setWordWrap(True)
+        p_top.addWidget(self._lbl_desc_progress, 1)
+
+        self._btn_desc_sin_pdf = QPushButton("0 sin PDF aún")
+        self._btn_desc_sin_pdf.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_desc_sin_pdf.setFixedHeight(24)
+        self._btn_desc_sin_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_desc_sin_pdf.setToolTip("Clic para ver en Seguimiento Operativo los registros que aún no tienen PDF")
+        self._btn_desc_sin_pdf.clicked.connect(self._on_desc_sin_pdf_clicked)
+        self._btn_desc_sin_pdf.hide()
+        p_top.addWidget(self._btn_desc_sin_pdf)
+        p_left.addLayout(p_top)
+
+        self._desc_progress_bar = QProgressBar()
+        self._desc_progress_bar.setRange(0, 100)
+        self._desc_progress_bar.setValue(0)
+        self._desc_progress_bar.setFixedHeight(8)
+        self._desc_progress_bar.setTextVisible(False)
+        p_left.addWidget(self._desc_progress_bar)
+        pc_lay.addLayout(p_left, 1)
+
+        self._btn_desc_all_zip = QPushButton("Descargar todos los pendientes (.zip)")
+        self._btn_desc_all_zip.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_desc_all_zip.setFixedHeight(34)
+        self._btn_desc_all_zip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_desc_all_zip.clicked.connect(self._on_download_all_pendientes_zip)
+        pc_lay.addWidget(self._btn_desc_all_zip)
+        lay.addWidget(self._desc_progress_card)
+
+        # Toggle compacto para pantallas < 1380 px (oculta en STANDARD/ULTRAWIDE)
+        self._desc_compact_switch = QFrame()
+        self._desc_compact_switch.setObjectName("desc_rec_compact_switch")
+        csw_lay = QHBoxLayout(self._desc_compact_switch)
+        csw_lay.setContentsMargins(4, 4, 4, 4)
+        csw_lay.setSpacing(6)
+        self._btn_desc_tab_pend = QPushButton("No Descargadas (0)")
+        self._btn_desc_tab_pend.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_desc_tab_pend.setCheckable(True)
+        self._btn_desc_tab_pend.setChecked(True)
+        self._btn_desc_tab_pend.setFixedHeight(28)
+        self._btn_desc_tab_pend.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_desc_tab_pend.clicked.connect(lambda: self._on_desc_compact_pane_clicked("pendientes"))
+        csw_lay.addWidget(self._btn_desc_tab_pend, 1)
+
+        self._btn_desc_tab_done = QPushButton("✓ Descargadas (0)")
+        self._btn_desc_tab_done.setProperty("pesa_skip_qss_adapt", True)
+        self._btn_desc_tab_done.setCheckable(True)
+        self._btn_desc_tab_done.setChecked(False)
+        self._btn_desc_tab_done.setFixedHeight(28)
+        self._btn_desc_tab_done.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_desc_tab_done.clicked.connect(lambda: self._on_desc_compact_pane_clicked("descargadas"))
+        csw_lay.addWidget(self._btn_desc_tab_done, 1)
+        self._desc_compact_switch.hide()
+        lay.addWidget(self._desc_compact_switch)
+
+        # Workspace Split 50% / 50%: Izquierda No Descargadas | Derecha ✓ Descargadas
+        self._desc_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._desc_splitter.setChildrenCollapsible(False)
+        self._desc_splitter.setHandleWidth(10)
+
+        # ── Panel Izquierdo: No Descargadas ────────────────────────────────────
+        self._desc_left_pane = QFrame()
+        self._desc_left_pane.setObjectName("desc_rec_left_pane")
+        self._desc_left_pane.setMinimumWidth(0)
+        lp_lay = QVBoxLayout(self._desc_left_pane)
+        lp_lay.setContentsMargins(12, 10, 12, 10)
+        lp_lay.setSpacing(8)
+
+        lh_row = QHBoxLayout()
+        lh_row.setSpacing(8)
+        self._desc_left_dot = QFrame()
+        self._desc_left_dot.setFixedSize(8, 8)
+        lh_row.addWidget(self._desc_left_dot)
+        self._lbl_desc_left_title = QLabel("No Descargadas")
+        self._lbl_desc_left_title.setMinimumWidth(0)
+        lh_row.addWidget(self._lbl_desc_left_title)
+        self._lbl_desc_left_cnt = QLabel("0")
+        self._lbl_desc_left_cnt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_desc_left_cnt.setFixedHeight(22)
+        lh_row.addWidget(self._lbl_desc_left_cnt)
+        lh_row.addStretch(1)
+        self._lbl_desc_left_sub = QLabel("PDF listo pendiente por bajar")
+        self._lbl_desc_left_sub.setMinimumWidth(0)
+        lh_row.addWidget(self._lbl_desc_left_sub)
+        lp_lay.addLayout(lh_row)
+
+        self._desc_left_scroll = QScrollArea()
+        self._desc_left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._desc_left_scroll.setWidgetResizable(True)
+        self._desc_left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_body = _NoHScrollBody()
+        left_body.setStyleSheet("background: transparent;")
+        self._desc_left_lay = QVBoxLayout(left_body)
+        self._desc_left_lay.setContentsMargins(0, 2, 2, 4)
+        self._desc_left_lay.setSpacing(8)
+        self._desc_left_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._desc_left_scroll.setWidget(left_body)
+        lp_lay.addWidget(self._desc_left_scroll, 1)
+
+        # ── Panel Derecho: ✓ Descargadas ──────────────────────────────────────
+        self._desc_right_pane = QFrame()
+        self._desc_right_pane.setObjectName("desc_rec_right_pane")
+        self._desc_right_pane.setMinimumWidth(0)
+        rp_lay = QVBoxLayout(self._desc_right_pane)
+        rp_lay.setContentsMargins(12, 10, 12, 10)
+        rp_lay.setSpacing(8)
+
+        rh_row = QHBoxLayout()
+        rh_row.setSpacing(8)
+        self._desc_right_dot = QFrame()
+        self._desc_right_dot.setFixedSize(8, 8)
+        rh_row.addWidget(self._desc_right_dot)
+        self._lbl_desc_right_title = QLabel("✓ Descargadas")
+        self._lbl_desc_right_title.setMinimumWidth(0)
+        rh_row.addWidget(self._lbl_desc_right_title)
+        self._lbl_desc_right_cnt = QLabel("0")
+        self._lbl_desc_right_cnt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_desc_right_cnt.setFixedHeight(22)
+        rh_row.addWidget(self._lbl_desc_right_cnt)
+        rh_row.addStretch(1)
+        self._lbl_desc_right_sub = QLabel("Fecha, hora y usuario")
+        self._lbl_desc_right_sub.setMinimumWidth(0)
+        rh_row.addWidget(self._lbl_desc_right_sub)
+        rp_lay.addLayout(rh_row)
+
+        self._desc_right_scroll = QScrollArea()
+        self._desc_right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._desc_right_scroll.setWidgetResizable(True)
+        self._desc_right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_body = _NoHScrollBody()
+        right_body.setStyleSheet("background: transparent;")
+        self._desc_right_lay = QVBoxLayout(right_body)
+        self._desc_right_lay.setContentsMargins(0, 2, 2, 4)
+        self._desc_right_lay.setSpacing(8)
+        self._desc_right_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._desc_right_scroll.setWidget(right_body)
+        rp_lay.addWidget(self._desc_right_scroll, 1)
+
+        self._desc_splitter.addWidget(self._desc_left_pane)
+        self._desc_splitter.addWidget(self._desc_right_pane)
+        self._desc_splitter.setStretchFactor(0, 1)
+        self._desc_splitter.setStretchFactor(1, 1)
+        self._desc_splitter.setSizes([560, 560])
+        lay.addWidget(self._desc_splitter, 1)
+        return page
+
+    def _on_desc_compact_pane_clicked(self, pane: str) -> None:
+        self._desc_compact_pane = "descargadas" if pane == "descargadas" else "pendientes"
+        if hasattr(self, "_btn_desc_tab_pend"):
+            self._btn_desc_tab_pend.setChecked(self._desc_compact_pane == "pendientes")
+        if hasattr(self, "_btn_desc_tab_done"):
+            self._btn_desc_tab_done.setChecked(self._desc_compact_pane == "descargadas")
+        self._sync_desc_responsive_layout()
+        self._apply_descargas_theme()
+
+    def _on_desc_incluir_parciales_changed(self, checked: bool) -> None:
+        self._desc_incluir_parciales = bool(checked)
+        self._render_descargas_board()
+
+    def _on_desc_sin_pdf_clicked(self) -> None:
+        self._set_dl_filter("sin_pdf")
+        self._switch_view("seguimiento", auto_refresh=False)
+
+    def _sync_desc_responsive_layout(self) -> None:
+        if not hasattr(self, "_desc_splitter") or self._desc_splitter is None:
+            return
+        is_c = bool(getattr(self, "_is_compact", False))
+        if hasattr(self, "_desc_compact_switch"):
+            self._desc_compact_switch.setVisible(is_c)
+        if is_c:
+            show_pend = (self._desc_compact_pane != "descargadas")
+            self._desc_left_pane.setVisible(show_pend)
+            self._desc_right_pane.setVisible(not show_pend)
+        else:
+            self._desc_left_pane.setVisible(True)
+            self._desc_right_pane.setVisible(True)
+            tot_w = max(900, self._desc_splitter.width() or 1120)
+            self._desc_splitter.setSizes([tot_w // 2, tot_w - (tot_w // 2)])
+
+    def _apply_descargas_theme(self, is_dark: bool = False) -> None:
+        from ui.theme import PALETTE as _P
+
+        if not hasattr(self, "_desc_filter_bar"):
+            return
+        self._desc_filter_bar.setStyleSheet(
+            f"QFrame#desc_rec_filter_bar {{"
+            f" background-color: {_P['surface']}; border: 1px solid {_P['border']}; border-radius: 10px; }}"
+        )
+        for key, btn in self._desc_preset_btns.items():
+            active = (key == self._preset_fecha)
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['brand_accent']}; color: #FFFFFF;"
+                    f" border: 1px solid {_P['brand_accent']}; border-radius: 7px; font-size: 12px; font-weight: 700; padding: 0 11px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']};"
+                    f" border: 1px solid {_P['border']}; border-radius: 7px; font-size: 12px; font-weight: 600; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+                )
+        self._desc_progress_card.setStyleSheet(
+            f"QFrame#desc_rec_progress_card {{"
+            f" background-color: {_P['surface']}; border: 1px solid {_P['border']}; border-radius: 10px; }}"
+        )
+        self._lbl_desc_progress.setStyleSheet(
+            f"color: {_P['text_primary']}; font-size: 12.5px; font-weight: 700; background: transparent; border: none;"
+        )
+        self._btn_desc_sin_pdf.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_secondary']};"
+            f" border: 1px solid {_P['border']}; border-radius: 12px; font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+            f"QPushButton:hover {{ background-color: {_P['surface_hover']}; color: {_P['text_primary']}; }}"
+        )
+        pct_now = int(self._desc_progress_bar.value() or 0)
+        chunk_col = _P["dl_bar_accent"] if pct_now >= 75 else _P["sem_amber_accent"]
+        self._desc_progress_bar.setStyleSheet(
+            f"QProgressBar {{ background-color: {_P['surface_muted']}; border: none; border-radius: 4px; }}"
+            f"QProgressBar::chunk {{ background-color: {chunk_col}; border-radius: 4px; }}"
+        )
+        self._btn_desc_all_zip.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_primary']};"
+            f" border: 1px solid {_P['border_strong']}; border-radius: 8px; font-size: 12px; font-weight: 600; padding: 0 14px; }}"
+            f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+            f"QPushButton:disabled {{ background-color: {_P['surface_muted']}; color: {_P['text_tertiary']}; border-color: {_P['border']}; }}"
+        )
+        self._desc_compact_switch.setStyleSheet(
+            f"QFrame#desc_rec_compact_switch {{"
+            f" background-color: {_P['surface_muted']}; border: 1px solid {_P['border']}; border-radius: 8px; }}"
+        )
+        for p_key, p_btn in (("pendientes", self._btn_desc_tab_pend), ("descargadas", self._btn_desc_tab_done)):
+            is_act = (p_key == self._desc_compact_pane)
+            if is_act:
+                bg_c = _P["dl_bar_accent"] if p_key == "descargadas" else _P["brand_accent"]
+                p_btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {bg_c}; color: #FFFFFF; border: none; border-radius: 6px; font-size: 12px; font-weight: 700; }}"
+                )
+            else:
+                p_btn.setStyleSheet(
+                    f"QPushButton {{ background-color: transparent; color: {_P['text_secondary']}; border: none; border-radius: 6px; font-size: 12px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background-color: {_P['surface_hover']}; color: {_P['text_primary']}; }}"
+                )
+
+        self._desc_left_pane.setStyleSheet(
+            f"QFrame#desc_rec_left_pane {{"
+            f" background-color: {_P['surface']}; border: 1px solid {_P['border']}; border-radius: 10px; }}"
+        )
+        self._desc_right_pane.setStyleSheet(
+            f"QFrame#desc_rec_right_pane {{"
+            f" background-color: {_P['surface']}; border: 1px solid {_P['border']}; border-radius: 10px; }}"
+        )
+        self._desc_left_dot.setStyleSheet(f"background-color: {_P['sem_blue_accent']}; border-radius: 4px; border: none;")
+        self._desc_right_dot.setStyleSheet(f"background-color: {_P['dl_bar_accent']}; border-radius: 4px; border: none;")
+        self._lbl_desc_left_title.setStyleSheet(f"color: {_P['text_primary']}; font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        self._lbl_desc_right_title.setStyleSheet(f"color: {_P['dl_meta_fg']}; font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        self._lbl_desc_left_cnt.setStyleSheet(
+            f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']}; border-radius: 11px; padding: 0 9px; font-size: 11.5px; font-weight: 700;"
+        )
+        self._lbl_desc_right_cnt.setStyleSheet(
+            f"background-color: {_P['sem_green_bg']}; color: {_P['sem_green_fg']}; border-radius: 11px; padding: 0 9px; font-size: 11.5px; font-weight: 700;"
+        )
+        self._lbl_desc_left_sub.setStyleSheet(f"color: {_P['text_secondary']}; font-size: 11px; background: transparent; border: none;")
+        self._lbl_desc_right_sub.setStyleSheet(f"color: {_P['text_secondary']}; font-size: 11px; background: transparent; border: none;")
+        self._render_descargas_board()
+
+    def _render_descargas_board(self) -> None:
+        if not hasattr(self, "_desc_left_lay") or not hasattr(self, "_desc_right_lay"):
+            return
+        from ui.theme import PALETTE as _P
+
+        q = self._inp_search.text().strip()
+        tec = str(self._combo_tecnico.currentData() or "")
+        base_rows = filtrar_filas_control_recepcion(
+            self._all_filas,
+            q=q,
+            solo_pendientes=False,
+            tecnico=tec,
+            kpi_filter="",
+        )
+
+        pendientes: list[tuple[dict[str, Any], str, int, int, list[dict[str, Any]]]] = []
+        descargadas: list[tuple[dict[str, Any], str, int, int, list[dict[str, Any]]]] = []
+        no_desc_cnt = 0
+        parciales_cnt = 0
+        completas_cnt = 0
+        sin_pdf_cnt = 0
+
+        for f in base_rows:
+            est, desc_cnt, pdfs_disp, dets = _resumen_descarga_grupo(f)
+            if est == "SIN_PDF":
+                sin_pdf_cnt += 1
+            elif est == "NO_DESCARGADA":
+                no_desc_cnt += 1
+                pendientes.append((f, est, desc_cnt, pdfs_disp, dets))
+            elif est == "PARCIAL":
+                parciales_cnt += 1
+                descargadas.append((f, est, desc_cnt, pdfs_disp, dets))
+                if self._desc_incluir_parciales:
+                    pendientes.append((f, est, desc_cnt, pdfs_disp, dets))
+            else:
+                completas_cnt += 1
+                descargadas.append((f, est, desc_cnt, pdfs_disp, dets))
+
+        def _sort_pend_key(tup):
+            f = tup[0]
+            return (
+                str(f.get("firmado_at") or f.get("fecha") or f.get("creado_at") or ""),
+                str(f.get("grupo_key") or ""),
+            )
+
+        def _sort_done_key(tup):
+            f = tup[0]
+            return (
+                str(f.get("ultimo_descargado_at") or f.get("fecha") or ""),
+                str(f.get("grupo_key") or ""),
+            )
+
+        pendientes.sort(key=_sort_pend_key, reverse=True)
+        descargadas.sort(key=_sort_done_key, reverse=True)
+
+        listos_cnt = no_desc_cnt + parciales_cnt + completas_cnt
+        pct = int(round((completas_cnt / listos_cnt) * 100)) if listos_cnt > 0 else 0
+        self._desc_counts = {
+            "todas": len(base_rows),
+            "no_descargadas": no_desc_cnt,
+            "parciales": parciales_cnt,
+            "descargadas": len(descargadas),
+            "sin_pdf": sin_pdf_cnt,
+            "listos": listos_cnt,
+            "completas": completas_cnt,
+            "pendientes_panel": len(pendientes),
+        }
+
+        prog_txt = f"{completas_cnt} de {listos_cnt} grupos listos ya descargados · {pct}%"
+        if parciales_cnt > 0:
+            prog_txt += f"  ·  {parciales_cnt} parcial(es)"
+        self._lbl_desc_progress.setText(prog_txt)
+        self._desc_progress_bar.setValue(pct)
+        chunk_col = _P["dl_bar_accent"] if pct >= 75 else _P["sem_amber_accent"]
+        self._desc_progress_bar.setStyleSheet(
+            f"QProgressBar {{ background-color: {_P['surface_muted']}; border: none; border-radius: 4px; }}"
+            f"QProgressBar::chunk {{ background-color: {chunk_col}; border-radius: 4px; }}"
+        )
+
+        self._btn_desc_sin_pdf.setVisible(sin_pdf_cnt > 0)
+        if sin_pdf_cnt > 0:
+            self._btn_desc_sin_pdf.setText(f"{sin_pdf_cnt} sin PDF aún · Ver en Seguimiento")
+
+        self._lbl_desc_left_cnt.setText(str(len(pendientes)))
+        self._lbl_desc_right_cnt.setText(str(len(descargadas)))
+        self._btn_desc_tab_pend.setText(f"No Descargadas ({len(pendientes)})")
+        self._btn_desc_tab_done.setText(f"✓ Descargadas ({len(descargadas)})")
+
+        # Recolectar folios pendientes reales para "Descargar todos los pendientes (.zip)"
+        zip_items: list[tuple[dict[str, Any], list[str]]] = []
+        tot_pdfs_pend = 0
+        for f, est, _d_cnt, _p_disp, dets in pendientes:
+            con_pdf = [d for d in dets if isinstance(d, dict) and d.get("tiene_pdf") and str(d.get("folio") or "").strip()]
+            if est == "PARCIAL":
+                pend_fls = [
+                    str(d.get("folio") or "").strip()
+                    for d in con_pdf
+                    if not (
+                        int(d.get("total_descargas") or 0) > 0
+                        or bool(str(d.get("ultimo_descargado_at") or "").strip())
+                        or bool(d.get("fue_descargado"))
+                    )
+                ]
+            else:
+                pend_fls = [str(d.get("folio") or "").strip() for d in con_pdf]
+                if not pend_fls:
+                    pend_fls = [str(x).strip() for x in (f.get("folios_lista") or []) if str(x).strip()]
+            if pend_fls:
+                zip_items.append((f, pend_fls))
+                tot_pdfs_pend += len(pend_fls)
+
+        self._desc_pending_zip_items = zip_items
+        if tot_pdfs_pend > 0 and not self._desc_bulk_downloading:
+            self._btn_desc_all_zip.setEnabled(True)
+            self._btn_desc_all_zip.setText(f"Descargar todos los pendientes (.zip · {tot_pdfs_pend})")
+        else:
+            self._btn_desc_all_zip.setEnabled(False)
+            self._btn_desc_all_zip.setText(
+                "✓ Todo lo listo del periodo ya fue descargado" if listos_cnt > 0 else "Sin pendientes por descargar"
+            )
+
+        # Renderizar panel izquierdo
+        self._desc_left_scroll.setUpdatesEnabled(False)
+        try:
+            self._clear_layout_recursive(self._desc_left_lay)
+            if not pendientes:
+                empty_l = QLabel("✓ Sin descargas pendientes en este periodo.")
+                empty_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_l.setWordWrap(True)
+                empty_l.setStyleSheet(
+                    f"color: {_P['dl_meta_fg']}; background-color: {_P['dl_row_bg']};"
+                    f" border: 1px solid {_P['border']}; border-radius: 9px; padding: 26px 14px; font-size: 12.5px; font-weight: 600;"
+                )
+                self._desc_left_lay.addWidget(empty_l)
+            else:
+                for f, est, desc_cnt, pdfs_disp, dets in pendientes:
+                    self._desc_left_lay.addWidget(
+                        self._build_desc_card_pendiente(f, est, desc_cnt, pdfs_disp, dets)
+                    )
+        finally:
+            self._desc_left_scroll.setUpdatesEnabled(True)
+
+        # Renderizar panel derecho
+        self._desc_right_scroll.setUpdatesEnabled(False)
+        try:
+            self._clear_layout_recursive(self._desc_right_lay)
+            if not descargadas:
+                empty_r = QLabel("Aún no hay archivos descargados en este periodo.")
+                empty_r.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_r.setWordWrap(True)
+                empty_r.setStyleSheet(
+                    f"color: {_P['text_secondary']}; background-color: {_P['surface_elevated']};"
+                    f" border: 1px solid {_P['border']}; border-radius: 9px; padding: 26px 14px; font-size: 12.5px;"
+                )
+                self._desc_right_lay.addWidget(empty_r)
+            else:
+                for f, est, desc_cnt, pdfs_disp, dets in descargadas:
+                    self._desc_right_lay.addWidget(
+                        self._build_desc_card_descargada(f, est, desc_cnt, pdfs_disp, dets)
+                    )
+        finally:
+            self._desc_right_scroll.setUpdatesEnabled(True)
+
+    def _build_desc_card_pendiente(
+        self,
+        fila: dict[str, Any],
+        estado: str,
+        desc_cnt: int,
+        pdfs_disp: int,
+        folios_det: list[dict[str, Any]],
+    ) -> QFrame:
+        from ui.theme import PALETTE as _P
+
+        card = QFrame()
+        card.setObjectName("desc_item_pend")
+        card.setMinimumWidth(0)
+        card.setStyleSheet(
+            f"QFrame#desc_item_pend {{"
+            f" background-color: {_P['surface_elevated']};"
+            f" border: 1px solid {_P['border']};"
+            f" border-left: 3px solid {_P['sem_blue_accent']};"
+            f" border-radius: 9px;"
+            f"}}"
+            f"QFrame#desc_item_pend:hover {{"
+            f" background-color: {_P['surface_hover']};"
+            f" border-color: {_P['border_strong']};"
+            f"}}"
+        )
+        row = QHBoxLayout(card)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(10)
+
+        col = QVBoxLayout()
+        col.setSpacing(4)
+
+        top_l = QHBoxLayout()
+        top_l.setSpacing(6)
+        emp = str(fila.get("empresa") or "Sin empresa").strip()
+        lbl_emp = QLabel(emp)
+        lbl_emp.setMinimumWidth(0)
+        lbl_emp.setWordWrap(True)
+        lbl_emp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_emp.setStyleSheet(f"color: {_P['text_primary']}; font-size: 12.5px; font-weight: 700; background: transparent; border: none;")
+        top_l.addWidget(lbl_emp, 1)
+
+        es_lote = len(folios_det) > 1 or bool(fila.get("es_lote")) or int(fila.get("cantidad_asignadas") or 0) > 1
+        if es_lote:
+            b_lote = QLabel(f"Lote ({pdfs_disp} PDFs)")
+            b_lote.setStyleSheet(
+                f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']};"
+                f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
+            )
+            top_l.addWidget(b_lote)
+        if estado == "PARCIAL":
+            faltan = max(1, pdfs_disp - desc_cnt)
+            b_par = QLabel(f"Faltan {faltan} de {pdfs_disp}")
+            b_par.setStyleSheet(
+                f"background-color: {_P['sem_amber_bg']}; color: {_P['sem_amber_fg']};"
+                f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
+            )
+            top_l.addWidget(b_par)
+        col.addLayout(top_l)
+
+        folios_txt = str(
+            fila.get("folios_asignados")
+            or ", ".join(str(d.get("folio") or "") for d in folios_det if d.get("folio"))
+            or fila.get("grupo_key")
+            or "—"
+        ).strip()
+        srv_txt = str(fila.get("tipo_servicio") or "Servicio").strip()
+        lbl_mid = QLabel(f"{folios_txt}  ·  {srv_txt}")
+        lbl_mid.setMinimumWidth(0)
+        lbl_mid.setWordWrap(True)
+        lbl_mid.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_mid.setStyleSheet(f"color: {_P['text_primary']}; font-size: 11.5px; font-weight: 600; background: transparent; border: none;")
+        col.addWidget(lbl_mid)
+
+        resp_txt = str(fila.get("responsable") or "Sin asignar").strip()
+        firmado_raw = str(fila.get("firmado_at") or "").strip()
+        creado_raw = str(fila.get("creado_at") or fila.get("fecha") or "").strip()
+        if firmado_raw and firmado_raw.lower() != "sin firmar":
+            fecha_meta = f"Firmado: {formatear_fecha_hora_corta_es(firmado_raw)}"
+        elif creado_raw:
+            fecha_meta = f"Creado: {formatear_fecha_hora_corta_es(creado_raw)}"
+        else:
+            fecha_meta = "PDF disponible"
+        lbl_meta = QLabel(f"{resp_txt}  ·  {fecha_meta}")
+        lbl_meta.setMinimumWidth(0)
+        lbl_meta.setWordWrap(True)
+        lbl_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_meta.setStyleSheet(f"color: {_P['text_secondary']}; font-size: 11px; background: transparent; border: none;")
+        col.addWidget(lbl_meta)
+        row.addLayout(col, 1)
+
+        btn_dl = QPushButton("Descargar")
+        btn_dl.setProperty("pesa_skip_qss_adapt", True)
+        btn_dl.setFixedHeight(30)
+        btn_dl.setMinimumWidth(94)
+        btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_dl.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['brand']}; color: #FFFFFF; border: none;"
+            f" border-radius: 7px; padding: 0 12px; font-size: 11.5px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {_P['brand_hover']}; }}"
+        )
+        btn_dl.clicked.connect(lambda _=False, x=fila: self._on_download_cell_clicked(x))
+        row.addWidget(btn_dl, 0, Qt.AlignmentFlag.AlignVCenter)
+        return card
+
+    def _build_desc_card_descargada(
+        self,
+        fila: dict[str, Any],
+        estado: str,
+        desc_cnt: int,
+        pdfs_disp: int,
+        folios_det: list[dict[str, Any]],
+    ) -> QFrame:
+        from ui.theme import PALETTE as _P
+
+        is_partial = (estado == "PARCIAL")
+        bg_c = _P["dl_row_partial_bg"] if is_partial else _P["dl_row_bg"]
+        hv_c = _P["dl_row_hover"]
+
+        card = QFrame()
+        card.setObjectName("desc_item_done")
+        card.setMinimumWidth(0)
+        card.setStyleSheet(
+            f"QFrame#desc_item_done {{"
+            f" background-color: {bg_c};"
+            f" border: 1px solid {_P['border']};"
+            f" border-left: 3px solid {_P['dl_bar_accent']};"
+            f" border-radius: 9px;"
+            f"}}"
+            f"QFrame#desc_item_done:hover {{"
+            f" background-color: {hv_c};"
+            f"}}"
+        )
+        row = QHBoxLayout(card)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(10)
+
+        col = QVBoxLayout()
+        col.setSpacing(4)
+
+        top_l = QHBoxLayout()
+        top_l.setSpacing(6)
+        emp = str(fila.get("empresa") or "Sin empresa").strip()
+        lbl_emp = QLabel(emp)
+        lbl_emp.setMinimumWidth(0)
+        lbl_emp.setWordWrap(True)
+        lbl_emp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_emp.setStyleSheet(f"color: {_P['text_primary']}; font-size: 12.5px; font-weight: 700; background: transparent; border: none;")
+        top_l.addWidget(lbl_emp, 1)
+
+        if is_partial:
+            b_st = QLabel(f"Parcial {desc_cnt}/{pdfs_disp}")
+            b_st.setStyleSheet(
+                f"background-color: {_P['sem_amber_bg']}; color: {_P['sem_amber_fg']};"
+                f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
+            )
+        else:
+            b_st = QLabel("✓ Descargada")
+            b_st.setStyleSheet(
+                f"background-color: {_P['sem_green_bg']}; color: {_P['sem_green_fg']};"
+                f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
+            )
+        top_l.addWidget(b_st)
+        col.addLayout(top_l)
+
+        folios_txt = str(
+            fila.get("folios_asignados")
+            or ", ".join(str(d.get("folio") or "") for d in folios_det if d.get("folio"))
+            or fila.get("grupo_key")
+            or "—"
+        ).strip()
+        srv_txt = str(fila.get("tipo_servicio") or "Servicio").strip()
+        resp_txt = str(fila.get("responsable") or "Sin asignar").strip()
+        lbl_mid = QLabel(f"{folios_txt}  ·  {srv_txt}  ·  {resp_txt}")
+        lbl_mid.setMinimumWidth(0)
+        lbl_mid.setWordWrap(True)
+        lbl_mid.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_mid.setStyleSheet(f"color: {_P['text_primary']}; font-size: 11.5px; font-weight: 600; background: transparent; border: none;")
+        col.addWidget(lbl_mid)
+
+        aud_row = QHBoxLayout()
+        aud_row.setSpacing(8)
+        ts_raw = str(fila.get("ultimo_descargado_at") or "").replace("T", " ").strip()[:16] or "—"
+        por_dl = str(fila.get("ultimo_descargado_por") or "Usuario").strip()
+        lbl_aud = QLabel(f"Últ. descarga: {ts_raw} · {por_dl}")
+        lbl_aud.setMinimumWidth(0)
+        lbl_aud.setWordWrap(True)
+        lbl_aud.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_aud.setStyleSheet(f"color: {_P['dl_meta_fg']}; font-size: 11px; font-weight: 600; background: transparent; border: none;")
+        aud_row.addWidget(lbl_aud, 1)
+
+        tot_dl = max(1, int(fila.get("total_descargas") or 1))
+        btn_hist = QPushButton(f"Hist. ({tot_dl})")
+        btn_hist.setProperty("pesa_skip_qss_adapt", True)
+        btn_hist.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_hist.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {_P['dl_hist_link']}; border: none;"
+            f" font-size: 11px; font-weight: 700; padding: 0 4px; text-decoration: underline; }}"
+            f"QPushButton:hover {{ color: {_P['text_primary']}; }}"
+        )
+        btn_hist.clicked.connect(lambda _=False, x=fila: self.abrir_historial_para_fila(x))
+        aud_row.addWidget(btn_hist)
+        col.addLayout(aud_row)
+        row.addLayout(col, 1)
+
+        btn_re = QPushButton("✓ Descargar otra vez")
+        btn_re.setProperty("pesa_skip_qss_adapt", True)
+        btn_re.setFixedHeight(30)
+        btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_re.setStyleSheet(
+            f"QPushButton {{ background-color: {_P['dl_btn_bg']}; color: {_P['dl_btn_fg']};"
+            f" border: 1px solid {_P['dl_btn_border']}; border-radius: 7px; padding: 0 11px; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {_P['dl_btn_hover']}; }}"
+        )
+        btn_re.clicked.connect(lambda _=False, x=fila: self._on_download_cell_clicked(x))
+        row.addWidget(btn_re, 0, Qt.AlignmentFlag.AlignVCenter)
+        return card
+
+    def _on_download_all_pendientes_zip(self) -> None:
+        items = list(getattr(self, "_desc_pending_zip_items", []) or [])
+        folios_all: list[str] = []
+        seen_fl: set[str] = set()
+        grupos_targets: list[tuple[dict[str, Any], list[str]]] = []
+        for fila, fls in items:
+            row_fls: list[str] = []
+            for fl in fls:
+                fk = str(fl or "").strip()
+                if not fk or fk.upper() in seen_fl:
+                    continue
+                seen_fl.add(fk.upper())
+                folios_all.append(fk)
+                row_fls.append(fk)
+            if row_fls:
+                grupos_targets.append((fila, row_fls))
+        if not folios_all:
+            return
+
+        zip_name = f"Pendientes_Recepcion_{self._preset_fecha}_{date.today().isoformat()}.zip"
+        default_path = str(_get_last_download_dir() / zip_name)
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Descargar pendientes (.zip) — {len(folios_all)} PDF(s)",
+            default_path,
+            "Archivo ZIP (*.zip)",
+        )
+        if not dest_path:
+            return
+        if not dest_path.lower().endswith(".zip"):
+            dest_path += ".zip"
+        _set_last_download_dir(dest_path)
+
+        self._desc_bulk_downloading = True
+        if hasattr(self, "_btn_desc_all_zip"):
+            self._btn_desc_all_zip.setEnabled(False)
+        self._lbl_status.setText(f"Generando ZIP con {len(folios_all)} PDF(s) pendientes...")
+        task = _DownloadZipTask(
+            folios_all,
+            grupo_key=None,
+            empresa="",
+            servicio="",
+            updated_by=self._current_user_name(),
+            user_role=self._current_user_role(),
+        )
+        task.signals.finished.connect(
+            lambda res, p=dest_path, fls=folios_all, gts=grupos_targets: self._on_bulk_pendientes_zip_ok(res, p, fls, gts)
+        )
+        task.signals.error.connect(self._on_bulk_pendientes_zip_err)
+        self._pool.start(task)
+
+    def _on_bulk_pendientes_zip_ok(
+        self,
+        res: dict[str, Any],
+        dest_path: str,
+        folios_ok: list[str],
+        grupos_targets: Optional[list[tuple[dict[str, Any], list[str]]]] = None,
+    ) -> None:
+        self._desc_bulk_downloading = False
+        raw = bytes(res.get("bytes") or b"")
+        if dest_path:
+            Path(dest_path).write_bytes(raw)
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        ts_now = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M")).strip()[:16]
+        incluidos = [str(x).strip() for x in (meta.get("folios_incluidos") or folios_ok) if str(x).strip()]
+        incluidos_up = {f.upper() for f in incluidos}
+        usr = self._current_user_name()
+
+        seen_objs: set[int] = set()
+        for fila_x in (self._all_filas + self._filtered_filas):
+            if not isinstance(fila_x, dict) or id(fila_x) in seen_objs:
+                continue
+            fls_row = {str(x).strip().upper() for x in (fila_x.get("folios_lista") or []) if str(x).strip()}
+            dets_row = {
+                str(d.get("folio") or "").strip().upper()
+                for d in (fila_x.get("folios_detalle") or [])
+                if isinstance(d, dict) and str(d.get("folio") or "").strip()
+            }
+            if (fls_row & incluidos_up) or (dets_row & incluidos_up):
+                seen_objs.add(id(fila_x))
+                self._aplicar_marca_descarga_en_fila(
+                    fila_x,
+                    ts_now=ts_now,
+                    usr=usr,
+                    folios_match=incluidos_up,
+                )
+        for fila_t, _fls_t in (grupos_targets or []):
+            if isinstance(fila_t, dict) and id(fila_t) not in seen_objs:
+                seen_objs.add(id(fila_t))
+                self._aplicar_marca_descarga_en_fila(
+                    fila_t,
+                    ts_now=ts_now,
+                    usr=usr,
+                    folios_match=incluidos_up,
+                )
+
+        self._swr_cache.clear()
+        self._last_cache_key = None
+        self._hist_swr_cache.clear()
+        saved_name = Path(dest_path).name if dest_path else "Pendientes.zip"
+        self._lbl_status.setText(f"✓ Guardado {saved_name} ({len(incluidos)} PDF(s))")
+        self._apply_local_filters(preserve_page=True)
+        if self._active_view == "historial":
+            self.refresh_historial(force_network=True)
+        try:
+            self.descarga_registrada.emit({
+                "folios": list(incluidos_up),
+                "ultimo_descargado_at": ts_now,
+                "ultimo_descargado_por": usr,
+            })
+        except Exception:
+            pass
+
+    def _on_bulk_pendientes_zip_err(self, err: str) -> None:
+        self._desc_bulk_downloading = False
+        self._render_descargas_board()
+        self._on_download_err(err)
