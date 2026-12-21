@@ -3511,6 +3511,7 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
                         displayName: auth.displayName,
                         syncState: sync.state,
                         syncErrorMessage: sync.errorMessage,
+                        isLocalDbError: sync.isLocalDbError,
                         hideTecnico: hideTecnico,
                         isAdmin: auth.isAdmin,
                         puedeVerRepositorio: puedeVerRepositorio,
@@ -3835,6 +3836,7 @@ class MobileDashboardHeader extends StatelessWidget {
   final String displayName;
   final SyncState syncState;
   final String? syncErrorMessage;
+  final bool isLocalDbError;
   final bool hideTecnico;
   final bool isAdmin;
   final bool puedeVerRepositorio;
@@ -3854,6 +3856,7 @@ class MobileDashboardHeader extends StatelessWidget {
     required this.displayName,
     required this.syncState,
     this.syncErrorMessage,
+    this.isLocalDbError = false,
     required this.hideTecnico,
     this.isAdmin = false,
     this.puedeVerRepositorio = false,
@@ -3887,7 +3890,9 @@ class MobileDashboardHeader extends StatelessWidget {
     final String statusTooltip = isOffline
         ? 'Sin conexión'
         : (isServerError
-            ? (syncErrorMessage?.isNotEmpty == true ? syncErrorMessage! : 'Error del servidor')
+            ? (syncErrorMessage?.isNotEmpty == true
+                ? syncErrorMessage!
+                : (isLocalDbError ? 'Error BD local' : 'Error del servidor'))
             : (isSyncing ? 'Sincronizando…' : 'En línea'));
 
     return Container(
@@ -3980,7 +3985,9 @@ class MobileDashboardHeader extends StatelessWidget {
               child: PesaStatusBadge(
                 label: isOffline
                     ? 'Offline'
-                    : (isServerError ? 'Error' : (isSyncing ? 'Sincronizando' : 'En línea')),
+                    : (isServerError
+                        ? (isLocalDbError ? 'Error BD local' : 'Error')
+                        : (isSyncing ? 'Sincronizando' : 'En línea')),
                 dotColor: statusDotColor,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               ),
@@ -4128,6 +4135,7 @@ class _MobilePhoneDashboard extends StatelessWidget {
             displayName: auth.displayName,
             syncState: sync.state,
             syncErrorMessage: sync.errorMessage,
+            isLocalDbError: sync.isLocalDbError,
             hideTecnico: hideTecnico,
             isAdmin: auth.isAdmin,
             puedeVerRepositorio: puedeVerRepositorio,
@@ -6965,7 +6973,7 @@ class _Header extends StatelessWidget {
             ),
             const SizedBox(width: 6),
           ],
-          _SyncChip(sync: sync),
+          SyncStatusChip(sync: sync),
           const SizedBox(width: 4),
           const _MiCalidadBellButton(),
           IconButton(
@@ -7335,9 +7343,9 @@ class _MiCalidadAlertCard extends StatelessWidget {
   }
 }
 
-class _SyncChip extends StatelessWidget {
+class SyncStatusChip extends StatelessWidget {
   final SyncService sync;
-  const _SyncChip({required this.sync});
+  const SyncStatusChip({super.key, required this.sync});
   @override
   Widget build(BuildContext context) {
     final c = PesaColors.of(context);
@@ -7350,7 +7358,9 @@ class _SyncChip extends StatelessWidget {
         final errText = (sync.errorMessage != null && sync.errorMessage!.isNotEmpty)
             ? sync.errorMessage!
             : (sync.message.isNotEmpty ? sync.message : 'Error al sincronizar');
-        final chipLabel = sync.sessionExpired ? 'Sesión expirada' : 'Error servidor';
+        final chipLabel = sync.sessionExpired
+            ? 'Sesión expirada'
+            : (sync.isLocalDbError ? 'Error BD local' : 'Error servidor');
         return Tooltip(
           message: errText,
           child: PesaStatusBadge(label: chipLabel, dotColor: c.dotAmber, textColor: c.brandAccent),

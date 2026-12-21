@@ -75,6 +75,7 @@ class SyncService extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
   SyncErrorKind? get lastErrorKind => _lastErrorKind;
   bool get isOffline => _state == SyncState.offline;
+  bool get isLocalDbError => _lastErrorKind == SyncErrorKind.localDbError;
   bool get sessionExpired => _sessionExpired;
   int get pendingCount => _pending;
   int get pendingSignedCount => _pendingSignedCount;
@@ -969,6 +970,14 @@ class SyncService extends ChangeNotifier {
           _lastErrorKind = SyncErrorKind.networkOffline;
           _errorMessage = null;
           _message = 'Sin conexión a la red — modo local activo';
+        } else if (kinds.contains(SyncErrorKind.localDbError)) {
+          _state = SyncState.error;
+          _lastErrorKind = SyncErrorKind.localDbError;
+          final detail = moduleWarnings.isNotEmpty
+              ? moduleWarnings.join(' · ')
+              : failures.map((e) => e.toString()).join(' · ');
+          _errorMessage = 'Error BD local: $detail';
+          _message = _errorMessage!;
         } else if (kinds.contains(SyncErrorKind.serverError)) {
           _state = SyncState.error;
           _lastErrorKind = SyncErrorKind.serverError;
@@ -999,6 +1008,11 @@ class SyncService extends ChangeNotifier {
         _lastErrorKind = SyncErrorKind.networkOffline;
         _errorMessage = null;
         _message = 'Sin conexión a la red — modo local activo';
+      } else if (kind == SyncErrorKind.localDbError) {
+        _state = SyncState.error;
+        _lastErrorKind = SyncErrorKind.localDbError;
+        _errorMessage = 'Error BD local: $e';
+        _message = _errorMessage!;
       } else {
         _state = SyncState.error;
         _lastErrorKind = kind;
@@ -1037,6 +1051,8 @@ class SyncService extends ChangeNotifier {
         return 'Sin red en $modulo (${error is TimeoutException ? 'timeout' : 'conexión'})';
       case SyncErrorKind.serverError:
         return 'Error servidor en $modulo: $error';
+      case SyncErrorKind.localDbError:
+        return 'Error BD local en $modulo: $error';
       case SyncErrorKind.unauthorized:
         return 'Sesión expirada en $modulo (HTTP 401)';
       case SyncErrorKind.forbidden:

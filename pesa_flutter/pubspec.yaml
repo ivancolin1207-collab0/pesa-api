@@ -1,7 +1,7 @@
 name: pesa_tablet
 description: "Servicios PESA â€” App de campo para tecnico en tablet Android. Offline-first con sincronizacion automatica."
 publish_to: 'none'
-version: 4.3.19+182
+version: 4.3.20+183
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -55,6 +55,8 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  sqflite_common_ffi: ^2.3.5
+  sqlite3: ^2.4.7
 
 flutter:
   uses-material-design: true

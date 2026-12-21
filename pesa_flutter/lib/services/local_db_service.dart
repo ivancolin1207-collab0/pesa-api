@@ -366,11 +366,8 @@ class LocalDbService {
       instrumento_division   TEXT,
       secciones_camionera    INTEGER DEFAULT 0,
       num_secciones          INTEGER DEFAULT 0,
-      unidad_medida          TEXT DEFAULT 'kg',
       firma_tecnico_descargada TEXT,
       pdf_b64_local          TEXT,
-      id_lote                TEXT,
-      rango_lote             TEXT,
       firma_cliente_nombre   TEXT,
       pdf_subido             INTEGER DEFAULT 0,
       correo_cliente         TEXT,
@@ -438,12 +435,163 @@ class LocalDbService {
     'OS-26-729', 'OS-26-730', 'OS-26-731', 'OS-26-732',
   };
 
+  /// Helper idempotente para asegurar la existencia de columnas en SQLite sin provocar duplicate column name.
+  static Future<void> ensureColumn(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final cols = await db.rawQuery('PRAGMA table_info($table)');
+    final exists = cols.any(
+      (c) => (c['name']?.toString().toLowerCase() ?? '') == column.toLowerCase(),
+    );
+    if (!exists) {
+      final def = definition.trim();
+      await db.execute(
+        'ALTER TABLE $table ADD COLUMN $column ${def.isEmpty ? 'TEXT' : def}',
+      );
+    }
+  }
+
+  Future<void> _ensureColumn(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) =>
+      ensureColumn(db, table, column, definition);
+
+  static const Map<String, String> _requiredOrdenesCols = <String, String>{
+    'id': 'INTEGER',
+    'id_tecnico': 'INTEGER',
+    'nombre_ing': 'TEXT',
+    'puesto_ing': 'TEXT',
+    'pdf_path_local': 'TEXT',
+    'pdf_url': 'TEXT',
+    'marca': 'TEXT',
+    'modelo': 'TEXT',
+    'ns': 'TEXT',
+    'ubicacion': 'TEXT',
+    'id_equipo': 'TEXT',
+    'alcance_max': 'REAL',
+    'div_minima': 'REAL',
+    'div_verificacion': 'REAL',
+    'numero_cca': 'TEXT',
+    'numero_dve': 'TEXT',
+    'motivo_no_excentricidad': 'TEXT',
+    'excentricidad_icono': 'TEXT',
+    'excentricidad_otro_especificacion': 'TEXT',
+    'id_cliente': 'INTEGER',
+    'sucursal_id': 'INTEGER',
+    'holograma_anterior': 'TEXT',
+    'holograma_actualizado': 'TEXT',
+    'hologramas': 'TEXT',
+    'funcionamiento': 'TEXT',
+    'puntos_apoyo': 'INTEGER DEFAULT 4',
+    'filas_excentricidad': 'INTEGER DEFAULT 5',
+    'puntos_excentricidad': 'INTEGER DEFAULT 5',
+    'puntos_exactitud': 'INTEGER DEFAULT 5',
+    'geometria_puntos': 'TEXT',
+    'usa_sustitucion': 'INTEGER DEFAULT 0',
+    'aplica_sustitucion': 'INTEGER DEFAULT 0',
+    'aplica_cargas_sustitucion': 'INTEGER DEFAULT 0',
+    'aplica_enlaces_sustitucion': 'INTEGER DEFAULT 0',
+    'cantidad_enlaces': 'INTEGER',
+    'num_enlaces_sustitucion': 'INTEGER',
+    'inicial_calibrador': 'TEXT',
+    'dve': 'TEXT',
+    'masa_patron_disponible': 'REAL',
+    'factor_sustitucion': 'REAL',
+    'instrumento_capacidad': 'TEXT',
+    'instrumento_division': 'TEXT',
+    'secciones_camionera': 'INTEGER DEFAULT 0',
+    'num_secciones': 'INTEGER DEFAULT 0',
+    'geometria_plataforma': 'TEXT',
+    'geometria_excentricidad': 'TEXT',
+    'unidad_medida': "TEXT DEFAULT 'kg'",
+    'firma_tecnico_descargada': 'TEXT',
+    'id_tipo_servicio': 'INTEGER',
+    'pdf_b64_local': 'TEXT',
+    'id_lote': 'TEXT',
+    'rango_lote': 'TEXT',
+    'firma_cliente_nombre': 'TEXT',
+    'dictamen': 'TEXT',
+    'firma_tecnico': 'TEXT',
+    'firma_cliente': 'TEXT',
+    'direccion': 'TEXT',
+    'calibrado_por': 'TEXT',
+    'cca_aplica': 'INTEGER DEFAULT 0',
+    'pdf_subido': 'INTEGER DEFAULT 0',
+    'correo_cliente': 'TEXT',
+    'correo_destino': 'TEXT',
+    'correo_cc': "TEXT DEFAULT 'recepcion@basculaspesa.com.mx'",
+    'email_enviado': 'INTEGER DEFAULT 0',
+    'correo_enviado': 'INTEGER DEFAULT 0',
+    'fecha_envio_email': 'TEXT',
+    'fecha_envio_correo': 'TEXT',
+    'email_status': 'TEXT',
+    'sync_check_status': "TEXT DEFAULT 'ASIGNADA'",
+    'fecha_descarga_tablet': 'TEXT',
+    'fecha_subida_servidor': 'TEXT',
+    'fecha_apertura_admin': 'TEXT',
+    'estatus': "TEXT DEFAULT 'PROCESO'",
+    'folio': 'TEXT',
+    'has_pdf': 'INTEGER DEFAULT 0',
+    'pdf_path': 'TEXT',
+    'metrologia_data': 'TEXT',
+    'is_synced': 'INTEGER DEFAULT 0',
+    'is_dirty': 'INTEGER DEFAULT 0',
+    'needs_push': 'INTEGER DEFAULT 0',
+    'sync_status': "TEXT DEFAULT 'SINCRONIZADO'",
+    'partidas': 'TEXT',
+    'orden_en_lote': 'INTEGER',
+    'tipo_documento': 'TEXT',
+    'cantidad_celdas': 'INTEGER DEFAULT 1',
+    'celdas_json': 'TEXT',
+    'datos_tecnicos_json': 'TEXT',
+    'fecha_servicio': 'TEXT',
+    'fecha_cierre': 'TEXT',
+    'fecha_creacion_logistica': 'TEXT',
+    'creado_formato_at': 'TEXT',
+    'creado_por': 'TEXT',
+    'firmado_at': 'TEXT',
+    'motivo_cancelacion': 'TEXT',
+    'cancelada_por': 'TEXT',
+    'fecha_cancelacion': 'TEXT',
+    'motivo_no_utilizada': 'TEXT',
+    'motivo_no_utilizada_por': 'TEXT',
+    'motivo_no_utilizada_fecha': 'TEXT',
+    'aviso_no_utilizada_enviado': 'INTEGER DEFAULT 0',
+    'sin_correo_cliente': 'INTEGER DEFAULT 0',
+    'motivo_sin_correo': 'TEXT',
+    'pdf_version': 'INTEGER DEFAULT 1',
+    'pendiente_firma': 'INTEGER DEFAULT 0',
+    'tecnico_recaba_firma_id': 'INTEGER',
+    'tecnico_recaba_firma_nombre': 'TEXT',
+    'asignado_firma_por': 'TEXT',
+    'fecha_asignacion_firma': 'TEXT',
+    'firma_recabada_por': 'TEXT',
+    'es_entrenamiento': 'INTEGER DEFAULT 0',
+    'updated_at': 'TEXT',
+  };
+
+  Future<void> _asegurarColumnasRequeridasOrdenes(Database db) async {
+    final existing = (await db.rawQuery('PRAGMA table_info(ordenes_servicio)'))
+        .map((r) => (r['name']?.toString().toLowerCase() ?? ''))
+        .toSet();
+    for (final entry in _requiredOrdenesCols.entries) {
+      if (!existing.contains(entry.key.toLowerCase())) {
+        await _ensureColumn(db, 'ordenes_servicio', entry.key, entry.value);
+        existing.add(entry.key.toLowerCase());
+      }
+    }
+  }
+
   Future<void> _asegurarTablaBorradores(Database db) async {
     try {
       await db.execute(_createTableBorradoresSql);
-      try {
-        await db.execute('ALTER TABLE ordenes_servicio ADD COLUMN id INTEGER');
-      } catch (_) {}
+      await _ensureColumn(db, 'ordenes_servicio', 'id', 'INTEGER');
       await _limpiarLoteInstrumentosClonados(db);
       await _limpiarBorradoresOsobCorruptos(db);
       _borradoresVerificada = true;
@@ -533,266 +681,150 @@ class LocalDbService {
     final dbPath = p.join(await getDatabasesPath(), 'pesa_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 13,   // v13: orden_en_lote + blindaje RMA partidas/observaciones
+      version: 14,   // v14: eliminar columnas duplicadas + migraciones idempotentes
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS meta (
-            key   TEXT PRIMARY KEY,
-            value TEXT
-          )
-        ''');
-        await db.execute(_createTableOrdenesSql);
-        try {
-          await db.execute('CREATE VIEW IF NOT EXISTS ordenes AS SELECT *, folio_os AS folio, estado AS estatus FROM ordenes_servicio');
-          await db.execute('DROP TRIGGER IF EXISTS tr_update_ordenes_view');
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS tr_update_ordenes_view
-            INSTEAD OF UPDATE ON ordenes
-            BEGIN
-              UPDATE ordenes_servicio
-              SET 
-                fecha = COALESCE(NEW.fecha, ordenes_servicio.fecha),
-                fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
-                fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
-                fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
-                firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
-                estatus = COALESCE(NEW.estatus, ordenes_servicio.estatus),
-                estado = CASE 
-                  WHEN NEW.estatus IN ('Cerrado', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'COMPLETADA_DIGITAL'
-                  WHEN NEW.estado IS NOT NULL AND NEW.estado != '' THEN NEW.estado
-                  ELSE ordenes_servicio.estado
-                END,
-                tecnico = COALESCE(NEW.tecnico, ordenes_servicio.tecnico),
-                has_pdf = COALESCE(NEW.has_pdf, ordenes_servicio.has_pdf),
-                pdf_url = COALESCE(NEW.pdf_url, ordenes_servicio.pdf_url),
-                modalidad = COALESCE(NEW.modalidad, ordenes_servicio.modalidad),
-                sync_status = COALESCE(NEW.sync_status, ordenes_servicio.sync_status),
-                sync_check_status = CASE
-                  WHEN NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 'SUBIDA_SERVIDOR'
-                  WHEN NEW.sync_check_status IS NOT NULL AND NEW.sync_check_status != '' THEN NEW.sync_check_status
-                  ELSE ordenes_servicio.sync_check_status
-                END,
-                needs_push = COALESCE(NEW.needs_push, ordenes_servicio.needs_push),
-                is_dirty = CASE
-                  WHEN NEW.needs_push = 0 OR NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 0
-                  ELSE ordenes_servicio.is_dirty
-                END,
-                is_synced = CASE
-                  WHEN NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 1
-                  ELSE ordenes_servicio.is_synced
-                END,
-                updated_at = datetime('now')
-              WHERE folio_os = OLD.folio_os OR folio_os = OLD.folio OR folio = OLD.folio;
-            END;
-          ''');
-        } catch (_) {}
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS firmas_pendientes (
-            local_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            folio_os      TEXT NOT NULL,
-            firma_tecnico TEXT NOT NULL,
-            firma_cliente TEXT NOT NULL,
-            nombre_ing    TEXT,
-            puesto_ing    TEXT,
-            sincronizado  INTEGER DEFAULT 0
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS contactos_planta (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            cliente         TEXT NOT NULL,
-            planta          TEXT NOT NULL,
-            nombre_contacto TEXT NOT NULL,
-            updated_at      TEXT NOT NULL,
-            UNIQUE(cliente, planta, nombre_contacto) ON CONFLICT REPLACE
-          )
-        ''');
-        await db.execute('''
-          CREATE INDEX IF NOT EXISTS idx_contactos_planta_cli_pla ON contactos_planta(cliente, planta)
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS catalogo_marcas_modelos (
-            id     INTEGER PRIMARY KEY AUTOINCREMENT,
-            marca  TEXT NOT NULL,
-            modelo TEXT NOT NULL,
-            UNIQUE(marca, modelo) ON CONFLICT IGNORE
-          )
-        ''');
-        await db.execute('''
-          CREATE INDEX IF NOT EXISTS idx_marcas_modelos_marca ON catalogo_marcas_modelos(marca)
-        ''');
-        await db.execute(_createTableBorradoresSql);
-        await _asegurarTablasCatalogosAdmin(db);
-        await _asegurarIndicesRendimiento(db);
-        final devId = _generateUuid();
-        await db.insert('meta', {'key': 'device_id', 'value': devId});
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        // v10: DROP+CREATE garantiza esquema 100% limpio desde versiones < 10
-        if (oldVersion < 10) {
-          await db.execute('DROP TABLE IF EXISTS ordenes_servicio');
-          await db.execute(_createTableOrdenesSql);
-          try {
-            await db.insert('meta',
-              {'key': 'last_sync_at', 'value': '2000-01-01T00:00:00.000Z'},
-              conflictAlgorithm: ConflictAlgorithm.replace);
-          } catch (_) {}
-          return;
-        }
-        // v11: Migración no destructiva de columnas independientes de fechas
-        if (oldVersion < 11) {
-          for (final ddl in <String>[
-            'ALTER TABLE ordenes_servicio ADD COLUMN creado_formato_at TEXT',
-            'ALTER TABLE ordenes_servicio ADD COLUMN creado_por TEXT',
-            'ALTER TABLE ordenes_servicio ADD COLUMN firmado_at TEXT',
-          ]) {
-            try {
-              await db.execute(ddl);
-            } catch (_) {}
-          }
-        }
-        // v12: soporte "Otro" para motivo/ícono de no-excentricidad
-        if (oldVersion < 12) {
-          for (final ddl in <String>[
-            'ALTER TABLE ordenes_servicio ADD COLUMN excentricidad_icono TEXT',
-            'ALTER TABLE ordenes_servicio ADD COLUMN excentricidad_otro_especificacion TEXT',
-          ]) {
-            try {
-              await db.execute(ddl);
-            } catch (_) {}
-          }
-        }
-      },
-      onOpen: (db) async {
-        // Salvaguarda: tablets con BD existente crean la tabla de borradores al abrir
-        await _asegurarTablaBorradores(db);
-        // [FIX-DEFENSIVO] Verificar columnas requeridas y agregarlas si faltan
-        try {
-          final info = await db.rawQuery('PRAGMA table_info(ordenes_servicio)');
-          final existingCols = info.map((r) => (r['name'] as String).toLowerCase()).toSet();
-          final requiredCols = {
-            'id_tecnico': 'INTEGER',
-            'nombre_ing': 'TEXT',
-            'puesto_ing': 'TEXT',
-            'pdf_path_local': 'TEXT',
-            'pdf_url': 'TEXT',
-            'marca': 'TEXT',
-            'modelo': 'TEXT',
-            'ns': 'TEXT',
-            'ubicacion': 'TEXT',
-            'id_equipo': 'TEXT',
-            'alcance_max': 'REAL',
-            'div_minima': 'REAL',
-            'div_verificacion': 'REAL',
-            'numero_cca': 'TEXT',
-            'numero_dve': 'TEXT',
-            'motivo_no_excentricidad': 'TEXT',
-            'excentricidad_icono': 'TEXT',
-            'excentricidad_otro_especificacion': 'TEXT',
-            'id_cliente': 'INTEGER',
-            'sucursal_id': 'INTEGER',
-            'holograma_anterior': 'TEXT',
-            'holograma_actualizado': 'TEXT',
-            'hologramas': 'TEXT',
-            'funcionamiento': 'TEXT',
-            'puntos_apoyo': 'INTEGER DEFAULT 4',
-            'filas_excentricidad': 'INTEGER DEFAULT 5',
-            'puntos_excentricidad': 'INTEGER DEFAULT 5',
-            'puntos_exactitud': 'INTEGER DEFAULT 5',
-            'geometria_puntos': 'TEXT',
-            'usa_sustitucion': 'INTEGER DEFAULT 0',
-            'aplica_sustitucion': 'INTEGER DEFAULT 0',
-            'aplica_cargas_sustitucion': 'INTEGER DEFAULT 0',
-            'aplica_enlaces_sustitucion': 'INTEGER DEFAULT 0',
-            'cantidad_enlaces': 'INTEGER',
-            'num_enlaces_sustitucion': 'INTEGER',
-            'inicial_calibrador': 'TEXT',
-            'dve': 'TEXT',
-            'masa_patron_disponible': 'REAL',
-            'factor_sustitucion': 'REAL',
-            'instrumento_capacidad': 'TEXT',
-            'instrumento_division': 'TEXT',
-            'secciones_camionera': 'INTEGER DEFAULT 0',
-            'num_secciones': 'INTEGER DEFAULT 0',
-            'geometria_plataforma': 'TEXT',
-            'geometria_excentricidad': 'TEXT',
-            'unidad_medida': "TEXT DEFAULT 'kg'",
-            'firma_tecnico_descargada': 'TEXT',
-            'id_tipo_servicio': 'INTEGER',
-            'pdf_b64_local': 'TEXT',
-            'id_lote': 'TEXT',
-            'rango_lote': 'TEXT',
-            'firma_cliente_nombre': 'TEXT',
-            'dictamen': 'TEXT',
-            'firma_tecnico': 'TEXT',
-            'firma_cliente': 'TEXT',
-            'direccion': 'TEXT',
-            'calibrado_por': 'TEXT',
-            'cca_aplica': 'INTEGER DEFAULT 0',
-            'pdf_subido': 'INTEGER DEFAULT 0',
-            'correo_cliente': 'TEXT',
-            'correo_destino': 'TEXT',
-            'correo_cc': "TEXT DEFAULT 'recepcion@basculaspesa.com.mx'",
-            'email_enviado': 'INTEGER DEFAULT 0',
-            'correo_enviado': 'INTEGER DEFAULT 0',
-            'fecha_envio_email': 'TEXT',
-            'fecha_envio_correo': 'TEXT',
-            'sync_check_status': "TEXT DEFAULT 'ASIGNADA'",
-            'fecha_descarga_tablet': 'TEXT',
-            'fecha_subida_servidor': 'TEXT',
-            'fecha_apertura_admin': 'TEXT',
-            'estatus': "TEXT DEFAULT 'PROCESO'",
-            'folio': 'TEXT',
-            'has_pdf': 'INTEGER DEFAULT 0',
-            'pdf_path': 'TEXT',
-            'metrologia_data': 'TEXT',
-            'is_synced': 'INTEGER DEFAULT 0',
-            'is_dirty': 'INTEGER DEFAULT 0',
-            'needs_push': 'INTEGER DEFAULT 0',
-            'sync_status': "TEXT DEFAULT 'SINCRONIZADO'",
-            'partidas': 'TEXT',
-            'orden_en_lote': 'INTEGER',
-            'tipo_documento': 'TEXT',
-            'cantidad_celdas': 'INTEGER DEFAULT 1',
-            'celdas_json': 'TEXT',
-            'datos_tecnicos_json': 'TEXT',
-            'fecha_servicio': 'TEXT',
-            'fecha_cierre': 'TEXT',
-            'fecha_creacion_logistica': 'TEXT',
-            'creado_formato_at': 'TEXT',
-            'creado_por': 'TEXT',
-            'firmado_at': 'TEXT',
-            'motivo_cancelacion': 'TEXT',
-            'cancelada_por': 'TEXT',
-            'fecha_cancelacion': 'TEXT',
-            'motivo_no_utilizada': 'TEXT',
-            'motivo_no_utilizada_por': 'TEXT',
-            'motivo_no_utilizada_fecha': 'TEXT',
-            'aviso_no_utilizada_enviado': 'INTEGER DEFAULT 0',
-            'sin_correo_cliente': 'INTEGER DEFAULT 0',
-            'motivo_sin_correo': 'TEXT',
-            'pdf_version': 'INTEGER DEFAULT 1',
-            'pendiente_firma': 'INTEGER DEFAULT 0',
-            'tecnico_recaba_firma_id': 'INTEGER',
-            'tecnico_recaba_firma_nombre': 'TEXT',
-            'asignado_firma_por': 'TEXT',
-            'fecha_asignacion_firma': 'TEXT',
-            'firma_recabada_por': 'TEXT',
-            'es_entrenamiento': 'INTEGER DEFAULT 0',
-          };
-          for (final entry in requiredCols.entries) {
-            if (!existingCols.contains(entry.key.toLowerCase())) {
-              try {
-                await db.execute('ALTER TABLE ordenes_servicio ADD COLUMN ${entry.key} ${entry.value}');
-                debugPrint('[LocalDB] Columna agregada defensivamente: ${entry.key}');
-              } catch (e) {
-                debugPrint('[LocalDB] Error agregando columna ${entry.key}: $e');
-              }
-            }
-          }
+      onCreate: _handleOnCreate,
+      onUpgrade: _handleOnUpgrade,
+      onOpen: _handleOnOpen,
+    );
+  }
+
+  Future<void> _handleOnCreate(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT
+      )
+    ''');
+    await db.execute(_createTableOrdenesSql);
+    await _asegurarColumnasRequeridasOrdenes(db);
+    try {
+      await db.execute('CREATE VIEW IF NOT EXISTS ordenes AS SELECT *, folio_os AS folio, estado AS estatus FROM ordenes_servicio');
+      await db.execute('DROP TRIGGER IF EXISTS tr_update_ordenes_view');
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS tr_update_ordenes_view
+        INSTEAD OF UPDATE ON ordenes
+        BEGIN
+          UPDATE ordenes_servicio
+          SET 
+            fecha = COALESCE(NEW.fecha, ordenes_servicio.fecha),
+            fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
+            fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
+            fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
+            firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
+            estatus = COALESCE(NEW.estatus, ordenes_servicio.estatus),
+            estado = CASE 
+              WHEN NEW.estatus IN ('Cerrado', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL') THEN 'COMPLETADA_DIGITAL'
+              WHEN NEW.estado IS NOT NULL AND NEW.estado != '' THEN NEW.estado
+              ELSE ordenes_servicio.estado
+            END,
+            tecnico = COALESCE(NEW.tecnico, ordenes_servicio.tecnico),
+            has_pdf = COALESCE(NEW.has_pdf, ordenes_servicio.has_pdf),
+            pdf_url = COALESCE(NEW.pdf_url, ordenes_servicio.pdf_url),
+            modalidad = COALESCE(NEW.modalidad, ordenes_servicio.modalidad),
+            sync_status = COALESCE(NEW.sync_status, ordenes_servicio.sync_status),
+            sync_check_status = CASE
+              WHEN NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 'SUBIDA_SERVIDOR'
+              WHEN NEW.sync_check_status IS NOT NULL AND NEW.sync_check_status != '' THEN NEW.sync_check_status
+              ELSE ordenes_servicio.sync_check_status
+            END,
+            needs_push = COALESCE(NEW.needs_push, ordenes_servicio.needs_push),
+            is_dirty = CASE
+              WHEN NEW.needs_push = 0 OR NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 0
+              ELSE ordenes_servicio.is_dirty
+            END,
+            is_synced = CASE
+              WHEN NEW.sync_status IN ('Enviada', 'ENVIADA', 'Sincronizado', 'SINCRONIZADO') THEN 1
+              ELSE ordenes_servicio.is_synced
+            END,
+            updated_at = datetime('now')
+          WHERE folio_os = OLD.folio_os OR folio_os = OLD.folio OR folio = OLD.folio;
+        END;
+      ''');
+    } catch (_) {}
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS firmas_pendientes (
+        local_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        folio_os      TEXT NOT NULL,
+        firma_tecnico TEXT NOT NULL,
+        firma_cliente TEXT NOT NULL,
+        nombre_ing    TEXT,
+        puesto_ing    TEXT,
+        sincronizado  INTEGER DEFAULT 0
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS contactos_planta (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        cliente         TEXT NOT NULL,
+        planta          TEXT NOT NULL,
+        nombre_contacto TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        UNIQUE(cliente, planta, nombre_contacto) ON CONFLICT REPLACE
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_contactos_planta_cli_pla ON contactos_planta(cliente, planta)
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS catalogo_marcas_modelos (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        marca  TEXT NOT NULL,
+        modelo TEXT NOT NULL,
+        UNIQUE(marca, modelo) ON CONFLICT IGNORE
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_marcas_modelos_marca ON catalogo_marcas_modelos(marca)
+    ''');
+    await db.execute(_createTableBorradoresSql);
+    await _asegurarTablasCatalogosAdmin(db);
+    await _asegurarIndicesRendimiento(db);
+    final devId = _generateUuid();
+    await db.insert('meta', {'key': 'device_id', 'value': devId}, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  Future<void> _handleOnUpgrade(Database db, int oldVersion, int newVersion) async {
+    // v10: DROP+CREATE garantiza esquema 100% limpio desde versiones < 10
+    if (oldVersion < 10) {
+      await db.execute('DROP TABLE IF EXISTS ordenes_servicio');
+      await db.execute(_createTableOrdenesSql);
+      await _asegurarColumnasRequeridasOrdenes(db);
+      try {
+        await db.insert('meta',
+          {'key': 'last_sync_at', 'value': '2000-01-01T00:00:00.000Z'},
+          conflictAlgorithm: ConflictAlgorithm.replace);
+      } catch (_) {}
+      return;
+    }
+    // v11: Migración no destructiva de columnas independientes de fechas
+    if (oldVersion < 11) {
+      await _ensureColumn(db, 'ordenes_servicio', 'creado_formato_at', 'TEXT');
+      await _ensureColumn(db, 'ordenes_servicio', 'creado_por', 'TEXT');
+      await _ensureColumn(db, 'ordenes_servicio', 'firmado_at', 'TEXT');
+    }
+    // v12: soporte "Otro" para motivo/ícono de no-excentricidad
+    if (oldVersion < 12) {
+      await _ensureColumn(db, 'ordenes_servicio', 'excentricidad_icono', 'TEXT');
+      await _ensureColumn(db, 'ordenes_servicio', 'excentricidad_otro_especificacion', 'TEXT');
+    }
+    // v14 (incluye v13): orden_en_lote, partidas RMA y columnas requeridas idempotentes
+    if (oldVersion < 14) {
+      await _asegurarColumnasRequeridasOrdenes(db);
+    }
+  }
+
+  Future<void> _handleOnOpen(Database db) async {
+    // [FIX-DEFENSIVO] Verificar columnas requeridas primero y luego tabla de borradores
+    try {
+      await _asegurarColumnasRequeridasOrdenes(db);
+    } catch (e) {
+      debugPrint('[LocalDB] _asegurarColumnasRequeridasOrdenes warning: $e');
+    }
+    await _asegurarTablaBorradores(db);
+    try {
 
           // Crear vista 'ordenes' y trigger INSTEAD OF UPDATE para compatibilidad total
           try {
@@ -951,8 +983,45 @@ class LocalDbService {
           debugPrint('[LocalDB] catalogo_marcas_modelos setup error: $e');
         }
         await _asegurarTablasCatalogosAdmin(db);
-      },
-    );
+  }
+
+  @visibleForTesting
+  Future<void> runOnCreateForTest(Database db, [int version = 14]) =>
+      _handleOnCreate(db, version);
+
+  @visibleForTesting
+  Future<void> runOnUpgradeForTest(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) =>
+      _handleOnUpgrade(db, oldVersion, newVersion);
+
+  @visibleForTesting
+  Future<void> runOnOpenForTest(Database db) => _handleOnOpen(db);
+
+  @visibleForTesting
+  Future<void> ensureAllAuxTablesForTest(Database db) async {
+    _borradoresVerificada = false;
+    _adminTablesVerificada = false;
+    _calibTableReady = false;
+    _colaCorreosReady = false;
+    _equiposTablesVerificada = false;
+    await _asegurarTablaBorradores(db);
+    await _asegurarTablasCatalogosAdmin(db);
+    await _ensureCalibracionesTable(db);
+    await _ensureColaCorreos(db);
+    await _asegurarTablasEquiposCliente(db);
+  }
+
+  @visibleForTesting
+  void attachTestDbForTesting(Database? db) {
+    _db = db;
+    _borradoresVerificada = db != null;
+    _adminTablesVerificada = db != null;
+    _calibTableReady = db != null;
+    _colaCorreosReady = db != null;
+    _equiposTablesVerificada = db != null;
   }
 
   Future<void> _asegurarTablasCatalogosAdmin(Database db) async {
@@ -972,9 +1041,7 @@ class LocalDbService {
           updated_at              TEXT
         )
       ''');
-      try {
-        await db.execute('ALTER TABLE catalogo_clientes ADD COLUMN correos_frecuentes_json TEXT');
-      } catch (_) {}
+      await _ensureColumn(db, 'catalogo_clientes', 'correos_frecuentes_json', 'TEXT');
       await db.execute('''
         CREATE TABLE IF NOT EXISTS cola_cancelaciones (
           folio_os   TEXT PRIMARY KEY,
@@ -2566,15 +2633,11 @@ class LocalDbService {
       )
     ''');
     try {
-      final info = await db.rawQuery('PRAGMA table_info(calibraciones_consulta)');
-      final cols = info.map((r) => (r['name'] as String).toLowerCase()).toSet();
       for (final col in [
         'marca', 'modelo', 'ns', 'id_equipo', 'ubicacion',
         'numero_cca', 'numero_dve', 'datos_tecnicos_json',
       ]) {
-        if (!cols.contains(col)) {
-          await db.execute('ALTER TABLE calibraciones_consulta ADD COLUMN $col TEXT');
-        }
+        await _ensureColumn(db, 'calibraciones_consulta', col, 'TEXT');
       }
     } catch (_) {}
     _calibTableReady = true;
@@ -3887,11 +3950,7 @@ class LocalDbService {
       )
     """);
     try {
-      final info = await db.rawQuery('PRAGMA table_info(ordenes_servicio)');
-      final cols = info.map((r) => (r['name'] as String).toLowerCase()).toSet();
-      if (!cols.contains('email_status')) {
-        await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN email_status TEXT");
-      }
+      await _ensureColumn(db, 'ordenes_servicio', 'email_status', 'TEXT');
     } catch (e) {
       debugPrint('[LocalDB] email_status column: $e');
     }

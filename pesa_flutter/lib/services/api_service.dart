@@ -8,13 +8,14 @@ import 'package:http/http.dart' as http;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'auth_service.dart';
 import 'config_service.dart';
 import 'local_db_service.dart';
 import 'metrology_helper.dart';
 import '../utils/fechas_trazabilidad.dart';
 
-enum SyncErrorKind { networkOffline, unauthorized, forbidden, serverError, other }
+enum SyncErrorKind { networkOffline, unauthorized, forbidden, serverError, localDbError, other }
 
 class ApiHttpException implements HttpException {
   final int statusCode;
@@ -40,6 +41,9 @@ class ApiHttpException implements HttpException {
 }
 
 SyncErrorKind classifySyncError(Object error) {
+  if (error is DatabaseException) {
+    return SyncErrorKind.localDbError;
+  }
   if (error is SocketException ||
       error is TimeoutException ||
       error is HandshakeException ||
@@ -55,6 +59,15 @@ SyncErrorKind classifySyncError(Object error) {
     return SyncErrorKind.other;
   }
   final msg = error.toString().toLowerCase();
+  if (msg.contains('databaseexception') ||
+      msg.contains('sqlite_error') ||
+      msg.contains('sqliteexception') ||
+      msg.contains('duplicate column name') ||
+      msg.contains('no such column') ||
+      msg.contains('no such table') ||
+      msg.contains('sqflite')) {
+    return SyncErrorKind.localDbError;
+  }
   if (msg.contains('socketexception') ||
       msg.contains('failed host lookup') ||
       msg.contains('network is unreachable') ||
