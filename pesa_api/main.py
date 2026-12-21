@@ -157,6 +157,8 @@ async def lifespan(app: FastAPI):
                 # v4.3.5: Formato OSOCC multi-celda (1..50 celdas en 1 folio/PDF)
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS orden_en_lote INTEGER",
+                "CREATE INDEX IF NOT EXISTS idx_os_lote_orden ON ordenes_servicio (id_lote, orden_en_lote)",
                 # v4.6.0: Tipos de documento OSOI y OSOCS (Subgrupo Observaciones) — seguro ante vistas y permisos
                 """DO $$
                 BEGIN

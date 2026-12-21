@@ -417,16 +417,23 @@ def construir_nombre_archivo_lote_zip(
     Construye el nombre estandarizado del archivo comprimido .zip para lotes:
       {FOLIO_INI}_a_{FOLIO_FIN}-{EMPRESA}-{TIPO_SERVICIO}[-{CCA_UNICO}].zip
     """
-    clean_folios = [
+    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+
+    clean_folios = ordenar_folios_lote([
         sanitizar_segmento_archivo(f, max_len=28, conservar_puntos=True)
         for f in (folios or [])
         if sanitizar_segmento_archivo(f, max_len=28, conservar_puntos=True)
-    ]
+    ])
+    res_lote = formatear_resumen_lote(clean_folios)
     if not clean_folios:
         prefix = "Lote_PESA"
         folio_ref = ""
     elif len(clean_folios) == 1 or clean_folios[0] == clean_folios[-1]:
         prefix = clean_folios[0]
+        folio_ref = clean_folios[0]
+    elif res_lote.get("es_lote_mixto"):
+        seg_mix = res_lote.get("folios_resumen", "").replace(" + ", "_").replace("..", "-")
+        prefix = sanitizar_segmento_archivo(f"LOTE_MIXTO_{seg_mix}", max_len=58, conservar_puntos=True) or f"LOTE_MIXTO_{clean_folios[0]}"
         folio_ref = clean_folios[0]
     else:
         prefix = f"{clean_folios[0]}_a_{clean_folios[-1]}"

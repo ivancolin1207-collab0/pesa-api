@@ -25,6 +25,7 @@ import '../services/tipo_servicio_rules.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/captura_firma_tecnico_dialog.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
@@ -1085,7 +1086,14 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
     }
     return buckets.entries.map((e) {
       final isLote = !e.key.startsWith('solo_') && e.value.length > 1;
-      return _OsGroup(loteKey: e.key, items: e.value, isLote: isLote);
+      final sortedItems = isLote
+          ? ordenarFoliosLote<Map<String, dynamic>>(
+              e.value,
+              folioSelector: (m) => (m['folio_os'] ?? m['folio'] ?? '').toString(),
+              ordenSelector: (m) => int.tryParse('${m['orden_en_lote'] ?? ''}'),
+            )
+          : e.value;
+      return _OsGroup(loteKey: e.key, items: sortedItems, isLote: isLote);
     }).toList();
   }
 
@@ -5252,6 +5260,10 @@ class _MobileLoteCardState extends State<_MobileLoteCard> {
         .where((o) => !_OsListScreenState.esCancelada(o) && _OsListScreenState.tienePdfReal(o))
         .length;
     final first = widget.group.items.first;
+    final resLote = LoteFormatHelper.formatearResumenLote(
+      widget.group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
+      modalidad: (first['modalidad'] ?? '').toString(),
+    );
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -5277,7 +5289,9 @@ class _MobileLoteCardState extends State<_MobileLoteCard> {
                       border: Border.all(color: c.borderStrong),
                     ),
                     child: Text(
-                      cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS',
+                      resLote.esLoteMixto
+                          ? (cancelledCount > 0 ? 'LOTE MIXTO · $activeCount/$count' : 'LOTE MIXTO · $count')
+                          : (cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS'),
                       style: TextStyle(color: c.textPrimary, fontSize: 10, fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -5294,7 +5308,9 @@ class _MobileLoteCardState extends State<_MobileLoteCard> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Técnico: ${first['tecnico_nombre'] ?? first['tecnico'] ?? 'Sin asignar'}',
+                          resLote.esLoteMixto
+                              ? '${resLote.foliosResumen} · ${resLote.desgloseTipos}'
+                              : 'Técnico: ${first['tecnico_nombre'] ?? first['tecnico'] ?? 'Sin asignar'}',
                           style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: c.textSecondary),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -5721,7 +5737,13 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
       final done = group.items
           .where((o) => !_OsListScreenState.esCancelada(o) && _OsListScreenState.tienePdfReal(o))
           .length;
-      final rango = (first['rango_lote'] ?? '').toString().trim();
+      final resLoteM = LoteFormatHelper.formatearResumenLote(
+        group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
+        modalidad: (first['modalidad'] ?? '').toString(),
+      );
+      final rango = resLoteM.esLoteMixto
+          ? resLoteM.foliosResumen
+          : ((first['rango_lote'] ?? resLoteM.foliosResumen).toString().trim());
       final estLote = estadoCorreoLote(group.items);
 
       return InkWell(
@@ -5752,7 +5774,9 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                       border: Border.all(color: c.borderStrong),
                     ),
                     child: Text(
-                      cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS',
+                      resLoteM.esLoteMixto
+                          ? (cancelledCount > 0 ? 'MIXTO · $activeCount/$count' : 'LOTE MIXTO · $count')
+                          : (cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS'),
                       style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: c.textPrimary),
                     ),
                   ),
@@ -6537,7 +6561,13 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
     final cliente = (first['cliente'] ?? 'Cliente del Lote').toString().trim();
     final sucursal = (first['sucursal'] ?? '').toString().trim();
     final tec = (first['tecnico_nombre'] ?? first['tecnico'] ?? 'Sin asignar').toString().trim();
-    final rango = (first['rango_lote'] ?? '').toString().trim();
+    final resLoteD = LoteFormatHelper.formatearResumenLote(
+      group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
+      modalidad: (first['modalidad'] ?? '').toString(),
+    );
+    final rango = resLoteD.esLoteMixto
+        ? resLoteD.foliosResumen
+        : ((first['rango_lote'] ?? resLoteD.foliosResumen).toString().trim());
     final estLote = estadoCorreoLote(group.items);
     final infoLote = formatearInfoEnvioCorreoLote(group.items);
     final enviando = state._estaEnviandoEmail;
@@ -6572,7 +6602,9 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                                   border: Border.all(color: c.borderStrong),
                                 ),
                                 child: Text(
-                                  cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS',
+                                  resLoteD.esLoteMixto
+                                      ? (cancelledCount > 0 ? 'LOTE MIXTO · $activeCount/$count' : 'LOTE MIXTO · $count docs')
+                                      : (cancelledCount > 0 ? 'LOTE · $activeCount/$count activas' : 'LOTE · $count OS'),
                                   style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w800,
@@ -6580,6 +6612,23 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                                   ),
                                 ),
                               ),
+                              if (resLoteD.esLoteMixto && resLoteD.desgloseTipos.isNotEmpty)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: c.surfaceElevated,
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(color: c.border),
+                                  ),
+                                  child: Text(
+                                    resLoteD.desgloseTipos,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                                ),
                               if (rango.isNotEmpty)
                                 Text(
                                   rango,
@@ -8243,37 +8292,48 @@ class _LoteRowState extends State<_LoteRow> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    SizedBox(
-                      width: 335,
-                      child: Row(
-                        children: [
-                          Icon(_expanded ? Icons.keyboard_arrow_down : Icons.chevron_right, size: 18, color: c.textPrimary),
-                          const SizedBox(width: 4),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: c.surfaceMuted,
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: c.borderStrong),
-                            ),
-                            child: Text(
-                              cancelledCount > 0 ? 'LOTE • $activeCount/$count activas' : 'LOTE • $count OS',
-                              style: TextStyle(color: c.textPrimary, fontSize: 9.5, fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                          if ((first['rango_lote'] ?? '').toString().trim().isNotEmpty) ...[
-                            const SizedBox(width: 6),
-                            Expanded(
+                    Builder(builder: (_) {
+                      final resRow = LoteFormatHelper.formatearResumenLote(
+                        widget.group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
+                        modalidad: (first['modalidad'] ?? '').toString(),
+                      );
+                      final rangoRow = resRow.esLoteMixto
+                          ? resRow.foliosResumen
+                          : ((first['rango_lote'] ?? resRow.foliosResumen).toString().trim());
+                      return SizedBox(
+                        width: 335,
+                        child: Row(
+                          children: [
+                            Icon(_expanded ? Icons.keyboard_arrow_down : Icons.chevron_right, size: 18, color: c.textPrimary),
+                            const SizedBox(width: 4),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: c.surfaceMuted,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: c.borderStrong),
+                              ),
                               child: Text(
-                                first['rango_lote'].toString().trim(),
-                                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textPrimary),
-                                overflow: TextOverflow.ellipsis,
+                                resRow.esLoteMixto
+                                    ? (cancelledCount > 0 ? 'MIXTO • $activeCount/$count' : 'LOTE MIXTO • $count')
+                                    : (cancelledCount > 0 ? 'LOTE • $activeCount/$count activas' : 'LOTE • $count OS'),
+                                style: TextStyle(color: c.textPrimary, fontSize: 9.5, fontWeight: FontWeight.w700),
                               ),
                             ),
+                            if (rangoRow.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  rangoRow,
+                                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textPrimary),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ],
-                        ],
-                      ),
-                    ),
+                        ),
+                      );
+                    }),
                     SizedBox(
                       width: 85,
                       child: Text(

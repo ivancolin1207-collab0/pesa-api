@@ -31,8 +31,8 @@ from services.control_recepcion_service import (  # noqa: E402
     parsear_timestamp_mexico_naive,
 )
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, Request, status
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile, Request, status
+from pydantic import BaseModel, ConfigDict, Field
 
 from pesa_api.core.config import settings
 from pesa_api.core.data_safety import (
@@ -94,23 +94,40 @@ class TipoInstrumentoOut(BaseModel):
 
 
 class CrearOrdenBody(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     tipo:                    str = "Individual"   # Individual | Lote
     modalidad:               str = "Digital"      # Digital | Físico | Híbrido
     tipo_documento:          Optional[str] = None # OS | RMA | RE | OSOB | OSOCC | OSOI | OSOCS | LV | LP
     folio_inicial:           Optional[str] = None # Ej: OS-26-863 (editable)
     folio_base:              Optional[str] = None # Alias Windows
     id_cliente:              Optional[int] = None
+    cliente_id:              Optional[int] = None
     sucursal_id:             Optional[int] = None
     sucursal:                Optional[str] = None
     direccion:               Optional[str] = None
     id_tecnico:              Optional[int] = None
+    tecnico_id:              Optional[int] = None
     id_tipo_servicio:        Optional[int] = None
+    tipo_servicio:           Optional[str] = None
     id_tipo_instrumento:     Optional[int] = None
     tipo_instrumento:        Optional[str] = None
     tipo_instrumento_otro:   Optional[str] = None
     fecha:                   Optional[str] = None
     observaciones:           Optional[str] = None
+    observaciones_tecnico:   Optional[str] = None
+    notas:                   Optional[str] = None
     cantidad:                int = 1              # 1..100
+    # Datos RMA y campos genéricos
+    partidas:                Optional[Any] = None
+    refacciones:             Optional[Any] = None
+    items:                   Optional[Any] = None
+    datos_tecnicos_json:     Optional[Any] = None
+    nombre_receptor:         Optional[str] = None
+    puesto_receptor:         Optional[str] = None
+    origen_celda:            Optional[str] = None
+    # Soporte de compatibilidad para Lote Mixto vía /ordenes/lote
+    items_lote:              Optional[List[Dict[str, Any]]] = None
     # Datos parciales o completos del instrumento (asignación temporal o completa)
     marca:                   Optional[str] = None
     modelo:                  Optional[str] = None
@@ -169,6 +186,66 @@ class CrearOrdenBody(BaseModel):
     cajas_sumadoras:         Optional[List[Dict[str, Any]]] = None
     # Lista por instrumento para lotes 1:1 con Windows (Instrumento 1 .. N)
     equipos:                 Optional[list[dict]] = None
+
+
+class CrearLoteMixtoItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    tipo_documento:          str
+    cantidad:                int = 1
+    tipo_servicio:           Optional[str] = None
+    id_tipo_servicio:        Optional[int] = None
+    observaciones:           Optional[str] = None
+    observaciones_tecnico:   Optional[str] = None
+    notas:                   Optional[str] = None
+    partidas:                Optional[Any] = None
+    refacciones:             Optional[Any] = None
+    items:                   Optional[Any] = None
+    equipos:                 Optional[List[Dict[str, Any]]] = None
+    origen:                  Optional[str] = None
+    destino_celda:           Optional[str] = None
+    origen_celda:            Optional[str] = None
+    cliente_destino:         Optional[str] = None
+    referencia:              Optional[str] = None
+    observaciones_generales: Optional[str] = None
+    cantidad_celdas:         Optional[int] = 1
+    celdas:                  Optional[List[Dict[str, Any]]] = None
+    cantidad_indicadores:    Optional[int] = 1
+    indicadores:             Optional[List[Dict[str, Any]]] = None
+    cantidad_cajas:          Optional[int] = 1
+    cajas_sumadoras:         Optional[List[Dict[str, Any]]] = None
+    datos_tecnicos_json:     Optional[Any] = None
+
+
+class CrearLoteMixtoBody(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    modalidad:               str = "DIGITAL"
+    es_entrenamiento:        Optional[bool] = False
+    entrenamiento:           Optional[bool] = False
+    cliente_id:              Optional[int] = None
+    id_cliente:              Optional[int] = None
+    sucursal_id:             Optional[int] = None
+    id_sucursal:             Optional[int] = None
+    sucursal:                Optional[str] = None
+    direccion:               Optional[str] = None
+    tecnico_id:              Optional[int] = None
+    id_tecnico:              Optional[int] = None
+    fecha:                   Optional[str] = None
+    correo_cliente:          Optional[str] = None
+    correo_destino:          Optional[str] = None
+    observaciones:           Optional[str] = None
+    observaciones_tecnico:   Optional[str] = None
+    notas:                   Optional[str] = None
+    partidas:                Optional[Any] = None
+    refacciones:             Optional[Any] = None
+    origen:                  Optional[str] = None
+    destino_celda:           Optional[str] = None
+    origen_celda:            Optional[str] = None
+    cliente_destino:         Optional[str] = None
+    referencia:              Optional[str] = None
+    observaciones_generales: Optional[str] = None
+    items:                   List[CrearLoteMixtoItem] = Field(default_factory=list)
 
 
 class ActualizarInstrumentoBody(BaseModel):
@@ -1050,6 +1127,7 @@ async def get_ordenes(
             COALESCE(os.motivo_no_excentricidad, '') AS motivo_no_excentricidad,
             COALESCE(os.id_lote, '') AS id_lote,
             COALESCE(os.rango_lote, '') AS rango_lote,
+            os.orden_en_lote AS orden_en_lote,
             COALESCE(cs.direccion, cl.direccion, '') AS direccion,
             COALESCE(os.sync_version, 1) AS sync_version,
             COALESCE(os.updated_at, NOW()) AS updated_at,
@@ -1070,6 +1148,7 @@ async def get_ordenes(
                 WHEN os.folio_os ~* '^(ENT-)?OSOI-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Indicadores')
                 WHEN os.folio_os ~* '^(ENT-)?OSOCS-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Caja Sumadora')
                 WHEN os.folio_os ~* '^(ENT-)?OSOCC-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Observaciones Celda')
+                WHEN os.folio_os ~* '^(ENT-)?RMA-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Remisión de Material')
                 ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
             END AS tipo_servicio,
             os.id_tipo_instrumento,
@@ -1336,8 +1415,24 @@ async def get_ordenes(
             d["numero_dve"] = _limpiar_num_reg(d.get("numero_dve"))
             d["etiqueta_instrumento"] = _construir_etiqueta_instrumento_dict(d)
             d["fecha_envio_correo"] = formatear_fecha_hora_mexico(d.get("fecha_envio_email")) or None
+            if (
+                str(d.get("tipo_documento") or "").strip().upper() == "RMA"
+                or str(d.get("folio_os") or "").strip().upper().startswith(("RMA-", "ENT-RMA-"))
+            ):
+                try:
+                    from services.rma_utils import normalizar_datos_rma
+                    _rma_n = normalizar_datos_rma(d)
+                    if _rma_n.get("observaciones"):
+                        d["observaciones"] = _rma_n["observaciones"]
+                    if _rma_n.get("partidas"):
+                        partidas_list = _rma_n["partidas"]
+                    if _rma_n.get("datos_tecnicos_json"):
+                        d["datos_tecnicos_json"] = json.dumps(_rma_n["datos_tecnicos_json"], ensure_ascii=False)
+                except Exception:
+                    pass
             d["partidas"] = partidas_list
             d["refacciones"] = partidas_list
+            d["items"] = partidas_list
             resultado.append(d)
         return resultado
     except HTTPException:
@@ -1555,10 +1650,730 @@ async def crear_orden(
 ):
     """
     Crea una nueva OS (o lote atómico de N OS) en una sola transacción DB.
-    Si cualquier folio del lote falla, se revierte todo el lote (ROLLBACK completo).
+    Si recibe `items_lote` o `items` multi-documento con `tipo_documento`, crea un
+    Lote Mixto atómico. Si cualquier folio del lote falla, revierte todo el lote.
     """
+    raw_items_lote = body.items_lote
+    if not raw_items_lote and isinstance(body.items, list) and body.items and isinstance(body.items[0], dict) and body.items[0].get("tipo_documento"):
+        raw_items_lote = body.items
+    if raw_items_lote:
+        mix_body = CrearLoteMixtoBody(
+            modalidad=body.modalidad,
+            es_entrenamiento=body.es_entrenamiento or body.entrenamiento,
+            entrenamiento=body.entrenamiento,
+            cliente_id=body.cliente_id or body.id_cliente,
+            id_cliente=body.id_cliente or body.cliente_id,
+            sucursal_id=body.sucursal_id,
+            sucursal=body.sucursal,
+            direccion=body.direccion,
+            tecnico_id=body.tecnico_id or body.id_tecnico,
+            id_tecnico=body.id_tecnico or body.tecnico_id,
+            fecha=body.fecha,
+            correo_cliente=body.correo_cliente,
+            correo_destino=body.correo_destino,
+            observaciones=body.observaciones,
+            observaciones_tecnico=body.observaciones_tecnico,
+            notas=body.notas,
+            partidas=body.partidas,
+            refacciones=body.refacciones,
+            origen=body.origen,
+            destino_celda=body.destino_celda,
+            origen_celda=body.origen_celda,
+            cliente_destino=body.cliente_destino,
+            referencia=body.referencia,
+            observaciones_generales=body.observaciones_generales,
+            items=[CrearLoteMixtoItem(**it) for it in raw_items_lote if isinstance(it, dict)],
+        )
+        async with _db_tx(db):
+            return await _crear_lote_mixto_en_transaccion(body=mix_body, db=db, current_user=current_user)
     async with _db_tx(db):
         return await _crear_orden_en_transaccion(body=body, db=db, current_user=current_user)
+
+
+@router.post(
+    "/ordenes/lote-mixto",
+    summary="Crear Lote Mixto Multi-Documento atómico en una sola transacción SQL",
+    tags=["Catálogos", "Órdenes de Servicio"],
+    status_code=status.HTTP_201_CREATED,
+)
+async def crear_lote_mixto_endpoint(
+    body: CrearLoteMixtoBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Combina distintos tipos de documento (`OS`, `RMA`, `RE`, `LP`, `LV`, `OSOB`,
+    `OSOCC`, `OSOI`, `OSOCS`) en 1 solo lote atómico compartiendo `id_lote` y
+    guardando `orden_en_lote` + consecutivos independientes por prefijo.
+    """
+    async with _db_tx(db):
+        return await _crear_lote_mixto_en_transaccion(body=body, db=db, current_user=current_user)
+
+
+@router.get(
+    "/ordenes/lote/{lote_id}/pdf",
+    summary="Descargar PDF combinado de un Lote (homogéneo o mixto) en orden del lote",
+    tags=["Catálogos", "Órdenes de Servicio"],
+)
+async def get_lote_pdf(
+    lote_id: str,
+    calca: bool = False,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    clean_lote = str(lote_id or "").strip()
+    if not clean_lote:
+        raise HTTPException(status_code=400, detail="id_lote vacío.")
+    rows = await db.fetch(
+        """
+        SELECT os.*,
+               COALESCE(NULLIF(TRIM(cl.razon_social), ''), os.cliente, '') AS cliente_nom,
+               COALESCE(NULLIF(TRIM(cs.direccion), ''), NULLIF(TRIM(cl.direccion), ''), '') AS sucursal_dir,
+               COALESCE(NULLIF(TRIM(cs.nombre_sucursal), ''), '') AS sucursal_nom,
+               COALESCE(NULLIF(TRIM(tc.nombre_completo), ''), os.tecnico, '') AS tecnico_nom,
+               COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_srv_cat
+        FROM ordenes_servicio os
+        LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+        LEFT JOIN cliente_sucursales cs ON os.sucursal_id = cs.id
+        LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
+        LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+        WHERE UPPER(TRIM(COALESCE(os.id_lote, ''))) = UPPER(TRIM($1))
+          AND (os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA', 'CANCELADA', 'CANCELADO'))
+        ORDER BY COALESCE(os.orden_en_lote, 999999) ASC, os.id ASC
+        """,
+        clean_lote,
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Lote '{clean_lote}' no encontrado.")
+
+    first_row = dict(rows[0])
+    verificar_acceso_os(current_user, first_row.get("id_tecnico"), first_row.get("tecnico_recaba_firma_id"))
+
+    from services.lote_format import ordenar_folios_lote
+    from services.batch_pdf_generator import batch_pdf_generator
+    import tempfile
+
+    items_pdf: list[dict[str, Any]] = []
+    for rx in rows:
+        d = dict(rx)
+        d["cliente"] = d.get("cliente_nom") or d.get("cliente") or ""
+        d["direccion"] = d.get("sucursal_dir") or d.get("ubicacion") or ""
+        d["sucursal_direccion"] = d["direccion"]
+        d["sucursal"] = d.get("sucursal_nom") or d["direccion"]
+        d["tecnico_nombre"] = d.get("tecnico_nom") or d.get("tecnico") or ""
+        d["tipo_servicio"] = d.get("tipo_servicio") or d.get("tipo_srv_cat") or ""
+        items_pdf.append(d)
+
+    items_pdf = ordenar_folios_lote(items_pdf)
+    with tempfile.TemporaryDirectory(prefix="pesa_api_lote_pdf_") as tmpdir:
+        out_path = os.path.join(tmpdir, f"{clean_lote}.pdf")
+        batch_pdf_generator.generate_lote_mixto(items_pdf, output_path=out_path, calca=bool(calca))
+        with open(out_path, "rb") as fh:
+            pdf_bytes = fh.read()
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{clean_lote}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def _crear_lote_mixto_en_transaccion(
+    body: CrearLoteMixtoBody,
+    db: Any,
+    current_user: dict,
+):
+    """
+    Crea un Lote Mixto Multi-Documento de 1 a N tipos distintos (`OS`, `RMA`, `RE`,
+    `LP`, `LV`, `OSOB`, `OSOCC`, `OSOI`, `OSOCS`) dentro de una sola transacción SQL:
+      - Lock advisory ordenado alfabéticamente por prefijo único (0 deadlocks).
+      - Consecutivos independientes por prefijo y año.
+      - Mismo `id_lote` y `orden_en_lote` (`1..N`) en todas las órdenes.
+      - Consolidación canónica de RMA y formato seguro `formatear_resumen_lote`.
+      - En modalidad FISICO o HIBRIDO, genera PDF combinado multi-documento.
+    """
+    from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+    from services.rma_utils import normalizar_datos_rma
+
+    if not body.items or len(body.items) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Debes incluir al menos 1 tipo de documento en 'items'.",
+        )
+
+    expanded_items: list[tuple[str, CrearLoteMixtoItem, int]] = []
+    for raw_it in body.items:
+        pref_it = str(raw_it.tipo_documento or "").strip().upper()
+        if pref_it.startswith("ENT-"):
+            pref_it = pref_it[4:]
+        if pref_it not in _VALID_TIPOS_FOLIO:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tipo de documento inválido en lote mixto: '{raw_it.tipo_documento}'.",
+            )
+        qty_it = int(raw_it.cantidad or 0)
+        if qty_it < 1:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Cantidad inválida ({qty_it}) para {pref_it}; debe ser >= 1.",
+            )
+        for sub_idx in range(qty_it):
+            expanded_items.append((pref_it, raw_it, sub_idx))
+
+    total_solicitadas = len(expanded_items)
+    if total_solicitadas < 1 or total_solicitadas > 50:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Total de documentos en lote mixto fuera de rango (1..50): {total_solicitadas}.",
+        )
+
+    today = date.today()
+    fecha_orden = today
+    if body.fecha and str(body.fecha).strip():
+        try:
+            fecha_orden = date.fromisoformat(str(body.fecha).strip()[:10])
+        except Exception:
+            fecha_orden = today
+    year_full = fecha_orden.year
+    year_short = str(year_full)[-2:]
+
+    es_entrenamiento_val = bool(body.entrenamiento or body.es_entrenamiento) and es_admin(current_user)
+    id_cliente_eff = body.cliente_id if body.cliente_id is not None else body.id_cliente
+    sucursal_id_eff = body.sucursal_id if body.sucursal_id is not None else body.id_sucursal
+    id_tecnico_asignado = body.tecnico_id if body.tecnico_id is not None else body.id_tecnico
+    if not tiene_visibilidad_global(current_user):
+        id_tecnico_asignado = id_tecnico_de(current_user)
+
+    modalidad_norm = _normalizar_modalidad(body.modalidad) or "DIGITAL"
+    correo_in_list = _extraer_correos_validos_lista(body.correo_destino or body.correo_cliente)
+    correo_in = ", ".join(correo_in_list) if correo_in_list else None
+
+    # Locks advisory en orden alfabético por prefijo único para evitar deadlocks
+    unique_prefixes = sorted({pref for pref, _, _ in expanded_items})
+    if hasattr(db, "execute"):
+        for pref_lk in unique_prefixes:
+            await db.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"folio:{pref_lk}:{year_full}:{int(es_entrenamiento_val)}",
+            )
+
+    siguiente_por_pref: dict[str, int] = {}
+    for pref_q in unique_prefixes:
+        seq_info = await _calcular_siguiente_folio(
+            db, tipo=pref_q, anio=year_full, entrenamiento=es_entrenamiento_val
+        )
+        siguiente_por_pref[pref_q] = int(seq_info["consecutivo"])
+
+    # Ordenar ítems en orden lógico de documento preservando la agrupación del usuario dentro de cada prefijo
+    rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
+    ordered_expanded = sorted(
+        enumerate(expanded_items),
+        key=lambda pair: (rank_map.get(pair[1][0], 99), pair[0]),
+    )
+
+    offsets_pref: dict[str, int] = {p: 0 for p in unique_prefixes}
+    plan_docs: list[dict[str, Any]] = []
+    for orden_idx, (_orig_i, (pref_i, item_obj, sub_idx)) in enumerate(ordered_expanded, start=1):
+        consec_num = siguiente_por_pref[pref_i] + offsets_pref[pref_i]
+        offsets_pref[pref_i] += 1
+        prefix_eff = f"ENT-{pref_i}-{year_short}" if es_entrenamiento_val else f"{pref_i}-{year_short}"
+        is_padded_3 = es_entrenamiento_val or pref_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+        folio = f"{prefix_eff}-{consec_num:03d}" if is_padded_3 else f"{prefix_eff}-{consec_num}"
+        plan_docs.append(
+            {
+                "orden_en_lote": orden_idx,
+                "pref": pref_i,
+                "consec": consec_num,
+                "folio": folio,
+                "item": item_obj,
+                "sub_idx": sub_idx,
+            }
+        )
+
+    folios_creados = [d["folio"] for d in plan_docs]
+    if hasattr(db, "fetch"):
+        dup_rows = await db.fetch(
+            "SELECT folio_os FROM ordenes_servicio WHERE UPPER(TRIM(folio_os)) = ANY($1::text[])",
+            [f.upper() for f in folios_creados],
+        )
+        for _dr in (dup_rows or []):
+            _fd = str(_dr["folio_os"] or "").strip()
+            if _fd:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"El folio {_fd} ya existe en la base de datos.",
+                )
+
+    lote_prefix = "ENT-LOTE-" if es_entrenamiento_val else "LOTE-"
+    id_lote_val = f"{lote_prefix}{uuid.uuid4().hex[:10].upper()}"
+
+    cliente_nom = ""
+    cliente_dir = (body.direccion or "").strip()
+    sucursal_nom = (body.sucursal or "").strip()
+    if id_cliente_eff:
+        crow = await db.fetchrow(
+            "SELECT razon_social, COALESCE(direccion, '') AS direccion FROM cat_clientes WHERE id = $1",
+            id_cliente_eff,
+        )
+        if crow:
+            cliente_nom = str(crow["razon_social"] or "")
+            if not cliente_dir:
+                cliente_dir = str(crow["direccion"] or "")
+    if sucursal_id_eff:
+        srow = await db.fetchrow(
+            "SELECT COALESCE(nombre_sucursal, '') AS nombre_sucursal, COALESCE(direccion, '') AS direccion FROM cliente_sucursales WHERE id = $1",
+            sucursal_id_eff,
+        )
+        if srow:
+            if not sucursal_nom:
+                sucursal_nom = str(srow["nombre_sucursal"] or "")
+            if srow["direccion"]:
+                cliente_dir = str(srow["direccion"])
+
+    tecnico_nom = ""
+    if id_tecnico_asignado:
+        trow = await db.fetchrow("SELECT nombre_completo FROM cat_tecnicos WHERE id = $1", id_tecnico_asignado)
+        if trow:
+            tecnico_nom = str(trow["nombre_completo"] or "")
+
+    # Precalcular servicios y resumen del lote
+    servicios_map: dict[int, str] = {}
+    servicios_name_to_id: dict[str, int] = {}
+    ts_ids_needed = {int(d["item"].id_tipo_servicio) for d in plan_docs if d["item"].id_tipo_servicio}
+    for ts_id in ts_ids_needed:
+        ts_row = await db.fetchrow("SELECT nombre FROM cat_tipo_servicio WHERE id = $1", ts_id)
+        if ts_row:
+            servicios_map[ts_id] = str(ts_row["nombre"] or "")
+    ts_names_needed = {
+        str(d["item"].tipo_servicio or "").strip()
+        for d in plan_docs
+        if not d["item"].id_tipo_servicio and str(d["item"].tipo_servicio or "").strip()
+    }
+    for ts_name in ts_names_needed:
+        ts_n_row = await db.fetchrow(
+            "SELECT id, nombre FROM cat_tipo_servicio WHERE LOWER(TRIM(nombre)) = LOWER(TRIM($1)) LIMIT 1",
+            ts_name,
+        )
+        if ts_n_row:
+            servicios_name_to_id[ts_name.lower()] = int(ts_n_row["id"])
+            servicios_map[int(ts_n_row["id"])] = str(ts_n_row["nombre"] or ts_name)
+
+    default_srv_map = {
+        "OSOB": "Formato de Inspección y Revisión de Básculas",
+        "OSOCC": "Formato de Diagnóstico y Revisión de Celda de Carga",
+        "OSOI": "Revisión Indicadores",
+        "OSOCS": "Revisión Caja Sumadora",
+        "RMA": "Remisión de Material",
+        "RE": "Revisión de Báscula",
+        "LP": "Levantamiento de Proyecto",
+        "LV": "Levantamiento Metrológico",
+        "OS": "Calibración",
+    }
+
+    servicios_por_folio: dict[str, str] = {}
+    for d in plan_docs:
+        it = d["item"]
+        p = d["pref"]
+        if not it.id_tipo_servicio and str(it.tipo_servicio or "").strip():
+            it.id_tipo_servicio = servicios_name_to_id.get(str(it.tipo_servicio).strip().lower())
+        srv_txt = (
+            str(it.tipo_servicio or "").strip()
+            or (servicios_map.get(int(it.id_tipo_servicio)) if it.id_tipo_servicio else "")
+            or default_srv_map.get(p, "Servicio")
+        )
+        d["tipo_srv_txt"] = srv_txt
+        servicios_por_folio[d["folio"]] = srv_txt
+
+    resumen_lote = formatear_resumen_lote(
+        [{"folio_os": d["folio"], "orden_en_lote": d["orden_en_lote"], "tipo_servicio": d["tipo_srv_txt"]} for d in plan_docs],
+        servicios=servicios_por_folio,
+        modalidad=modalidad_norm,
+    )
+    rango_lote_val = resumen_lote.get("rango_lote") or ""
+
+    creado_now = now_mexico_naive()
+    creado_por_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or ""
+    ).strip()
+
+    ordenes_creadas: list[dict[str, Any]] = []
+    for d in plan_docs:
+        folio = d["folio"]
+        pref = d["pref"]
+        consec_num = d["consec"]
+        orden_idx = d["orden_en_lote"]
+        it = d["item"]
+        sub_idx = d["sub_idx"]
+        tipo_srv_txt = d["tipo_srv_txt"]
+
+        it_extra = it.model_dump()
+        eq_list = it.equipos if (isinstance(it.equipos, list) and it.equipos) else []
+        eq_raw = dict(eq_list[sub_idx]) if sub_idx < len(eq_list) and isinstance(eq_list[sub_idx], dict) else {}
+
+        f_marca = str(eq_raw.get("marca") or it_extra.get("marca") or "").strip() or None
+        f_modelo = str(eq_raw.get("modelo") or it_extra.get("modelo") or "").strip() or None
+        f_serie = str(eq_raw.get("serie") or eq_raw.get("ns") or it_extra.get("serie") or it_extra.get("ns") or "").strip() or None
+        f_ideq = str(eq_raw.get("id_indicador") or eq_raw.get("id_equipo") or it_extra.get("id_indicador") or it_extra.get("id_equipo") or "").strip() or None
+        f_ubic = str(eq_raw.get("ubicacion") or it_extra.get("ubicacion") or "").strip() or None
+        f_cap_raw = eq_raw.get("capacidad_maxima") if eq_raw.get("capacidad_maxima") not in (None, "") else it_extra.get("capacidad_maxima")
+        f_div_raw = eq_raw.get("division_minima") if eq_raw.get("division_minima") not in (None, "") else it_extra.get("division_minima")
+        f_cap_str = str(f_cap_raw).strip() if f_cap_raw not in (None, "") else None
+        f_div_str = _norm_div_min_str(f_div_raw) if f_div_raw not in (None, "") else None
+        f_cap_num = _parse_float_opt(f_cap_raw)
+        f_div_num = _parse_float_opt(f_div_str)
+        f_cca = _limpiar_num_reg(eq_raw.get("numero_cca") or it_extra.get("numero_cca")) or None
+        f_dve = _limpiar_num_reg(eq_raw.get("numero_dve") or it_extra.get("numero_dve")) or None
+        f_obs_doc = str(
+            it.observaciones or it.observaciones_tecnico or it.notas or body.observaciones or body.observaciones_tecnico or body.notas or ""
+        ).strip()
+
+        f_osocc_n_celdas = 1
+        f_osocc_celdas = None
+        f_osocc_celdas_json = None
+        f_osocc_dest = None
+        f_osocc_cli_dest = None
+        f_osoi_indicadores = None
+        f_osoi_n = 1
+        f_osocs_cajas = None
+        f_osocs_n = 1
+        f_obs_origen = (it.origen or it.destino_celda or it.origen_celda or body.origen or body.destino_celda or body.origen_celda or "").strip() or None
+        f_obs_ref = (it.referencia or body.referencia or "").strip() or None
+        f_obs_gen = (it.observaciones_generales or body.observaciones_generales or f_obs_doc or "").strip() or None
+
+        rma_partidas: list[dict[str, Any]] = []
+        if pref == "RMA":
+            rma_norm = normalizar_datos_rma(
+                {
+                    **it_extra,
+                    "partidas": it.partidas if it.partidas is not None else body.partidas,
+                    "refacciones": it.refacciones if it.refacciones is not None else body.refacciones,
+                    "items": it.items,
+                    "observaciones": f_obs_doc,
+                    "folio_rma": folio,
+                    "folio_os": folio,
+                    "direccion": cliente_dir,
+                    "sucursal": sucursal_nom,
+                    "correo_destino": correo_in,
+                    "correo_cliente": correo_in,
+                }
+            )
+            f_obs_doc = rma_norm.get("observaciones") or ""
+            rma_partidas = rma_norm.get("partidas") or []
+            f_dt_dict = {
+                k: v
+                for k, v in {
+                    **rma_norm.get("datos_tecnicos_json", {}),
+                    "folio_os": folio,
+                    "folio_rma": folio,
+                    "orden_en_lote": orden_idx,
+                    "direccion": cliente_dir,
+                    "sucursal": sucursal_nom,
+                    "correo_destino": correo_in,
+                    "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                }.items()
+                if v is not None and v != ""
+            }
+        elif pref == "OSOCC":
+            from services.osocc_utils import normalizar_osocc_payload
+            _raw_cel = it.celdas if isinstance(it.celdas, list) else eq_raw.get("celdas")
+            f_osocc_n_celdas, f_osocc_celdas = normalizar_osocc_payload(
+                {"celdas": _raw_cel, "cantidad_celdas": it.cantidad_celdas or 1},
+                cantidad_celdas_hint=it.cantidad_celdas or 1,
+                base_marca=f_marca or "",
+                base_modelo=f_modelo or "",
+                base_capacidad=f_cap_str or "",
+                base_unidad=str(eq_raw.get("unidad_medida") or "kg"),
+            )
+            f_osocc_celdas_json = json.dumps(f_osocc_celdas, ensure_ascii=False)
+            f_osocc_dest = (it.destino_celda or it.origen_celda or body.destino_celda or ("STOCK" if not id_cliente_eff else "CLIENTE")).strip()
+            f_osocc_cli_dest = it.cliente_destino or body.cliente_destino or cliente_nom or ("Básculas PESA - Laboratorio de Celdas" if f_osocc_dest.upper() == "STOCK" else "")
+            if not f_ubic and f_osocc_cli_dest:
+                f_ubic = f_osocc_cli_dest
+            f_dt_dict = {
+                k: v for k, v in {
+                    "folio_os": folio,
+                    "orden_en_lote": orden_idx,
+                    "marca": f_marca, "modelo": f_modelo, "serie": f_serie, "ns": f_serie,
+                    "id_indicador": f_ideq, "id_equipo": f_ideq,
+                    "capacidad_maxima": f_cap_str, "division_minima": f_div_str, "ubicacion": f_ubic,
+                    "cantidad_celdas": f_osocc_n_celdas, "celdas": f_osocc_celdas, "celdas_json": f_osocc_celdas_json,
+                    "destino_celda": f_osocc_dest, "cliente_destino": f_osocc_cli_dest,
+                    "direccion": cliente_dir, "sucursal": sucursal_nom,
+                    "correo_destino": correo_in, "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                }.items() if v is not None and v != ""
+            }
+        elif pref in ("OSOI", "OSOCS"):
+            from services.observaciones_equipos_utils import normalizar_osocs_payload, normalizar_osoi_payload
+            f_obs_origen = (it.origen or it.destino_celda or it.origen_celda or body.origen or body.destino_celda or ("STOCK" if not id_cliente_eff else "CLIENTE")).strip()
+            f_osocc_cli_dest = it.cliente_destino or body.cliente_destino or cliente_nom or ("Stock / Laboratorio Interno Básculas PESA" if "STOCK" in f_obs_origen.upper() else "")
+            if not f_ubic and f_osocc_cli_dest:
+                f_ubic = f_osocc_cli_dest
+            if pref == "OSOI":
+                f_osoi_n, f_osoi_indicadores = normalizar_osoi_payload(
+                    {"indicadores": it.indicadores or [], "cantidad_indicadores": it.cantidad_indicadores or len(it.indicadores or []) or 1},
+                    cantidad_hint=it.cantidad_indicadores,
+                    base_marca=f_marca or "", base_modelo=f_modelo or "",
+                )
+            else:
+                f_osocs_n, f_osocs_cajas = normalizar_osocs_payload(
+                    {"cajas_sumadoras": it.cajas_sumadoras or [], "cantidad_cajas": it.cantidad_cajas or len(it.cajas_sumadoras or []) or 1},
+                    cantidad_hint=it.cantidad_cajas,
+                    base_marca=f_marca or "", base_modelo=f_modelo or "",
+                )
+            f_dt_dict = {
+                k: v for k, v in {
+                    "folio_os": folio,
+                    "orden_en_lote": orden_idx,
+                    "ubicacion": f_ubic, "cliente_destino": f_osocc_cli_dest,
+                    "origen": f_obs_origen, "referencia": f_obs_ref, "observaciones_generales": f_obs_gen,
+                    "cantidad_indicadores": f_osoi_n if pref == "OSOI" else None,
+                    "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
+                    "cantidad_cajas": f_osocs_n if pref == "OSOCS" else None,
+                    "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
+                    "direccion": cliente_dir, "sucursal": sucursal_nom,
+                    "correo_destino": correo_in, "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                }.items() if v is not None and v != ""
+            }
+        else:
+            f_dt_dict = {
+                k: v for k, v in {
+                    "folio_os": folio,
+                    "orden_en_lote": orden_idx,
+                    "marca": f_marca, "modelo": f_modelo, "serie": f_serie, "ns": f_serie,
+                    "id_indicador": f_ideq, "id_equipo": f_ideq,
+                    "capacidad_maxima": f_cap_str, "division_minima": f_div_str, "ubicacion": f_ubic,
+                    "numero_cca": f_cca, "cca": f_cca, "numero_dve": f_dve, "folio_dve": f_dve,
+                    "direccion": cliente_dir, "sucursal": sucursal_nom,
+                    "correo_destino": correo_in, "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                    **({} if not isinstance(it.datos_tecnicos_json, dict) else it.datos_tecnicos_json),
+                }.items() if v is not None and v != ""
+            }
+
+        f_dt = json.dumps(f_dt_dict, ensure_ascii=False)
+        await db.execute(
+            """
+            INSERT INTO ordenes_servicio (
+                folio_os, consecutivo, tipo_documento, tipo_servicio,
+                estado, estatus, modalidad, fecha,
+                id_cliente, cliente, sucursal_id, id_tecnico,
+                id_tipo_servicio, marca, modelo, ns, id_equipo, ubicacion,
+                alcance_max, div_minima, instrumento_capacidad, instrumento_division,
+                numero_cca, numero_dve,
+                id_lote, rango_lote, datos_tecnicos_json,
+                correo_destino, correo_cliente,
+                observaciones, es_entrenamiento, sync_check_status, sync_version, updated_at
+            ) VALUES (
+                $1, $2, $3, $4,
+                'PROCESO', 'Asignada', $5, $6,
+                $7, $8, $9, $10,
+                $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20,
+                $21, $22,
+                $23, $24, $25,
+                $26, $27,
+                $28, $29, 'ASIGNADA', 1, NOW()
+            )
+            """,
+            folio,
+            consec_num,
+            pref,
+            tipo_srv_txt,
+            modalidad_norm,
+            fecha_orden,
+            id_cliente_eff,
+            cliente_nom or None,
+            sucursal_id_eff,
+            id_tecnico_asignado,
+            it.id_tipo_servicio,
+            f_marca,
+            f_modelo,
+            f_serie,
+            f_ideq,
+            f_ubic,
+            f_cap_num,
+            f_div_num,
+            f_cap_str,
+            f_div_str,
+            f_cca,
+            f_dve,
+            id_lote_val,
+            rango_lote_val,
+            f_dt,
+            correo_in,
+            correo_in,
+            f_obs_doc,
+            es_entrenamiento_val,
+        )
+
+        # Metadatos opcionales (savepoint para no abortar transacción si columna no existe aún)
+        try:
+            async with _db_tx(db):
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio
+                    SET orden_en_lote      = $1,
+                        creado_formato_at  = COALESCE(creado_formato_at, $2),
+                        creado_por         = COALESCE(NULLIF(TRIM(creado_por), ''), $3),
+                        firmado_at         = NULL
+                    WHERE folio_os = $4
+                    """,
+                    orden_idx,
+                    creado_now,
+                    creado_por_nom or None,
+                    folio,
+                )
+        except Exception:
+            pass
+
+        if pref == "OSOCC" and f_osocc_celdas_json:
+            try:
+                async with _db_tx(db):
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET cantidad_celdas = $1, celdas_json = $2 WHERE folio_os = $3",
+                        f_osocc_n_celdas,
+                        f_osocc_celdas_json,
+                        folio,
+                    )
+            except Exception:
+                pass
+
+        orden_dict = {
+            "folio_os": folio,
+            "folio": folio,
+            "folio_rma": folio if pref == "RMA" else None,
+            "tipo_documento": pref,
+            "orden_en_lote": orden_idx,
+            "tipo_servicio": tipo_srv_txt,
+            "id_tipo_servicio": it.id_tipo_servicio,
+            "estado": "PROCESO",
+            "estatus": "Asignada",
+            "modalidad": modalidad_norm,
+            "fecha": fecha_orden.isoformat(),
+            "id_cliente": id_cliente_eff,
+            "cliente": cliente_nom,
+            "cliente_nombre": cliente_nom,
+            "sucursal_id": sucursal_id_eff,
+            "sucursal": sucursal_nom,
+            "direccion": cliente_dir,
+            "id_tecnico": id_tecnico_asignado,
+            "tecnico": tecnico_nom,
+            "marca": f_marca or "",
+            "modelo": f_modelo or "",
+            "ns": f_serie or "",
+            "serie": f_serie or "",
+            "id_equipo": f_ideq or "",
+            "id_indicador": f_ideq or "",
+            "ubicacion": f_ubic or "",
+            "id_lote": id_lote_val,
+            "rango_lote": rango_lote_val,
+            "creado_formato_at": creado_now.strftime("%Y-%m-%d %H:%M"),
+            "creado_por": creado_por_nom,
+            "firmado_at": None,
+            "correo_destino": correo_in or "",
+            "correo_cliente": correo_in or "",
+            "es_entrenamiento": es_entrenamiento_val,
+            "datos_tecnicos_json": f_dt,
+            "observaciones": f_obs_doc,
+            "partidas": rma_partidas if pref == "RMA" else None,
+            "refacciones": rma_partidas if pref == "RMA" else None,
+            "items": rma_partidas if pref == "RMA" else None,
+            "cantidad_celdas": f_osocc_n_celdas if pref == "OSOCC" else 1,
+            "celdas": f_osocc_celdas if pref == "OSOCC" else None,
+            "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
+            "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
+            "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
+        }
+        orden_dict["etiqueta_instrumento"] = _construir_etiqueta_instrumento_dict(orden_dict)
+        ordenes_creadas.append(orden_dict)
+
+    if len(ordenes_creadas) != total_solicitadas:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Integridad de lote mixto violada: solicitadas={total_solicitadas}, creadas={len(ordenes_creadas)}.",
+        )
+
+    if not es_entrenamiento_val:
+        for pref_u, used_cnt in offsets_pref.items():
+            if used_cnt <= 0:
+                continue
+            ultimo_usado = siguiente_por_pref[pref_u] + used_cnt - 1
+            try:
+                async with _db_tx(db):
+                    updated_cf = await db.execute(
+                        """
+                        UPDATE control_folios
+                        SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, $1),
+                            updated_at = NOW()
+                        WHERE UPPER(TRIM(tipo_folio)) = $2 AND anio = $3
+                        """,
+                        ultimo_usado,
+                        pref_u,
+                        year_full,
+                    )
+                    if str(updated_cf or "").strip().endswith(" 0"):
+                        await db.execute(
+                            "INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at) VALUES ($1, $2, $3, NOW())",
+                            pref_u,
+                            year_full,
+                            ultimo_usado,
+                        )
+            except Exception as exc_cf:
+                logger.debug("[LOTE MIXTO] control_folios %s omitido: %s", pref_u, exc_cf)
+
+    pdf_lote_b64: Optional[str] = None
+    if modalidad_norm in ("FISICO", "HIBRIDO"):
+        try:
+            import tempfile
+            from services.batch_pdf_generator import batch_pdf_generator
+            with tempfile.TemporaryDirectory(prefix="pesa_mixto_resp_") as tmpdir:
+                tmp_pdf = os.path.join(tmpdir, f"{id_lote_val}.pdf")
+                items_pdf_in = [
+                    {
+                        **o,
+                        "sucursal_direccion": cliente_dir,
+                        "tecnico_nombre": tecnico_nom,
+                    }
+                    for o in ordenes_creadas
+                ]
+                batch_pdf_generator.generate_lote_mixto(
+                    items_pdf_in,
+                    output_path=tmp_pdf,
+                    calca=(modalidad_norm == "FISICO"),
+                )
+                with open(tmp_pdf, "rb") as fh_p:
+                    pdf_lote_b64 = base64.b64encode(fh_p.read()).decode("ascii")
+        except Exception as exc_pdf_mix:
+            logger.warning("[LOTE MIXTO] Error generando PDF combinado para %s: %s", id_lote_val, exc_pdf_mix)
+
+    return {
+        "ok": True,
+        "lote_id": id_lote_val,
+        "id_lote": id_lote_val,
+        "es_lote_mixto": bool(resumen_lote.get("es_lote_mixto")),
+        "es_entrenamiento": es_entrenamiento_val,
+        "solicitadas": total_solicitadas,
+        "creadas": len(ordenes_creadas),
+        "folios": folios_creados,
+        "folio": resumen_lote.get("folios_resumen") or folios_creados[0],
+        "folio_os": resumen_lote.get("folios_resumen") or folios_creados[0],
+        "resumen_lote": resumen_lote.get("etiqueta_lote") or "",
+        "resumen_tipos": resumen_lote.get("desglose_tipos") or "",
+        "rango_lote": rango_lote_val,
+        "modalidad": modalidad_norm,
+        "pdf_lote_url": f"/api/v1/ordenes/lote/{id_lote_val}/pdf",
+        "pdf_base64": pdf_lote_b64,
+        "ordenes": ordenes_creadas,
+    }
 
 
 async def _crear_orden_en_transaccion(
@@ -1569,13 +2384,18 @@ async def _crear_orden_en_transaccion(
     """
     Crea una nueva OS (o lote de OS) directamente desde la tablet con paridad 1:1
     con el generador de formatos de Windows:
-      - Todos los tipos de documento: OS, RMA, RE, LP, LV, OSOB, OSOCC
+      - Todos los tipos de documento: OS, RMA, RE, LP, LV, OSOB, OSOCC, OSOI, OSOCS
       - Modalidad: Digital | Físico | Híbrido
       - Individual o Lote (con id_lote y rango_lote; cantidad == 1 -> id_lote = None)
       - Folio consecutivo real desde control_folios + ordenes_servicio (o folio_inicial manual)
       - Arreglo `equipos` por instrumento (Instrumento 1 .. N) con Excentricidad y Enlaces de Sustitución
     """
     import unicodedata as _ud_cat, re as _re_cat
+
+    if body.id_cliente is None and body.cliente_id is not None:
+        body.id_cliente = body.cliente_id
+    if body.id_tecnico is None and body.tecnico_id is not None:
+        body.id_tecnico = body.tecnico_id
 
     today = date.today()
     fecha_orden = today
@@ -2068,73 +2888,112 @@ async def _crear_orden_en_transaccion(
                     f_serie = f_serie or caj0.get("serie_id") or None
                     f_ideq = f_ideq or caj0.get("serie_id") or None
 
-        f_dt_dict = {
-            k: v
-            for k, v in {
-                "folio_os": folio,
-                "marca": f_marca,
-                "modelo": f_modelo,
-                "serie": f_serie,
-                "ns": f_serie,
-                "id_indicador": f_ideq,
-                "id_equipo": f_ideq,
-                "capacidad_maxima": f_cap_str,
-                "division_minima": f_div_str,
-                "ubicacion": f_ubic,
-                "tipo_instrumento": f_tipo_inst_txt,
-                "numero_cca": f_cca,
-                "cca": f_cca,
-                "numero_dve": f_dve,
-                "folio_dve": f_dve,
-                "dve": f_dve_div or None,
-                "inicial_calibrador": f_ini_cal or None,
-                "holograma_anterior": f_holo_ant or None,
-                "holograma_actualizado": f_holo_act or None,
-                "aplica_excentricidad": f_aplica_exc,
-                "motivo_no_excentricidad": f_motivo_no,
-                "motivo_no_aplica": f_motivo_no,
-                "tipo_no_apto": f_motivo_no,
-                "excentricidad_icono": f_exc_icono or None,
-                "excentricidad_otro_especificacion": f_exc_otro or None,
-                "puntos_excentricidad": f_pts_exc,
-                "filas_excentricidad": f_pts_exc,
-                "puntos_apoyo": f_pts_exc,
-                "puntos_exactitud": f_pts_exact,
-                "pts_exactitud": f_pts_exact,
-                "filas_exactitud": f_pts_exact,
-                "geometria_puntos": f_geo or None,
-                "geometria_plataforma": f_geo or None,
-                "num_secciones": f_secciones if f_secciones else None,
-                "usa_sustitucion": f_aplica_enl,
-                "aplica_sustitucion": f_aplica_enl,
-                "aplica_cargas_sustitucion": f_aplica_enl,
-                "aplica_enlaces_sustitucion": f_aplica_enl,
-                "es_enlace_sustitucion": f_aplica_enl,
-                "es_sustitucion": f_aplica_enl,
-                "cantidad_enlaces": f_cant_enl,
-                "num_enlaces_sustitucion": f_cant_enl,
-                "num_enlaces": f_cant_enl,
-                "direccion": cliente_dir,
-                "sucursal": sucursal_nom,
-                "unidad_medida": f_unidad,
-                "correo_destino": correo_in,
-                "correo_cliente": correo_in,
-                "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
-                "cantidad_celdas": f_osocc_n_celdas if pref == "OSOCC" else None,
-                "celdas": f_osocc_celdas if pref == "OSOCC" else None,
-                "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
-                "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
-                "cliente_destino": f_osocc_cli_dest if pref in ("OSOCC", "OSOI", "OSOCS") else None,
-                "origen": f_obs_origen if pref in ("OSOI", "OSOCS") else None,
-                "referencia": f_obs_ref if pref in ("OSOI", "OSOCS") else None,
-                "observaciones_generales": f_obs_gen if pref in ("OSOI", "OSOCS") else None,
-                "cantidad_indicadores": f_osoi_n if pref == "OSOI" else None,
-                "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
-                "cantidad_cajas": f_osocs_n if pref == "OSOCS" else None,
-                "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
-            }.items()
-            if v is not None and v != ""
-        }
+        obs_doc_final = str(
+            body.observaciones or body.observaciones_tecnico or body.notas or ""
+        ).strip()
+        rma_partidas_list: list[dict[str, Any]] = []
+        if pref == "RMA":
+            from services.rma_utils import normalizar_datos_rma
+            _rma_norm_cr = normalizar_datos_rma(
+                {
+                    **eq_raw,
+                    "datos_tecnicos_json": body.datos_tecnicos_json,
+                    "partidas": eq_raw.get("partidas") if eq_raw.get("partidas") is not None else body.partidas,
+                    "refacciones": eq_raw.get("refacciones") if eq_raw.get("refacciones") is not None else body.refacciones,
+                    "items": eq_raw.get("items") if eq_raw.get("items") is not None else body.items,
+                    "observaciones": eq_raw.get("observaciones") or eq_raw.get("observaciones_tecnico") or obs_doc_final,
+                    "folio_rma": folio,
+                    "folio_os": folio,
+                    "direccion": cliente_dir,
+                    "sucursal": sucursal_nom,
+                    "correo_destino": correo_in,
+                    "correo_cliente": correo_in,
+                }
+            )
+            obs_doc_final = _rma_norm_cr.get("observaciones") or obs_doc_final
+            rma_partidas_list = _rma_norm_cr.get("partidas") or []
+            f_dt_dict = {
+                k: v
+                for k, v in {
+                    **_rma_norm_cr.get("datos_tecnicos_json", {}),
+                    "folio_os": folio,
+                    "folio_rma": folio,
+                    "direccion": cliente_dir,
+                    "sucursal": sucursal_nom,
+                    "correo_destino": correo_in,
+                    "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                }.items()
+                if v is not None and v != ""
+            }
+        else:
+            f_dt_dict = {
+                k: v
+                for k, v in {
+                    "folio_os": folio,
+                    "marca": f_marca,
+                    "modelo": f_modelo,
+                    "serie": f_serie,
+                    "ns": f_serie,
+                    "id_indicador": f_ideq,
+                    "id_equipo": f_ideq,
+                    "capacidad_maxima": f_cap_str,
+                    "division_minima": f_div_str,
+                    "ubicacion": f_ubic,
+                    "tipo_instrumento": f_tipo_inst_txt,
+                    "numero_cca": f_cca,
+                    "cca": f_cca,
+                    "numero_dve": f_dve,
+                    "folio_dve": f_dve,
+                    "dve": f_dve_div or None,
+                    "inicial_calibrador": f_ini_cal or None,
+                    "holograma_anterior": f_holo_ant or None,
+                    "holograma_actualizado": f_holo_act or None,
+                    "aplica_excentricidad": f_aplica_exc,
+                    "motivo_no_excentricidad": f_motivo_no,
+                    "motivo_no_aplica": f_motivo_no,
+                    "tipo_no_apto": f_motivo_no,
+                    "excentricidad_icono": f_exc_icono or None,
+                    "excentricidad_otro_especificacion": f_exc_otro or None,
+                    "puntos_excentricidad": f_pts_exc,
+                    "filas_excentricidad": f_pts_exc,
+                    "puntos_apoyo": f_pts_exc,
+                    "puntos_exactitud": f_pts_exact,
+                    "pts_exactitud": f_pts_exact,
+                    "filas_exactitud": f_pts_exact,
+                    "geometria_puntos": f_geo or None,
+                    "geometria_plataforma": f_geo or None,
+                    "num_secciones": f_secciones if f_secciones else None,
+                    "usa_sustitucion": f_aplica_enl,
+                    "aplica_sustitucion": f_aplica_enl,
+                    "aplica_cargas_sustitucion": f_aplica_enl,
+                    "aplica_enlaces_sustitucion": f_aplica_enl,
+                    "es_enlace_sustitucion": f_aplica_enl,
+                    "es_sustitucion": f_aplica_enl,
+                    "cantidad_enlaces": f_cant_enl,
+                    "num_enlaces_sustitucion": f_cant_enl,
+                    "num_enlaces": f_cant_enl,
+                    "direccion": cliente_dir,
+                    "sucursal": sucursal_nom,
+                    "unidad_medida": f_unidad,
+                    "correo_destino": correo_in,
+                    "correo_cliente": correo_in,
+                    "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
+                    "cantidad_celdas": f_osocc_n_celdas if pref == "OSOCC" else None,
+                    "celdas": f_osocc_celdas if pref == "OSOCC" else None,
+                    "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
+                    "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
+                    "cliente_destino": f_osocc_cli_dest if pref in ("OSOCC", "OSOI", "OSOCS") else None,
+                    "origen": f_obs_origen if pref in ("OSOI", "OSOCS") else None,
+                    "referencia": f_obs_ref if pref in ("OSOI", "OSOCS") else None,
+                    "observaciones_generales": f_obs_gen if pref in ("OSOI", "OSOCS") else None,
+                    "cantidad_indicadores": f_osoi_n if pref == "OSOI" else None,
+                    "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
+                    "cantidad_cajas": f_osocs_n if pref == "OSOCS" else None,
+                    "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
+                }.items()
+                if v is not None and v != ""
+            }
         f_dt = json.dumps(f_dt_dict, ensure_ascii=False)
 
         try:
@@ -2216,7 +3075,7 @@ async def _crear_orden_en_transaccion(
                     f_dt,
                     correo_in,
                     correo_in,
-                    body.observaciones or "",
+                    obs_doc_final,
                     es_entrenamiento_val,
                 )
         except Exception as exc_ins:
@@ -2254,7 +3113,7 @@ async def _crear_orden_en_transaccion(
                     f_ubic,
                     f_cca,
                     f_dt,
-                    body.observaciones or "",
+                    obs_doc_final,
                 )
             except Exception as exc_fb:
                 if _is_unique_violation(exc_fb):
@@ -2279,12 +3138,14 @@ async def _crear_orden_en_transaccion(
                     UPDATE ordenes_servicio
                     SET creado_formato_at = COALESCE(creado_formato_at, $1),
                         creado_por        = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
-                        firmado_at        = NULL
+                        firmado_at        = NULL,
+                        orden_en_lote     = COALESCE($4, orden_en_lote)
                     WHERE folio_os = $3
                     """,
                     creado_now,
                     creado_por_nom or None,
                     folio,
+                    (idx + 1 if cantidad > 1 else None),
                 )
         except Exception:
             pass
@@ -2407,7 +3268,11 @@ async def _crear_orden_en_transaccion(
             "correo_cliente": correo_in or "",
             "es_entrenamiento": es_entrenamiento_val,
             "datos_tecnicos_json": f_dt,
-            "observaciones": body.observaciones or "",
+            "observaciones": obs_doc_final,
+            "partidas": rma_partidas_list if pref == "RMA" else None,
+            "refacciones": rma_partidas_list if pref == "RMA" else None,
+            "items": rma_partidas_list if pref == "RMA" else None,
+            "orden_en_lote": (idx + 1 if cantidad > 1 else None),
         }
         orden_dict["etiqueta_instrumento"] = _construir_etiqueta_instrumento_dict(orden_dict)
         ordenes_creadas.append(orden_dict)
@@ -3178,7 +4043,7 @@ async def upload_pdf_tablet(
     row = await db.fetchrow(
         """
         SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
-               datos_tecnicos_json, firmado_at,
+               observaciones, datos_tecnicos_json, firmado_at,
                NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
                NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
         FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
@@ -3189,7 +4054,7 @@ async def upload_pdf_tablet(
         row = await db.fetchrow(
             """
             SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
-                   datos_tecnicos_json, firmado_at,
+                   observaciones, datos_tecnicos_json, firmado_at,
                    NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
                    NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
             FROM ordenes_servicio WHERE id = $1
@@ -3363,10 +4228,31 @@ async def upload_pdf_tablet(
             firma_cli_p = clean_non_empty_b64(p.get("firma_cliente") or p.get("firma_cliente_b64") or dt_map.get("firma_cliente_b64") or dt_map.get("firma_cliente"))
             obs_up = clean_non_empty_str(p.get("observaciones"))
             dic_up = clean_non_empty_str(p.get("dictamen"))
-            nom_ing_p = clean_non_empty_str(p.get("nombre_ing") or p.get("firma_cliente_nombre"))
-            pto_ing_p = clean_non_empty_str(p.get("puesto_ing"))
+            nom_ing_p = clean_non_empty_str(
+                p.get("nombre_ing") or p.get("firma_cliente_nombre") or p.get("nombre_receptor")
+            )
+            pto_ing_p = clean_non_empty_str(p.get("puesto_ing") or p.get("puesto_receptor"))
             uni_up = clean_non_empty_str(p.get("unidad_medida"))
             recab_por_p = clean_non_empty_str(p.get("firma_recabada_por") or recabada_por_up)
+
+            es_rma_up = actual_folio.upper().startswith(("RMA-", "ENT-RMA-")) or any(
+                k in p for k in ("partidas", "refacciones", "items", "observaciones_tecnico", "notas")
+            )
+            dt_src_up = p.get("datos_tecnicos_json")
+            if es_rma_up:
+                try:
+                    from services.rma_utils import normalizar_datos_rma
+                    _rma_u = normalizar_datos_rma(p, existente=dict(row))
+                    if _rma_u.get("observaciones"):
+                        obs_up = _rma_u["observaciones"]
+                    if not nom_ing_p and _rma_u.get("nombre_receptor"):
+                        nom_ing_p = _rma_u["nombre_receptor"]
+                    if not pto_ing_p and _rma_u.get("puesto_receptor"):
+                        pto_ing_p = _rma_u["puesto_receptor"]
+                    if _rma_u.get("datos_tecnicos_json"):
+                        dt_src_up = _rma_u["datos_tecnicos_json"]
+                except Exception:
+                    pass
 
             if firma_cli_p:
                 f_cli_vault = firma_cli_p
@@ -3409,7 +4295,7 @@ async def upload_pdf_tablet(
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
                 recab_por_p,
             )
-            dt_merged_up = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), p.get("datos_tecnicos_json"))
+            dt_merged_up = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_up)
             if dt_merged_up:
                 dt_vault = dt_merged_up
                 try:
@@ -4880,6 +5766,13 @@ class PendienteFirmaBody(BaseModel):
     firma_tecnico: Optional[str] = None
     firma_tecnico_b64: Optional[str] = None
     observaciones: Optional[str] = None
+    observaciones_tecnico: Optional[str] = None
+    notas: Optional[str] = None
+    partidas: Optional[Any] = None
+    refacciones: Optional[Any] = None
+    items: Optional[Any] = None
+    nombre_receptor: Optional[str] = None
+    puesto_receptor: Optional[str] = None
     dictamen: Optional[str] = None
     marca: Optional[str] = None
     indicador_marca: Optional[str] = None
@@ -4954,7 +5847,7 @@ async def ejecutar_pendiente_firma(
     row = await db.fetchrow(
         """
         SELECT os.id, os.folio_os, os.id_tecnico, os.estado, os.tecnico_recaba_firma_id,
-               os.tipo_documento, os.modalidad, os.marca, os.modelo, os.ns, os.id_equipo, os.ubicacion,
+               os.tipo_documento, os.modalidad, os.observaciones, os.marca, os.modelo, os.ns, os.id_equipo, os.ubicacion,
                os.alcance_max, os.capacidad_maxima, os.div_minima, os.division_minima,
                os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad,
                os.datos_tecnicos_json, COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
@@ -5000,13 +5893,21 @@ async def ejecutar_pendiente_firma(
         or None
     )
 
-    dt_str: Optional[str] = None
-    if body.datos_tecnicos_json is not None:
-        dt_str = (
-            json.dumps(body.datos_tecnicos_json, ensure_ascii=False)
-            if isinstance(body.datos_tecnicos_json, (dict, list))
-            else str(body.datos_tecnicos_json)
-        )
+    dt_src_pf = body.datos_tecnicos_json
+    obs_pf_eff = clean_non_empty_str(body.observaciones or body.observaciones_tecnico or body.notas)
+    if actual_folio.upper().startswith(("RMA-", "ENT-RMA-")) or any(
+        getattr(body, k, None) is not None for k in ("partidas", "refacciones", "items", "observaciones_tecnico", "notas")
+    ):
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            _rma_pf = normalizar_datos_rma(body_dict, existente=dict(row))
+            if _rma_pf.get("observaciones"):
+                obs_pf_eff = _rma_pf["observaciones"]
+            if _rma_pf.get("datos_tecnicos_json"):
+                dt_src_pf = _rma_pf["datos_tecnicos_json"]
+        except Exception:
+            pass
+    dt_str: Optional[str] = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_pf)
     _pf_dt = body.datos_tecnicos_json if isinstance(body.datos_tecnicos_json, dict) else {}
     _pf_cel_raw = _pf_dt.get("celdas") or _pf_dt.get("celdas_json")
     _pf_cel_str = json.dumps(_pf_cel_raw, ensure_ascii=False) if isinstance(_pf_cel_raw, list) else (str(_pf_cel_raw) if _pf_cel_raw else None)
@@ -5043,8 +5944,8 @@ async def ejecutar_pendiente_firma(
             pendiente_firma            = TRUE,
             firma_tecnico              = COALESCE($1, firma_tecnico),
             firma_tecnico_b64          = COALESCE($1, firma_tecnico_b64),
-            observaciones              = COALESCE($2, observaciones),
-            dictamen                   = COALESCE($3, dictamen),
+            observaciones              = COALESCE(NULLIF(TRIM($2), ''), observaciones),
+            dictamen                   = COALESCE(NULLIF(TRIM($3), ''), dictamen),
             marca                      = COALESCE($4, marca),
             modelo                     = COALESCE($5, modelo),
             ns                         = COALESCE($6, ns),
@@ -5070,7 +5971,7 @@ async def ejecutar_pendiente_firma(
             valor_excentricidad        = COALESCE($22, valor_excentricidad),
             correo_cliente             = COALESCE($23, correo_cliente),
             correo_destino             = COALESCE($23, correo_destino),
-            datos_tecnicos_json        = COALESCE($24, datos_tecnicos_json),
+            datos_tecnicos_json        = COALESCE(NULLIF(TRIM($24), ''), datos_tecnicos_json),
             sync_status                = 'SINCRONIZADO',
             sync_check_status          = 'RECIBIDA_TABLET',
             sync_version               = COALESCE(sync_version, 0) + 1,
@@ -5079,7 +5980,7 @@ async def ejecutar_pendiente_firma(
         WHERE id = $25
         """,
         firma_tec,
-        body.observaciones,
+        obs_pf_eff,
         body.dictamen,
         marca_eff,
         modelo_eff,

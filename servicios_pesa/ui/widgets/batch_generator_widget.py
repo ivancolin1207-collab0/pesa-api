@@ -17,7 +17,10 @@ import datetime
 from datetime import date
 from typing import Optional
 
-from PyQt6.QtCore    import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QStringListModel, QDate
+from PyQt6.QtCore    import (
+    Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QStringListModel, QDate,
+    QObject, QRunnable, QThreadPool,
+)
 from PyQt6.QtGui     import QFont, QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -1532,6 +1535,152 @@ class SelectCard(QPushButton):
             repolish_widget(w)
 
 
+class MixedDocCard(QFrame):
+    """
+    Tarjeta compacta con stepper (− N +) para armar Lotes Mixtos Multi-Documento.
+    Clic en la tarjeta incrementa +1; los botones − / + ajustan 0..20.
+    """
+    count_changed = pyqtSignal(str, int)
+
+    def __init__(self, code: str, title: str, desc: str, max_count: int = 20, parent=None):
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self.code = str(code).upper()
+        self._title_txt = title
+        self._desc_txt = desc
+        self._count = 0
+        self._max_count = int(max_count)
+        self.setObjectName("mixed_doc_card")
+        self.setMinimumHeight(104)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+
+        self._lbl_code = QLabel(self.code)
+        self._lbl_code.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_code.setFixedHeight(20)
+        self._lbl_code.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        top.addWidget(self._lbl_code)
+
+        self._lbl_title = QLabel(title)
+        self._lbl_title.setWordWrap(True)
+        self._lbl_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        top.addWidget(self._lbl_title, stretch=1)
+
+        self._lbl_qty_badge = QLabel("×0")
+        self._lbl_qty_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_qty_badge.setFixedHeight(22)
+        self._lbl_qty_badge.setMinimumWidth(32)
+        self._lbl_qty_badge.setVisible(False)
+        self._lbl_qty_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        top.addWidget(self._lbl_qty_badge)
+        lay.addLayout(top)
+
+        self._lbl_desc = QLabel(desc)
+        self._lbl_desc.setWordWrap(True)
+        self._lbl_desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._lbl_desc)
+        lay.addStretch(1)
+
+        ctrl = QHBoxLayout()
+        ctrl.setContentsMargins(0, 2, 0, 0)
+        ctrl.setSpacing(6)
+
+        self._btn_minus = QPushButton("−")
+        self._btn_minus.setFixedSize(28, 26)
+        self._btn_minus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_minus.setToolTip(f"Restar 1 {self.code}")
+        self._btn_minus.clicked.connect(lambda: self.set_count(self._count - 1, emit=True))
+
+        self._lbl_count = QLabel("0")
+        self._lbl_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_count.setFixedWidth(28)
+        self._lbl_count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._btn_plus = QPushButton("+")
+        self._btn_plus.setFixedSize(28, 26)
+        self._btn_plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_plus.setToolTip(f"Agregar 1 {self.code}")
+        self._btn_plus.clicked.connect(lambda: self.set_count(self._count + 1, emit=True))
+
+        ctrl.addStretch(1)
+        ctrl.addWidget(self._btn_minus)
+        ctrl.addWidget(self._lbl_count)
+        ctrl.addWidget(self._btn_plus)
+        lay.addLayout(ctrl)
+
+        self.apply_theme()
+
+    def count(self) -> int:
+        return self._count
+
+    def set_count(self, value: int, emit: bool = False) -> None:
+        v = max(0, min(self._max_count, int(value or 0)))
+        changed = (v != self._count)
+        self._count = v
+        self._lbl_count.setText(str(v))
+        self._lbl_qty_badge.setText(f"×{v}")
+        self._lbl_qty_badge.setVisible(v > 0)
+        self._btn_minus.setEnabled(v > 0)
+        self._btn_plus.setEnabled(v < self._max_count)
+        self.apply_theme()
+        if emit and changed:
+            self.count_changed.emit(self.code, self._count)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child not in (self._btn_minus, self._btn_plus):
+                self.set_count(self._count + 1, emit=True)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def apply_theme(self) -> None:
+        from ui.theme import PALETTE as _P
+        active = self._count > 0
+        bg = _P["surface_elevated"] if active else _P["surface"]
+        bdr = _P["brand_accent"] if active else _P["border"]
+        bw = "2px" if active else "1px"
+        self.setStyleSheet(
+            f"QFrame#mixed_doc_card {{ background-color: {bg}; border: {bw} solid {bdr}; border-radius: 10px; }}"
+        )
+        code_bg = _P["surface_muted"]
+        code_fg = _P["brand_accent"] if active else _P["text_secondary"]
+        self._lbl_code.setStyleSheet(
+            f"background-color: {code_bg}; color: {code_fg}; border: 1px solid {_P['border']};"
+            f" border-radius: 5px; padding: 1px 7px; font-size: 11px; font-weight: 700;"
+        )
+        self._lbl_title.setStyleSheet(
+            f"color: {_P['text_primary']}; font-size: 12.5px; font-weight: 600; background: transparent; border: none;"
+        )
+        self._lbl_desc.setStyleSheet(
+            f"color: {_P['text_secondary']}; font-size: 11px; background: transparent; border: none;"
+        )
+        self._lbl_qty_badge.setStyleSheet(
+            f"background-color: {_P['brand']}; color: #FFFFFF; border: none;"
+            f" border-radius: 11px; padding: 1px 8px; font-size: 11px; font-weight: 700;"
+        )
+        cnt_fg = _P["brand_accent"] if active else _P["text_secondary"]
+        self._lbl_count.setStyleSheet(
+            f"color: {cnt_fg}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+        )
+        btn_style = (
+            f"QPushButton {{ background-color: {_P['surface_muted']}; color: {_P['text_primary']};"
+            f" border: 1px solid {_P['border_strong']}; border-radius: 6px; font-size: 13px; font-weight: 700; padding: 0px; }}"
+            f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+            f"QPushButton:disabled {{ color: {_P['text_tertiary']}; border-color: {_P['border']}; }}"
+        )
+        self._btn_minus.setStyleSheet(btn_style)
+        self._btn_plus.setStyleSheet(btn_style)
+
+
 class StepHeader(QWidget):
     """Cabecera limpia de paso numerado (gobernada por tokens globales Claro/Oscuro)."""
     def __init__(self, step: int, icon: str, title: str, parent=None):
@@ -1882,6 +2031,15 @@ class BatchGeneratorWidget(QWidget):
         self._modalidad:  str = ""   # "DIGITAL" | "FISICO" | "HIBRIDO"
         self._tipo_doc:   str = ""   # "OS" | "RMA" | "RE" | "LP" | "LV" | "OSOB"
         self.id_lote_actual: Optional[str] = None
+        self._lote_mixto_activo: bool = False
+        self._lote_mixto_counts: dict[str, int] = {
+            p: 0 for p in ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC", "OSOI", "OSOCS")
+        }
+        self._mixed_doc_cards: dict[str, MixedDocCard] = {}
+        self._mixed_folios_cache: dict[tuple[str, bool], str] = {}
+        self._mixed_prefetch_inflight: bool = False
+        self._ultimo_lote_hermanos_digital: list[dict] = []
+        self._ultimo_resultado_lote_mixto: dict = {}
         self._clientes:   list[str] = []
         self._clientes_ids: list[int] = []
         self._tecnicos:   list[tuple[int, str]] = []
@@ -1906,6 +2064,7 @@ class BatchGeneratorWidget(QWidget):
     def apply_theme(self, is_dark: bool) -> None:
         """Refresca propiedades dinámicas y repinta tarjetas al cambiar entre Claro y Oscuro."""
         self._style_entrenamiento_banner()
+        self._style_mixed_batch_ui()
         repolish_widget(self)
         for child in self.findChildren(QWidget):
             repolish_widget(child)
@@ -1949,7 +2108,12 @@ class BatchGeneratorWidget(QWidget):
         activo = bool(checked) and self._usuario_es_admin()
         if hasattr(self, "_banner_entrenamiento"):
             self._banner_entrenamiento.setVisible(activo)
-        self.actualizar_consecutivo()
+        if getattr(self, "_lote_mixto_activo", False):
+            self._mixed_folios_cache.clear()
+            self._prefetch_mixed_folios_async()
+            self._actualizar_resumen()
+        else:
+            self.actualizar_consecutivo()
 
     @property
     def cards_instrumentos(self) -> list:
@@ -2042,12 +2206,47 @@ class BatchGeneratorWidget(QWidget):
 
         # ── PASO 2: Tipo de documento ─────────────────────────────────────────
         self._card_step2, step2_lay = _section_card()
-        step2_lay.addWidget(StepHeader(2, "", "Tipo de Documento"))
+        step2_hdr_row = QHBoxLayout()
+        step2_hdr_row.setContentsMargins(0, 0, 0, 0)
+        step2_hdr_row.setSpacing(12)
+        step2_hdr_row.addWidget(StepHeader(2, "", "Tipo de Documento"), 1)
+
+        self._seg_doc_mode_frame = QFrame()
+        self._seg_doc_mode_frame.setObjectName("seg_doc_mode_frame")
+        seg_lay = QHBoxLayout(self._seg_doc_mode_frame)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(2)
+
+        self._btn_mode_single = QPushButton("Un solo tipo")
+        self._btn_mode_single.setCheckable(True)
+        self._btn_mode_single.setChecked(True)
+        self._btn_mode_single.setFixedHeight(28)
+        self._btn_mode_single.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._btn_mode_mixed = QPushButton("Lote Mixto (Combinar)")
+        self._btn_mode_mixed.setCheckable(True)
+        self._btn_mode_mixed.setChecked(False)
+        self._btn_mode_mixed.setFixedHeight(28)
+        self._btn_mode_mixed.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._doc_mode_btn_group = QButtonGroup(self)
+        self._doc_mode_btn_group.setExclusive(True)
+        self._doc_mode_btn_group.addButton(self._btn_mode_single, 1)
+        self._doc_mode_btn_group.addButton(self._btn_mode_mixed, 2)
+        self._btn_mode_single.clicked.connect(lambda: self._set_lote_mixto_mode(False))
+        self._btn_mode_mixed.clicked.connect(lambda: self._set_lote_mixto_mode(True))
+
+        seg_lay.addWidget(self._btn_mode_single)
+        seg_lay.addWidget(self._btn_mode_mixed)
+        step2_hdr_row.addWidget(self._seg_doc_mode_frame, 0, Qt.AlignmentFlag.AlignVCenter)
+        step2_lay.addLayout(step2_hdr_row)
+
         step2_lay.addWidget(_sep())
         self._card_step2_content = self._build_step2_content()
         step2_lay.addWidget(self._card_step2_content)
         self._main_lay.addWidget(self._card_step2)
         self._card_step2.setEnabled(False)
+        self._style_mixed_batch_ui()
 
         # ── PASO 3: Parámetros ────────────────────────────────────────────────
         self._card_step3, step3_lay = _section_card()
@@ -2124,7 +2323,14 @@ class BatchGeneratorWidget(QWidget):
     def _build_step2_content(self) -> QWidget:
         w = QWidget()
         w.setStyleSheet("background: transparent;")
-        outer = QVBoxLayout(w)
+        root_outer = QVBoxLayout(w)
+        root_outer.setContentsMargins(0, 0, 0, 0)
+        root_outer.setSpacing(12)
+
+        # ── Contenedor Modo A: Un solo tipo de documento ──────────────────────
+        self._step2_single_container = QWidget()
+        self._step2_single_container.setStyleSheet("background: transparent;")
+        outer = QVBoxLayout(self._step2_single_container)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(14)
 
@@ -2254,6 +2460,92 @@ class BatchGeneratorWidget(QWidget):
 
         self._frame_obs_subgrupo.setVisible(False)
         outer.addWidget(self._frame_obs_subgrupo)
+        root_outer.addWidget(self._step2_single_container)
+
+        # ── Contenedor Modo B: Lote Mixto (Combinar varios tipos) ─────────────
+        self._step2_mixed_container = QWidget()
+        self._step2_mixed_container.setStyleSheet("background: transparent;")
+        mix_lay = QVBoxLayout(self._step2_mixed_container)
+        mix_lay.setContentsMargins(0, 0, 0, 0)
+        mix_lay.setSpacing(12)
+
+        mix_top = QHBoxLayout()
+        mix_top.setContentsMargins(0, 0, 0, 0)
+        mix_top.setSpacing(8)
+        self._lbl_mix_hint = QLabel(
+            "Combina 2 o más tipos en un solo lote atómico (mismo cliente, planta y técnico):"
+        )
+        self._lbl_mix_hint.setProperty("role", "hint")
+        self._lbl_mix_hint.setWordWrap(True)
+        self._lbl_mix_hint.setMinimumWidth(0)
+        mix_top.addWidget(self._lbl_mix_hint, 1)
+
+        self._btn_preset_os_rma = QPushButton("+ 1 OS + 1 RMA")
+        self._btn_preset_os_rma.setFixedHeight(28)
+        self._btn_preset_os_rma.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_preset_os_rma.clicked.connect(lambda: self._apply_mixed_preset({"OS": 1, "RMA": 1}))
+
+        self._btn_preset_os_osocc = QPushButton("+ 1 OS + 1 OSOCC")
+        self._btn_preset_os_osocc.setFixedHeight(28)
+        self._btn_preset_os_osocc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_preset_os_osocc.clicked.connect(lambda: self._apply_mixed_preset({"OS": 1, "OSOCC": 1}))
+
+        self._btn_preset_clear = QPushButton("Limpiar")
+        self._btn_preset_clear.setFixedHeight(28)
+        self._btn_preset_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_preset_clear.clicked.connect(lambda: self._apply_mixed_preset({}))
+
+        for _pb in (self._btn_preset_os_rma, self._btn_preset_os_osocc, self._btn_preset_clear):
+            mix_top.addWidget(_pb)
+        mix_lay.addLayout(mix_top)
+
+        mix_specs = [
+            ("OS",    "Orden de Servicio",          "Calibración, ajuste e inspección."),
+            ("RMA",   "Remisión de Material",       "Equipos o refacciones a entregar."),
+            ("RE",    "Revisión de Báscula",        "Celdas, indicador y estructura."),
+            ("LP",    "Levantamiento Proyecto",     "Levantamiento técnico de campo."),
+            ("LV",    "Levantamiento Metrológico",  "Pre-visita y logística de pesas."),
+            ("OSOB",  "Obs. Básculas",              "Inspección visual de báscula."),
+            ("OSOCC", "Obs. Celdas",                "Diagnóstico de 1 a N celdas."),
+            ("OSOI",  "Rev. Indicadores",           "Diagnóstico de 1 a N indicadores."),
+            ("OSOCS", "Rev. Caja Sumadora",         "Diagnóstico de 1 a N cajas sumadoras."),
+        ]
+        mix_grid = QGridLayout()
+        mix_grid.setSpacing(10)
+        mix_grid.setContentsMargins(0, 0, 0, 0)
+        self._mixed_doc_cards = {}
+        for idx_m, (m_code, m_title, m_desc) in enumerate(mix_specs):
+            m_card = MixedDocCard(m_code, m_title, m_desc, max_count=20)
+            m_card.count_changed.connect(self._on_mixed_card_count_changed)
+            self._mixed_doc_cards[m_code] = m_card
+            mix_grid.addWidget(m_card, idx_m // 3, idx_m % 3)
+        for c_i in range(3):
+            mix_grid.setColumnStretch(c_i, 1)
+        mix_lay.addLayout(mix_grid)
+
+        self._frame_mix_comp = QFrame()
+        self._frame_mix_comp.setObjectName("frame_mix_comp")
+        comp_lay = QHBoxLayout(self._frame_mix_comp)
+        comp_lay.setContentsMargins(12, 8, 12, 8)
+        comp_lay.setSpacing(8)
+        self._lbl_mix_comp_title = QLabel("Composición del Lote Mixto:")
+        self._lbl_mix_comp_title.setProperty("role", "fieldLabel")
+        comp_lay.addWidget(self._lbl_mix_comp_title)
+
+        self._mix_chips_host = QWidget()
+        self._mix_chips_host.setStyleSheet("background: transparent; border: none;")
+        self._mix_chips_lay = QHBoxLayout(self._mix_chips_host)
+        self._mix_chips_lay.setContentsMargins(0, 0, 0, 0)
+        self._mix_chips_lay.setSpacing(6)
+        comp_lay.addWidget(self._mix_chips_host, 1)
+
+        self._lbl_mix_total = QLabel("0 / 50")
+        self._lbl_mix_total.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        comp_lay.addWidget(self._lbl_mix_total)
+        mix_lay.addWidget(self._frame_mix_comp)
+
+        self._step2_mixed_container.setVisible(False)
+        root_outer.addWidget(self._step2_mixed_container)
         return w
 
     # ── PASO 3 ────────────────────────────────────────────────────────────────
@@ -2757,6 +3049,10 @@ class BatchGeneratorWidget(QWidget):
         row2.setSpacing(16)
 
         col_cant = QVBoxLayout()
+        self._widget_col_cant = QWidget()
+        self._widget_col_cant.setStyleSheet("background: transparent;")
+        col_cant = QVBoxLayout(self._widget_col_cant)
+        col_cant.setContentsMargins(0, 0, 0, 0)
         col_cant.setSpacing(6)
         col_cant.addWidget(_field_label("Cantidad de Formatos", required=True))
         self.spn_cantidad = QSpinBox()
@@ -2769,7 +3065,7 @@ class BatchGeneratorWidget(QWidget):
         # Actualizar el rango de folios en tiempo real al cambiar la cantidad
         self.spn_cantidad.valueChanged.connect(self._actualizar_resumen)
         col_cant.addWidget(self.spn_cantidad)
-        row2.addLayout(col_cant)
+        row2.addWidget(self._widget_col_cant)
 
         col_fecha = QVBoxLayout()
         col_fecha.setSpacing(6)
@@ -3018,10 +3314,12 @@ class BatchGeneratorWidget(QWidget):
         self._lbl_resumen.setStyleSheet("font-size: 13px; background: transparent; line-height: 1.7;")
         lay.addWidget(self._lbl_resumen)
 
-        # Lista de folios y campo editable de folio
-        folios_row = QHBoxLayout()
+        self._widget_folio_inicial_row = QWidget()
+        self._widget_folio_inicial_row.setStyleSheet("background: transparent;")
+        folios_row = QHBoxLayout(self._widget_folio_inicial_row)
+        folios_row.setContentsMargins(0, 0, 0, 0)
         folios_row.setSpacing(16)
-        
+
         lbl_folio_title = QLabel("Folio Inicial (Consecutivo) *")
         lbl_folio_title.setProperty("role", "fieldLabel")
         folios_row.addWidget(lbl_folio_title)
@@ -3033,12 +3331,18 @@ class BatchGeneratorWidget(QWidget):
         self.input_folio_inicial.setReadOnly(False)
         self.input_folio_inicial.textChanged.connect(self._validar_formulario)
         folios_row.addWidget(self.input_folio_inicial)
-        
+
         self.lbl_folio_preview = QLabel("")
         self.lbl_folio_preview.setProperty("role", "subSectionTitle")
         folios_row.addWidget(self.lbl_folio_preview, stretch=1)
 
-        lay.addLayout(folios_row)
+        lay.addWidget(self._widget_folio_inicial_row)
+
+        self.lbl_folio_rango = QLabel("")
+        self.lbl_folio_rango.setWordWrap(True)
+        self.lbl_folio_rango.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_folio_rango.setProperty("role", "subSectionTitle")
+        lay.addWidget(self.lbl_folio_rango)
 
         # Indicador de modo
         self._lbl_modo_badge = QLabel("")
@@ -3106,6 +3410,8 @@ class BatchGeneratorWidget(QWidget):
         # Guardar referencia al último lote asignado
         self._ultimo_folio_digital: str = ""
         self._ultimo_os_data_digital: dict = {}
+        self._ultimo_lote_hermanos_digital: list[dict] = []
+        self._ultimo_resultado_lote_mixto: dict = {}
 
         return bar
 
@@ -3400,21 +3706,28 @@ class BatchGeneratorWidget(QWidget):
             pass
 
         faltantes: list[str] = []
-        if not self._es_obs_stock():
+        is_mixed = getattr(self, "_lote_mixto_activo", False)
+        mix_total = sum(self._lote_mixto_counts.values()) if is_mixed else 0
+        req_cli = self._mixed_requires_cliente() if is_mixed else (not self._es_obs_stock())
+        req_os_srv = (self._lote_mixto_counts.get("OS", 0) > 0) if is_mixed else (getattr(self, '_tipo_doc', '') == "OS")
+
+        if is_mixed and mix_total < 1:
+            faltantes.append("Al menos 1 documento en el Lote Mixto")
+        if req_cli:
             if hasattr(self, 'cmb_cliente') and (self.cmb_cliente.currentText().strip() == "" or "Selecciona" in self.cmb_cliente.currentText()):
                 faltantes.append("Cliente")
         if hasattr(self, 'cmb_tecnico') and (self.cmb_tecnico.currentText().strip() == "" or "Selecciona" in self.cmb_tecnico.currentText()):
             faltantes.append("Técnico")
-        if hasattr(self, '_tipo_doc') and self._tipo_doc == "OS" and hasattr(self, 'cmb_tipo_servicio') and (self.cmb_tipo_servicio.currentText().strip() == "" or "Selecciona" in self.cmb_tipo_servicio.currentText()):
+        if req_os_srv and hasattr(self, 'cmb_tipo_servicio') and (self.cmb_tipo_servicio.currentText().strip() == "" or "Selecciona" in self.cmb_tipo_servicio.currentText()):
             faltantes.append("Tipo de Servicio")
-        if hasattr(self, 'input_folio_inicial') and self.input_folio_inicial.text().strip() == "":
+        if (not is_mixed) and hasattr(self, 'input_folio_inicial') and self.input_folio_inicial.text().strip() == "":
             faltantes.append("Folio Inicial")
         valido = len(faltantes) == 0
         if hasattr(self, '_lbl_validation_hint'):
             if not getattr(self, '_modalidad', None):
                 self._lbl_validation_hint.setText("Selecciona la modalidad para comenzar.")
                 self._lbl_validation_hint.setProperty("role", "muted")
-            elif not getattr(self, '_tipo_doc', None):
+            elif (not is_mixed) and (not getattr(self, '_tipo_doc', None)):
                 self._lbl_validation_hint.setText("Selecciona el tipo de documento.")
                 self._lbl_validation_hint.setProperty("role", "muted")
             elif faltantes:
@@ -3834,14 +4147,340 @@ class BatchGeneratorWidget(QWidget):
             return f"{tipo_clean}-{anio2}-001"
         return f"{tipo_clean}-{anio2}-1"
 
+    def _style_mixed_batch_ui(self) -> None:
+        from ui.theme import PALETTE as _P
+        if hasattr(self, "_seg_doc_mode_frame"):
+            self._seg_doc_mode_frame.setStyleSheet(
+                f"QFrame#seg_doc_mode_frame {{ background-color: {_P['surface_muted']};"
+                f" border: 1px solid {_P['border']}; border-radius: 8px; }}"
+            )
+        if hasattr(self, "_btn_mode_single") and hasattr(self, "_btn_mode_mixed"):
+            for btn, is_active in (
+                (self._btn_mode_single, not self._lote_mixto_activo),
+                (self._btn_mode_mixed, self._lote_mixto_activo),
+            ):
+                if is_active:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_primary']};"
+                        f" border: 1px solid {_P['border_strong']}; border-radius: 6px;"
+                        f" padding: 3px 12px; font-size: 12px; font-weight: 600; }}"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background: transparent; color: {_P['text_secondary']};"
+                        f" border: none; border-radius: 6px; padding: 3px 12px; font-size: 12px; font-weight: 500; }}"
+                        f"QPushButton:hover {{ color: {_P['text_primary']}; }}"
+                    )
+        preset_css = (
+            f"QPushButton {{ background-color: {_P['surface_elevated']}; color: {_P['text_primary']};"
+            f" border: 1px solid {_P['border_strong']}; border-radius: 7px;"
+            f" padding: 3px 10px; font-size: 11.5px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {_P['surface_hover']}; }}"
+        )
+        for _pa in ("_btn_preset_os_rma", "_btn_preset_os_osocc", "_btn_preset_clear"):
+            if hasattr(self, _pa):
+                getattr(self, _pa).setStyleSheet(preset_css)
+        if hasattr(self, "_frame_mix_comp"):
+            self._frame_mix_comp.setStyleSheet(
+                f"QFrame#frame_mix_comp {{ background-color: {_P['surface_elevated']};"
+                f" border: 1px solid {_P['border']}; border-radius: 8px; }}"
+            )
+        if hasattr(self, "_lbl_mix_total"):
+            tot_m = sum(self._lote_mixto_counts.values())
+            fg_t = _P["brand_accent"] if tot_m > 0 else _P["text_tertiary"]
+            self._lbl_mix_total.setStyleSheet(
+                f"color: {fg_t}; font-size: 12px; font-weight: 700; background: transparent; border: none;"
+            )
+        for m_card in getattr(self, "_mixed_doc_cards", {}).values():
+            m_card.apply_theme()
+        self._render_mixed_chips()
+
+    def _mixed_requires_cliente(self) -> bool:
+        """En Lote Mixto, cliente/sucursal son opcionales únicamente si SOLO hay OSOCC/OSOI/OSOCS en Stock."""
+        active = [k for k, v in self._lote_mixto_counts.items() if int(v or 0) > 0]
+        if not active:
+            return True
+        if not all(k in ("OSOCC", "OSOI", "OSOCS") for k in active):
+            return True
+        return not any(
+            self._es_osocc_stock() if k == "OSOCC" else (
+                hasattr(self, "cmb_obs_equipo_origen") and "Stock" in self.cmb_obs_equipo_origen.currentText()
+            )
+            for k in active
+        )
+
+    def _set_lote_mixto_mode(self, is_mixed: bool) -> None:
+        is_mixed = bool(is_mixed)
+        self._lote_mixto_activo = is_mixed
+        if hasattr(self, "_btn_mode_single"):
+            self._btn_mode_single.setChecked(not is_mixed)
+        if hasattr(self, "_btn_mode_mixed"):
+            self._btn_mode_mixed.setChecked(is_mixed)
+        if hasattr(self, "_step2_single_container"):
+            self._step2_single_container.setVisible(not is_mixed)
+        if hasattr(self, "_step2_mixed_container"):
+            self._step2_mixed_container.setVisible(is_mixed)
+
+        if is_mixed:
+            total_m = sum(self._lote_mixto_counts.values())
+            if total_m <= 0:
+                if getattr(self, "_tipo_doc", "") in self._lote_mixto_counts:
+                    self._lote_mixto_counts[self._tipo_doc] = 1
+                else:
+                    self._lote_mixto_counts["OS"] = 1
+                for k, card in self._mixed_doc_cards.items():
+                    card.set_count(self._lote_mixto_counts.get(k, 0), emit=False)
+            self._on_mixed_selection_changed()
+            self._prefetch_mixed_folios_async()
+        else:
+            if not getattr(self, "_tipo_doc", ""):
+                self._card_step3.setEnabled(False)
+                self._card_step4.setEnabled(False)
+                self._actualizar_visibilidad_step3()
+            else:
+                self._on_tipo_doc(self._tipo_doc)
+
+        self._style_mixed_batch_ui()
+        self._actualizar_resumen()
+
+    def _apply_mixed_preset(self, preset: dict[str, int]) -> None:
+        for k in list(self._lote_mixto_counts.keys()):
+            val = int(preset.get(k, 0) or 0)
+            self._lote_mixto_counts[k] = val
+            if k in self._mixed_doc_cards:
+                self._mixed_doc_cards[k].set_count(val, emit=False)
+        self._on_mixed_selection_changed()
+        if preset:
+            self._prefetch_mixed_folios_async()
+
+    def _on_mixed_card_count_changed(self, code: str, new_val: int) -> None:
+        otros = sum(v for k, v in self._lote_mixto_counts.items() if k != code)
+        capped = max(0, min(int(new_val or 0), max(0, 50 - otros)))
+        self._lote_mixto_counts[code] = capped
+        if capped != new_val and code in self._mixed_doc_cards:
+            self._mixed_doc_cards[code].set_count(capped, emit=False)
+        self._on_mixed_selection_changed()
+        if capped > 0:
+            self._prefetch_mixed_folios_async()
+
+    def _render_mixed_chips(self) -> None:
+        if not hasattr(self, "_mix_chips_lay"):
+            return
+        from services.lote_format import DOC_PREFIX_ORDER
+        from ui.theme import PALETTE as _P
+        while self._mix_chips_lay.count():
+            it = self._mix_chips_lay.takeAt(0)
+            w_old = it.widget() if it else None
+            if w_old is not None:
+                w_old.deleteLater()
+        active_items = [
+            (p, int(self._lote_mixto_counts.get(p, 0)))
+            for p in DOC_PREFIX_ORDER
+            if self._lote_mixto_counts.get(p, 0) > 0
+        ]
+        if not active_items:
+            empty_lbl = QLabel("Selecciona al menos 1 tipo de documento")
+            empty_lbl.setStyleSheet(
+                f"color: {_P['text_tertiary']}; font-size: 12px; background: transparent; border: none;"
+            )
+            self._mix_chips_lay.addWidget(empty_lbl)
+        else:
+            for pref_c, qty_c in active_items:
+                chip = QPushButton(f"{qty_c} × {pref_c}  ×")
+                chip.setFixedHeight(26)
+                chip.setCursor(Qt.CursorShape.PointingHandCursor)
+                chip.setToolTip(f"Quitar {pref_c} del lote mixto")
+                chip.setStyleSheet(
+                    f"QPushButton {{ background-color: {_P['surface']}; color: {_P['text_primary']};"
+                    f" border: 1px solid {_P['border_strong']}; border-radius: 13px;"
+                    f" padding: 2px 10px; font-size: 11.5px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ border-color: {_P['brand_accent']}; color: {_P['brand_accent']}; }}"
+                )
+                chip.clicked.connect(lambda _chk=False, p=pref_c: self._remove_mixed_chip(p))
+                self._mix_chips_lay.addWidget(chip)
+        self._mix_chips_lay.addStretch(1)
+        tot = sum(self._lote_mixto_counts.values())
+        if hasattr(self, "_lbl_mix_total"):
+            self._lbl_mix_total.setText(f"{tot} / 50 doc(s)")
+
+    def _remove_mixed_chip(self, code: str) -> None:
+        self._lote_mixto_counts[code] = 0
+        if code in self._mixed_doc_cards:
+            self._mixed_doc_cards[code].set_count(0, emit=False)
+        self._on_mixed_selection_changed()
+
+    def _on_mixed_selection_changed(self) -> None:
+        self._render_mixed_chips()
+        tot = sum(self._lote_mixto_counts.values())
+        if tot >= 1:
+            self._enable_card(self._card_step3)
+            self._card_step4.setVisible(True)
+            self._enable_card(self._card_step4)
+        else:
+            self._card_step3.setEnabled(False)
+            self._card_step4.setEnabled(False)
+        self._actualizar_visibilidad_step3()
+        self._on_params_changed()
+        self._actualizar_resumen()
+
+    def _actualizar_visibilidad_step3(self) -> None:
+        """Sincroniza paneles condicionales del Paso 3 tanto en Modo Simple como en Lote Mixto."""
+        is_mixed = getattr(self, "_lote_mixto_activo", False)
+        if is_mixed:
+            c = self._lote_mixto_counts
+            es_os = c.get("OS", 0) > 0
+            es_rma = c.get("RMA", 0) > 0
+            es_re = c.get("RE", 0) > 0
+            es_lv = c.get("LV", 0) > 0
+            es_osob = c.get("OSOB", 0) > 0
+            es_osocc = c.get("OSOCC", 0) > 0
+            es_osoi = c.get("OSOI", 0) > 0
+            es_osocs = c.get("OSOCS", 0) > 0
+            es_obs_eq = es_osoi or es_osocs
+            eq_needed = max(1, c.get("OS", 0) + c.get("OSOB", 0) + c.get("OSOCC", 0))
+        else:
+            tipo = getattr(self, "_tipo_doc", "")
+            es_os = (tipo == "OS")
+            es_rma = (tipo == "RMA")
+            es_re = (tipo == "RE")
+            es_lv = (tipo == "LV")
+            es_osob = (tipo == "OSOB")
+            es_osocc = (tipo == "OSOCC")
+            es_osoi = (tipo == "OSOI")
+            es_osocs = (tipo == "OSOCS")
+            es_obs_eq = es_osoi or es_osocs
+            eq_needed = self.spn_cantidad.value() if hasattr(self, "spn_cantidad") else 1
+
+        if hasattr(self, "_widget_col_cant"):
+            self._widget_col_cant.setVisible(not is_mixed)
+        if hasattr(self, "_widget_folio_inicial_row"):
+            self._widget_folio_inicial_row.setVisible(not is_mixed)
+        if hasattr(self, "_frame_osocc_destino"):
+            self._frame_osocc_destino.setVisible(es_osocc)
+        if hasattr(self, "_frame_obs_equipo_destino"):
+            self._frame_obs_equipo_destino.setVisible(es_obs_eq)
+            if es_obs_eq and hasattr(self, "spn_obs_equipo_cantidad"):
+                self.spn_obs_equipo_cantidad.setSuffix(
+                    " indicador(es)" if (es_osoi and not es_osocs)
+                    else (" caja(s)" if (es_osocs and not es_osoi) else " equipo(s)")
+                )
+        if hasattr(self, "_frame_re_estructura"):
+            self._frame_re_estructura.setVisible(es_re)
+        if hasattr(self, "_frame_rma_items"):
+            self._frame_rma_items.setVisible(es_rma)
+        if hasattr(self, "_frame_lv_basculas"):
+            self._frame_lv_basculas.setVisible(es_lv)
+        if hasattr(self, "_widget_row_tipo_serv"):
+            self._widget_row_tipo_serv.setVisible(es_os)
+        if hasattr(self, "_widget_row_exc"):
+            self._widget_row_exc.setVisible(es_os)
+        if hasattr(self, "_widget_equipos_section"):
+            self._widget_equipos_section.setVisible(es_os or es_osob or es_osocc)
+            if is_mixed and (es_os or es_osob or es_osocc):
+                self._update_equipos_section(eq_needed)
+        if hasattr(self, "_frame_calibracion") and not es_os:
+            self._frame_calibracion.setVisible(False)
+        if hasattr(self, "btn_llenar_digital"):
+            if is_mixed:
+                show_dig = (self._modalidad in ("DIGITAL", "HIBRIDO")) and any(
+                    v > 0 for k, v in self._lote_mixto_counts.items() if k not in ("LP", "LV")
+                )
+            else:
+                show_dig = (self._modalidad in ("DIGITAL", "HIBRIDO")) and (
+                    getattr(self, "_tipo_doc", "") in ("OS", "RE", "RMA", "OSOB", "OSOCC", "OSOI", "OSOCS")
+                )
+            self.btn_llenar_digital.setVisible(show_dig or bool(getattr(self, "_ultimo_folio_digital", "")))
+            self.btn_llenar_digital.setEnabled(True)
+
+    def _prefetch_mixed_folios_async(self) -> None:
+        if not getattr(self, "_lote_mixto_activo", False) or getattr(self, "_mixed_prefetch_inflight", False):
+            return
+        es_ent = self._es_modo_entrenamiento()
+        needed = [
+            k for k, v in self._lote_mixto_counts.items()
+            if int(v or 0) > 0 and (k, es_ent) not in self._mixed_folios_cache
+        ]
+        if not needed:
+            return
+        self._mixed_prefetch_inflight = True
+        parent_ref = self
+
+        class _Sig(QObject):
+            done = pyqtSignal(dict)
+
+        sig = _Sig(self)
+        sig.done.connect(lambda res: parent_ref._on_mixed_folios_prefetched(res, sig))
+
+        class _Task(QRunnable):
+            def run(self):
+                out = {}
+                try:
+                    for pref_t in needed:
+                        out[(pref_t, es_ent)] = parent_ref._obtener_siguiente_folio(pref_t)
+                except Exception:
+                    pass
+                sig.done.emit(out)
+
+        QThreadPool.globalInstance().start(_Task())
+
+    def _on_mixed_folios_prefetched(self, mapping: dict, _sig_holder=None) -> None:
+        self._mixed_prefetch_inflight = False
+        if isinstance(mapping, dict):
+            self._mixed_folios_cache.update(mapping)
+        if getattr(self, "_lote_mixto_activo", False):
+            self._actualizar_resumen()
+
     def _actualizar_resumen(self):
         """Actualiza el bloque 4 (Confirmar y Ejecutar) con el resumen y el folio."""
-        # 1. Resumen técnico
         cliente  = self.cmb_cliente.currentText().strip()       if hasattr(self, 'cmb_cliente')       else ""
         sucursal = self.cmb_sucursal.currentText().strip()      if hasattr(self, 'cmb_sucursal')      else ""
         tecnico  = self.cmb_tecnico.currentText().strip()       if hasattr(self, 'cmb_tecnico')       else ""
         servicio = self.cmb_tipo_servicio.currentText().strip() if hasattr(self, 'cmb_tipo_servicio') else ""
         cant     = getattr(self.spn_cantidad, 'value', lambda: 1)() if hasattr(self, 'spn_cantidad') else 1
+
+        if getattr(self, "_lote_mixto_activo", False):
+            from services.lote_format import DOC_PREFIX_ORDER
+            es_ent = self._es_modo_entrenamiento()
+            parts_cnt = []
+            folios_est = []
+            total_m = 0
+            for p_k in DOC_PREFIX_ORDER:
+                q_k = int(self._lote_mixto_counts.get(p_k, 0) or 0)
+                if q_k > 0:
+                    total_m += q_k
+                    parts_cnt.append(f"{q_k} {p_k}")
+                    base_f = self._mixed_folios_cache.get((p_k, es_ent))
+                    if base_f:
+                        if q_k == 1:
+                            folios_est.append(base_f)
+                        else:
+                            fp = base_f.split("-")
+                            if len(fp) >= 2 and fp[-1].isdigit():
+                                n0 = int(fp[-1])
+                                pfx = "-".join(fp[:-1])
+                                n1 = n0 + q_k - 1
+                                is_pad3 = p_k in ("OSOB", "OSOCC", "OSOI", "OSOCS") or base_f.upper().startswith("ENT-")
+                                f_end = f"{pfx}-{n1:03d}" if is_pad3 else f"{pfx}-{n1}"
+                                folios_est.append(f"{base_f}–{f_end}")
+                            else:
+                                folios_est.append(f"{q_k}×{p_k}")
+                    else:
+                        folios_est.append(f"{q_k}×{p_k} (consecutivo en servidor)")
+            html  = f"<b>Cliente:</b> {cliente or '—'} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Sucursal:</b> {sucursal or '—'}<br>"
+            html += f"<b>Técnico:</b> {tecnico or '—'}<br>"
+            if self._lote_mixto_counts.get("OS", 0) > 0 and servicio:
+                html += f"<b>Servicio (OS):</b> {servicio}<br>"
+            html += f"<b>Composición Lote Mixto:</b> {' · '.join(parts_cnt) or 'Sin seleccionar'} &nbsp;({total_m} documento(s) en 1 lote)"
+            if hasattr(self, '_lbl_resumen'):
+                self._lbl_resumen.setText(html)
+            if hasattr(self, 'lbl_folio_rango'):
+                if folios_est:
+                    self.lbl_folio_rango.setText(
+                        f"▶  Folios independientes del lote mixto: <b>{' &nbsp;·&nbsp; '.join(folios_est)}</b>"
+                    )
+                else:
+                    self.lbl_folio_rango.setText("▶  Selecciona al menos un documento en el Paso 2.")
+            return
 
         html  = f"<b>Cliente:</b> {cliente} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Sucursal:</b> {sucursal}<br>"
         html += f"<b>Técnico:</b> {tecnico}<br>"
@@ -3964,6 +4603,8 @@ class BatchGeneratorWidget(QWidget):
 
         # Habilitar paso 2
         self._enable_card(self._card_step2)
+        if getattr(self, "_lote_mixto_activo", False):
+            self._set_lote_mixto_mode(True)
 
         # Actualizar botón de acción según modalidad
         if modalidad == "DIGITAL":
@@ -4177,59 +4818,22 @@ class BatchGeneratorWidget(QWidget):
         es_osoi  = (tipo == "OSOI")
         es_osocs = (tipo == "OSOCS")
         es_obs_eq = es_osoi or es_osocs
-        # LV redirige al formulario dedicado al ejecutar — no necesita campos extra en paso 3
-        # Los campos de OS / RE / RMA se ocultan para LP y LV
-        es_os_fields = es_os  # solo OS muestra tipo servicio, excentricidad
 
-        # Bloque Destino OSOCC (Stock / Cliente)
-        if hasattr(self, "_frame_osocc_destino"):
-            self._frame_osocc_destino.setVisible(es_osocc)
+        # Bloque Destino y Cantidad OSOI / OSOCS labels
+        if es_obs_eq and hasattr(self, "spn_obs_equipo_cantidad"):
+            self.spn_obs_equipo_cantidad.setSuffix(" indicador(es)" if es_osoi else " caja(s)")
+            if hasattr(self, "_lbl_obs_eq_cant"):
+                self._lbl_obs_eq_cant.setText(
+                    "Cantidad de Indicadores en este Folio  <span style='color:#F03E55'>*</span>"
+                    if es_osoi else
+                    "Cantidad de Cajas Sumadoras en este Folio  <span style='color:#F03E55'>*</span>"
+                )
+            if hasattr(self, "_lbl_obs_eq_orig"):
+                self._lbl_obs_eq_orig.setText(
+                    f"Origen del Equipo ({tipo})  <span style='color:#F03E55'>*</span>"
+                )
 
-        # Bloque Destino y Cantidad OSOI / OSOCS
-        if hasattr(self, "_frame_obs_equipo_destino"):
-            self._frame_obs_equipo_destino.setVisible(es_obs_eq)
-            if es_obs_eq and hasattr(self, "spn_obs_equipo_cantidad"):
-                self.spn_obs_equipo_cantidad.setSuffix(" indicador(es)" if es_osoi else " caja(s)")
-                if hasattr(self, "_lbl_obs_eq_cant"):
-                    self._lbl_obs_eq_cant.setText(
-                        "Cantidad de Indicadores en este Folio  <span style='color:#F03E55'>*</span>"
-                        if es_osoi else
-                        "Cantidad de Cajas Sumadoras en este Folio  <span style='color:#F03E55'>*</span>"
-                    )
-                if hasattr(self, "_lbl_obs_eq_orig"):
-                    self._lbl_obs_eq_orig.setText(
-                        f"Origen del Equipo ({tipo})  <span style='color:#F03E55'>*</span>"
-                    )
-
-        # Bloque estructura RE
-        if hasattr(self, "_frame_re_estructura"):
-            self._frame_re_estructura.setVisible(es_re)
-
-        # Bloque ítems RMA
-        if hasattr(self, "_frame_rma_items"):
-            self._frame_rma_items.setVisible(es_rma)
-
-        # Bloque básculas LV
-        if hasattr(self, "_frame_lv_basculas"):
-            self._frame_lv_basculas.setVisible(es_lv)
-
-        # Tipo de Servicio / Instrumento → visible solo para OS
-        if hasattr(self, "_widget_row_tipo_serv"):
-            self._widget_row_tipo_serv.setVisible(es_os_fields)
-
-        # Excentricidad / Puntos de Exactitud → visible solo para OS
-        if hasattr(self, "_widget_row_exc"):
-            self._widget_row_exc.setVisible(es_os_fields)
-
-        # Datos del Instrumento por Equipo → visible para OS, OSOB y OSOCC (Sección 1)
-        if hasattr(self, "_widget_equipos_section"):
-            self._widget_equipos_section.setVisible(es_os or es_osob or es_osocc)
-
-        # Botón Llenar Formulario Digital habilitado junto con Asignar cuando modalidad es Digital/Híbrido
-        if hasattr(self, "btn_llenar_digital"):
-            show_dig = (self._modalidad in ("DIGITAL", "HIBRIDO")) and (tipo in ("OS", "RE", "RMA", "OSOB", "OSOCC", "OSOI", "OSOCS"))
-            self.btn_llenar_digital.setVisible(show_dig or bool(getattr(self, "_ultimo_folio_digital", "")))
-            self.btn_llenar_digital.setEnabled(True)
+        self._actualizar_visibilidad_step3()
 
         # Adaptar tarjetas de instrumento según sea OS, OSOB u OSOCC
         if hasattr(self, "_equipo_cards"):
@@ -4357,9 +4961,12 @@ class BatchGeneratorWidget(QWidget):
 
         # Validar cliente seleccionado (opcional en OSOCC / OSOI / OSOCS Stock / Taller Interno)
         cliente_data = self.cmb_cliente.currentData()
-        es_osocc_sin_cli = self._es_obs_stock() or (
-            getattr(self, "_tipo_doc", "") in ("OSOCC", "OSOI", "OSOCS") and cliente_data is None
-        )
+        if getattr(self, "_lote_mixto_activo", False):
+            es_osocc_sin_cli = (not self._mixed_requires_cliente()) and (cliente_data is None)
+        else:
+            es_osocc_sin_cli = self._es_obs_stock() or (
+                getattr(self, "_tipo_doc", "") in ("OSOCC", "OSOI", "OSOCS") and cliente_data is None
+            )
         sin_seleccion_cliente = (cliente_data is None) and not es_osocc_sin_cli
 
         if sin_clientes and not es_osocc_sin_cli:
@@ -4394,26 +5001,39 @@ class BatchGeneratorWidget(QWidget):
 
     def _ejecutar(self) -> None:
         """Valida catálogos y procesa según modalidad elegida, mostrando QMessageBox si faltan campos."""
-        # Validación en el momento del clic solicitada por el usuario
         cliente = self.cmb_cliente.currentText().strip() if hasattr(self, 'cmb_cliente') else ""
         sucursal = self.cmb_sucursal.currentText().strip() if hasattr(self, 'cmb_sucursal') else ""
         tecnico = self.cmb_tecnico.currentText().strip() if hasattr(self, 'cmb_tecnico') else ""
         servicio = self.cmb_tipo_servicio.currentText().strip() if hasattr(self, 'cmb_tipo_servicio') else ""
+        is_mixed = getattr(self, "_lote_mixto_activo", False)
         tipo_doc = getattr(self, '_tipo_doc', 'OS') or 'OS'
-        es_osocc_libre = (
-            self._es_obs_stock()
-            or (
-                tipo_doc in ("OSOCC", "OSOI", "OSOCS")
-                and (not cliente or "Selecciona" in cliente or "—" in cliente)
+
+        if is_mixed:
+            tot_m = sum(self._lote_mixto_counts.values())
+            if tot_m < 1:
+                QMessageBox.warning(
+                    self, "Lote Mixto Vacío",
+                    "Agrega al menos 1 tipo de documento (ej. 1 OS + 1 RMA) en el Paso 2.",
+                )
+                return
+            es_osocc_libre = not self._mixed_requires_cliente()
+            req_srv = self._lote_mixto_counts.get("OS", 0) > 0
+        else:
+            es_osocc_libre = (
+                self._es_obs_stock()
+                or (
+                    tipo_doc in ("OSOCC", "OSOI", "OSOCS")
+                    and (not cliente or "Selecciona" in cliente or "—" in cliente)
+                )
             )
-        )
+            req_srv = (tipo_doc == "OS")
 
         faltan = []
         if not es_osocc_libre:
             if not cliente or "Selecciona" in cliente or "—" in cliente: faltan.append("Cliente / Razón Social")
             if not sucursal or "Selecciona" in sucursal or "—" in sucursal: faltan.append("Sucursal / Planta")
         if not tecnico or "Selecciona" in tecnico or "—" in tecnico or not self.cmb_tecnico.currentData(): faltan.append("Técnico Asignado")
-        if tipo_doc == "OS" and (not servicio or "Selecciona" in servicio or "—" in servicio): faltan.append("Tipo de Servicio")
+        if req_srv and (not servicio or "Selecciona" in servicio or "—" in servicio): faltan.append("Tipo de Servicio")
         
         if faltan:
             QMessageBox.warning(
@@ -4423,8 +5043,7 @@ class BatchGeneratorWidget(QWidget):
             )
             return
 
-        # Si el usuario borró el folio y presionó generar, autopoblar
-        if hasattr(self, 'input_folio_inicial') and not self.input_folio_inicial.text().strip():
+        if (not is_mixed) and hasattr(self, 'input_folio_inicial') and not self.input_folio_inicial.text().strip():
             fallback = self._obtener_siguiente_folio(tipo_doc) if hasattr(self, '_obtener_siguiente_folio') else f"{tipo_doc}-26-549"
             self.input_folio_inicial.blockSignals(True)
             self.input_folio_inicial.setText(str(fallback))
@@ -4469,11 +5088,10 @@ class BatchGeneratorWidget(QWidget):
         return ""
 
     def _generar_pdf(self) -> None:
-        """Reserva folios y genera un único PDF con todos los folios del lote.
-        En modalidad FÍSICO: cada folio produce 2 páginas idénticas (papel calca)."""
+        """Reserva folios y genera un único PDF con todos los folios del lote."""
         self._set_loading(True)
         try:
-            datos    = self._collect_datos()
+            datos = self._collect_datos()
             registros = self._reservar_folios(datos)
             self._set_loading(False)
 
@@ -4481,15 +5099,20 @@ class BatchGeneratorWidget(QWidget):
                 try:
                     pdf_path = self._generar_pdf_lote(registros, datos)
                     folios_str = ", ".join(registros)
-                    paginas = len(registros) * 2  # Original + Calca por folio
-                    # ── Avanzar el folio en la UI antes de mostrar el diálogo ────────────────
-                    self._avanzar_folio_ui(registros)
+                    if not datos.get("es_lote_mixto"):
+                        self._avanzar_folio_ui(registros)
+                    else:
+                        self._mixed_folios_cache.clear()
+                    msg_resumen = (
+                        f"{datos.get('resumen_lote', '')}\nFolios: {folios_str}"
+                        if datos.get("es_lote_mixto")
+                        else folios_str
+                    )
                     QMessageBox.information(
                         self, "PDF Generado",
                         f"Se generaron {len(registros)} folio(s) en un solo PDF:\n"
-                        f"{folios_str}\n\n"
-                        f"Total de páginas: {paginas} "
-                        f"(Original + Copia Calca por folio)\n\nAbriendo vista previa…"
+                        f"{msg_resumen}\n\n"
+                        f"Abriendo vista previa…"
                     )
                     self._abrir_pdf_preview(pdf_path)
                     self.reiniciar_formulario()
@@ -4533,15 +5156,14 @@ class BatchGeneratorWidget(QWidget):
 
 
     def _asignar_tablet(self) -> None:
-        """Reserva folios con modalidad DIGITAL y estado Proceso para sincronizar con tablet."""
+        """Reserva folios en modalidad DIGITAL / HÍBRIDO y los sincroniza con tablet."""
         self._set_loading(True)
         try:
             datos = self._collect_datos()
-            # ── Garantizar modalidad Digital y sync_status para tablet ──────
-            datos["modalidad"]    = "Digital"   # La tablet solo procesa órdenes digitales
-            datos["sync_status"]  = "PENDIENTE" # Marcadas para que el pull las descargue
+            es_hibrido = (self._modalidad == "HIBRIDO")
+            datos["modalidad"]   = "Híbrido" if es_hibrido else "Digital"
+            datos["sync_status"] = "PENDIENTE"
 
-            # Usar estado 'Proceso' (visible en dashboard y en el pull de tablet)
             registros = self._reservar_folios(datos, estado="Proceso")
             self._set_loading(False)
 
@@ -4553,40 +5175,116 @@ class BatchGeneratorWidget(QWidget):
                 )
 
             if registros:
-                self._avanzar_folio_ui(registros)
+                if datos.get("es_lote_mixto"):
+                    self._mixed_folios_cache.clear()
+                else:
+                    self._avanzar_folio_ui(registros)
                 self._invalidate_sibling_swr_caches()
                 tec = datos.get("tecnico_nombre", "el técnico asignado")
-                info = "\n".join(f"  • {r}" for r in registros[:10])
+                info = "\n".join(f"  • {r}" for r in registros[:20])
+
+                pdf_hib_path = ""
+                if es_hibrido:
+                    try:
+                        pdf_hib_path = self._generar_pdf_lote(registros, datos)
+                    except Exception as exc_hib:
+                        logger.warning("PDF híbrido no pudo generarse: %s", exc_hib)
+
+                extra_mix = ""
+                if datos.get("es_lote_mixto"):
+                    from services.lote_format import formatear_resumen_lote
+                    res_m = formatear_resumen_lote(registros, modalidad=datos.get("modalidad", ""))
+                    extra_mix = f"{res_m.get('etiqueta_lote', '')}\n\n"
                 QMessageBox.information(
-                    self, "Asignado a Tablet",
-                    f"Se crearon exactamente {len(registros)} de {cant_sol} formato(s) digitales:\n\n"
-                    f"{info}\n\n"
+                    self, "Híbrido (PDF + Tablet)" if es_hibrido else "Asignado a Tablet",
+                    f"Se crearon exactamente {len(registros)} de {cant_sol} formato(s):\n\n"
+                    f"{extra_mix}{info}\n\n"
                     f"Aparecerán de inmediato en el dashboard de {tec}\n"
                     f"y se descargarán en la siguiente sincronización de la tablet."
+                    + ("\n\nAbriendo PDF de respaldo…" if pdf_hib_path else "")
                 )
-                # Guardar el primer folio del lote para abrir el formulario digital
-                self._ultimo_folio_digital = registros[0]
+                if pdf_hib_path:
+                    self._abrir_pdf_preview(pdf_hib_path)
+
+                from services.lote_format import extraer_prefijo_folio
+                obs_eff = str(datos.get("observaciones") or datos.get("observaciones_tecnico") or "").strip()
+                rma_items = list(datos.get("items") or datos.get("partidas") or [])
+
+                res_ordenes = list((getattr(self, "_ultimo_resultado_lote_mixto", None) or {}).get("ordenes") or [])
+                hermanos: list[dict] = []
+                if res_ordenes:
+                    for o_row in res_ordenes:
+                        fol_o = str(o_row.get("folio_os") or o_row.get("folio") or "").strip()
+                        pref_o, _, _, _ = extraer_prefijo_folio(fol_o)
+                        t_o = str(o_row.get("tipo_documento") or pref_o or "OS").strip().upper()
+                        base_o = {
+                            **datos,
+                            **o_row,
+                            "folio_os": fol_o,
+                            "folio": fol_o,
+                            "tipo_documento": t_o,
+                            "observaciones": obs_eff,
+                            "observaciones_tecnico": obs_eff,
+                        }
+                        if t_o == "RMA":
+                            base_o.update({
+                                "folio_rma": fol_o,
+                                "items": rma_items,
+                                "partidas": rma_items,
+                                "refacciones": rma_items,
+                            })
+                        hermanos.append(base_o)
+                else:
+                    for idx_r, fol_r in enumerate(registros, start=1):
+                        pref_r, _, _, _ = extraer_prefijo_folio(fol_r)
+                        t_r = str(pref_r or datos.get("tipo_doc") or "OS").upper()
+                        base_r = {
+                            **datos,
+                            "folio_os": fol_r,
+                            "folio": fol_r,
+                            "orden_en_lote": idx_r,
+                            "tipo_documento": t_r,
+                            "observaciones": obs_eff,
+                            "observaciones_tecnico": obs_eff,
+                        }
+                        if t_r == "RMA":
+                            base_r.update({
+                                "folio_rma": fol_r,
+                                "items": rma_items,
+                                "partidas": rma_items,
+                                "refacciones": rma_items,
+                            })
+                        hermanos.append(base_r)
+
+                first_doc = hermanos[0] if hermanos else {}
+                self._ultimo_lote_hermanos_digital = hermanos
+                self._ultimo_folio_digital = str(first_doc.get("folio_os") or registros[0])
                 self._ultimo_os_data_digital = {
-                    "tipo_documento":  datos.get("tipo_doc", ""),
-                    "tipo_servicio":   datos.get("tipo_servicio_mapped", ""),
-                    "cliente":         datos.get("cliente", ""),
-                    "cliente_destino": datos.get("cliente_destino", datos.get("cliente", "")),
-                    "sucursal_nombre": datos.get("sucursal_nombre", ""),
-                    "origen":          datos.get("origen", ""),
-                    "referencia":      datos.get("referencia", ""),
-                    "indicadores":     datos.get("indicadores"),
-                    "cajas_sumadoras": datos.get("cajas_sumadoras"),
-                    "cantidad_indicadores": datos.get("cantidad_indicadores"),
-                    "cantidad_cajas":  datos.get("cantidad_cajas"),
-                    "tecnico_nombre":  datos.get("tecnico_nombre", ""),
-                    "fecha":           str(datos.get("fecha", "")),
-                    "observaciones_tecnico": datos.get("observaciones_tecnico", ""),
-                    "observaciones_generales": datos.get("observaciones_generales", ""),
-                    "id_cliente":      datos.get("id_cliente", 0),
+                    **first_doc,
+                    "tipo_documento":          first_doc.get("tipo_documento") or datos.get("tipo_doc", ""),
+                    "tipo_servicio":           first_doc.get("tipo_servicio") or datos.get("tipo_servicio_mapped", ""),
+                    "cliente":                 datos.get("cliente", ""),
+                    "cliente_destino":         datos.get("cliente_destino", datos.get("cliente", "")),
+                    "sucursal_id":             datos.get("sucursal_id"),
+                    "sucursal_nombre":         datos.get("sucursal_nombre", ""),
+                    "correo_cliente":          datos.get("correo_cliente", ""),
+                    "origen":                  datos.get("origen", ""),
+                    "referencia":              datos.get("referencia", ""),
+                    "indicadores":             datos.get("indicadores"),
+                    "cajas_sumadoras":         datos.get("cajas_sumadoras"),
+                    "cantidad_indicadores":    datos.get("cantidad_indicadores"),
+                    "cantidad_cajas":          datos.get("cantidad_cajas"),
+                    "tecnico_nombre":          datos.get("tecnico_nombre", ""),
+                    "fecha":                   str(datos.get("fecha", "")),
+                    "observaciones":           obs_eff,
+                    "observaciones_tecnico":   obs_eff,
+                    "observaciones_generales": datos.get("observaciones_generales", obs_eff),
+                    "items":                   rma_items,
+                    "partidas":                rma_items,
+                    "refacciones":             rma_items,
+                    "id_cliente":              datos.get("id_cliente", 0),
                 }
-                # Mostrar botón de formulario digital
                 self.btn_llenar_digital.setVisible(True)
-                # Emitir señal para refrescar el dashboard inmediatamente
                 try:
                     from core.app_session import AppSession
                     if hasattr(AppSession, 'dashboard_refresh') and AppSession.dashboard_refresh:
@@ -4603,6 +5301,7 @@ class BatchGeneratorWidget(QWidget):
         """Abre el Formulario Digital para el último folio asignado o para el OSOI/OSOCS actual."""
         folio = self._ultimo_folio_digital
         os_data = dict(self._ultimo_os_data_digital or {})
+        hermanos = list(getattr(self, "_ultimo_lote_hermanos_digital", []) or [])
         if not folio:
             tipo_cur = getattr(self, "_tipo_doc", "")
             if tipo_cur in ("OSOI", "OSOCS", "OSOCC", "OSOB"):
@@ -4626,17 +5325,19 @@ class BatchGeneratorWidget(QWidget):
             from ui.dialogs.digital_service_dialog import open_digital_form
             id_cliente = os_data.get("id_cliente", 0)
             completado = open_digital_form(
-                folio_os   = folio,
-                os_data    = os_data,
-                os_id      = 0,
-                id_cliente = id_cliente,
-                parent     = self,
+                folio_os      = folio,
+                os_data       = os_data,
+                os_id         = int(os_data.get("id") or 0),
+                id_cliente    = id_cliente,
+                parent        = self,
+                lote_hermanos = hermanos if len(hermanos) > 1 else None,
             )
             if completado:
                 logger.info("Formulario digital completado para folio: %s", folio)
                 self.btn_llenar_digital.setVisible(False)
                 self._ultimo_folio_digital = ""
                 self._ultimo_os_data_digital = {}
+                self._ultimo_lote_hermanos_digital = []
                 self.reiniciar_formulario()
         except Exception as exc:
             logger.exception("Error abriendo formulario digital: %s", exc)
@@ -4900,9 +5601,9 @@ class BatchGeneratorWidget(QWidget):
             desc  = row["desc"].text().strip()
             serie = row["serie"].text().strip()
             # Ignorar filas de plantilla totalmente vacías o valores por defecto
-            if desc.lower() == "descripción del material" and (not parte or parte.lower() == "rl-000"):
+            if desc.lower() == "descripción del material" and (not parte or parte.lower() == "rl-000") and not serie:
                 continue
-            if desc or parte:
+            if desc or parte or serie:
                 items.append({
                     "cantidad":      int(cant) if cant.isdigit() else (cant or "1"),
                     "no_parte":      parte,
@@ -4910,6 +5611,7 @@ class BatchGeneratorWidget(QWidget):
                     "descripcion":   desc,
                     "serie":         serie,
                     "numero_serie":  serie,
+                    "num_serie":     serie,
                 })
         return items
 
@@ -5058,9 +5760,22 @@ class BatchGeneratorWidget(QWidget):
             id_tipo_inst_1 = equipos[0].get("id_tipo_instrumento")
             tipo_inst_nom_1 = equipos[0].get("tipo_instrumento") or ""
 
+        es_mixed = bool(getattr(self, "_lote_mixto_activo", False))
         es_ent = self._es_modo_entrenamiento()
-        cantidad = self.spn_cantidad.value()
-        if cantidad > 1:
+        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+
+        if es_mixed:
+            counts_mix = {
+                p: int(self._lote_mixto_counts.get(p, 0) or 0)
+                for p in DOC_PREFIX_ORDER
+                if int(self._lote_mixto_counts.get(p, 0) or 0) > 0
+            }
+            cantidad = max(1, sum(counts_mix.values()))
+        else:
+            counts_mix = {}
+            cantidad = self.spn_cantidad.value()
+
+        if es_mixed or cantidad > 1:
             import uuid
             pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
             id_lote_nuevo = f"{pref_lote}{uuid.uuid4().hex[:8].upper()}"
@@ -5074,14 +5789,57 @@ class BatchGeneratorWidget(QWidget):
             else ""
         )
 
+        necesita_osocc = (counts_mix.get("OSOCC", 0) > 0) if es_mixed else (self._tipo_doc == "OSOCC")
+        necesita_obseq = (
+            (counts_mix.get("OSOI", 0) > 0 or counts_mix.get("OSOCS", 0) > 0)
+            if es_mixed else (self._tipo_doc in ("OSOI", "OSOCS"))
+        )
+        necesita_rma = (counts_mix.get("RMA", 0) > 0) if es_mixed else (getattr(self, "_tipo_doc", "") == "RMA")
+        necesita_lv = (counts_mix.get("LV", 0) > 0) if es_mixed else (getattr(self, "_tipo_doc", "") == "LV")
+        necesita_re = (counts_mix.get("RE", 0) > 0) if es_mixed else (getattr(self, "_tipo_doc", "") == "RE")
+
+        if necesita_re and not (self._tipo_doc == "RE"):
+            _raw = self.cmb_tipo_estructura.currentText()
+            tipo_estructura = {
+                "Camionera":      "CAMIONERA",
+                "Plataforma":     "PLATAFORMA",
+                "Tolva / Tanque": "TOLVA_TANQUE",
+            }.get(_raw, _raw.upper())
+            if tipo_estructura == "CAMIONERA":
+                instalacion_camionera = self.cmb_instalacion_camionera.currentText().upper()
+                secciones_camionera   = self.spn_secciones_camionera.value()
+            _ub_txt = self.cmb_ubicacion_indicador.currentText() if hasattr(self, "cmb_ubicacion_indicador") else "Manual (Dibujo del Técnico)"
+            ubicacion_indicador = {
+                "Manual (Dibujo del Técnico)": "MANUAL",
+                "Derecha":           "DERECHA",
+                "Izquierda":         "IZQUIERDA",
+                "Centro / Superior": "CENTRO",
+            }.get(_ub_txt, "MANUAL")
+            indicador_marca   = self.le_ind_marca.text().strip() or None
+            indicador_modelo  = self.le_ind_modelo.text().strip() or None
+            indicador_serie   = self.le_ind_serie.text().strip() or None
+            indicador_id_val  = self.le_ind_id.text().strip() or None
+            cap_maxima        = self.le_cap_maxima.text().strip() or None
+            div_minima        = self.le_div_minima.text().strip() or None
+            celdas_mixtas     = self.cmb_celdas_homogeneas.currentIndex() == 1
+            celda_a_marca     = self.le_celda_a_marca.text().strip() or None
+            celda_a_modelo    = self.le_celda_a_modelo.text().strip() or None
+            celda_a_capacidad = self.le_celda_a_capacidad.text().strip() or None
+            celda_a_cantidad  = self.spn_celda_a_cantidad.value()
+            if celdas_mixtas:
+                celda_b_marca     = self.le_celda_b_marca.text().strip() or None
+                celda_b_modelo    = self.le_celda_b_modelo.text().strip() or None
+                celda_b_capacidad = self.le_celda_b_capacidad.text().strip() or None
+                celda_b_cantidad  = self.spn_celda_b_cantidad.value()
+
         # ── Datos específicos OSOCC ────────────────────────────────────────
         _osocc_extra: dict = {
             "destino_celda": (
                 ("STOCK" if self._es_osocc_stock() else "CLIENTE")
-                if self._tipo_doc == "OSOCC" else None
+                if necesita_osocc else None
             ),
         }
-        if self._tipo_doc == "OSOCC":
+        if necesita_osocc:
             from services.osocc_utils import clamp_cantidad_celdas, normalizar_osocc_payload
             _n_cel_osocc = clamp_cantidad_celdas(
                 self.spn_osocc_cantidad_celdas.value()
@@ -5142,7 +5900,7 @@ class BatchGeneratorWidget(QWidget):
 
         # ── Datos específicos OSOI / OSOCS ─────────────────────────────────
         _obs_eq_extra: dict = {}
-        if self._tipo_doc in ("OSOI", "OSOCS"):
+        if necesita_obseq:
             from services.observaciones_equipos_utils import (
                 clamp_cantidad_equipos,
                 normalizar_osocs_payload,
@@ -5173,7 +5931,11 @@ class BatchGeneratorWidget(QWidget):
                 if hasattr(self, "le_obs_equipo_cliente_destino")
                 else ""
             ) or cliente_nom or "Stock / Laboratorio Interno Básculas PESA"
-            _orig_obs = "STOCK" if self._es_obs_stock() else "CLIENTE"
+            _orig_obs = (
+                "STOCK"
+                if (hasattr(self, "cmb_obs_equipo_origen") and "Stock" in self.cmb_obs_equipo_origen.currentText())
+                else "CLIENTE"
+            )
             _obs_eq_extra.update({
                 "origen": _orig_obs,
                 "cliente_destino": _cli_dest_obs,
@@ -5182,7 +5944,7 @@ class BatchGeneratorWidget(QWidget):
                 "base_modelo": _base_mod_obs,
                 "observaciones_generales": obs,
             })
-            if self._tipo_doc == "OSOI":
+            if (counts_mix.get("OSOI", 0) > 0) if es_mixed else (self._tipo_doc == "OSOI"):
                 _n_i, _inds = normalizar_osoi_payload(
                     {"cantidad_indicadores": _n_eq_obs},
                     cantidad_hint=_n_eq_obs,
@@ -5191,7 +5953,7 @@ class BatchGeneratorWidget(QWidget):
                 )
                 _obs_eq_extra["cantidad_indicadores"] = _n_i
                 _obs_eq_extra["indicadores"] = _inds
-            else:
+            if (counts_mix.get("OSOCS", 0) > 0) if es_mixed else (self._tipo_doc == "OSOCS"):
                 _n_c, _cajas = normalizar_osocs_payload(
                     {"cantidad_cajas": _n_eq_obs},
                     cantidad_hint=_n_eq_obs,
@@ -5201,9 +5963,104 @@ class BatchGeneratorWidget(QWidget):
                 _obs_eq_extra["cantidad_cajas"] = _n_c
                 _obs_eq_extra["cajas_sumadoras"] = _cajas
 
+        rma_items_collected = (
+            self._collect_rma_items()
+            if necesita_rma and hasattr(self, '_collect_rma_items')
+            else []
+        )
+        lv_basc_collected = self._lv_collect_basculas() if necesita_lv else []
+        lv_pesas_collected = self.txt_lv_pesas.toPlainText().strip() if (hasattr(self, "txt_lv_pesas") and necesita_lv) else ""
+        lv_man_collected = self.txt_lv_maniobra.toPlainText().strip() if (hasattr(self, "txt_lv_maniobra") and necesita_lv) else ""
+
+        lote_mixto_items: list[dict] = []
+        if es_mixed:
+            eq_cursor = 0
+            for pref_m, qty_m in counts_mix.items():
+                it_m: dict = {
+                    "tipo_documento": pref_m,
+                    "cantidad": int(qty_m),
+                    "observaciones": obs,
+                    "observaciones_tecnico": obs,
+                }
+                if pref_m == "OS":
+                    eq_slice = copy.deepcopy(equipos[eq_cursor:eq_cursor + qty_m])
+                    eq_cursor += qty_m
+                    it_m.update({
+                        "id_tipo_servicio": id_tipo_serv,
+                        "tipo_servicio": tipo_serv_nom or "Servicio",
+                        "equipos": eq_slice or copy.deepcopy(equipos[:1]),
+                    })
+                elif pref_m == "RMA":
+                    it_m.update({
+                        "tipo_servicio": "Entrega Refacciones",
+                        "partidas": copy.deepcopy(rma_items_collected),
+                        "refacciones": copy.deepcopy(rma_items_collected),
+                        "items": copy.deepcopy(rma_items_collected),
+                    })
+                elif pref_m == "RE":
+                    it_m.update({
+                        "tipo_servicio": "Revisión",
+                        "equipos": copy.deepcopy(equipos[:1]),
+                        "tipo_estructura": tipo_estructura,
+                        "tipo_instalacion_camionera": instalacion_camionera,
+                        "secciones_camionera": secciones_camionera,
+                        "ubicacion_indicador": ubicacion_indicador,
+                        "indicador_marca": indicador_marca,
+                        "indicador_modelo": indicador_modelo,
+                        "indicador_serie": indicador_serie,
+                        "indicador_id": indicador_id_val,
+                        "cap_maxima": cap_maxima,
+                        "div_minima": div_minima,
+                        "celdas_mixtas": celdas_mixtas,
+                        "celda_a_marca": celda_a_marca,
+                        "celda_a_modelo": celda_a_modelo,
+                        "celda_a_capacidad": celda_a_capacidad,
+                        "celda_a_cantidad": celda_a_cantidad,
+                        "celda_b_marca": celda_b_marca,
+                        "celda_b_modelo": celda_b_modelo,
+                        "celda_b_capacidad": celda_b_capacidad,
+                        "celda_b_cantidad": celda_b_cantidad,
+                    })
+                elif pref_m == "LP":
+                    it_m["tipo_servicio"] = "Levantamiento de Proyecto"
+                elif pref_m == "LV":
+                    it_m.update({
+                        "tipo_servicio": "Levantamiento Metrológico",
+                        "lv_basculas": copy.deepcopy(lv_basc_collected),
+                        "lv_pesas": lv_pesas_collected,
+                        "lv_maniobra": lv_man_collected,
+                    })
+                elif pref_m == "OSOB":
+                    eq_slice = copy.deepcopy(equipos[eq_cursor:eq_cursor + qty_m])
+                    eq_cursor += qty_m
+                    it_m.update({
+                        "tipo_servicio": "Observaciones",
+                        "equipos": eq_slice or copy.deepcopy(equipos[:1]),
+                    })
+                elif pref_m == "OSOCC":
+                    it_m.update({
+                        "tipo_servicio": "Observaciones Celda",
+                        "equipos": copy.deepcopy(equipos[:1]),
+                        **_osocc_extra,
+                    })
+                elif pref_m == "OSOI":
+                    it_m.update({
+                        "tipo_servicio": "Revisión Indicadores",
+                        **_obs_eq_extra,
+                    })
+                elif pref_m == "OSOCS":
+                    it_m.update({
+                        "tipo_servicio": "Revisión Caja Sumadora",
+                        **_obs_eq_extra,
+                    })
+                lote_mixto_items.append(it_m)
+
         datos_formato = {
             "modalidad":             self._modalidad,
-            "tipo_doc":              self._tipo_doc or "OS",
+            "tipo_doc":              ("MIXTO" if es_mixed else (self._tipo_doc or "OS")),
+            "es_lote_mixto":         es_mixed,
+            "lote_mixto_counts":     counts_mix,
+            "lote_mixto_items":      lote_mixto_items,
             "es_entrenamiento":      es_ent,
             "id_lote":               id_lote_nuevo,
             "cliente":               cliente_nom,
@@ -5216,6 +6073,7 @@ class BatchGeneratorWidget(QWidget):
             "tipo_instrumento":      tipo_inst_nom_1,
             "cantidad":              cantidad,
             "fecha":                 self.dte_fecha.date().toPyDate(),
+            "observaciones":         obs,
             "observaciones_tecnico": obs,
             "equipos":               equipos,
             "id_tipo_servicio":      id_tipo_serv,
@@ -5244,23 +6102,17 @@ class BatchGeneratorWidget(QWidget):
             "celda_b_modelo":     celda_b_modelo,
             "celda_b_capacidad":  celda_b_capacidad,
             "celda_b_cantidad":   celda_b_cantidad,
-            "items":              self._collect_rma_items() if getattr(self, '_tipo_doc', '') == 'RMA' and hasattr(self, '_collect_rma_items') else [],
-            "partidas":           self._collect_rma_items() if getattr(self, '_tipo_doc', '') == 'RMA' and hasattr(self, '_collect_rma_items') else [],
-            "refacciones":        self._collect_rma_items() if getattr(self, '_tipo_doc', '') == 'RMA' and hasattr(self, '_collect_rma_items') else [],
+            "items":              rma_items_collected,
+            "partidas":           rma_items_collected,
+            "refacciones":        rma_items_collected,
             # ── Datos de Calibración (Inicial J/I/A + Número CCA) ─────────────
             "inicial_calibrador":      self._get_inicial_calibrador(),
             "tipo_calibracion_inicial": self._get_inicial_calibrador(),
             "numero_cca":               self._get_numero_cca(),
             # ── Datos específicos LV ───────────────────────────────────────────
-            "lv_basculas":        self._lv_collect_basculas() if self._tipo_doc == "LV" else [],
-            "lv_pesas":           (
-                self.txt_lv_pesas.toPlainText().strip()
-                if hasattr(self, "txt_lv_pesas") and self._tipo_doc == "LV" else ""
-            ),
-            "lv_maniobra":        (
-                self.txt_lv_maniobra.toPlainText().strip()
-                if hasattr(self, "txt_lv_maniobra") and self._tipo_doc == "LV" else ""
-            ),
+            "lv_basculas":        lv_basc_collected,
+            "lv_pesas":           lv_pesas_collected,
+            "lv_maniobra":        lv_man_collected,
             **_osocc_extra,
             **_obs_eq_extra,
         }
@@ -5320,6 +6172,71 @@ class BatchGeneratorWidget(QWidget):
         _equipos_pre = self._collect_equipos_for_reserve(datos)
 
         from services.api_client import api_client
+        if datos.get("es_lote_mixto"):
+            if api_client.should_use_api():
+                fecha_val = datos["fecha"].isoformat() if hasattr(datos["fecha"], "isoformat") else str(datos["fecha"])
+                correo_pre = str(datos.get("correo_destino") or datos.get("correo_cliente") or "").strip() or None
+                payload_mixto: dict = {
+                    "modalidad": datos.get("modalidad", "FISICO"),
+                    "es_entrenamiento": bool(es_ent_res),
+                    "entrenamiento": bool(es_ent_res),
+                    "cliente_id": datos.get("id_cliente"),
+                    "id_cliente": datos.get("id_cliente"),
+                    "sucursal_id": datos.get("sucursal_id"),
+                    "id_sucursal": datos.get("sucursal_id"),
+                    "tecnico_id": datos.get("id_tecnico"),
+                    "id_tecnico": datos.get("id_tecnico"),
+                    "fecha": fecha_val,
+                    "correo_cliente": correo_pre,
+                    "correo_destino": correo_pre,
+                    "observaciones": datos.get("observaciones") or datos.get("observaciones_tecnico"),
+                    "observaciones_tecnico": datos.get("observaciones_tecnico") or datos.get("observaciones"),
+                    "partidas": datos.get("partidas") or datos.get("items") or [],
+                    "refacciones": datos.get("refacciones") or datos.get("items") or [],
+                    "items": datos.get("lote_mixto_items") or [],
+                }
+                for _mk in ("destino_celda", "cliente_destino", "origen", "referencia", "observaciones_generales"):
+                    if datos.get(_mk) is not None:
+                        payload_mixto[_mk] = datos.get(_mk)
+                resp = api_client.crear_lote_mixto(payload_mixto, timeout=(10.0, 50.0))
+                code_resp = int(getattr(resp, "status_code", 0) or 0)
+                if code_resp not in (200, 201):
+                    detail_err = ""
+                    try:
+                        detail_err = str((resp.json() or {}).get("detail") or "")
+                    except Exception:
+                        detail_err = ""
+                    raise RuntimeError(
+                        f"Error API Render creando Lote Mixto (HTTP {code_resp or '?'}): "
+                        f"{detail_err or str(getattr(resp, 'text', ''))[:260]}"
+                    )
+                body = resp.json() if hasattr(resp, "json") else {}
+                if isinstance(body, dict) and body.get("ok") is False:
+                    raise RuntimeError(str(body.get("detail") or body.get("mensaje") or "El servidor rechazó el Lote Mixto."))
+                self._ultimo_resultado_lote_mixto = dict(body or {})
+                self.id_lote_actual = body.get("id_lote")
+                datos["id_lote"] = self.id_lote_actual
+                datos["resumen_lote"] = body.get("resumen_lote") or ""
+                folios_m = [str(f) for f in (body.get("folios") or []) if f]
+                creadas_m = body.get("creadas")
+                if creadas_m is not None and int(creadas_m) != cant:
+                    raise RuntimeError(
+                        f"Integridad de Lote Mixto violada: se solicitaron {cant} formatos pero se crearon {creadas_m}."
+                    )
+                if len(folios_m) != cant:
+                    raise RuntimeError(
+                        f"Integridad de Lote Mixto violada: se solicitaron {cant} folios pero se devolvieron {len(folios_m)}."
+                    )
+                if not es_ent_res and folios_m:
+                    try:
+                        from services.catalog_cache import catalog_cache
+                        catalog_cache.invalidate_equipos(datos.get("id_cliente"), datos.get("sucursal_id"))
+                    except Exception:
+                        pass
+                    self._invalidate_sibling_swr_caches()
+                return folios_m
+            return self._reservar_lote_mixto_pg(datos, estado)
+
         if api_client.should_use_api():
             fecha_val = datos["fecha"].isoformat() if hasattr(datos["fecha"], "isoformat") else str(datos["fecha"])
             folio_b = str(datos.get("folio_base") or "").strip() or None
@@ -5330,6 +6247,8 @@ class BatchGeneratorWidget(QWidget):
             if equipos_payload and global_cca and not (equipos_payload[0].get("numero_cca") or equipos_payload[0].get("cca")):
                 equipos_payload[0]["numero_cca"] = global_cca
 
+            es_rma_single = (str(tipo).upper() == "RMA")
+            obs_single = datos.get("observaciones") or datos.get("observaciones_tecnico")
             payload_api: dict = {
                 "tipo": "Lote" if cant > 1 else "Individual",
                 "modalidad": datos.get("modalidad", "FISICO"),
@@ -5340,35 +6259,52 @@ class BatchGeneratorWidget(QWidget):
                 "sucursal_id": datos.get("sucursal_id"),
                 "id_tecnico": datos.get("id_tecnico"),
                 "id_tipo_servicio": datos.get("id_tipo_servicio"),
-                "id_tipo_instrumento": eq0.get("id_tipo_instrumento") if eq0.get("id_tipo_instrumento") is not None else datos.get("id_tipo_instrumento"),
-                "tipo_instrumento": eq0.get("tipo_instrumento") or datos.get("tipo_instrumento"),
-                "tipo_instrumento_otro": eq0.get("tipo_instrumento_otro") or "",
-                "aplica_excentricidad": eq0.get("aplica_excentricidad") if "aplica_excentricidad" in eq0 else datos.get("aplica_excentricidad", True),
-                "motivo_no_excentricidad": eq0.get("motivo_no_excentricidad") or datos.get("motivo_no_excentricidad") or "",
-                "excentricidad_icono": eq0.get("excentricidad_icono") or "",
-                "excentricidad_otro_especificacion": eq0.get("excentricidad_otro_especificacion") or "",
-                "geometria_plataforma": eq0.get("geometria_plataforma") if "geometria_plataforma" in eq0 else datos.get("geometria_plataforma"),
-                "puntos_excentricidad": eq0.get("puntos_excentricidad") or datos.get("filas_excentricidad") or 5,
-                "puntos_exactitud": eq0.get("puntos_exactitud") or datos.get("filas_exactitud") or 5,
-                "marca": eq0.get("marca") or eq0.get("equipo_marca") or datos.get("indicador_marca"),
-                "modelo": eq0.get("modelo") or eq0.get("equipo_modelo") or datos.get("indicador_modelo"),
-                "serie": eq0.get("serie") or eq0.get("ns") or eq0.get("equipo_ns") or datos.get("indicador_serie"),
-                "id_indicador": eq0.get("id_indicador") or eq0.get("id_equipo") or eq0.get("equipo_id") or datos.get("indicador_id"),
-                "ubicacion": eq0.get("ubicacion") or eq0.get("equipo_ubicacion"),
-                "capacidad_maxima": eq0.get("capacidad_maxima") or eq0.get("alcance_max") or datos.get("capacidad_maxima"),
-                "division_minima": eq0.get("division_minima") or eq0.get("div_minima") or datos.get("division_minima"),
-                "num_secciones": eq0.get("num_secciones") or datos.get("secciones_camionera"),
-                "numero_cca": eq0.get("numero_cca") or global_cca or None,
-                "inicial_calibrador": eq0.get("inicial_calibrador") or datos.get("inicial_calibrador") or None,
+                "id_tipo_instrumento": None if es_rma_single else (eq0.get("id_tipo_instrumento") if eq0.get("id_tipo_instrumento") is not None else datos.get("id_tipo_instrumento")),
+                "tipo_instrumento": None if es_rma_single else (eq0.get("tipo_instrumento") or datos.get("tipo_instrumento")),
+                "tipo_instrumento_otro": "" if es_rma_single else (eq0.get("tipo_instrumento_otro") or ""),
+                "aplica_excentricidad": None if es_rma_single else (eq0.get("aplica_excentricidad") if "aplica_excentricidad" in eq0 else datos.get("aplica_excentricidad", True)),
+                "motivo_no_excentricidad": "" if es_rma_single else (eq0.get("motivo_no_excentricidad") or datos.get("motivo_no_excentricidad") or ""),
+                "excentricidad_icono": "" if es_rma_single else (eq0.get("excentricidad_icono") or ""),
+                "excentricidad_otro_especificacion": "" if es_rma_single else (eq0.get("excentricidad_otro_especificacion") or ""),
+                "geometria_plataforma": None if es_rma_single else (eq0.get("geometria_plataforma") if "geometria_plataforma" in eq0 else datos.get("geometria_plataforma")),
+                "puntos_excentricidad": None if es_rma_single else (eq0.get("puntos_excentricidad") or datos.get("filas_excentricidad") or 5),
+                "puntos_exactitud": None if es_rma_single else (eq0.get("puntos_exactitud") or datos.get("filas_exactitud") or 5),
+                "marca": None if es_rma_single else (eq0.get("marca") or eq0.get("equipo_marca") or datos.get("indicador_marca")),
+                "modelo": None if es_rma_single else (eq0.get("modelo") or eq0.get("equipo_modelo") or datos.get("indicador_modelo")),
+                "serie": None if es_rma_single else (eq0.get("serie") or eq0.get("ns") or eq0.get("equipo_ns") or datos.get("indicador_serie")),
+                "id_indicador": None if es_rma_single else (eq0.get("id_indicador") or eq0.get("id_equipo") or eq0.get("equipo_id") or datos.get("indicador_id")),
+                "ubicacion": None if es_rma_single else (eq0.get("ubicacion") or eq0.get("equipo_ubicacion")),
+                "capacidad_maxima": None if es_rma_single else (eq0.get("capacidad_maxima") or eq0.get("alcance_max") or datos.get("capacidad_maxima")),
+                "division_minima": None if es_rma_single else (eq0.get("division_minima") or eq0.get("div_minima") or datos.get("division_minima")),
+                "num_secciones": None if es_rma_single else (eq0.get("num_secciones") or datos.get("secciones_camionera")),
+                "numero_cca": None if es_rma_single else (eq0.get("numero_cca") or global_cca or None),
+                "inicial_calibrador": None if es_rma_single else (eq0.get("inicial_calibrador") or datos.get("inicial_calibrador") or None),
                 "fecha": fecha_val,
-                "observaciones": datos.get("observaciones_tecnico") or datos.get("observaciones"),
+                "observaciones": obs_single,
+                "observaciones_tecnico": obs_single,
                 "cantidad": int(cant),
                 "correo_destino": correo_pre,
                 "correo_cliente": correo_pre,
                 "entrenamiento": bool(es_ent_res),
                 "es_entrenamiento": bool(es_ent_res),
-                "equipos": equipos_payload,
+                "equipos": None if es_rma_single else equipos_payload,
             }
+            if es_rma_single:
+                _rma_items_api = copy.deepcopy(datos.get("items") or datos.get("partidas") or [])
+                payload_api["partidas"] = _rma_items_api
+                payload_api["refacciones"] = _rma_items_api
+                payload_api["items"] = _rma_items_api
+                payload_api["tipo_servicio"] = datos.get("tipo_servicio_mapped") or "Entrega Refacciones"
+                payload_api["datos_tecnicos_json"] = {
+                    "folio_os": folio_b,
+                    "folio_rma": folio_b,
+                    "partidas": _rma_items_api,
+                    "refacciones": _rma_items_api,
+                    "items": _rma_items_api,
+                    "observaciones": obs_single or "",
+                    "observaciones_tecnico": obs_single or "",
+                }
+            self._ultimo_resultado_lote_mixto = {}
             if str(tipo).upper() == "OSOCC":
                 for _ok in (
                     "cantidad_celdas",
@@ -5459,12 +6395,294 @@ class BatchGeneratorWidget(QWidget):
                 self._invalidate_sibling_swr_caches()
             return folios
 
+    def _reservar_lote_mixto_pg(self, datos: dict, estado: str = "PROCESO") -> list[str]:
+        """Fallback transaccional directo a PostgreSQL para Lote Mixto cuando no se usa API."""
+        import uuid
+        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+        from services.rma_utils import normalizar_datos_rma
+
+        items_mix = list(datos.get("lote_mixto_items") or [])
+        es_ent = bool(datos.get("es_entrenamiento"))
+        anio = datos["fecha"].year
+        anio2 = str(anio)[2:]
+        pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
+        id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:10].upper()}"
+        self.id_lote_actual = id_lote
+
+        if not (_HAS_DB and _db_pool):
+            folios_demo = []
+            for it_d in items_mix:
+                p_d = str(it_d.get("tipo_documento") or "OS").upper()
+                q_d = int(it_d.get("cantidad") or 1)
+                for n_d in range(1, q_d + 1):
+                    folios_demo.append(f"{'ENT-' if es_ent else ''}{p_d}-{anio2}-{n_d:03d}  [DEMO]")
+            return folios_demo
+
+        expanded = []
+        for it_m in items_mix:
+            p_m = str(it_m.get("tipo_documento") or "OS").upper()
+            q_m = int(it_m.get("cantidad") or 1)
+            for idx_q in range(q_m):
+                expanded.append((p_m, it_m, idx_q))
+
+        rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
+        expanded.sort(key=lambda x: rank_map.get(x[0], 99))
+
+        folios_out: list[str] = []
+        ordenes_out: list[dict] = []
+        conn = _db_pool.get_connection()
+        try:
+            with conn.cursor() as cur:
+                unique_prefixes = sorted({p for p, _, _ in expanded})
+                next_seq: dict[str, int] = {}
+                for p_u in unique_prefixes:
+                    cur.execute(
+                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
+                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
+                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
+                        (p_u, anio, es_ent),
+                    )
+                    row_s = cur.fetchone()
+                    max_o = int(row_s[0] or 0) if row_s else 0
+                    max_c = 0
+                    if not es_ent:
+                        cur.execute(
+                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
+                            (p_u, anio),
+                        )
+                        rc = cur.fetchone()
+                        max_c = int(rc[0] or 0) if rc else 0
+                    next_seq[p_u] = max(max_o, max_c) + 1
+
+                offsets = {p: 0 for p in unique_prefixes}
+                planned = []
+                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
+                    c_num = next_seq[p_i] + offsets[p_i]
+                    offsets[p_i] += 1
+                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
+                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
+                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
+
+                res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
+                rango_lote_safe = res_sum.get("rango_lote") or None
+
+                for ord_idx, p_i, c_num, fol, it_i, sub_i in planned:
+                    obs_i = str(it_i.get("observaciones") or datos.get("observaciones") or "").strip()
+                    if p_i == "RMA":
+                        rn = normalizar_datos_rma({
+                            "partidas": it_i.get("partidas") or datos.get("partidas") or [],
+                            "observaciones": obs_i,
+                        })
+                        dt_obj = {
+                            "folio_os": fol,
+                            "folio_rma": fol,
+                            "partidas": rn.get("partidas", []),
+                            "refacciones": rn.get("refacciones", []),
+                            "items": rn.get("items", []),
+                            "observaciones": rn.get("observaciones", ""),
+                            "observaciones_tecnico": rn.get("observaciones", ""),
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    else:
+                        dt_obj = {
+                            **{k: v for k, v in it_i.items() if k not in ("equipos",)},
+                            "folio_os": fol,
+                            "observaciones": obs_i,
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    cur.execute(
+                        """
+                        INSERT INTO ordenes_servicio (
+                            folio_os, consecutivo, tipo_documento, modalidad, fecha,
+                            tipo_servicio, id_cliente, id_tecnico, observaciones,
+                            estado, id_lote, rango_lote, orden_en_lote, sucursal_id,
+                            datos_tecnicos_json, sync_status, es_entrenamiento, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, NOW()
+                        )
+                        """,
+                        (
+                            fol, c_num, p_i, datos.get("modalidad", "FISICO"), datos["fecha"],
+                            it_i.get("tipo_servicio") or p_i, datos.get("id_cliente"), datos.get("id_tecnico"),
+                            obs_i or None, estado, id_lote, rango_lote_safe, ord_idx, datos.get("sucursal_id"),
+                            json.dumps(dt_obj, ensure_ascii=False, default=str),
+                            datos.get("sync_status", "PENDIENTE"), es_ent,
+                        ),
+                    )
+                    folios_out.append(fol)
+                    ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+
+                if not es_ent:
+                    for p_u in unique_prefixes:
+                        ult = next_seq[p_u] + offsets[p_u] - 1
+                        cur.execute(
+                            "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
+                            (ult, p_u, anio),
+                        )
+                conn.commit()
+            self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
+            return folios_out
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            _db_pool.release_connection(conn)
+
         if not (_HAS_DB and _db_pool):
             # Modo demo: folios ficticios sin tocar la BD
             base = {"OS": 40, "RMA": 10, "RE": 5}.get(tipo, 1)
             for i in range(cant):
                 folios.append(f"{tipo}-{anio2}-{base + i:04d}  [DEMO]")
             return folios
+
+    def _reservar_lote_mixto_pg(self, datos: dict, estado: str = "PROCESO") -> list[str]:
+        """Fallback transaccional directo a PostgreSQL para Lote Mixto cuando no se usa API."""
+        import uuid
+        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+        from services.rma_utils import normalizar_datos_rma
+
+        items_mix = list(datos.get("lote_mixto_items") or [])
+        es_ent = bool(datos.get("es_entrenamiento"))
+        anio = datos["fecha"].year
+        anio2 = str(anio)[2:]
+        pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
+        id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:10].upper()}"
+        self.id_lote_actual = id_lote
+
+        if not (_HAS_DB and _db_pool):
+            folios_demo = []
+            for it_d in items_mix:
+                p_d = str(it_d.get("tipo_documento") or "OS").upper()
+                q_d = int(it_d.get("cantidad") or 1)
+                for n_d in range(1, q_d + 1):
+                    folios_demo.append(f"{'ENT-' if es_ent else ''}{p_d}-{anio2}-{n_d:03d}  [DEMO]")
+            return folios_demo
+
+        expanded = []
+        for it_m in items_mix:
+            p_m = str(it_m.get("tipo_documento") or "OS").upper()
+            q_m = int(it_m.get("cantidad") or 1)
+            for idx_q in range(q_m):
+                expanded.append((p_m, it_m, idx_q))
+
+        rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
+        expanded.sort(key=lambda x: rank_map.get(x[0], 99))
+
+        folios_out: list[str] = []
+        ordenes_out: list[dict] = []
+        conn = _db_pool.get_connection()
+        try:
+            with conn.cursor() as cur:
+                unique_prefixes = sorted({p for p, _, _ in expanded})
+                next_seq: dict[str, int] = {}
+                for p_u in unique_prefixes:
+                    cur.execute(
+                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
+                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
+                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
+                        (p_u, anio, es_ent),
+                    )
+                    row_s = cur.fetchone()
+                    max_o = int(row_s[0] or 0) if row_s else 0
+                    max_c = 0
+                    if not es_ent:
+                        cur.execute(
+                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
+                            (p_u, anio),
+                        )
+                        rc = cur.fetchone()
+                        max_c = int(rc[0] or 0) if rc else 0
+                    next_seq[p_u] = max(max_o, max_c) + 1
+
+                offsets = {p: 0 for p in unique_prefixes}
+                planned = []
+                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
+                    c_num = next_seq[p_i] + offsets[p_i]
+                    offsets[p_i] += 1
+                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
+                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
+                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
+
+                res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
+                rango_lote_safe = res_sum.get("rango_lote") or None
+
+                for ord_idx, p_i, c_num, fol, it_i, sub_i in planned:
+                    obs_i = str(it_i.get("observaciones") or datos.get("observaciones") or "").strip()
+                    if p_i == "RMA":
+                        rn = normalizar_datos_rma({
+                            "partidas": it_i.get("partidas") or datos.get("partidas") or [],
+                            "observaciones": obs_i,
+                        })
+                        dt_obj = {
+                            "folio_os": fol,
+                            "folio_rma": fol,
+                            "partidas": rn.get("partidas", []),
+                            "refacciones": rn.get("refacciones", []),
+                            "items": rn.get("items", []),
+                            "observaciones": rn.get("observaciones", ""),
+                            "observaciones_tecnico": rn.get("observaciones", ""),
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    else:
+                        dt_obj = {
+                            **{k: v for k, v in it_i.items() if k not in ("equipos",)},
+                            "folio_os": fol,
+                            "observaciones": obs_i,
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    cur.execute(
+                        """
+                        INSERT INTO ordenes_servicio (
+                            folio_os, consecutivo, tipo_documento, modalidad, fecha,
+                            tipo_servicio, id_cliente, id_tecnico, observaciones,
+                            estado, id_lote, rango_lote, orden_en_lote, sucursal_id,
+                            datos_tecnicos_json, sync_status, es_entrenamiento, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, NOW()
+                        )
+                        """,
+                        (
+                            fol, c_num, p_i, datos.get("modalidad", "FISICO"), datos["fecha"],
+                            it_i.get("tipo_servicio") or p_i, datos.get("id_cliente"), datos.get("id_tecnico"),
+                            obs_i or None, estado, id_lote, rango_lote_safe, ord_idx, datos.get("sucursal_id"),
+                            json.dumps(dt_obj, ensure_ascii=False, default=str),
+                            datos.get("sync_status", "PENDIENTE"), es_ent,
+                        ),
+                    )
+                    folios_out.append(fol)
+                    ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+
+                if not es_ent:
+                    for p_u in unique_prefixes:
+                        ult = next_seq[p_u] + offsets[p_u] - 1
+                        cur.execute(
+                            "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
+                            (ult, p_u, anio),
+                        )
+                conn.commit()
+            self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
+            return folios_out
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            _db_pool.release_connection(conn)
 
         import uuid
         if cant > 1:
@@ -5654,26 +6872,58 @@ class BatchGeneratorWidget(QWidget):
 
                         # Serializar datos_tecnicos_json independiente para el folio i
                         _rma_items = copy.deepcopy(datos.get("items") or datos.get("partidas") or [])
-                        _dt_dict = {
-                            "folio_os": folio,
-                            "partidas": _rma_items,
-                            "refacciones": _rma_items,
-                            "items": _rma_items,
-                        }
-                        if tipo == "RMA":
-                            _dt_dict["folio_rma"] = folio
-                        for _k, _v in datos.items():
-                            if _k not in ("fecha", "items", "partidas", "refacciones", "equipos") and _v is not None:
-                                try:
-                                    _dt_dict[_k] = copy.deepcopy(_v)
-                                except Exception:
-                                    _dt_dict[_k] = _v
-                        # Sobrescribir con los campos exclusivos del instrumento idx (datos_eq)
-                        for _k, _v in datos_eq.items():
-                            _dt_dict[_k] = copy.deepcopy(_v)
-                        _dt_dict["id_lote"] = id_lote
-                        _dt_dict["rango_lote"] = _rango_lote
-                        _dt_dict["equipos"] = [copy.deepcopy(datos_eq)]
+                        _obs_pg = str(datos.get("observaciones") or datos.get("observaciones_tecnico") or "").strip()
+                        if str(tipo).upper() == "RMA":
+                            from services.rma_utils import normalizar_datos_rma
+                            _rma_norm = normalizar_datos_rma({
+                                "partidas": _rma_items,
+                                "observaciones": _obs_pg,
+                            })
+                            _dt_dict = {
+                                "folio_os": folio,
+                                "folio_rma": folio,
+                                "partidas": _rma_norm.get("partidas", []),
+                                "refacciones": _rma_norm.get("refacciones", []),
+                                "items": _rma_norm.get("items", []),
+                                "observaciones": _rma_norm.get("observaciones", ""),
+                                "observaciones_tecnico": _rma_norm.get("observaciones", ""),
+                                "id_lote": id_lote,
+                                "rango_lote": _rango_lote,
+                                "correo_cliente": datos.get("correo_cliente"),
+                                "cliente": datos.get("cliente"),
+                                "sucursal_nombre": datos.get("sucursal_nombre"),
+                                "tecnico_nombre": datos.get("tecnico_nombre"),
+                            }
+                            _marca = _modelo = _ns = _id_eq = None
+                            _ubicacion = None
+                            _cap_num = _div_num = None
+                            _cap_str = _div_str = None
+                            _num_cca_eq = _num_dve_eq = None
+                            _id_tipo_inst = None
+                            _aplica_exc = False
+                            _filas_exc = None
+                            _secciones = None
+                        else:
+                            _dt_dict = {
+                                "folio_os": folio,
+                                "partidas": _rma_items,
+                                "refacciones": _rma_items,
+                                "items": _rma_items,
+                                "observaciones": _obs_pg,
+                                "observaciones_tecnico": _obs_pg,
+                            }
+                            for _k, _v in datos.items():
+                                if _k not in ("fecha", "items", "partidas", "refacciones", "equipos") and _v is not None:
+                                    try:
+                                        _dt_dict[_k] = copy.deepcopy(_v)
+                                    except Exception:
+                                        _dt_dict[_k] = _v
+                            # Sobrescribir con los campos exclusivos del instrumento idx (datos_eq)
+                            for _k, _v in datos_eq.items():
+                                _dt_dict[_k] = copy.deepcopy(_v)
+                            _dt_dict["id_lote"] = id_lote
+                            _dt_dict["rango_lote"] = _rango_lote
+                            _dt_dict["equipos"] = [copy.deepcopy(datos_eq)]
                         if str(tipo).upper() == "OSOCC":
                             from services.osocc_utils import normalizar_osocc_payload
                             _os_nc, _os_cels = normalizar_osocc_payload(
@@ -5982,6 +7232,147 @@ class BatchGeneratorWidget(QWidget):
 
         return folios
 
+    def _reservar_lote_mixto_pg(self, datos: dict, estado: str = "PROCESO") -> list[str]:
+        """Fallback transaccional directo a PostgreSQL para Lote Mixto cuando no se usa API."""
+        import uuid
+        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+        from services.rma_utils import normalizar_datos_rma
+
+        items_mix = list(datos.get("lote_mixto_items") or [])
+        es_ent = bool(datos.get("es_entrenamiento"))
+        anio = datos["fecha"].year
+        anio2 = str(anio)[2:]
+        pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
+        id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:10].upper()}"
+        self.id_lote_actual = id_lote
+
+        if not (_HAS_DB and _db_pool):
+            folios_demo = []
+            for it_d in items_mix:
+                p_d = str(it_d.get("tipo_documento") or "OS").upper()
+                q_d = int(it_d.get("cantidad") or 1)
+                for n_d in range(1, q_d + 1):
+                    folios_demo.append(f"{'ENT-' if es_ent else ''}{p_d}-{anio2}-{n_d:03d}  [DEMO]")
+            return folios_demo
+
+        expanded = []
+        for it_m in items_mix:
+            p_m = str(it_m.get("tipo_documento") or "OS").upper()
+            q_m = int(it_m.get("cantidad") or 1)
+            for idx_q in range(q_m):
+                expanded.append((p_m, it_m, idx_q))
+
+        rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
+        expanded.sort(key=lambda x: rank_map.get(x[0], 99))
+
+        folios_out: list[str] = []
+        ordenes_out: list[dict] = []
+        conn = _db_pool.get_connection()
+        try:
+            with conn.cursor() as cur:
+                unique_prefixes = sorted({p for p, _, _ in expanded})
+                next_seq: dict[str, int] = {}
+                for p_u in unique_prefixes:
+                    cur.execute(
+                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
+                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
+                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
+                        (p_u, anio, es_ent),
+                    )
+                    row_s = cur.fetchone()
+                    max_o = int(row_s[0] or 0) if row_s else 0
+                    max_c = 0
+                    if not es_ent:
+                        cur.execute(
+                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
+                            (p_u, anio),
+                        )
+                        rc = cur.fetchone()
+                        max_c = int(rc[0] or 0) if rc else 0
+                    next_seq[p_u] = max(max_o, max_c) + 1
+
+                offsets = {p: 0 for p in unique_prefixes}
+                planned = []
+                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
+                    c_num = next_seq[p_i] + offsets[p_i]
+                    offsets[p_i] += 1
+                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
+                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
+                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
+
+                res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
+                rango_lote_safe = res_sum.get("rango_lote") or None
+
+                for ord_idx, p_i, c_num, fol, it_i, sub_i in planned:
+                    obs_i = str(it_i.get("observaciones") or datos.get("observaciones") or "").strip()
+                    if p_i == "RMA":
+                        rn = normalizar_datos_rma({
+                            "partidas": it_i.get("partidas") or datos.get("partidas") or [],
+                            "observaciones": obs_i,
+                        })
+                        dt_obj = {
+                            "folio_os": fol,
+                            "folio_rma": fol,
+                            "partidas": rn.get("partidas", []),
+                            "refacciones": rn.get("refacciones", []),
+                            "items": rn.get("items", []),
+                            "observaciones": rn.get("observaciones", ""),
+                            "observaciones_tecnico": rn.get("observaciones", ""),
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    else:
+                        dt_obj = {
+                            **{k: v for k, v in it_i.items() if k not in ("equipos",)},
+                            "folio_os": fol,
+                            "observaciones": obs_i,
+                            "id_lote": id_lote,
+                            "rango_lote": rango_lote_safe,
+                            "orden_en_lote": ord_idx,
+                        }
+                    cur.execute(
+                        """
+                        INSERT INTO ordenes_servicio (
+                            folio_os, consecutivo, tipo_documento, modalidad, fecha,
+                            tipo_servicio, id_cliente, id_tecnico, observaciones,
+                            estado, id_lote, rango_lote, orden_en_lote, sucursal_id,
+                            datos_tecnicos_json, sync_status, es_entrenamiento, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, NOW()
+                        )
+                        """,
+                        (
+                            fol, c_num, p_i, datos.get("modalidad", "FISICO"), datos["fecha"],
+                            it_i.get("tipo_servicio") or p_i, datos.get("id_cliente"), datos.get("id_tecnico"),
+                            obs_i or None, estado, id_lote, rango_lote_safe, ord_idx, datos.get("sucursal_id"),
+                            json.dumps(dt_obj, ensure_ascii=False, default=str),
+                            datos.get("sync_status", "PENDIENTE"), es_ent,
+                        ),
+                    )
+                    folios_out.append(fol)
+                    ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+
+                if not es_ent:
+                    for p_u in unique_prefixes:
+                        ult = next_seq[p_u] + offsets[p_u] - 1
+                        cur.execute(
+                            "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
+                            (ult, p_u, anio),
+                        )
+                conn.commit()
+            self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
+            return folios_out
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            _db_pool.release_connection(conn)
+
 
 
     def _generar_pdf_lote(self, folios: list[str], datos: dict) -> str:
@@ -5992,6 +7383,7 @@ class BatchGeneratorWidget(QWidget):
         Retorna la ruta del PDF generado.
         """
         import pathlib
+        from services.lote_format import formatear_resumen_lote, extraer_prefijo_folio
 
         output_dir = pathlib.Path(r"C:\PesaServidorCentral\PDF_OS")
         try:
@@ -6000,9 +7392,16 @@ class BatchGeneratorWidget(QWidget):
             output_dir = pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS"
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Nombre del archivo: lote con el primer y último folio
-        nombre = folios[0] if len(folios) == 1 else f"{folios[0]}_a_{folios[-1]}"
-        
+        es_mixto_pdf = bool(datos.get("es_lote_mixto")) or (
+            len({extraer_prefijo_folio(f)[0] for f in folios if f}) > 1
+        )
+        if es_mixto_pdf:
+            res_f = formatear_resumen_lote(folios, modalidad=datos.get("modalidad", ""))
+            raw_name = f"LOTE_MIXTO_{folios[0]}_a_{folios[-1]}" if len(folios) > 1 else (folios[0] if folios else "LOTE_MIXTO")
+            nombre = "".join(c if (c.isalnum() or c in "-_") else "_" for c in raw_name)
+        else:
+            nombre = folios[0] if len(folios) == 1 else f"{folios[0]}_a_{folios[-1]}"
+
         pdf_path_obj = output_dir / f"{nombre}.pdf"
         counter = 1
         while pdf_path_obj.exists():
@@ -6019,6 +7418,63 @@ class BatchGeneratorWidget(QWidget):
 
         # ← Obtener la dirección del cliente desde BD
         direccion_cliente = self._get_direccion_cliente(datos.get("id_cliente"))
+
+        # ── LOTE MIXTO MULTI-DOCUMENTO (API combinado o BatchPdfGenerator) ────
+        if es_mixto_pdf:
+            from services.api_client import api_client
+            lote_id_eff = self.id_lote_actual or datos.get("id_lote")
+            is_calca_mix = (self._modalidad == "FISICO")
+            if api_client.should_use_api() and lote_id_eff:
+                try:
+                    resp_mix = api_client.descargar_pdf_lote_combinado(lote_id_eff, calca=is_calca_mix, timeout=(15.0, 90.0))
+                    if int(getattr(resp_mix, "status_code", 0) or 0) == 200 and getattr(resp_mix, "content", b""):
+                        with open(pdf_path, "wb") as fh:
+                            fh.write(resp_mix.content)
+                        logger.info("PDF Lote Mixto descargado desde API: %s (%d folios)", pdf_path, len(folios))
+                        return pdf_path
+                except Exception as exc_mix_api:
+                    logger.warning("Descarga API Lote Mixto fallback local: %s", exc_mix_api)
+
+            from services.batch_pdf_generator import BatchPdfGenerator
+            suc_dir_mix = self._get_direccion_sucursal(datos.get("sucursal_id")) or direccion_cliente
+            ordenes_pdf: list[dict] = []
+            res_ords = list((getattr(self, "_ultimo_resultado_lote_mixto", None) or {}).get("ordenes") or [])
+            if res_ords:
+                for i_o, r_o in enumerate(res_ords):
+                    fol_o = str(r_o.get("folio_os") or r_o.get("folio") or "").strip()
+                    pref_o, _, _, _ = extraer_prefijo_folio(fol_o)
+                    t_o = str(r_o.get("tipo_documento") or pref_o or "OS").upper()
+                    merged_o = {
+                        **datos,
+                        **r_o,
+                        "folio_os": fol_o,
+                        "folio_rma": fol_o,
+                        "folio_re": fol_o,
+                        "tipo_documento": t_o,
+                        "direccion": suc_dir_mix,
+                        "sucursal_direccion": suc_dir_mix,
+                        "sucursal": suc_dir_mix,
+                    }
+                    ordenes_pdf.append(merged_o)
+            else:
+                for i_f, fol_f in enumerate(folios):
+                    pref_f, _, _, _ = extraer_prefijo_folio(fol_f)
+                    eq_f = copy.deepcopy(equipos[i_f]) if (equipos and i_f < len(equipos)) else (copy.deepcopy(equipos[0]) if equipos else {})
+                    ordenes_pdf.append({
+                        **datos,
+                        **eq_f,
+                        "folio_os": fol_f,
+                        "folio_rma": fol_f,
+                        "folio_re": fol_f,
+                        "tipo_documento": pref_f or "OS",
+                        "orden_en_lote": i_f + 1,
+                        "direccion": suc_dir_mix,
+                        "sucursal_direccion": suc_dir_mix,
+                        "sucursal": suc_dir_mix,
+                    })
+            BatchPdfGenerator().generate_lote_mixto(ordenes_pdf, output_path=pdf_path, calca=is_calca_mix)
+            logger.info("PDF Lote Mixto generado localmente: %s (%d folios)", pdf_path, len(folios))
+            return pdf_path
 
         tipo_doc = datos.get("tipo_doc", "OS")
 
@@ -6269,9 +7725,16 @@ class BatchGeneratorWidget(QWidget):
             sucursal_dir_rma = self._get_direccion_sucursal(datos.get("sucursal_id")) or direccion_cliente
             tmp_paths_rma = []
             is_calca_rma  = self._modalidad == "FISICO"
+            from services.rma_utils import normalizar_datos_rma as _norm_rma_lote
+            _rma_norm_l = _norm_rma_lote({
+                "partidas": datos.get("partidas") or datos.get("items") or [],
+                "observaciones": datos.get("observaciones") or datos.get("observaciones_tecnico") or "",
+            })
             for i, folio in enumerate(folios):
                 rma_data = {
                     **datos,
+                    "folio_os":            folio,
+                    "folio":               folio,
                     "folio_rma":           folio,
                     "cliente":             datos.get("cliente", "—"),
                     "direccion":           sucursal_dir_rma,
@@ -6280,12 +7743,14 @@ class BatchGeneratorWidget(QWidget):
                     "cliente_direccion":   sucursal_dir_rma,
                     "sucursal":            sucursal_dir_rma,
                     "tecnico_nombre":      datos.get("tecnico_nombre", ""),
-                    "items":               datos.get("items", []),
-                    "observaciones":       datos.get("observaciones_tecnico", ""),
+                    "items":               _rma_norm_l.get("items", []),
+                    "partidas":            _rma_norm_l.get("partidas", []),
+                    "refacciones":         _rma_norm_l.get("refacciones", []),
+                    "observaciones":       _rma_norm_l.get("observaciones", ""),
                     "fecha":               datos.get("fecha"),
                 }
                 tmp = str(output_dir / f"{folio}_tmp.pdf")
-                _rma_gen.generate(rma_data, output_path=tmp, calca=is_calca_rma, force=True)
+                _rma_gen.generate(rma_data=rma_data, output_path=tmp, calca=is_calca_rma, force=True)
                 tmp_paths_rma.append(tmp)
             if len(tmp_paths_rma) == 1:
                 _shutil.move(tmp_paths_rma[0], pdf_path)
@@ -6661,10 +8126,17 @@ class BatchGeneratorWidget(QWidget):
         # ── RMA: Remision de Material (folio individual) ──────────────────────────
         if datos.get("tipo_doc") == "RMA":
             from services.rma_pdf_generator import rma_pdf_generator as _rma_gen
+            from services.rma_utils import normalizar_datos_rma as _norm_rma_ind
             is_calca = self._modalidad == "FISICO"
             rma_dir = sucursal_dir or direccion_cliente
+            _rma_norm_i = _norm_rma_ind({
+                "partidas": datos.get("partidas") or datos.get("items") or [],
+                "observaciones": datos.get("observaciones") or datos.get("observaciones_tecnico") or "",
+            })
             rma_data = {
                 **datos,
+                "folio_os":            folio,
+                "folio":               folio,
                 "folio_rma":           folio,
                 "cliente":             datos.get("cliente", "—"),
                 "direccion":           rma_dir,
@@ -6673,11 +8145,13 @@ class BatchGeneratorWidget(QWidget):
                 "cliente_direccion":   rma_dir,
                 "sucursal":            rma_dir,
                 "tecnico_nombre":      datos.get("tecnico_nombre", ""),
-                "items":               datos.get("items", []),
-                "observaciones":       datos.get("observaciones_tecnico", ""),
+                "items":               _rma_norm_i.get("items", []),
+                "partidas":            _rma_norm_i.get("partidas", []),
+                "refacciones":         _rma_norm_i.get("refacciones", []),
+                "observaciones":       _rma_norm_i.get("observaciones", ""),
                 "fecha":               datos.get("fecha"),
             }
-            _rma_gen.generate(rma_data, output_path=pdf_path, calca=is_calca, force=True)
+            _rma_gen.generate(rma_data=rma_data, output_path=pdf_path, calca=is_calca, force=True)
             logger.info("PDF RMA individual generado: %s", pdf_path)
             return pdf_path
 
@@ -6854,6 +8328,15 @@ class BatchGeneratorWidget(QWidget):
         """
         # 1. Destruir cualquier referencia al lote anterior y resetear Modo Entrenamiento a OFF
         self.id_lote_actual = None
+        self._ultimo_resultado_lote_mixto = {}
+        self._mixed_folios_cache.clear()
+        if hasattr(self, "_lote_mixto_counts"):
+            for _mk_r in list(self._lote_mixto_counts.keys()):
+                self._lote_mixto_counts[_mk_r] = 0
+        for _mc_r in getattr(self, "_mixed_doc_cards", {}).values():
+            _mc_r.set_count(0, emit=False)
+        if hasattr(self, "_render_mixed_chips") and getattr(self, "_lote_mixto_activo", False):
+            self._render_mixed_chips()
         if hasattr(self, "_chk_modo_entrenamiento"):
             self._chk_modo_entrenamiento.blockSignals(True)
             self._chk_modo_entrenamiento.setChecked(False)

@@ -21,6 +21,7 @@ import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/rma_helper.dart';
 import '../utils/signature_png_exporter.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
@@ -96,6 +97,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
   late final ClienteCorreoController _correoCtrl = ClienteCorreoController();
   bool _saving = false;
   bool _vistaPreviaAprobada = false;
+  bool _prellenadoDesdeOficina = false;
   Uint8List? _firmaTecnicoExistente;
 
   String get _cleanFolioUpper {
@@ -177,104 +179,45 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
 
   void _cargarDatosIniciales() async {
     final o = widget.orden;
+    final folioInit = (o['folio_os'] ?? o['folio_rma'] ?? '').toString().trim();
+    Map<String, dynamic>? draft;
+    if (folioInit.isNotEmpty) {
+      try {
+        draft = await LocalDbService.instance.getDraft(folioInit);
+      } catch (_) {}
+    }
 
-    // 1. Cargar observaciones previas
-    _observacionesCtrl.text = (o['observaciones'] ?? o['obs'] ?? '').toString();
+    // 1. Cargar observaciones previas (nunca truncar por "" y respetar prioridad datos_tecnicos_json / servidor)
+    final obsInit = RmaHelper.resolverObservacionesRma(o, existente: draft);
+    _observacionesCtrl.text = obsInit;
 
     // 2. Cargar receptor previo
     _nombreReceptorCtrl.text =
         (o['firma_cliente_nombre'] ?? o['nombre_ing'] ?? '').toString();
     _puestoReceptorCtrl.text = (o['puesto_ing'] ?? '').toString();
 
-    // 3. Cargar refacciones / partidas
-    dynamic rawPartidas = o['partidas'] ?? o['refacciones'] ?? o['items'];
-    List<dynamic> listaPartidas = [];
-
-    if (rawPartidas is String && rawPartidas.trim().isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawPartidas);
-        if (decoded is List) listaPartidas = decoded;
-      } catch (e) {
-        debugPrint("Error parseando partidas JSON: $e");
-      }
-    } else if (rawPartidas is List) {
-      listaPartidas = rawPartidas;
-    }
-
-    // Fallback: datos_tecnicos_json
-    if (listaPartidas.isEmpty && o['datos_tecnicos_json'] != null) {
-      try {
-        final rawDt = o['datos_tecnicos_json'];
-        final dt = rawDt is String ? jsonDecode(rawDt) : rawDt;
-        if (dt is Map) {
-          final cand = dt['partidas'] ?? dt['refacciones'] ?? dt['items'];
-          if (cand is List) {
-            listaPartidas = cand;
-          } else if (cand is String && cand.trim().isNotEmpty) {
-            final dec = jsonDecode(cand);
-            if (dec is List) listaPartidas = dec;
-          }
-        }
-      } catch (e) {
-        debugPrint("Error parseando datos_tecnicos_json: $e");
-      }
-    }
-
-    // Fallback: datos_captura
-    if (listaPartidas.isEmpty && o['datos_captura'] != null) {
-      try {
-        final rawDc = o['datos_captura'];
-        final dc = rawDc is String ? jsonDecode(rawDc) : rawDc;
-        if (dc is Map) {
-          final cand = dc['partidas'] ?? dc['refacciones'] ?? dc['items'];
-          if (cand is List) {
-            listaPartidas = cand;
-          } else if (cand is String && cand.trim().isNotEmpty) {
-            final dec = jsonDecode(cand);
-            if (dec is List) listaPartidas = dec;
-          }
-        }
-      } catch (_) {}
-    }
-
-    // Fallback: borrador local guardado en SQLite
-    if (listaPartidas.isEmpty) {
-      final folio = (o['folio_os'] ?? o['folio_rma'] ?? '').toString().trim();
-      if (folio.isNotEmpty) {
-        try {
-          final draft = await LocalDbService.instance.getDraft(folio);
-          if (draft != null) {
-            final cand = draft['partidas'] ?? draft['refacciones'] ?? draft['items'];
-            if (cand is List) {
-              listaPartidas = cand;
-            } else if (cand is String && cand.trim().isNotEmpty) {
-              final dec = jsonDecode(cand);
-              if (dec is List) listaPartidas = dec;
-            }
-          }
-        } catch (_) {}
-      }
-    }
+    // 3. Cargar refacciones / partidas (soporta solo N° Serie + todos los fallbacks JSON y borrador)
+    final List<Map<String, dynamic>> listaPartidas = RmaHelper.extraerPartidasRma(
+      o,
+      draft: draft,
+    );
+    _prellenadoDesdeOficina = RmaHelper.tieneDatosRmaPrellenados(o);
 
     if (listaPartidas.isNotEmpty) {
       _partidas.clear();
-      for (var item in listaPartidas) {
-        if (item is! Map) continue;
-        final desc = (item['descripcion'] ?? item['desc'] ?? '').toString().trim();
-        final np = (item['no_parte'] ?? item['numero_parte'] ?? item['n_parte'] ?? item['parte'] ?? '').toString().trim();
-        final serie = (item['serie'] ?? item['numero_serie'] ?? item['no_serie'] ?? '').toString().trim();
-        final cant = (item['cantidad'] ?? item['cant'] ?? '1').toString().trim();
+      for (final item in listaPartidas) {
+        final desc = (item['descripcion'] ?? '').toString().trim();
+        final np = (item['no_parte'] ?? item['numero_parte'] ?? '').toString().trim();
+        final serie = (item['serie'] ?? item['numero_serie'] ?? '').toString().trim();
+        final cant = (item['cantidad'] ?? '1').toString().trim();
 
-        // Ignorar filas de plantilla totalmente vacías o valores placeholder
-        if (desc.isEmpty && np.isEmpty) continue;
-        if (desc.toLowerCase() == 'descripción del material' && (np.toLowerCase() == 'rl-000' || np.isEmpty)) continue;
-        if (desc.toLowerCase() == 'descripción del material' && desc == np) continue;
+        if (desc.isEmpty && np.isEmpty && serie.isEmpty) continue;
 
         _partidas.add(_PartidaItem(
           cantidad: cant.isNotEmpty ? cant : '1',
           parte: np,
-          desc: desc.toLowerCase() == 'descripción del material' ? '' : desc,
-          serie: (serie.toLowerCase() == 'n° serie (opcional)' || serie.toLowerCase() == 'no_serie') ? '' : serie,
+          desc: desc,
+          serie: serie,
         ));
       }
     }
@@ -348,15 +291,24 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       } else if (_firmaTecnicoExistente != null && _firmaTecnicoExistente!.isNotEmpty) {
         firmaTecB64 = base64Encode(_firmaTecnicoExistente!);
       }
-      final items = _partidas.map((p) => p.toMap()).toList();
+      final itemsRaw = _partidas.map((p) => p.toMap()).toList();
+      final items = RmaHelper.normalizarPartidasRma(itemsRaw);
+      final obsPend = _observacionesCtrl.text.trim();
+      final dtMerged = RmaHelper.mergeDatosTecnicosJsonRma(
+        widget.orden['datos_tecnicos_json'],
+        partidas: items,
+        observaciones: obsPend,
+        folio: folio,
+        nombreReceptor: _nombreReceptorCtrl.text.trim(),
+        puestoReceptor: _puestoReceptorCtrl.text.trim(),
+      );
       final payload = <String, dynamic>{
-        'observaciones': _observacionesCtrl.text.trim(),
+        'observaciones': obsPend,
+        'observaciones_tecnico': obsPend,
         'partidas': items,
-        'datos_tecnicos_json': {
-          'items': items,
-          'partidas': items,
-          'observaciones': _observacionesCtrl.text.trim(),
-        },
+        'refacciones': items,
+        'items': items,
+        'datos_tecnicos_json': dtMerged,
         if (firmaTecB64 != null) 'firma_tecnico': firmaTecB64,
       };
       final synced = await context.read<SyncService>().guardarPendienteFirmaYSincronizar(
@@ -505,14 +457,17 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
     // 1. Validar partidas
     final itemsValidos = _partidas
         .map((p) => p.toMap())
-        .where((m) => (m['descripcion'] as String).isNotEmpty || (m['no_parte'] as String).isNotEmpty)
+        .where((m) =>
+            (m['descripcion'] as String).isNotEmpty ||
+            (m['no_parte'] as String).isNotEmpty ||
+            (m['serie'] as String).isNotEmpty)
         .toList();
 
     if (itemsValidos.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           backgroundColor: _red,
-          content: Text('Agrega al menos una partida con descripción.'),
+          content: Text('Agrega al menos una partida con descripción, N° parte o serie.'),
         ),
       );
       return;
@@ -583,7 +538,21 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       ordenMutable['firmado_at'] = firmadoAtIso;
       ordenMutable['firma_cliente_nombre'] = nombreReceptor;
       ordenMutable['puesto_ing'] = _puestoReceptorCtrl.text.trim();
-      ordenMutable['observaciones'] = _observacionesCtrl.text.trim();
+      final String obsFinal = _observacionesCtrl.text.trim();
+      final String dtMergedStr = RmaHelper.mergeDatosTecnicosJsonRma(
+        ordenMutable['datos_tecnicos_json'],
+        partidas: itemsValidos,
+        observaciones: obsFinal,
+        folio: folio,
+        nombreReceptor: nombreReceptor,
+        puestoReceptor: _puestoReceptorCtrl.text.trim(),
+      );
+      ordenMutable['observaciones'] = obsFinal;
+      ordenMutable['observaciones_tecnico'] = obsFinal;
+      ordenMutable['partidas'] = itemsValidos;
+      ordenMutable['refacciones'] = itemsValidos;
+      ordenMutable['items'] = itemsValidos;
+      ordenMutable['datos_tecnicos_json'] = dtMergedStr;
       final String loteIdRma = (widget.orden['id_lote'] ?? widget.orden['lote'] ?? '').toString().trim();
       final String correoCapturado = await _correoCtrl.persistirEnOrdenYLote(
         folio: folio,
@@ -599,6 +568,9 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       widget.orden['fecha_servicio'] = fechaEjecucionHoy;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['observaciones'] = obsFinal;
+      widget.orden['partidas'] = itemsValidos;
+      widget.orden['datos_tecnicos_json'] = dtMergedStr;
 
       // Actualizar fecha real en SQLite antes de generar el PDF
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
@@ -664,8 +636,14 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
             'items': itemsValidos,
             'partidas': itemsValidos,
             'refacciones': itemsValidos,
+            'observaciones': obsFinal,
+            'observaciones_tecnico': obsFinal,
+            'datos_tecnicos_json': dtMergedStr,
             'nombre_receptor': nombreReceptor,
             'puesto_receptor': _puestoReceptorCtrl.text.trim(),
+            'firma_cliente_nombre': nombreReceptor,
+            'firma_tecnico': firmaTecB64,
+            if (firmaCliB64 != null && firmaCliB64.isNotEmpty) 'firma_cliente': firmaCliB64,
             'correo_cliente': correoCapturado,
             'correo_destino': correoCapturado,
           },
@@ -675,8 +653,8 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       try {
         final db = await LocalDbService.instance.database;
         await db.rawUpdate(
-          'UPDATE ordenes_servicio SET partidas = ?, tipo_documento = ?, fecha = ? WHERE folio_os = ? OR folio = ?',
-          [jsonEncode(itemsValidos), 'RMA', fechaEjecucionHoy, folio, folio],
+          'UPDATE ordenes_servicio SET partidas = ?, observaciones = ?, datos_tecnicos_json = ?, tipo_documento = ?, fecha = ? WHERE folio_os = ? OR folio = ?',
+          [jsonEncode(itemsValidos), obsFinal, dtMergedStr, 'RMA', fechaEjecucionHoy, folio, folio],
         );
       } catch (_) {}
 
@@ -1084,6 +1062,34 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
             ),
           ),
           const SizedBox(height: 16),
+
+          if (_prellenadoDesdeOficina) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: c.surfaceElevated,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: c.borderStrong),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.info_outline_rounded, size: 17, color: c.brandAccent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Datos prellenados desde oficina — revisa y complementa.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
 
           // ── Sección de Refacciones / Partidas ────────────────────────────
           Row(

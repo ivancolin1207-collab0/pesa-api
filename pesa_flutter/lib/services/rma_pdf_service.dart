@@ -7,6 +7,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'pdf_service.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import '../utils/rma_helper.dart';
 import 'pdf_service.dart';
 
 class RmaPdfService {
@@ -225,7 +226,10 @@ class RmaPdfService {
               ),
               pw.SizedBox(height: 2),
               () {
-                final String obsTexto = (observaciones ?? rmaData['observaciones'] ?? rmaData['observaciones_tecnico'] ?? '').toString().trim();
+                final String obsTexto = RmaHelper.resolverObservacionesRma(
+                  rmaData,
+                  overrideObs: observaciones,
+                );
                 final double obsFontSize = obsTexto.length > 350
                     ? 6.8
                     : (obsTexto.length > 200 ? 7.5 : 8.5);

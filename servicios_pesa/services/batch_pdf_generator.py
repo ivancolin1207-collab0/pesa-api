@@ -452,8 +452,25 @@ class BatchPdfGenerator:
 
     def _draw_rma_page(
         self, c, folio: str, cliente: str, direccion: str,
-        tecnico: str, fecha: date
+        tecnico: str, fecha: date,
+        partidas: Optional[list] = None,
+        observaciones: str = "",
+        rma_data: Optional[dict] = None,
     ) -> None:
+        from reportlab.lib.utils import simpleSplit
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            norm_rma = normalizar_datos_rma({
+                **(rma_data or {}),
+                **({"partidas": partidas} if partidas else {}),
+                **({"observaciones": observaciones} if observaciones else {}),
+            })
+        except Exception:
+            norm_rma = {"partidas": partidas or [], "observaciones": observaciones or ""}
+
+        items_list = norm_rma.get("partidas") or []
+        obs_txt = str(norm_rma.get("observaciones") or "").strip()
+
         top = self.H - self.MT
 
         # Header
@@ -464,16 +481,16 @@ class BatchPdfGenerator:
         c.setFillColor(_BLACK); c.setFont("Helvetica-Bold", 13)
         c.drawString(self.ML + 46, top - 12, "BÁSCULAS PESA")
 
-        # Caja folio (dorado)
+        # Caja folio
         fx = self.ML + self.CW - 148
-        folio_clr = colors.HexColor("#D29922")
+        folio_clr = _RED
         c.setStrokeColor(folio_clr); c.setLineWidth(1.5)
         c.rect(fx, top - 50, 148, 48, fill=0, stroke=1)
         c.setFillColor(folio_clr)
         c.rect(fx, top - 18, 148, 16, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 8)
         c.drawCentredString(fx + 74, top - 13, "FOLIO / RMA")
-        c.setFillColor(folio_clr); c.setFont("Helvetica-Bold", 18)
+        c.setFillColor(folio_clr); c.setFont("Helvetica-Bold", 16 if len(str(folio)) <= 11 else 13)
         c.drawCentredString(fx + 74, top - 40, folio)
 
         c.setStrokeColor(_GRAY); c.setLineWidth(0.5)
@@ -488,8 +505,9 @@ class BatchPdfGenerator:
         y = ty - 42
 
         # Datos
+        fecha_fmt = fecha.strftime('%d / %m / %Y') if hasattr(fecha, 'strftime') else str(fecha or '')
         c.setFont("Helvetica-Bold", 8); c.setFillColor(_BLACK)
-        c.drawString(self.ML, y, f"FECHA: {fecha.strftime('%d / %m / %Y')}     TÉCNICO: {tecnico:.35s}")
+        c.drawString(self.ML, y, f"FECHA: {fecha_fmt}     TÉCNICO: {str(tecnico or '')[:35]}")
         y -= 14
 
         for lbl, val in [("CLIENTE", cliente), ("DIRECCIÓN", direccion)]:
@@ -508,12 +526,12 @@ class BatchPdfGenerator:
 
         # Sección: Tabla de ítems
         y = self._draw_section_hdr(c, y, "ÍTEMS / MATERIALES REMISIONADOS")
-        col_ws = [30, 240, 70, 70, 130]
-        col_labels = ["#", "DESCRIPCIÓN / MATERIAL", "CANTIDAD", "UNIDAD", "N/S (Opcional)"]
+        col_ws = [52, 90, 228, 170]
+        col_labels = ["CANTIDAD", "NÚMERO DE PARTE", "DESCRIPCIÓN", "NÚMERO DE SERIE"]
         total_w = sum(col_ws)
 
         # Encabezado de tabla
-        c.setFillColor(_RED)
+        c.setFillColor(_DARK)
         c.rect(self.ML, y - 16, total_w, 16, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 7)
         x = self.ML
@@ -522,16 +540,30 @@ class BatchPdfGenerator:
             x += cw
         y -= 16
 
-        # 15 filas en blanco
-        for i in range(15):
+        n_rows = max(12, min(16, len(items_list)))
+        for i in range(n_rows):
             rh = 18
             bg = colors.HexColor("#F5F5F5") if i % 2 == 0 else _WHITE
             c.setFillColor(bg)
             c.rect(self.ML, y - rh, total_w, rh, fill=1, stroke=0)
-            # Número de ítem
-            c.setFillColor(_GRAY_DK); c.setFont("Helvetica", 8)
-            c.drawCentredString(self.ML + col_ws[0] / 2, y - rh + 6, str(i + 1))
-            # Líneas verticales
+            if i < len(items_list):
+                it = items_list[i]
+                cant_v = str(it.get("cantidad") or "").strip()
+                uni_v = str(it.get("unidad") or "").strip()
+                cant_lbl = f"{cant_v} {uni_v}".strip() if cant_v else ""
+                parte_lbl = str(it.get("no_parte") or it.get("parte") or "").strip()
+                desc_lbl = str(it.get("descripcion") or "").strip()
+                serie_lbl = str(it.get("serie") or it.get("num_serie") or it.get("no_serie") or "").strip()
+                vals_row = [cant_lbl[:14], parte_lbl[:22], desc_lbl[:52], serie_lbl[:38]]
+                c.setFillColor(_BLACK); c.setFont("Helvetica", 7.2)
+                xc = self.ML
+                for idx_c, (cw, txt_c) in enumerate(zip(col_ws, vals_row)):
+                    if txt_c:
+                        if idx_c == 0:
+                            c.drawCentredString(xc + cw / 2, y - rh + 6, txt_c)
+                        else:
+                            c.drawString(xc + 4, y - rh + 6, txt_c)
+                    xc += cw
             x = self.ML
             for cw in col_ws:
                 c.setStrokeColor(_GRAY); c.setLineWidth(0.2)
@@ -539,28 +571,41 @@ class BatchPdfGenerator:
                 x += cw
             y -= rh
 
-        # Observaciones
+        # Observaciones (con texto prellenado si existe o líneas en blanco)
         y -= 8
-        c.setFillColor(_GRAY_DK); c.setFont("Helvetica-Bold", 7)
+        c.setFillColor(_RED); c.setFont("Helvetica-Bold", 7)
         c.drawString(self.ML, y, "OBSERVACIONES:")
-        y -= 2
-        for _ in range(3):
-            c.setStrokeColor(_GRAY); c.setLineWidth(0.3)
-            c.line(self.ML, y, self.ML + self.CW, y)
-            y -= 16
+        y -= 10
+        if obs_txt:
+            obs_lines = []
+            for p_line in obs_txt.splitlines():
+                if p_line.strip():
+                    obs_lines.extend(simpleSplit(p_line.strip(), "Helvetica", 7.8, self.CW - 8))
+                else:
+                    obs_lines.append("")
+            c.setFillColor(_BLACK); c.setFont("Helvetica", 7.8)
+            for ol in obs_lines[:5]:
+                c.drawString(self.ML + 4, y, ol)
+                y -= 11
+            y -= 4
+        else:
+            for _ in range(3):
+                c.setStrokeColor(_GRAY); c.setLineWidth(0.3)
+                c.line(self.ML, y, self.ML + self.CW, y)
+                y -= 15
 
         # Firmas
-        y -= 10
+        y_firma = min(y - 8, self.MB + 62)
         c.setStrokeColor(_BLACK); c.setLineWidth(0.5)
         fw = self.CW * 0.4
-        c.line(self.ML, y, self.ML + fw, y)
-        c.line(self.ML + self.CW - fw, y, self.ML + self.CW, y)
+        c.line(self.ML, y_firma, self.ML + fw, y_firma)
+        c.line(self.ML + self.CW - fw, y_firma, self.ML + self.CW, y_firma)
         c.setFont("Helvetica-Bold", 7); c.setFillColor(_BLACK)
-        c.drawCentredString(self.ML + fw / 2, y + 2, "ENTREGÓ — TÉCNICO")
-        c.drawCentredString(self.ML + self.CW - fw / 2, y + 2, "RECIBIÓ — CLIENTE")
+        c.drawCentredString(self.ML + fw / 2, y_firma + 2, "ENTREGÓ — TÉCNICO")
+        c.drawCentredString(self.ML + self.CW - fw / 2, y_firma + 2, "RECIBIÓ — CLIENTE")
         c.setFont("Helvetica", 7); c.setFillColor(_GRAY_DK)
-        c.drawCentredString(self.ML + fw / 2, y - 10, tecnico[:30])
-        c.drawCentredString(self.ML + self.CW - fw / 2, y - 10, "NOMBRE Y FIRMA")
+        c.drawCentredString(self.ML + fw / 2, y_firma - 10, str(tecnico or "")[:30])
+        c.drawCentredString(self.ML + self.CW - fw / 2, y_firma - 10, "NOMBRE Y FIRMA")
 
     # ── Helpers de dibujo ─────────────────────────────────────────────────────
 
@@ -643,6 +688,144 @@ class BatchPdfGenerator:
         y -= row_h
 
         return y
+
+    def generate_lote_mixto(
+        self,
+        ordenes_items: list[dict],
+        output_path: Optional[str] = None,
+        calca: bool = False,
+    ) -> str:
+        """
+        Genera un PDF combinado para un Lote Mixto (ej. OS + RMA + OSOI) concatenando
+        las páginas oficiales de cada documento en orden de lote (`orden_en_lote` /
+        `DOC_PREFIX_ORDER`) mediante pypdf/fitz sin hojas en blanco ni duplicado en LP.
+        """
+        if not _RL_OK:
+            raise RuntimeError("ReportLab no instalado. Ejecutar: pip install reportlab")
+
+        import tempfile
+        from pypdf import PdfReader, PdfWriter
+        from services.lote_format import extraer_prefijo_folio, ordenar_folios_lote
+        from services.rma_utils import normalizar_datos_rma
+
+        items_sorted = ordenar_folios_lote(ordenes_items or [])
+        if not items_sorted:
+            raise ValueError("No hay documentos para generar el PDF de Lote Mixto.")
+
+        if output_path is None:
+            f0 = str(items_sorted[0].get("folio_os") or items_sorted[0].get("folio") or "LOTE_MIXTO").strip()
+            output_path = str(Path(tempfile.gettempdir()) / f"LOTE_MIXTO_{f0}.pdf")
+
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        writer = PdfWriter()
+
+        with tempfile.TemporaryDirectory(prefix="pesa_lote_mixto_") as tmpdir:
+            for idx_item, raw_item in enumerate(items_sorted):
+                item = dict(raw_item or {})
+                folio = str(
+                    item.get("folio_os") or item.get("folio") or item.get("folio_rma") or f"DOC-{idx_item + 1}"
+                ).strip()
+                pref_raw = str(item.get("tipo_documento") or "").strip().upper()
+                if not pref_raw or pref_raw not in ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC", "OSOI", "OSOCS"):
+                    pref_raw, _ent, _anio, _num = extraer_prefijo_folio(folio)
+                pref = pref_raw or "OS"
+
+                fecha_val = item.get("fecha")
+                if not fecha_val:
+                    fecha_obj_d = date.today()
+                elif isinstance(fecha_val, str):
+                    try:
+                        fecha_obj_d = date.fromisoformat(fecha_val.strip()[:10])
+                    except Exception:
+                        fecha_obj_d = date.today()
+                else:
+                    fecha_obj_d = fecha_val
+                item.setdefault("folio_os", folio)
+                item.setdefault("folio_rma", folio)
+                item.setdefault("folio_re", folio)
+                item["fecha"] = fecha_obj_d if pref in ("LP", "LV") else (fecha_obj_d.isoformat() if hasattr(fecha_obj_d, "isoformat") else str(fecha_obj_d))
+                item.setdefault("cliente", item.get("cliente") or item.get("empresa") or "—")
+                dir_eff = (
+                    item.get("direccion")
+                    or item.get("sucursal_direccion")
+                    or item.get("cliente_direccion")
+                    or item.get("sucursal")
+                    or ""
+                )
+                item.setdefault("direccion", dir_eff)
+                item.setdefault("sucursal_direccion", dir_eff)
+                item.setdefault("sucursal", dir_eff)
+                tec_nom = str(item.get("tecnico_nombre") or item.get("tecnico") or "").strip()
+                item.setdefault("tecnico_nombre", tec_nom)
+
+                tmp_i = str(Path(tmpdir) / f"{idx_item:03d}_{folio}.pdf")
+
+                if pref == "RMA":
+                    from services.rma_pdf_generator import rma_pdf_generator
+                    rma_norm = normalizar_datos_rma(item)
+                    rma_payload = {
+                        **item,
+                        "folio_rma": folio,
+                        "observaciones": rma_norm.get("observaciones", ""),
+                        "partidas": rma_norm.get("partidas", []),
+                        "refacciones": rma_norm.get("refacciones", []),
+                        "items": rma_norm.get("items", []),
+                        "datos_tecnicos_json": rma_norm.get("datos_tecnicos_json", {}),
+                    }
+                    # LP nunca calca; en RMA respetar flag calca
+                    rma_pdf_generator.generate(
+                        rma_data=rma_payload,
+                        output_path=tmp_i,
+                        calca=bool(calca),
+                        force=True,
+                    )
+                elif pref == "LP":
+                    from services.lp_pdf_generator import LPPdfGenerator
+                    LPPdfGenerator().generate(os_data=item, output_path=tmp_i, force=True)
+                elif pref == "LV":
+                    from services.lv_pdf_generator import LvPdfGenerator
+                    LvPdfGenerator().generate(os_data=item, output_path=tmp_i, force=True)
+                elif pref == "RE":
+                    from services.re_pdf_generator import RePdfGenerator
+                    RePdfGenerator().generate(os_data=item, output_path=tmp_i, force=True, digital=False)
+                elif pref == "OSOB":
+                    from services.os_pdf_generator import osob_pdf_generator
+                    osob_pdf_generator.generate(os_data=item, output_path=tmp_i, calca=bool(calca), force=True, digital=False)
+                elif pref == "OSOCC":
+                    from services.os_pdf_generator import osocc_pdf_generator
+                    osocc_pdf_generator.generate(os_data=item, output_path=tmp_i, calca=bool(calca), force=True)
+                elif pref == "OSOI":
+                    from services.osoi_pdf_generator import osoi_pdf_generator
+                    osoi_pdf_generator.generate(os_data=item, output_path=tmp_i, force=True, digital=False)
+                elif pref == "OSOCS":
+                    from services.osocs_pdf_generator import osocs_pdf_generator
+                    osocs_pdf_generator.generate(os_data=item, output_path=tmp_i, force=True, digital=False)
+                else:
+                    from services.os_pdf_generator import os_pdf_generator
+                    os_pdf_generator.generate_os_pdf(
+                        os_data=item,
+                        output_path=tmp_i,
+                        tecnico_nombre=tec_nom or None,
+                        force=True,
+                    )
+
+                if os.path.exists(tmp_i):
+                    reader = PdfReader(tmp_i)
+                    for p_obj in reader.pages:
+                        writer.add_page(p_obj)
+                    if bool(calca) and pref in ("RE", "OS", "OSOI", "OSOCS", "LV"):
+                        # Segunda copia calca para tipos que no la duplican internamente (LP nunca se duplica)
+                        for p_obj in PdfReader(tmp_i).pages:
+                            writer.add_page(p_obj)
+
+        if len(writer.pages) == 0:
+            raise RuntimeError("El PDF combinado de Lote Mixto no generó páginas.")
+
+        with open(output_path, "wb") as fh_out:
+            writer.write(fh_out)
+
+        logger.info("PDF Lote Mixto generado (%d docs, %d páginas): %s", len(items_sorted), len(writer.pages), output_path)
+        return output_path
 
 
 batch_pdf_generator = BatchPdfGenerator()

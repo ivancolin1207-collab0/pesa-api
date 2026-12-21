@@ -746,22 +746,25 @@ def _normalizar_modalidad_label(modalidad: Any) -> str:
 
 def formatear_folios_asignados(folios: list[str], modalidad: Any = "Digital") -> str:
     """
-    Formatea los folios únicos del grupo igual que la hoja de Excel:
-      - 1 folio (o inicio == fin): 'OS-26-887 Físico' / 'OS-26-891 Digital' (NUNCA 'X a X')
-      - N folios distintos:        'OS-26-892 a OS-26-893 Digital'
+    Formatea los folios únicos del grupo respetando Lotes Homogéneos y Mixtos:
+      - 1 folio (o inicio == fin): 'OS-26-887 Físico'
+      - Homogéneo N folios:        'OS-26-892 a OS-26-893 Digital'
+      - Lote Mixto:                'OS-26-956 + RMA-26-653 Digital'
     """
+    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+
     seen: dict[str, str] = {}
     for f in folios:
         s = str(f or "").strip()
         if s and s.upper() not in seen:
             seen[s.upper()] = s
-    limpios = sorted(
-        seen.values(),
-        key=lambda f: (_extraer_consecutivo_num(f), f.upper()),
-    )
+    limpios = ordenar_folios_lote(list(seen.values()))
     if not limpios:
         return "—"
     mod = _normalizar_modalidad_label(modalidad)
+    res = formatear_resumen_lote(limpios, modalidad=mod)
+    if res.get("es_lote_mixto"):
+        return f"{res['folios_resumen']} {mod}"
     if len(limpios) == 1 or limpios[0].upper() == limpios[-1].upper():
         return f"{limpios[0]} {mod}"
     return f"{limpios[0]} a {limpios[-1]} {mod}"
@@ -876,12 +879,11 @@ def agrupar_ordenes_control_recepcion(
         gkey = id_lote if id_lote else folio
         grupos.setdefault(gkey, []).append(r)
 
+    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+
     filas: list[dict[str, Any]] = []
     for gkey, items in grupos.items():
-        items_sorted = sorted(
-            items,
-            key=lambda x: (_extraer_consecutivo_num(str(x.get("folio_os") or "")), str(x.get("folio_os") or "")),
-        )
+        items_sorted = ordenar_folios_lote(items)
         first = items_sorted[0]
         folios_lista = [str(x.get("folio_os") or x.get("folio") or "").strip() for x in items_sorted]
         es_lote = len(folios_lista) > 1 or bool(str(first.get("id_lote") or "").strip())
@@ -894,12 +896,22 @@ def agrupar_ordenes_control_recepcion(
         modalidad_label = _normalizar_modalidad_label(modalidad_raw)
 
         tipos_raw = []
+        servicios_labels_list = []
         for x in items_sorted:
             t_raw = str(x.get("tipo_servicio") or "").strip()
+            fol_cur = str(x.get("folio_os") or x.get("folio") or "").strip()
             if t_raw and t_raw not in tipos_raw:
                 tipos_raw.append(t_raw)
+            lbl_cur = formatear_tipo_servicio_recepcion(t_raw, fol_cur)
+            if lbl_cur and lbl_cur not in servicios_labels_list:
+                servicios_labels_list.append(lbl_cur)
         tipo_raw_ref = tipos_raw[0] if tipos_raw else ""
-        tipo_servicio_label = formatear_tipo_servicio_recepcion(tipo_raw_ref, folios_lista[0] if folios_lista else "")
+        resumen_lote_cr = formatear_resumen_lote(items_sorted, servicios=servicios_labels_list, modalidad=modalidad_label)
+        es_lote_mixto = bool(resumen_lote_cr.get("es_lote_mixto"))
+        if es_lote_mixto and servicios_labels_list:
+            tipo_servicio_label = " + ".join(servicios_labels_list[:3]) if len(servicios_labels_list) <= 3 else f"{' + '.join(servicios_labels_list[:2])} (+{len(servicios_labels_list) - 2})"
+        else:
+            tipo_servicio_label = formatear_tipo_servicio_recepcion(tipo_raw_ref, folios_lista[0] if folios_lista else "")
 
         alguno_requiere_bs = any(
             requiere_certificado_bs(
@@ -1134,6 +1146,11 @@ def agrupar_ordenes_control_recepcion(
         filas.append({
             "grupo_key": gkey,
             "es_lote": es_lote,
+            "es_lote_mixto": es_lote_mixto,
+            "desglose_tipos": resumen_lote_cr.get("desglose_tipos") or "",
+            "folios_resumen": resumen_lote_cr.get("folios_resumen") or "",
+            "resumen_lote": resumen_lote_cr.get("etiqueta_lote") or "",
+            "grupos_por_prefijo": resumen_lote_cr.get("grupos_por_prefijo") or [],
             "nombre_zip_sugerido": nombre_zip_sugerido,
             "fecha": fecha_iso,
             "fecha_corta": fecha_corta,
@@ -1527,14 +1544,16 @@ def _es_factura_asignada(val: Any) -> bool:
 
 
 def _formatear_resumen_folios_facturas(folios: list[str]) -> str:
-    limpios = sorted(
-        {str(f or "").strip() for f in folios if str(f or "").strip()},
-        key=lambda f: (_extraer_consecutivo_num(f), f.upper()),
-    )
+    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+
+    limpios = ordenar_folios_lote(list({str(f or "").strip() for f in folios if str(f or "").strip()}))
     if not limpios:
         return "—"
     if len(limpios) == 1:
         return limpios[0]
+    res = formatear_resumen_lote(limpios)
+    if res.get("es_lote_mixto"):
+        return f"{res['folios_resumen']} ({len(limpios)})"
     if len(limpios) == 2:
         return f"{limpios[0]}, {limpios[1]}"
     return f"{limpios[0]} a {limpios[-1]} ({len(limpios)})"
@@ -2080,6 +2099,10 @@ def _formatear_folios_resumen_hist(
         if folios_lista:
             if len(folios_lista) == 1:
                 return f"{folios_lista[0]} (1 PDF)"
+            from services.lote_format import formatear_resumen_lote
+            res = formatear_resumen_lote(folios_lista)
+            if res.get("es_lote_mixto"):
+                return f"{res['folios_resumen']} ({len(folios_lista)} PDFs)"
             return f"{folios_lista[0]} a {folios_lista[-1]} ({len(folios_lista)} PDFs)"
         return resumen_guardado or f"Lote ZIP ({max(1, cant_archivos)} PDFs)"
     return (folios_lista[0] if folios_lista else "") or resumen_guardado or ""
@@ -3064,13 +3087,18 @@ class ControlRecepcionDesktopRepo:
                             })
                 if not incluidos:
                     raise RuntimeError("Ninguno de los folios del lote tiene PDF disponible.")
+                from services.lote_format import formatear_resumen_lote
+                res_zip_l = formatear_resumen_lote(incluidos)
                 zip_sug = construir_nombre_archivo_lote_zip(incluidos, emp_eff, srv_eff, ccas=ccas_zip)
                 ev_uuid = uuid.uuid4().hex
-                fol_resumen = (
-                    f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
-                    if len(incluidos) > 1
-                    else f"{incluidos[0]} (1 PDF)"
-                )
+                if len(incluidos) > 1:
+                    fol_resumen = (
+                        f"{res_zip_l['folios_resumen']} ({len(incluidos)} PDFs)"
+                        if res_zip_l.get("es_lote_mixto")
+                        else f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
+                    )
+                else:
+                    fol_resumen = f"{incluidos[0]} (1 PDF)"
                 for m_item in meta_zip_items:
                     cur.execute(
                         """

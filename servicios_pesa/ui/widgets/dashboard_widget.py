@@ -2286,8 +2286,9 @@ class _DashboardLoader(QThread):
                     CASE
                         WHEN os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'ENT-OSOI-%%' THEN 'Revisión Indicadores'
                         WHEN os.folio_os ILIKE 'OSOCS-%%' OR os.folio_os ILIKE 'ENT-OSOCS-%%' THEN 'Revisión Caja Sumadora'
-                        WHEN os.folio_os ILIKE 'OSOCC-%%' THEN 'Observaciones Celda'
-                        WHEN os.folio_os ILIKE 'OSOB-%%' THEN 'Observaciones'
+                        WHEN os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'ENT-OSOCC-%%' THEN 'Observaciones Celda'
+                        WHEN os.folio_os ILIKE 'OSOB-%%' OR os.folio_os ILIKE 'ENT-OSOB-%%' THEN 'Observaciones'
+                        WHEN os.folio_os ILIKE 'RMA-%%' OR os.folio_os ILIKE 'ENT-RMA-%%' THEN 'Remisión de Material'
                         ELSE COALESCE(ts.nombre, os.tipo_servicio)
                     END AS tipo_servicio_final,
                     os.modalidad,
@@ -5536,7 +5537,13 @@ class DashboardWidget(QWidget):
         # Col 6: TIPO SERVICIO homologado (CCA + DVE / DVE + Ajuste / CCA + Ajuste / Ajuste)
         folio_clean = folio_base.replace("▸ LOTE ", "").strip()
         srv_clean = str(servicio or "").strip()
-        if folio_clean.startswith("LP-") or "LP-" in folio_text:
+        if is_batch_parent and ("MIXTO" in folio_text.upper() or "LOTE MIXTO" in folio_base.upper()):
+            item.setText(self._COL_SERVICIO, srv_clean or "Lote Mixto")
+            item.setToolTip(
+                self._COL_SERVICIO,
+                f"Lote Mixto Multi-Documento\n{srv_clean or 'Documentos combinados'}\n{badge_lote_custom or ''}".strip(),
+            )
+        elif folio_clean.startswith("LP-") or "LP-" in folio_text:
             servicio = "Levantamiento de Proyecto"
             item.setText(self._COL_SERVICIO, servicio)
         elif folio_clean.startswith("LV-") or "LV-" in folio_text:
@@ -5769,14 +5776,21 @@ class DashboardWidget(QWidget):
                 if kind == "batch":
                     lote_id, group = payload
                     try:
-                        grupo_ord = sorted(group, key=lambda r: _extraer_consecutivo(str(r[0] or "")) or 0)
+                        from services.lote_format import DOC_PREFIX_ORDER, extraer_prefijo_folio, formatear_resumen_lote
+                        _rank_lote = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
+                        grupo_ord = sorted(
+                            group,
+                            key=lambda r: (
+                                _rank_lote.get(extraer_prefijo_folio(str(r[0] or ""))[0], 99),
+                                _extraer_consecutivo(str(r[0] or "")) or 0,
+                                str(r[0] or ""),
+                            ),
+                        )
                         f_ini = str(grupo_ord[0][0] or "")
                         f_fin = str(grupo_ord[-1][0] or "")
                         total_os = len(grupo_ord)
 
-                        texto_folio = f"▸ LOTE {f_ini} al {f_fin}"
                         rep = grupo_ord[0]
-
                         fecha_str    = self._fmt_fecha(str(rep[1] or ""))
                         cliente      = str(rep[2] or "--")
                         sucursal     = str(rep[3] or "")
@@ -5793,7 +5807,19 @@ class DashboardWidget(QWidget):
                             for r in grupo_ord
                         )
 
-                        modal_label  = modalidad.capitalize() + " (Lote)"
+                        res_lote = formatear_resumen_lote(
+                            [str(r[0] or "") for r in grupo_ord],
+                            servicios=[str(r[5] or "") for r in grupo_ord],
+                            modalidad=modalidad,
+                        )
+                        if res_lote.get("es_lote_mixto"):
+                            texto_folio = f"▸ {res_lote['etiqueta_lote']}"
+                            servicio = res_lote.get("servicio_resumen") or servicio
+                            modal_label = modalidad.capitalize() + " (Lote Mixto)"
+                        else:
+                            texto_folio = f"▸ LOTE {f_ini} al {f_fin}" if total_os > 1 else f"▸ {f_ini}"
+                            modal_label = modalidad.capitalize() + " (Lote)"
+
                         activas_grupo = [r for r in grupo_ord if not self._is_row_cancelada(r)]
                         canceladas_grupo = [r for r in grupo_ord if self._is_row_cancelada(r)]
                         cerradas_activas = [
@@ -5803,8 +5829,11 @@ class DashboardWidget(QWidget):
                         if len(canceladas_grupo) > 0:
                             _suf_c = "cancelada" if len(canceladas_grupo) == 1 else "canceladas"
                             badge_lote_str = f"{len(cerradas_activas)}/{len(activas_grupo)} activas ({len(canceladas_grupo)} {_suf_c})"
+                        elif res_lote.get("es_lote_mixto"):
+                            badge_lote_str = f"{total_os} Mixto · {res_lote.get('desglose_tipos', '')}".strip(" ·")
                         else:
-                            badge_lote_str = f"{total_os} OS"
+                            _pref_0 = extraer_prefijo_folio(f_ini)[0] or "OS"
+                            badge_lote_str = f"{total_os} {_pref_0}"
 
                         if not activas_grupo:
                             estado = "Cancelada"
@@ -7801,14 +7830,16 @@ class DashboardWidget(QWidget):
                                 os.marca,
                                 os.modelo,
                                 os.numero_cca,
-                                os.numero_dve
+                                os.numero_dve,
+                                COALESCE(os.observaciones, ''),
+                                COALESCE(os.tipo_documento, '')
                             FROM ordenes_servicio os
                             LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
                             LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
                             WHERE os.id_lote = %s
                               AND UPPER(TRIM(COALESCE(os.estatus, ''))) NOT IN ('CANCELADA', 'CANCELADO')
                               AND UPPER(TRIM(COALESCE(os.estado, ''))) NOT IN ('CANCELADA', 'CANCELADO')
-                            ORDER BY os.folio_os ASC
+                            ORDER BY COALESCE(os.orden_en_lote, 9999) ASC, os.folio_os ASC
                             """,
                             (str(lote_id or "").strip(),)
                         )
@@ -7828,6 +7859,8 @@ class DashboardWidget(QWidget):
                             "modelo": r[9] or "",
                             "numero_cca": r[10] or "",
                             "numero_dve": r[11] or "",
+                            "observaciones": r[12] or "",
+                            "tipo_documento": r[13] or "",
                         }
                 _db_pool.release_connection(conn)
             except Exception as e_db:
@@ -7850,6 +7883,8 @@ class DashboardWidget(QWidget):
                             "modelo": loc.get("modelo") or "",
                             "numero_cca": loc.get("numero_cca") or "",
                             "numero_dve": loc.get("numero_dve") or "",
+                            "observaciones": loc.get("observaciones") or "",
+                            "tipo_documento": loc.get("tipo_documento") or "",
                         }
             except Exception:
                 pass
@@ -7921,6 +7956,8 @@ class DashboardWidget(QWidget):
                     "numero_cca": cca_pdf_v or cca_db_v,
                     "numero_dve": dve_pdf_v or dve_db_v,
                     "datos_tecnicos_json": db_info.get("datos_tecnicos_json"),
+                    "observaciones": db_info.get("observaciones") or "",
+                    "tipo_documento": db_info.get("tipo_documento") or "",
                 }
                 ordenes_correo.append(orden_item)
                 folios_procesados.append(clean_folio)
@@ -8199,7 +8236,9 @@ class DashboardWidget(QWidget):
                             os.modelo,
                             os.numero_cca,
                             os.numero_dve,
-                            os.pdf_path
+                            os.pdf_path,
+                            COALESCE(os.observaciones, ''),
+                            COALESCE(os.tipo_documento, '')
                         FROM ordenes_servicio os
                         LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
                         LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
@@ -8231,6 +8270,8 @@ class DashboardWidget(QWidget):
                         modelo_db = row[6] or ""
                         cca_db = row[7] or ""
                         dve_db = row[8] or ""
+                        obs_db = row[10] or ""
+                        tdoc_db = row[11] or ""
                 _db_pool.release_connection(conn)
             except Exception as e_q:
                 logger.warning("Error consultando BD para orden %s: %s", clean_folio, e_q)
@@ -8253,6 +8294,8 @@ class DashboardWidget(QWidget):
             "numero_cca": cca_pdf_v or cca_db_v,
             "numero_dve": dve_pdf_v or dve_db_v,
             "datos_tecnicos_json": dt_db,
+            "observaciones": locals().get("obs_db", ""),
+            "tipo_documento": locals().get("tdoc_db", ""),
         }
         id_eq = orden_item["id_indicador"] or id_eq
 
@@ -8758,6 +8801,21 @@ class DashboardWidget(QWidget):
                 )
                 return
 
+        if folio_base.startswith("RMA-") or tipo_srv_upper in ("REMISION DE MATERIAL", "ENTREGA REFACCIONES") or "REMISION" in tipo_srv_upper:
+            try:
+                from ui.dialogs.rma_digital_dialog import RmaDigitalDialog
+                dlg_rma = RmaDigitalDialog(os_id=os_id, folio=folio, orden_data=orden_dict, parent=self)
+                dlg_rma.captura_guardada.connect(self.refresh)
+                dlg_rma.exec()
+                return
+            except Exception as exc_rma:
+                logger.error("Error abriendo RmaDigitalDialog: %s", exc_rma)
+                QMessageBox.critical(
+                    self, "Error",
+                    f"No se pudo abrir el Formato de Remisión de Material (RMA):\n{exc_rma}"
+                )
+                return
+
         dlg = CapturaDigitalDialog(os_id=os_id, folio=folio, orden_data=orden_dict, parent=self)
         dlg.captura_guardada.connect(self.refresh)
         dlg.exec()
@@ -8869,14 +8927,18 @@ class DashboardWidget(QWidget):
                     for r in rows_grp
                 )
                 if not matched and _is_numeric_search and rows_grp:
-                    consecs = [
-                        c for c in (self._extraer_consecutivo(str(r[0] or "")) for r in rows_grp)
-                        if c is not None
-                    ]
-                    if consecs:
+                    from services.lote_format import extraer_prefijo_folio
+                    by_pref: dict[str, list[int]] = {}
+                    for r_m in rows_grp:
+                        f_m = str(r_m[0] or "")
+                        c_m = self._extraer_consecutivo(f_m)
+                        if c_m is not None:
+                            p_m = extraer_prefijo_folio(f_m)[0] or "OS"
+                            by_pref.setdefault(p_m, []).append(c_m)
+                    if by_pref:
                         try:
                             s_num = int(term)
-                            if min(consecs) <= s_num <= max(consecs):
+                            if any(min(cs) <= s_num <= max(cs) for cs in by_pref.values() if cs):
                                 matched = True
                         except ValueError:
                             pass

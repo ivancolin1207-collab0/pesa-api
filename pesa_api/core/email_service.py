@@ -384,6 +384,33 @@ def _extraer_campos_tabla_correo(orden: dict) -> Dict[str, str]:
     modelo = _obtener(("modelo", "equipo_modelo", "indicador_modelo"))
     id_ind = _obtener(("id_indicador", "id_equipo", "indicador_id", "no_identificacion", "id_interno", "tag"))
 
+    folio_up = folio.upper()
+    folio_base = folio_up[4:] if folio_up.startswith("ENT-") else folio_up
+    tipo_doc = str(orden.get("tipo_documento") or "").strip().upper()
+    es_rma = folio_base.startswith("RMA-") or tipo_doc == "RMA"
+
+    obs_rma = ""
+    partidas_resumen = ""
+    try:
+        from services.rma_utils import normalizar_datos_rma
+        _rma_mail = normalizar_datos_rma(orden)
+        obs_rma = str(_rma_mail.get("observaciones") or "").strip()
+        parts = _rma_mail.get("partidas") or []
+        if parts:
+            segs = []
+            for pt in parts[:6]:
+                c = str(pt.get("cantidad") or "").strip()
+                u = str(pt.get("unidad") or "").strip()
+                desc = str(pt.get("descripcion") or pt.get("no_parte") or pt.get("serie") or "").strip()
+                lbl = f"{c} {u} {desc}".strip() if c else desc
+                if lbl:
+                    segs.append(lbl)
+            if len(parts) > 6:
+                segs.append(f"+{len(parts) - 6} más")
+            partidas_resumen = " · ".join(segs)
+    except Exception:
+        obs_rma = _obtener(("observaciones", "observaciones_tecnico", "notas"))
+
     cca_raw, dve_raw = extraer_cca_dve(orden)
     cca_fmt = (cca_raw if cca_raw.upper().startswith("CCA") else f"CCA.{cca_raw}") if cca_raw else ""
     dve_fmt = (dve_raw if dve_raw.upper().startswith("DVE") else f"DVE.{dve_raw}") if dve_raw else ""
@@ -391,11 +418,15 @@ def _extraer_campos_tabla_correo(orden: dict) -> Dict[str, str]:
     partes = [p for p in (folio, marca, modelo, id_ind, cca_fmt, dve_fmt) if p]
     return {
         "folio": folio,
+        "tipo_documento": "RMA" if es_rma else (tipo_doc or (folio_base.split("-")[0] if "-" in folio_base else "OS")),
+        "es_rma": es_rma,
         "marca": marca,
         "modelo": modelo,
         "id_indicador": id_ind,
         "cca": cca_fmt,
         "dve": dve_fmt,
+        "material_resumen": partidas_resumen or "Remisión de material",
+        "observaciones": obs_rma,
         "codigo": "-".join(partes),
     }
 
@@ -431,6 +462,13 @@ def armar_correo_institucional(
 
 
 def _nombre_tipo_documento_correo(folios: List[str]) -> str:
+    try:
+        from services.lote_format import formatear_resumen_lote
+        res = formatear_resumen_lote(folios)
+        if res.get("es_lote_mixto"):
+            return "Documentos de Servicio"
+    except Exception:
+        pass
     f0 = (folios[0] if folios else "").strip().upper()
     if f0.startswith("ENT-"):
         f0 = f0[4:]
@@ -675,17 +713,32 @@ def construir_asunto_y_cuerpo_correo(
             filas_por_folio[fk] = f
 
     filas_ordenadas = sorted(filas_por_folio.values(), key=lambda d: _clave_orden_folio(d.get("folio") or "")) + filas_sin_folio
+    try:
+        from services.lote_format import formatear_resumen_lote
+        resumen_l = formatear_resumen_lote([f.get("folio") for f in filas_ordenadas if f.get("folio")])
+        if resumen_l.get("folios_ordenados"):
+            ord_idx_map = {fl.upper(): i for i, fl in enumerate(resumen_l["folios_ordenados"])}
+            filas_ordenadas = sorted(
+                filas_ordenadas,
+                key=lambda d: (ord_idx_map.get(str(d.get("folio") or "").upper(), 999999), _clave_orden_folio(d.get("folio") or "")),
+            )
+    except Exception:
+        resumen_l = {"es_lote_mixto": False, "folios_resumen": ""}
+
     folios = [f["folio"] for f in filas_ordenadas if f["folio"]]
 
     cliente_limpio = re.sub(r"[\r\n]+", " ", str(cliente or "Cliente")).strip() or "Cliente"
     cliente_esc = _html.escape(cliente_limpio)
     n = len(filas_ordenadas)
     tipo_titulo = _nombre_tipo_documento_correo(folios)
+    es_mixto_lote = bool(resumen_l.get("es_lote_mixto"))
 
     es_ent = bool(es_entrenamiento) or any(str(f).strip().upper().startswith("ENT-") for f in folios)
 
     if len(folios) == 1:
         asunto = f"{tipo_titulo} {folios[0]} - {cliente_limpio} | Básculas PESA"
+    elif es_mixto_lote and resumen_l.get("folios_resumen"):
+        asunto = f"Lote Mixto {resumen_l['folios_resumen']} - {cliente_limpio} | Básculas PESA"
     elif len(folios) >= 2:
         asunto = f"{tipo_titulo} {folios[0]} a {folios[-1]} - {cliente_limpio} | Básculas PESA"
     else:
@@ -694,10 +747,31 @@ def construir_asunto_y_cuerpo_correo(
     if es_ent and not asunto.startswith("[ENTRENAMIENTO] "):
         asunto = f"[ENTRENAMIENTO] {asunto}"
 
+    tiene_rma = any(bool(f.get("es_rma")) for f in filas_ordenadas)
+    solo_rma = bool(filas_ordenadas) and all(bool(f.get("es_rma")) for f in filas_ordenadas)
+    mixto_con_rma = tiene_rma and not solo_rma
     tiene_cca = any(bool(f["cca"]) for f in filas_ordenadas)
     tiene_dve = any(bool(f["dve"]) for f in filas_ordenadas)
 
-    if n > 1 or es_lote:
+    if solo_rma:
+        if n > 1 or es_lote:
+            intro_html = f"Hacemos entrega de las <strong>Remisiones de Material ({n} documentos)</strong>:"
+        else:
+            intro_html = "Remisión de Material:"
+        cierre_html = (
+            "Hacemos entrega de la Remisión de Material en formato PDF con sus respectivas firmas digitales."
+        )
+    elif mixto_con_rma:
+        txt_ordenes = "documento" if n == 1 else "documentos"
+        intro_html = (
+            f"Hacemos entrega de los documentos digitales correspondientes al "
+            f"<strong>Lote Mixto ({n} {txt_ordenes})</strong>:"
+        )
+        cierre_html = (
+            "Adjunto a este correo encontrará cada uno de los reportes y remisiones de material "
+            "en formato PDF con sus respectivas firmas digitales."
+        )
+    elif n > 1 or es_lote:
         txt_ordenes = "documento" if n == 1 else "documentos"
         intro_html = (
             f"Hacemos entrega de los reportes digitales correspondientes al "
@@ -720,63 +794,129 @@ def construir_asunto_y_cuerpo_correo(
     )
     td_base = "border: 1px solid #E5E5EA; padding: 9px 12px; font-size: 13px; color: #1D1D1F; vertical-align: middle;"
 
-    headers_html = [
-        f'<th style="{th_style} text-align: center; width: 38px;">#</th>',
-        f'<th style="{th_style}">ID</th>',
-        f'<th style="{th_style}">Marca</th>',
-        f'<th style="{th_style}">Modelo</th>',
-        f'<th style="{th_style}">ID / Equipo</th>',
-    ]
-    if tiene_cca:
-        headers_html.append(f'<th style="{th_style}">CCA</th>')
-    if tiene_dve:
-        headers_html.append(f'<th style="{th_style}">DVE</th>')
-    thead_cols_str = "\n                                            ".join(headers_html)
-
     tr_html_list: List[str] = []
     lineas_txt_list: List[str] = []
-    for idx, f in enumerate(filas_ordenadas, start=1):
-        bg = "#FFFFFF" if idx % 2 == 1 else "#F5F5F7"
-        folio_esc = _html.escape(f["folio"]) if f["folio"] else ""
-        marca_esc = _html.escape(f["marca"]) if f["marca"] else ""
-        modelo_esc = _html.escape(f["modelo"]) if f["modelo"] else ""
-        id_esc = _html.escape(f["id_indicador"]) if f["id_indicador"] else ""
 
-        celdas_fila = [
-            f'<td style="{td_base} text-align: center; font-weight: 600; color: #6E6E73; width: 38px;">{idx}</td>',
-            f'<td style="{td_base} font-weight: 700; color: #C8102E; white-space: nowrap;">{folio_esc}</td>',
-            f'<td style="{td_base}">{marca_esc}</td>',
-            f'<td style="{td_base}">{modelo_esc}</td>',
-            f'<td style="{td_base}">{id_esc}</td>',
+    if solo_rma:
+        headers_html = [
+            f'<th style="{th_style} text-align: center; width: 38px;">#</th>',
+            f'<th style="{th_style}">Folio</th>',
+            f'<th style="{th_style}">Material / Partidas</th>',
+            f'<th style="{th_style}">Observaciones</th>',
+        ]
+        thead_cols_str = "\n                                            ".join(headers_html)
+        for idx, f in enumerate(filas_ordenadas, start=1):
+            bg = "#FFFFFF" if idx % 2 == 1 else "#F5F5F7"
+            folio_esc = _html.escape(f["folio"]) if f["folio"] else ""
+            mat_esc = _html.escape(f.get("material_resumen") or "Remisión de material")
+            obs_esc = _html.escape(f.get("observaciones") or "")
+            celdas_fila = [
+                f'<td style="{td_base} text-align: center; font-weight: 600; color: #6E6E73; width: 38px;">{idx}</td>',
+                f'<td style="{td_base} font-weight: 700; color: #C8102E; white-space: nowrap;">{folio_esc}</td>',
+                f'<td style="{td_base}">{mat_esc}</td>',
+                f'<td style="{td_base}">{obs_esc}</td>',
+            ]
+            tr_html_list.append(f'<tr style="background-color: {bg};">' + "".join(celdas_fila) + "</tr>")
+            partes_txt = [f"{idx}. {f['folio']}"]
+            if f.get("material_resumen"):
+                partes_txt.append(f"Material: {f['material_resumen']}")
+            if f.get("observaciones"):
+                partes_txt.append(f"Observaciones: {f['observaciones']}")
+            lineas_txt_list.append(" | ".join(partes_txt))
+    elif mixto_con_rma:
+        headers_html = [
+            f'<th style="{th_style} text-align: center; width: 38px;">#</th>',
+            f'<th style="{th_style}">Folio</th>',
+            f'<th style="{th_style}">Tipo</th>',
+            f'<th style="{th_style}">Equipo / Material</th>',
+            f'<th style="{th_style}">ID / Observaciones</th>',
         ]
         if tiene_cca:
-            if f["cca"]:
-                cca_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["cca"])}</span>'
-            else:
-                cca_cell = ""
-            celdas_fila.append(f'<td style="{td_base}">{cca_cell}</td>')
-
+            headers_html.append(f'<th style="{th_style}">CCA</th>')
         if tiene_dve:
-            if f["dve"]:
-                dve_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["dve"])}</span>'
+            headers_html.append(f'<th style="{th_style}">DVE</th>')
+        thead_cols_str = "\n                                            ".join(headers_html)
+        for idx, f in enumerate(filas_ordenadas, start=1):
+            bg = "#FFFFFF" if idx % 2 == 1 else "#F5F5F7"
+            folio_esc = _html.escape(f["folio"]) if f["folio"] else ""
+            if f.get("es_rma"):
+                tipo_lbl = "Remisión (RMA)"
+                eq_mat = f.get("material_resumen") or "Remisión de material"
+                id_obs = f.get("observaciones") or ""
             else:
-                dve_cell = ""
-            celdas_fila.append(f'<td style="{td_base}">{dve_cell}</td>')
+                tipo_lbl = f.get("tipo_documento") or "Servicio"
+                eq_mat = " · ".join(x for x in (f.get("marca") or "", f.get("modelo") or "") if x)
+                id_obs = f.get("id_indicador") or f.get("observaciones") or ""
+            celdas_fila = [
+                f'<td style="{td_base} text-align: center; font-weight: 600; color: #6E6E73; width: 38px;">{idx}</td>',
+                f'<td style="{td_base} font-weight: 700; color: #C8102E; white-space: nowrap;">{folio_esc}</td>',
+                f'<td style="{td_base} font-weight: 600;">{_html.escape(tipo_lbl)}</td>',
+                f'<td style="{td_base}">{_html.escape(eq_mat)}</td>',
+                f'<td style="{td_base}">{_html.escape(id_obs)}</td>',
+            ]
+            if tiene_cca:
+                cca_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["cca"])}</span>' if f["cca"] else ""
+                celdas_fila.append(f'<td style="{td_base}">{cca_cell}</td>')
+            if tiene_dve:
+                dve_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["dve"])}</span>' if f["dve"] else ""
+                celdas_fila.append(f'<td style="{td_base}">{dve_cell}</td>')
+            tr_html_list.append(f'<tr style="background-color: {bg};">' + "".join(celdas_fila) + "</tr>")
+            partes_txt = [f"{idx}. {f['folio']} ({tipo_lbl})"]
+            if eq_mat:
+                partes_txt.append(eq_mat)
+            if id_obs:
+                partes_txt.append(id_obs)
+            lineas_txt_list.append(" | ".join(partes_txt))
+    else:
+        headers_html = [
+            f'<th style="{th_style} text-align: center; width: 38px;">#</th>',
+            f'<th style="{th_style}">ID</th>',
+            f'<th style="{th_style}">Marca</th>',
+            f'<th style="{th_style}">Modelo</th>',
+            f'<th style="{th_style}">ID / Equipo</th>',
+        ]
+        if tiene_cca:
+            headers_html.append(f'<th style="{th_style}">CCA</th>')
+        if tiene_dve:
+            headers_html.append(f'<th style="{th_style}">DVE</th>')
+        thead_cols_str = "\n                                            ".join(headers_html)
 
-        tr_html_list.append(f'<tr style="background-color: {bg};">' + "".join(celdas_fila) + "</tr>")
+        for idx, f in enumerate(filas_ordenadas, start=1):
+            bg = "#FFFFFF" if idx % 2 == 1 else "#F5F5F7"
+            folio_esc = _html.escape(f["folio"]) if f["folio"] else ""
+            marca_esc = _html.escape(f["marca"]) if f["marca"] else ""
+            modelo_esc = _html.escape(f["modelo"]) if f["modelo"] else ""
+            id_esc = _html.escape(f["id_indicador"]) if f["id_indicador"] else ""
 
-        partes_txt = [f"{idx}. {f['folio']}"]
-        if f["marca"]:
-            partes_txt.append(f"Marca: {f['marca']}")
-        if f["modelo"]:
-            partes_txt.append(f"Modelo: {f['modelo']}")
-        if f["id_indicador"]:
-            partes_txt.append(f"ID / Equipo: {f['id_indicador']}")
-        if tiene_cca and f["cca"]:
-            partes_txt.append(f"CCA: {f['cca']}")
-        if tiene_dve and f["dve"]:
-            partes_txt.append(f"DVE: {f['dve']}")
-        lineas_txt_list.append(" | ".join(partes_txt))
+            celdas_fila = [
+                f'<td style="{td_base} text-align: center; font-weight: 600; color: #6E6E73; width: 38px;">{idx}</td>',
+                f'<td style="{td_base} font-weight: 700; color: #C8102E; white-space: nowrap;">{folio_esc}</td>',
+                f'<td style="{td_base}">{marca_esc}</td>',
+                f'<td style="{td_base}">{modelo_esc}</td>',
+                f'<td style="{td_base}">{id_esc}</td>',
+            ]
+            if tiene_cca:
+                cca_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["cca"])}</span>' if f["cca"] else ""
+                celdas_fila.append(f'<td style="{td_base}">{cca_cell}</td>')
+
+            if tiene_dve:
+                dve_cell = f'<span style="color: #1D1D1F; font-weight: 600; font-size: 12px;">{_html.escape(f["dve"])}</span>' if f["dve"] else ""
+                celdas_fila.append(f'<td style="{td_base}">{dve_cell}</td>')
+
+            tr_html_list.append(f'<tr style="background-color: {bg};">' + "".join(celdas_fila) + "</tr>")
+
+            partes_txt = [f"{idx}. {f['folio']}"]
+            if f["marca"]:
+                partes_txt.append(f"Marca: {f['marca']}")
+            if f["modelo"]:
+                partes_txt.append(f"Modelo: {f['modelo']}")
+            if f["id_indicador"]:
+                partes_txt.append(f"ID / Equipo: {f['id_indicador']}")
+            if tiene_cca and f["cca"]:
+                partes_txt.append(f"CCA: {f['cca']}")
+            if tiene_dve and f["dve"]:
+                partes_txt.append(f"DVE: {f['dve']}")
+            lineas_txt_list.append(" | ".join(partes_txt))
 
     filas_tabla_html = "\n                                        ".join(tr_html_list)
     lineas_txt = "\n".join(lineas_txt_list)
@@ -810,13 +950,20 @@ def construir_asunto_y_cuerpo_correo(
             '</div>'
         )
 
+    cierre_txt = (
+        cierre_html
+        if solo_rma
+        else "Adjunto a este correo encontrará la documentación correspondiente en formato PDF con sus respectivas firmas digitales."
+        if mixto_con_rma
+        else "Los documentos se encuentran certificados con sus respectivas firmas digitales."
+    )
     cuerpo_texto = f"""Estimado cliente ({cliente_limpio}):
 {aviso_entrenamiento_txt}{aviso_sin_correo_txt}
-Hacemos entrega de los reportes digitales correspondientes ({n} {'documento' if n == 1 else 'documentos'}):
+{'Hacemos entrega de la Remisión de Material:' if solo_rma else f'Hacemos entrega de los reportes digitales correspondientes ({n} {"documento" if n == 1 else "documentos"}):'}
 
 {lineas_txt}
 
-Los documentos se encuentran certificados con sus respectivas firmas digitales.
+{cierre_txt}
 
 Atentamente,
 Básculas PESA
@@ -1173,6 +1320,10 @@ def _consolidar_orden_correo(orden_row: Dict[str, Any], content_pdf: Optional[by
     return {
         "folio": folio_real,
         "folio_os": folio_real,
+        "tipo_documento": base.get("tipo_documento") or "",
+        "tipo_servicio": base.get("tipo_servicio") or base.get("srv_nombre") or "",
+        "observaciones": base.get("observaciones") or dt.get("observaciones") or "",
+        "partidas": dt.get("partidas") or dt.get("refacciones") or dt.get("items") or base.get("partidas"),
         "marca": _pick(("marca", "equipo_marca", "indicador_marca"), "marca"),
         "modelo": _pick(("modelo", "equipo_modelo", "indicador_modelo"), "modelo"),
         "id_indicador": _pick(("id_indicador", "id_equipo", "indicador_id", "no_identificacion", "id_interno", "tag"), "id_indicador"),
@@ -1530,7 +1681,7 @@ async def enviar_email_orden(
                    os.pdf_path, COALESCE(NULLIF(os.pdf_b64, ''), NULLIF(os.pdf_base64, '')) AS pdf_b64, os.tipo_servicio,
                    os.marca, os.modelo, os.id_equipo, os.indicador_id,
                    os.numero_cca, os.numero_dve,
-                   os.fecha, os.dictamen, os.datos_tecnicos_json,
+                   os.fecha, os.dictamen, os.observaciones, os.tipo_documento, os.datos_tecnicos_json,
                    COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                    COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
                    COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
@@ -1626,7 +1777,7 @@ async def enviar_email_orden(
                        os.pdf_path, COALESCE(NULLIF(os.pdf_b64, ''), NULLIF(os.pdf_base64, '')) AS pdf_b64, os.tipo_servicio,
                        os.marca, os.modelo, os.id_equipo, os.indicador_id,
                        os.numero_cca, os.numero_dve,
-                       os.fecha, os.dictamen, os.datos_tecnicos_json, os.has_pdf,
+                       os.fecha, os.dictamen, os.observaciones, os.tipo_documento, os.datos_tecnicos_json, os.has_pdf,
                        COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                        COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                        COALESCE(cl.razon_social, os.cliente, '') AS cliente,
@@ -1659,7 +1810,7 @@ async def enviar_email_orden(
                        os.pdf_path, COALESCE(NULLIF(os.pdf_b64, ''), NULLIF(os.pdf_base64, '')) AS pdf_b64, os.tipo_servicio,
                        os.marca, os.modelo, os.id_equipo, os.indicador_id,
                        os.numero_cca, os.numero_dve,
-                       os.fecha, os.dictamen, os.datos_tecnicos_json, os.has_pdf,
+                       os.fecha, os.dictamen, os.observaciones, os.tipo_documento, os.datos_tecnicos_json, os.has_pdf,
                        COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                        COALESCE(os.sin_correo_cliente, FALSE) AS sin_correo_cliente,
                        COALESCE(os.motivo_sin_correo, '') AS motivo_sin_correo,
@@ -1931,7 +2082,7 @@ async def enviar_email_orden(
                                os.pdf_path, os.pdf_b64, os.tipo_servicio,
                                os.marca, os.modelo, os.id_equipo, os.indicador_id,
                                os.numero_cca, os.numero_dve,
-                               os.fecha, os.dictamen, os.datos_tecnicos_json, os.has_pdf,
+                               os.fecha, os.dictamen, os.observaciones, os.tipo_documento, os.datos_tecnicos_json, os.has_pdf,
                                COALESCE(os.estatus, '') AS estatus, COALESCE(os.estado, '') AS estado,
                                COALESCE(cl.razon_social, os.cliente, '') AS cliente,
                                COALESCE(ts.nombre, os.tipo_servicio, '') AS srv_nombre

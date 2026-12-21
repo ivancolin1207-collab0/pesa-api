@@ -266,13 +266,56 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
             gen = LPPdfGenerator()
             return gen.generate(os_data=os_data, output_path=output_path, force=force)
 
-        # RMA -- Remision
-        elif folio_base.startswith("RMA-"):
+        # RMA -- Remision de Material
+        elif folio_base.startswith("RMA-") or tipo_doc_up == "RMA":
             try:
                 from services.rma_pdf_generator import RmaPdfGenerator
+                from services.rma_utils import normalizar_datos_rma
+                norm_rma = normalizar_datos_rma(os_data)
+                os_data = dict(os_data)
+                os_data["folio_rma"] = os_data.get("folio_rma") or os_data.get("folio_os") or folio
+                os_data["observaciones"] = norm_rma.get("observaciones", os_data.get("observaciones", ""))
+                if norm_rma.get("partidas"):
+                    os_data["partidas"] = norm_rma["partidas"]
+                    os_data["refacciones"] = norm_rma["refacciones"]
+                    os_data["items"] = norm_rma["items"]
+                if norm_rma.get("nombre_receptor") and not os_data.get("nombre_cliente_firma"):
+                    os_data["nombre_cliente_firma"] = norm_rma["nombre_receptor"]
+                if norm_rma.get("puesto_receptor"):
+                    os_data["puesto_receptor"] = norm_rma["puesto_receptor"]
+                if not os_data.get("sucursal_direccion") and not os_data.get("direccion_cliente"):
+                    try:
+                        suc_id_row = orden_servicio_repo._fetch_one(
+                            "SELECT sucursal_id, id_cliente FROM ordenes_servicio WHERE id = %s",
+                            (os_id,),
+                        )
+                        suc_id = (suc_id_row or {}).get("sucursal_id")
+                        cli_id = (suc_id_row or {}).get("id_cliente")
+                        if suc_id:
+                            suc_row = orden_servicio_repo._fetch_one(
+                                "SELECT direccion, nombre_sucursal FROM cliente_sucursales WHERE id = %s",
+                                (suc_id,),
+                            )
+                            if suc_row and suc_row.get("direccion"):
+                                os_data["sucursal_direccion"] = suc_row["direccion"]
+                                os_data["direccion"] = suc_row["direccion"]
+                                os_data["sucursal"] = suc_row["direccion"]
+                        elif cli_id:
+                            cli_row = orden_servicio_repo._fetch_one(
+                                "SELECT direccion FROM cat_clientes WHERE id = %s",
+                                (cli_id,),
+                            )
+                            if cli_row and cli_row.get("direccion"):
+                                os_data["sucursal_direccion"] = cli_row["direccion"]
+                                os_data["direccion"] = cli_row["direccion"]
+                    except Exception:
+                        pass
                 output_path = _get_output_path(folio, "PDF_OS")
                 gen = RmaPdfGenerator()
-                return gen.generate(os_data=os_data, output_path=output_path, force=force)
+                res_pdf = gen.generate(rma_data=os_data, output_path=output_path, force=force)
+                if res_pdf and Path(res_pdf).exists():
+                    _actualizar_bd_pdf(os_id, res_pdf)
+                return res_pdf
             except (ImportError, AttributeError) as exc:
                 logger.warning("RmaPdfGenerator no disponible: %s", exc)
                 return None

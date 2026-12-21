@@ -592,7 +592,8 @@ async def _resolver_pdf_y_meta_folio(
         """
         SELECT id, folio_os, estado, estatus, modalidad, pdf_b64, pdf_base64, pdf_path, pdf_url,
                id_lote, id_cliente, id_tipo_servicio, ubicacion,
-               id_equipo, modelo, tipo_servicio, numero_cca, datos_tecnicos_json
+               id_equipo, modelo, tipo_servicio, tipo_documento, observaciones,
+               numero_cca, datos_tecnicos_json
         FROM ordenes_servicio
         WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1)) OR id::text = $1
         ORDER BY id DESC LIMIT 1
@@ -939,11 +940,16 @@ async def ejecutar_descargar_lote_zip_recepcion(
         ccas=ccas_lote,
     )
     ev_uuid = uuid.uuid4().hex
-    folios_resumen_zip = (
-        f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
-        if len(incluidos) > 1
-        else f"{incluidos[0]} (1 PDF)"
-    )
+    from services.lote_format import formatear_resumen_lote
+    _res_z = formatear_resumen_lote(incluidos)
+    if len(incluidos) > 1:
+        folios_resumen_zip = (
+            f"{_res_z['folios_resumen']} ({len(incluidos)} PDFs)"
+            if _res_z.get("es_lote_mixto")
+            else f"{incluidos[0]} a {incluidos[-1]} ({len(incluidos)} PDFs)"
+        )
+    else:
+        folios_resumen_zip = f"{incluidos[0]} (1 PDF)"
 
     for z_item in zip_meta_items:
         await db.execute(
@@ -1330,11 +1336,16 @@ async def ejecutar_registrar_descarga_externa(
         tipo = "ZIP" if len(folios_clean) > 1 else "PDF"
     ev_uuid = uuid.uuid4().hex
     fname = str(body.nombre_archivo or "").strip()
-    folios_resumen = (
-        f"{folios_clean[0]} a {folios_clean[-1]} ({len(folios_clean)} PDFs)"
-        if len(folios_clean) > 1
-        else folios_clean[0]
-    )
+    from services.lote_format import formatear_resumen_lote
+    _res_ext = formatear_resumen_lote(folios_clean)
+    if len(folios_clean) > 1:
+        folios_resumen = (
+            f"{_res_ext['folios_resumen']} ({len(folios_clean)} PDFs)"
+            if _res_ext.get("es_lote_mixto")
+            else f"{folios_clean[0]} a {folios_clean[-1]} ({len(folios_clean)} PDFs)"
+        )
+    else:
+        folios_resumen = folios_clean[0]
 
     registrados: list[str] = []
     for fol in folios_clean:

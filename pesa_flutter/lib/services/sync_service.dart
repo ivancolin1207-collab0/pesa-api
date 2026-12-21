@@ -17,6 +17,7 @@ import 'firma_tecnico_service.dart';
 import 'metrology_helper.dart';
 export 'metrology_helper.dart' show formatearLineaCorreoOrden, extraerMetaCorreoOrden;
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/rma_helper.dart';
 import 'package:intl/intl.dart';
 
 
@@ -1298,7 +1299,14 @@ class SyncService extends ChangeNotifier {
               : capturarFirmadoAtIsoLocal(),
         if ((os['fecha_creacion_logistica'] as String?)?.isNotEmpty == true)
           'fecha_creacion_logistica': os['fecha_creacion_logistica'],
-        'observaciones':     os['observaciones'],
+        if (RmaHelper.resolverObservacionesRma(os).isNotEmpty)
+          'observaciones': RmaHelper.resolverObservacionesRma(os),
+        if (RmaHelper.extraerPartidasRma(os).isNotEmpty) ...{
+          'partidas': RmaHelper.extraerPartidasRma(os),
+          'refacciones': RmaHelper.extraerPartidasRma(os),
+          'items': RmaHelper.extraerPartidasRma(os),
+        },
+        if (os['orden_en_lote'] != null) 'orden_en_lote': os['orden_en_lote'],
         'datos_captura':     os['datos_captura'],
         'aplica_cargas_sustitucion':  (() {
           final v = os['aplica_cargas_sustitucion'] ?? os['aplica_enlaces_sustitucion'] ?? os['aplica_sustitucion'] ?? os['usa_sustitucion'];
@@ -1362,8 +1370,17 @@ class SyncService extends ChangeNotifier {
         if (os['aplica_excentricidad'] != null)
           'aplica_excentricidad': os['aplica_excentricidad'] == 1 || os['aplica_excentricidad'] == true,
         'unidad_medida': os['unidad_medida'] ?? 'kg',
-        if (os['datos_tecnicos_json'] != null)
-          'datos_tecnicos_json': os['datos_tecnicos_json'],
+        if (os['datos_tecnicos_json'] != null ||
+            RmaHelper.extraerPartidasRma(os).isNotEmpty ||
+            RmaHelper.resolverObservacionesRma(os).isNotEmpty)
+          'datos_tecnicos_json': RmaHelper.mergeDatosTecnicosJsonRma(
+            os['datos_tecnicos_json'],
+            partidas: RmaHelper.extraerPartidasRma(os),
+            observaciones: RmaHelper.resolverObservacionesRma(os),
+            folio: folio,
+            nombreReceptor: os['firma_cliente_nombre']?.toString(),
+            puestoReceptor: os['puesto_ing']?.toString(),
+          ),
         if (os['cantidad_celdas'] != null)
           'cantidad_celdas': int.tryParse('${os['cantidad_celdas']}') ?? 1,
         if (os['celdas_json'] != null)

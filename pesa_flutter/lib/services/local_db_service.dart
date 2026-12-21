@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/rma_helper.dart';
 import 'metrology_helper.dart';
 
 class LocalDbService {
@@ -314,6 +315,10 @@ class LocalDbService {
       num_celdas_camionera   INTEGER DEFAULT 0,
       clase_exactitud        TEXT,
       num_puntos_exactitud   INTEGER DEFAULT 10,
+      unidad_medida          TEXT DEFAULT 'kg',
+      id_lote                TEXT,
+      rango_lote             TEXT,
+      orden_en_lote          INTEGER,
       observaciones          TEXT,
       rep_json               TEXT,
       exc_json               TEXT,
@@ -528,7 +533,7 @@ class LocalDbService {
     final dbPath = p.join(await getDatabasesPath(), 'pesa_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 12,   // v12: excentricidad_icono y excentricidad_otro_especificacion
+      version: 13,   // v13: orden_en_lote + blindaje RMA partidas/observaciones
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -749,6 +754,7 @@ class LocalDbService {
             'needs_push': 'INTEGER DEFAULT 0',
             'sync_status': "TEXT DEFAULT 'SINCRONIZADO'",
             'partidas': 'TEXT',
+            'orden_en_lote': 'INTEGER',
             'tipo_documento': 'TEXT',
             'cantidad_celdas': 'INTEGER DEFAULT 1',
             'celdas_json': 'TEXT',
@@ -1923,6 +1929,9 @@ class LocalDbService {
         srvEstadoRaw == 'PENDIENTE_FIRMA' ||
         srvEstatusRaw == 'PENDIENTE_FIRMA';
 
+    final obsResuelto = RmaHelper.resolverObservacionesRma(data);
+    final partidasResueltas = RmaHelper.extraerPartidasRma(data);
+
     final row = <String, dynamic>{
       'folio_os':          folio,
       'id_tecnico':        idTecnicoFinal,
@@ -1945,7 +1954,10 @@ class LocalDbService {
       'aplica_excentricidad': _toBoolInt(data['aplica_excentricidad']),
       'num_celdas_camionera': _toInt(data['num_celdas_camionera'], 0),
       'clase_exactitud':   data['clase_exactitud_codigo']?.toString(),
-      'observaciones':     data['observaciones']?.toString(),
+      if (obsResuelto.isNotEmpty) 'observaciones': obsResuelto,
+      if (partidasResueltas.isNotEmpty) 'partidas': jsonEncode(partidasResueltas),
+      if (_toIntOrNull(data['orden_en_lote']) != null)
+        'orden_en_lote': _toIntOrNull(data['orden_en_lote']),
       // ── Datos del instrumento ──────────────────────────────────────────────
       'marca':             data['marca']?.toString(),
       'modelo':            data['modelo']?.toString(),
@@ -2226,7 +2238,8 @@ class LocalDbService {
             if (ex['nombre_ing'] != null) 'nombre_ing': ex['nombre_ing'],
             if (ex['puesto_ing'] != null) 'puesto_ing': ex['puesto_ing'],
             if (ex['dictamen'] != null) 'dictamen': ex['dictamen'],
-            if (ex['observaciones'] != null) 'observaciones': ex['observaciones'],
+            if (_isNonEmptyVal(ex['observaciones'])) 'observaciones': ex['observaciones'],
+            if (ex['orden_en_lote'] != null && row['orden_en_lote'] == null) 'orden_en_lote': ex['orden_en_lote'],
             if (ex['rep_json'] != null) 'rep_json': ex['rep_json'],
             if (ex['exc_json'] != null) 'exc_json': ex['exc_json'],
             if (ex['exac_json'] != null) 'exac_json': ex['exac_json'],
@@ -2301,6 +2314,31 @@ class LocalDbService {
         if (ex['nombre_ing'] != null) row['nombre_ing'] = ex['nombre_ing'];
         if (ex['puesto_ing'] != null) row['puesto_ing'] = ex['puesto_ing'];
         if (ex['dictamen'] != null) row['dictamen'] = ex['dictamen'];
+        if (row['orden_en_lote'] == null && ex['orden_en_lote'] != null) {
+          row['orden_en_lote'] = ex['orden_en_lote'];
+        }
+        if (!_isNonEmptyVal(row['observaciones']) && _isNonEmptyVal(ex['observaciones'])) {
+          row['observaciones'] = ex['observaciones'];
+        }
+        if (!_isNonEmptyVal(row['partidas']) && _isNonEmptyVal(ex['partidas'])) {
+          row['partidas'] = ex['partidas'];
+        }
+        if (!_isNonEmptyVal(row['datos_tecnicos_json']) && _isNonEmptyVal(ex['datos_tecnicos_json'])) {
+          row['datos_tecnicos_json'] = ex['datos_tecnicos_json'];
+        } else if ((row['tipo_documento'] ?? '').toString().toUpperCase() == 'RMA') {
+          final mergedPartidas = RmaHelper.extraerPartidasRma(row, existente: ex);
+          final mergedObs = RmaHelper.resolverObservacionesRma(row, existente: ex);
+          if (mergedObs.isNotEmpty) row['observaciones'] = mergedObs;
+          if (mergedPartidas.isNotEmpty) row['partidas'] = jsonEncode(mergedPartidas);
+          if (mergedPartidas.isNotEmpty || mergedObs.isNotEmpty) {
+            row['datos_tecnicos_json'] = RmaHelper.mergeDatosTecnicosJsonRma(
+              row['datos_tecnicos_json'] ?? ex['datos_tecnicos_json'],
+              partidas: mergedPartidas,
+              observaciones: mergedObs,
+              folio: folio,
+            );
+          }
+        }
         if (ex['creado_formato_at'] != null && ex['creado_formato_at'].toString().trim().isNotEmpty) {
           row['creado_formato_at'] = ex['creado_formato_at'];
         }

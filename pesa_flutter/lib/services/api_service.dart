@@ -2052,6 +2052,27 @@ class ApiService {
         'crearOrden failed: HTTP ${resp.statusCode} — ${resp.body}');
   }
 
+  /// Crea un Lote Mixto Multi-Documento de forma atómica en una transacción SQL.
+  Future<Map<String, dynamic>> crearLoteMixto(
+      Map<String, dynamic> payload) async {
+    var resp = await _postWithRetry(
+      Uri.parse('$_baseUrl/api/v1/ordenes/lote-mixto'),
+      jsonEncode(payload),
+    );
+    if (resp.statusCode == 404) {
+      resp = await _postWithRetry(
+        Uri.parse('$_baseUrl/api/ordenes/lote-mixto'),
+        jsonEncode(payload),
+      );
+    }
+
+    if (resp.statusCode == 200 || resp.statusCode == 201) {
+      return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    }
+    throw HttpException(
+        'crearLoteMixto failed: HTTP ${resp.statusCode} — ${resp.body}');
+  }
+
   // ── Configuracion ────────────────────────────────────────────────────────
 
   void setBaseUrl(String url) {

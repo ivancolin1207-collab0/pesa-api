@@ -215,7 +215,17 @@ class LvPdfGenerator:
 
         folio     = os_data.get("folio_os", "LV-")
         fecha_obj = os_data.get("fecha")
-        fecha_str = fecha_obj.strftime("%d/%m/%Y") if fecha_obj else ""
+        if isinstance(fecha_obj, str):
+            _f_s = fecha_obj.strip()
+            try:
+                from datetime import date as _d_cls
+                fecha_str = _d_cls.fromisoformat(_f_s[:10]).strftime("%d/%m/%Y") if len(_f_s) >= 10 else _f_s
+            except Exception:
+                fecha_str = _f_s
+        elif hasattr(fecha_obj, "strftime"):
+            fecha_str = fecha_obj.strftime("%d/%m/%Y")
+        else:
+            fecha_str = ""
 
         folio_tbl = Table(
             [

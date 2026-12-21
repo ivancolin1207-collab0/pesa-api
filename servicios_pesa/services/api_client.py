@@ -768,6 +768,49 @@ class ApiClient:
             retries=0,
         )
 
+    def crear_lote_mixto(
+        self,
+        payload: dict[str, Any],
+        timeout: tuple[float, float] = (12.0, 45.0),
+    ):
+        resp = self.post(
+            "/api/v1/ordenes/lote-mixto",
+            json_body=payload,
+            timeout=timeout,
+            retries=0,
+        )
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.post(
+                "/api/ordenes/lote-mixto",
+                json_body=payload,
+                timeout=timeout,
+                retries=0,
+            )
+        return resp
+
+    def descargar_pdf_lote_combinado(
+        self,
+        lote_id: str,
+        *,
+        calca: bool = False,
+        timeout: tuple[float, float] = (12.0, 45.0),
+    ):
+        params = {"calca": "true" if calca else "false"}
+        resp = self.get(
+            f"/api/v1/ordenes/lote/{lote_id}/pdf",
+            params=params,
+            timeout=timeout,
+            retries=1,
+        )
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get(
+                f"/api/ordenes/lote/{lote_id}/pdf",
+                params=params,
+                timeout=timeout,
+                retries=1,
+            )
+        return resp
+
     def eliminar_kpi_excepcion_erp(
         self,
         excepcion_id: int,

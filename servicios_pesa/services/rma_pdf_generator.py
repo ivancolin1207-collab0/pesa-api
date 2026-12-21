@@ -6,7 +6,7 @@ Usa ReportLab canvas para control pixel-perfect del layout.
 
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -97,16 +97,43 @@ class RmaPdfGenerator:
 
     def generate(
         self,
-        rma_data:    dict,
+        rma_data:    Optional[dict] = None,
         output_path: Optional[str] = None,
         calca:       bool = False,
         force:       bool = False,
+        os_data:     Optional[dict] = None,
+        **kwargs,
     ) -> str:
         if not _RL_OK:
             raise RuntimeError("ReportLab no instalado. Ejecutar: pip install reportlab")
 
+        src_raw = dict(rma_data if rma_data is not None else (os_data or {}))
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            norm = normalizar_datos_rma(src_raw)
+        except Exception:
+            norm = {}
+
+        data = dict(src_raw)
+        folio = str(
+            data.get("folio_rma") or data.get("folio_os") or data.get("folio") or "RMA"
+        ).strip() or "RMA"
+        data["folio_rma"] = folio
+        data.setdefault("folio_os", folio)
+        if norm:
+            data["observaciones"] = norm.get("observaciones", "")
+            if norm.get("partidas"):
+                data["partidas"] = norm["partidas"]
+                data["refacciones"] = norm["refacciones"]
+                data["items"] = norm["items"]
+            if norm.get("nombre_receptor") and not data.get("firma_cliente_nombre"):
+                data["nombre_receptor"] = norm["nombre_receptor"]
+            if norm.get("puesto_receptor") and not data.get("puesto_receptor"):
+                data["puesto_receptor"] = norm["puesto_receptor"]
+            if norm.get("datos_tecnicos_json") is not None:
+                data["datos_tecnicos_json"] = norm["datos_tecnicos_json"]
+
         if output_path is None:
-            folio = rma_data.get("folio_rma", "RMA")
             output_dir = Path(r"C:\PesaServidorCentral\PDF_OS")
             try:
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -120,15 +147,15 @@ class RmaPdfGenerator:
             return output_path
 
         c = rl_canvas.Canvas(output_path, pagesize=letter)
-        c.setTitle(f"Remision de Material - {rma_data.get('folio_rma', '')}")
+        c.setTitle(f"Remision de Material - {folio}")
         c.setAuthor("Servicios PESA")
         c.setSubject("Remision de Material RMA")
 
-        self._draw_page(c, rma_data)
+        self._draw_page(c, data)
         c.showPage()
 
         if calca:
-            self._draw_page(c, rma_data)
+            self._draw_page(c, data)
             c.showPage()
 
         c.save()
@@ -152,41 +179,71 @@ class RmaPdfGenerator:
         )
 
     def _draw_observaciones(self, c, y: float, rma_data: dict) -> float:
-        from reportlab.lib.utils import simpleSplit
+        from reportlab.platypus import Paragraph
+        from reportlab.lib.styles import ParagraphStyle
+        from xml.sax.saxutils import escape as _xml_escape
 
-        obs_raw = str(rma_data.get("observaciones") or rma_data.get("observaciones_tecnico") or "").strip()
-        if not obs_raw:
-            return y
+        try:
+            from services.rma_utils import resolver_observaciones_rma
+            obs_raw = resolver_observaciones_rma(rma_data)
+        except Exception:
+            obs_raw = str(
+                rma_data.get("observaciones")
+                or rma_data.get("observaciones_tecnico")
+                or rma_data.get("notas")
+                or ""
+            ).strip()
 
-        font_name = "Helvetica"
-        font_size = 7.0 if len(obs_raw) > 300 else (7.8 if len(obs_raw) > 160 else 8.5)
-        line_height = font_size + 2.0
-        ancho_util = self.CW - 12
+        obs_display = obs_raw if obs_raw else "Sin observaciones adicionales."
 
-        lineas_totales = []
-        for parrafo in obs_raw.splitlines():
-            if parrafo.strip():
-                lineas_totales.extend(simpleSplit(parrafo.strip(), font_name, font_size, ancho_util))
-            else:
-                lineas_totales.append("")
-
-        y_limite_firmas = self.MB + 22 + 15 + 55
-        if y - 18 < y_limite_firmas:
+        # Limite superior para nunca solapar la zona de firmas e imagenes de firma
+        y_limite_firmas = self.MB + 22 + 15 + 50 + 44
+        avail_h = y - 18 - y_limite_firmas
+        if avail_h < 18:
             return y
 
         c.setFillColor(_RED)
         c.setFont("Helvetica-Bold", 7.5)
         c.drawString(self.ML, y - 4, "OBSERVACIONES:")
-        y_inicio_obs = y - 14
-        c.setFillColor(_BLACK)
-        c.setFont(font_name, font_size)
-        y_cursor = y_inicio_obs
-        for linea in lineas_totales:
-            if y_cursor < y_limite_firmas:
-                break
-            c.drawString(self.ML + 6, y_cursor, linea)
-            y_cursor -= line_height
-        return y_cursor - 4
+
+        font_size = 7.2 if len(obs_display) > 320 else (7.8 if len(obs_display) > 170 else 8.2)
+        style_obs = ParagraphStyle(
+            "rma_obs",
+            fontName="Helvetica",
+            fontSize=font_size,
+            leading=font_size + 2.2,
+            textColor=_BLACK if obs_raw else _GRAY_DARK,
+        )
+        safe_html = _xml_escape(obs_display).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+        para = Paragraph(safe_html, style_obs)
+        ancho_util = self.CW - 12
+        _pw, ph = para.wrap(ancho_util, avail_h)
+
+        # Si el texto es largo, reducir fuente para caber en la caja sin invadir firmas
+        if ph > avail_h and font_size > 6.2:
+            for fs_try in (7.0, 6.5, 6.0):
+                style_obs = ParagraphStyle(
+                    f"rma_obs_{fs_try}",
+                    fontName="Helvetica",
+                    fontSize=fs_try,
+                    leading=fs_try + 1.6,
+                    textColor=_BLACK if obs_raw else _GRAY_DARK,
+                )
+                para = Paragraph(safe_html, style_obs)
+                _pw, ph = para.wrap(ancho_util, avail_h)
+                if ph <= avail_h:
+                    break
+
+        box_h = min(max(ph + 10, 26), avail_h + 6)
+        box_y = (y - 10) - box_h
+        c.setFillColor(_GRAY_LIGHT)
+        c.setStrokeColor(_GRAY_MED)
+        c.setLineWidth(0.5)
+        c.rect(self.ML, box_y, self.CW, box_h, fill=1, stroke=1)
+
+        draw_h = min(ph, box_h - 6)
+        para.drawOn(c, self.ML + 6, box_y + box_h - 4 - draw_h)
+        return box_y - 6
 
     def _draw_header(self, c, y: float, rma_data: dict) -> float:
         """
@@ -246,8 +303,13 @@ class RmaPdfGenerator:
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 7.5)
         c.drawCentredString(folio_x + folio_w / 2, folio_y + folio_h - band_h + 4, "FOLIO / RMA")
 
-        folio_raw  = rma_data.get("folio_rma", "-") or "-"
-        folio_text = folio_raw.replace("[DEMO]", "").strip()
+        folio_raw = (
+            rma_data.get("folio_rma")
+            or rma_data.get("folio_os")
+            or rma_data.get("folio")
+            or "-"
+        )
+        folio_text = str(folio_raw).replace("[DEMO]", "").strip() or "-"
         font_size  = 15 if len(folio_text) <= 10 else 12
         c.setFillColor(_RED); c.setFont("Helvetica-Bold", font_size)
         body_center_y = folio_y + (folio_h - band_h) / 2 - font_size / 4
@@ -347,19 +409,26 @@ class RmaPdfGenerator:
         ]
 
         # ── Filas de datos ────────────────────────────────────────────────
-        items = rma_data.get("partidas") or rma_data.get("items") or rma_data.get("refacciones") or []
-        if isinstance(items, str):
-            try:
-                import json
-                items = json.loads(items)
-            except Exception:
+        try:
+            from services.rma_utils import extraer_partidas_rma
+            items = extraer_partidas_rma(rma_data)
+        except Exception:
+            items = rma_data.get("partidas") or rma_data.get("items") or rma_data.get("refacciones") or []
+            if isinstance(items, str):
+                try:
+                    import json
+                    items = json.loads(items)
+                except Exception:
+                    items = []
+            if not isinstance(items, list):
                 items = []
 
-        reserved    = 70 + 28 + 15          # firmas + footer + margen
-        available_h = y - self.MB - reserved
-        min_rows    = 8
+        # Reservar espacio para caja de OBSERVACIONES + firmas + footer
+        reserved    = 90 + 48 + 40
+        available_h = max(140.0, y - self.MB - reserved)
+        min_rows    = 6 if str(rma_data.get("observaciones") or "").strip() else 8
         min_row_h   = 18
-        max_rows    = max(min_rows, int(available_h / min_row_h))
+        max_rows    = max(min_rows, int(available_h / min_row_h), len(items))
         n_rows      = min(max(len(items), min_rows), max_rows)
 
         data_rows = []
@@ -368,16 +437,34 @@ class RmaPdfGenerator:
 
             # Formatear series: "2511037836,2511037884,..." → "2511037836, 2511037884, ..."
             series_raw = str(
-                item.get("serie") or item.get("numero_serie") or item.get("series") or ""
+                item.get("serie")
+                or item.get("num_serie")
+                or item.get("no_serie")
+                or item.get("numero_serie")
+                or item.get("series")
+                or ""
             ).strip()
             series_fmt = ", ".join(
                 s.strip() for s in series_raw.split(",") if s.strip()
             ) if series_raw else ""
 
-            parte_raw = str(item.get("no_parte") or item.get("numero_parte") or item.get("parte") or "").strip()
+            parte_raw = str(
+                item.get("no_parte")
+                or item.get("numero_parte")
+                or item.get("parte")
+                or item.get("num_parte")
+                or ""
+            ).strip()
+
+            cant_str = str(item.get("cantidad", "") or "").strip()
+            uni_str = str(item.get("unidad", "") or "").strip()
+            if cant_str and uni_str and uni_str.upper() not in cant_str.upper() and i < len(items):
+                cant_disp = f"{cant_str} {uni_str}"
+            else:
+                cant_disp = cant_str
 
             data_rows.append([
-                _p(str(item.get("cantidad",    "") or ""), _st_ctr),
+                _p(cant_disp, _st_ctr),
                 _p(parte_raw,                              _st_lft),
                 _p(str(item.get("descripcion", "") or item.get("desc", "") or ""), _st_lft),
                 _p(series_fmt,                             _st_lft),
@@ -420,18 +507,49 @@ class RmaPdfGenerator:
         y = y - h_tbl - 8
         return y
 
+    def _draw_signature_image(self, c, b64_val: Any, x: float, y_line: float, w: float, h: float = 36.0) -> None:
+        raw = str(b64_val or "").strip()
+        if not raw or raw.lower() in ("none", "null", "[]", "{}"):
+            return
+        try:
+            import base64 as _b64
+            import io as _io
+            from reportlab.lib.utils import ImageReader
+            if "," in raw and raw.lower().startswith("data:image"):
+                raw = raw.split(",", 1)[1]
+            img_bytes = _b64.b64decode(raw)
+            if len(img_bytes) < 50:
+                return
+            img = ImageReader(_io.BytesIO(img_bytes))
+            c.drawImage(img, x + 8, y_line + 3, width=w - 16, height=h, preserveAspectRatio=True, mask="auto")
+        except Exception as exc_sig:
+            logger.debug("Firma RMA omitida al dibujar PNG: %s", exc_sig)
+
     def _draw_firmas(self, c, y: float, rma_data: dict) -> float:
         """
-        Firmas ancladas a una posición fija sobre el cintillo del pie de página,
-        independientemente de cuantas filas tenga la tabla.
+        Firmas digitales ancladas sobre el cintillo del pie de página,
+        dibujando firma de técnico y receptor cuando estén disponibles.
         """
-        # Anclar: footer_bar (22pt) + margen (15pt) + bloque firma (50pt) = 87pt desde MB
         firma_y = self.MB + 22 + 15 + 50
 
         col_w   = self.CW * 0.38
         gap     = (self.CW - 2 * col_w) / 3
         left_x  = self.ML + gap
         right_x = self.ML + gap + col_w + gap
+
+        firma_tec_b64 = (
+            rma_data.get("firma_tecnico")
+            or rma_data.get("firma_tecnico_b64")
+            or rma_data.get("firma_tecnico_base64")
+            or rma_data.get("tecnico_firma_catalogo")
+        )
+        firma_cli_b64 = (
+            rma_data.get("firma_cliente")
+            or rma_data.get("firma_cliente_b64")
+            or rma_data.get("firma_cliente_base64")
+        )
+        self._draw_signature_image(c, firma_tec_b64, left_x, firma_y, col_w)
+        self._draw_signature_image(c, firma_cli_b64, right_x, firma_y, col_w)
 
         c.setStrokeColor(_GRAY_DARK); c.setLineWidth(0.8)
         c.line(left_x,  firma_y, left_x  + col_w, firma_y)
@@ -442,18 +560,30 @@ class RmaPdfGenerator:
         c.drawCentredString(right_x + col_w / 2, firma_y - 11, "RECIBIDO DE CONFORMIDAD")
 
         c.setFillColor(_BLACK); c.setFont("Helvetica", 7)
-        
+
         tecnico_raw = rma_data.get("tecnico_nombre") or rma_data.get("tecnico") or ""
         valores_omitir = ["sin asignar", "none", "null", "— selecciona técnico —", "selecciona técnico", ""]
         if str(tecnico_raw).strip().lower() in valores_omitir:
             tecnico_texto = ""
         else:
             tecnico_texto = str(tecnico_raw).strip()
-            
-        nombre_cli = str(rma_data.get("nombre_cliente_firma") or "")
+
+        nombre_cli = str(
+            rma_data.get("nombre_cliente_firma")
+            or rma_data.get("firma_cliente_nombre")
+            or rma_data.get("nombre_receptor")
+            or rma_data.get("nombre_ing")
+            or ""
+        ).strip()
+        puesto_cli = str(
+            rma_data.get("puesto_receptor")
+            or rma_data.get("puesto_ing")
+            or ""
+        ).strip()
+        recibido_lbl = f"{nombre_cli} — {puesto_cli}" if (nombre_cli and puesto_cli) else (nombre_cli or "NOMBRE Y FIRMA")
 
         c.drawCentredString(left_x  + col_w / 2, firma_y - 22, tecnico_texto)
-        c.drawCentredString(right_x + col_w / 2, firma_y - 22, nombre_cli or "NOMBRE Y FIRMA")
+        c.drawCentredString(right_x + col_w / 2, firma_y - 22, recibido_lbl[:55])
 
         return firma_y - 30
 

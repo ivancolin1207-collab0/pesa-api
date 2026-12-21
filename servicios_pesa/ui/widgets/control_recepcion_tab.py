@@ -1765,8 +1765,11 @@ class DescargarLoteDialog(QDialog):
         lbl_title.setWordWrap(True)
         root.addWidget(lbl_title)
 
+        es_mix = bool(self._fila.get("es_lote_mixto"))
+        desg_mix = str(self._fila.get("desglose_tipos") or "").strip()
+        mix_pref = f"Lote Mixto ({desg_mix})  ·  " if (es_mix and desg_mix) else ("Lote Mixto  ·  " if es_mix else "")
         self._lbl_summary = QLabel(
-            f"{folios_lbl}  ·  {self._pdfs_disp} de {total_f} PDF(s) listos para descargar",
+            f"{mix_pref}{folios_lbl}  ·  {self._pdfs_disp} de {total_f} PDF(s) listos para descargar",
             self,
         )
         self._lbl_summary.setProperty("role", "muted")
@@ -4128,6 +4131,12 @@ class ControlRecepcionTab(QWidget):
                 it.setData(_ROLE_STATUS_KIND, st_kind)
             if col_i == _COL_FACTURA:
                 it.setToolTip("Clic para capturar número de factura o cambiar estatus" + (f"\nNotas: {f.get('notas_recepcion')}" if f.get("notas_recepcion") else ""))
+            elif col_i == _COL_FOLIOS:
+                if f.get("es_lote_mixto"):
+                    it.setToolTip(
+                        f"Lote Mixto: {f.get('desglose_tipos') or ''}\n"
+                        f"Folios: {', '.join(str(x) for x in (f.get('folios_lista') or []))}"
+                    )
             elif col_i == _COL_CERT_BS:
                 it.setToolTip("Clic para capturar folio o marcar Entregado / N/A")
             elif col_i == _COL_CONF_OS:
@@ -6294,8 +6303,13 @@ class ControlRecepcionTab(QWidget):
         top_l.addWidget(lbl_emp, 1)
 
         es_lote = len(folios_det) > 1 or bool(fila.get("es_lote")) or int(fila.get("cantidad_asignadas") or 0) > 1
+        es_mix = bool(fila.get("es_lote_mixto"))
         if es_lote:
-            b_lote = QLabel(f"Lote ({pdfs_disp} PDFs)")
+            desg_t = str(fila.get("desglose_tipos") or "").strip()
+            lbl_mix = f"Lote Mixto ({pdfs_disp} PDFs)" if es_mix else f"Lote ({pdfs_disp} PDFs)"
+            b_lote = QLabel(lbl_mix)
+            if desg_t:
+                b_lote.setToolTip(f"Composición: {desg_t}")
             b_lote.setStyleSheet(
                 f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']};"
                 f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
@@ -6400,6 +6414,16 @@ class ControlRecepcionTab(QWidget):
         lbl_emp.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl_emp.setStyleSheet(f"color: {_P['text_primary']}; font-size: 12.5px; font-weight: 700; background: transparent; border: none;")
         top_l.addWidget(lbl_emp, 1)
+
+        if bool(fila.get("es_lote_mixto")):
+            b_mix = QLabel("Lote Mixto")
+            if fila.get("desglose_tipos"):
+                b_mix.setToolTip(f"Composición: {fila.get('desglose_tipos')}")
+            b_mix.setStyleSheet(
+                f"background-color: {_P['sem_blue_bg']}; color: {_P['sem_blue_fg']};"
+                f" border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 700;"
+            )
+            top_l.addWidget(b_mix)
 
         if is_partial:
             b_st = QLabel(f"Parcial {desc_cnt}/{pdfs_disp}")

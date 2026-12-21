@@ -281,6 +281,7 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_base64 TEXT;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS orden_en_lote INTEGER;",
             "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_tipo_documento;",
             "ALTER TABLE control_folios ALTER COLUMN tipo_folio TYPE VARCHAR(16);",
             "ALTER TABLE control_folios DROP CONSTRAINT IF EXISTS chk_tipo_folio;",
@@ -307,6 +308,7 @@ class DatabasePool:
                         """
                         SELECT
                             EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='celdas_json')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='orden_en_lote')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='es_entrenamiento')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
                             AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL

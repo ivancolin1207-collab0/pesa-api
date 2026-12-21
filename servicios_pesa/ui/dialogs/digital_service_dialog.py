@@ -1905,76 +1905,112 @@ def open_digital_form(
     os_id:      int  = 0,
     id_cliente: int  = 0,
     parent           = None,
+    lote_hermanos: Optional[list[dict]] = None,
 ) -> bool:
     """
     Abre el formulario digital de forma conveniente desde cualquier módulo.
+    Soporta salto entre documentos hermanos cuando viene de un Lote Mixto.
     """
-    folio_upper = str(folio_os or (os_data or {}).get("folio_os") or (os_data or {}).get("folio") or "").strip().upper()
-    folio_base = folio_upper[4:] if folio_upper.startswith("ENT-") else folio_upper
-    tipo_doc_upper = str((os_data or {}).get("tipo_documento") or "").strip().upper()
-    tipo_srv_upper = str((os_data or {}).get("tipo_servicio") or "").strip().upper().replace("Á", "A").replace("Ó", "O")
-    if (
-        folio_base.startswith("OSOI-")
-        or tipo_doc_upper == "OSOI"
-        or "OSOI" in tipo_srv_upper
-        or ("INDICADOR" in tipo_srv_upper and any(k in tipo_srv_upper for k in ("REVISION", "OBSERVACION", "DIAGNOSTICO")))
-    ):
-        from ui.dialogs.osoi_digital_dialog import OsoiDigitalDialog
-        dlg_osoi = OsoiDigitalDialog(
-            os_id      = os_id,
-            folio      = folio_os,
-            orden_data = os_data or {},
+    cur_folio = str(folio_os or (os_data or {}).get("folio_os") or (os_data or {}).get("folio") or "").strip()
+    cur_data = dict(os_data or {})
+    cur_os_id = int(os_id or cur_data.get("id") or 0)
+    cur_cli_id = int(id_cliente or cur_data.get("id_cliente") or 0)
+    hermanos = list(lote_hermanos or [])
+    accepted_any = False
+
+    while True:
+        folio_upper = cur_folio.upper()
+        folio_base = folio_upper[4:] if folio_upper.startswith("ENT-") else folio_upper
+        tipo_doc_upper = str(cur_data.get("tipo_documento") or "").strip().upper()
+        tipo_srv_upper = str(cur_data.get("tipo_servicio") or "").strip().upper().replace("Á", "A").replace("Ó", "O")
+
+        if (
+            folio_base.startswith("RMA-")
+            or tipo_doc_upper == "RMA"
+            or "REMISION DE MATERIAL" in tipo_srv_upper
+            or "ENTREGA REFACCIONES" in tipo_srv_upper
+        ):
+            from ui.dialogs.rma_digital_dialog import RmaDigitalDialog
+            dlg_rma = RmaDigitalDialog(
+                os_id         = cur_os_id,
+                folio         = cur_folio,
+                orden_data    = cur_data,
+                parent        = parent,
+                lote_hermanos = hermanos,
+            )
+            res = dlg_rma.exec() == QDialog.DialogCode.Accepted
+            accepted_any = accepted_any or res
+            nxt = getattr(dlg_rma, "next_sibling_to_open", None)
+            if nxt and isinstance(nxt, dict):
+                cur_data = dict(nxt)
+                cur_folio = str(cur_data.get("folio_os") or cur_data.get("folio") or cur_folio).strip()
+                cur_os_id = int(cur_data.get("id") or 0)
+                cur_cli_id = int(cur_data.get("id_cliente") or cur_cli_id)
+                continue
+            return accepted_any
+
+        if (
+            folio_base.startswith("OSOI-")
+            or tipo_doc_upper == "OSOI"
+            or "OSOI" in tipo_srv_upper
+            or ("INDICADOR" in tipo_srv_upper and any(k in tipo_srv_upper for k in ("REVISION", "OBSERVACION", "DIAGNOSTICO")))
+        ):
+            from ui.dialogs.osoi_digital_dialog import OsoiDigitalDialog
+            dlg_osoi = OsoiDigitalDialog(
+                os_id      = cur_os_id,
+                folio      = cur_folio,
+                orden_data = cur_data,
+                parent     = parent,
+            )
+            return (dlg_osoi.exec() == QDialog.DialogCode.Accepted) or accepted_any
+
+        if (
+            folio_base.startswith("OSOCS-")
+            or tipo_doc_upper == "OSOCS"
+            or "OSOCS" in tipo_srv_upper
+            or ("CAJA" in tipo_srv_upper and "SUMADORA" in tipo_srv_upper)
+        ):
+            from ui.dialogs.osocs_digital_dialog import OsocsDigitalDialog
+            dlg_osocs = OsocsDigitalDialog(
+                os_id      = cur_os_id,
+                folio      = cur_folio,
+                orden_data = cur_data,
+                parent     = parent,
+            )
+            return (dlg_osocs.exec() == QDialog.DialogCode.Accepted) or accepted_any
+
+        if (
+            folio_base.startswith("OSOCC-")
+            or tipo_doc_upper == "OSOCC"
+            or "OSOCC" in tipo_srv_upper
+            or ("OBSERVACION" in tipo_srv_upper and "CELDA" in tipo_srv_upper)
+            or ("DIAGNOSTICO" in tipo_srv_upper and "CELDA" in tipo_srv_upper)
+        ):
+            from ui.dialogs.osocc_digital_dialog import OsoccDigitalDialog
+            dlg_osocc = OsoccDigitalDialog(
+                os_id      = cur_os_id,
+                folio      = cur_folio,
+                orden_data = cur_data,
+                parent     = parent,
+            )
+            return (dlg_osocc.exec() == QDialog.DialogCode.Accepted) or accepted_any
+
+        if folio_base.startswith("OSOB-") or tipo_doc_upper == "OSOB" or "OSOB" in tipo_srv_upper or "OBSERVACION" in tipo_srv_upper or ("INSPECCION" in tipo_srv_upper and "BASCULA" in tipo_srv_upper):
+            from ui.dialogs.osob_digital_dialog import OsobDigitalDialog
+            dlg_osob = OsobDigitalDialog(
+                os_id      = cur_os_id,
+                folio      = cur_folio,
+                orden_data = cur_data,
+                parent     = parent,
+            )
+            return (dlg_osob.exec() == QDialog.DialogCode.Accepted) or accepted_any
+
+        dlg = DigitalServiceDialog(
+            folio_os   = cur_folio,
+            os_data    = cur_data,
+            os_id      = cur_os_id,
+            id_cliente = cur_cli_id,
             parent     = parent,
         )
-        return dlg_osoi.exec() == QDialog.DialogCode.Accepted
-
-    if (
-        folio_base.startswith("OSOCS-")
-        or tipo_doc_upper == "OSOCS"
-        or "OSOCS" in tipo_srv_upper
-        or ("CAJA" in tipo_srv_upper and "SUMADORA" in tipo_srv_upper)
-    ):
-        from ui.dialogs.osocs_digital_dialog import OsocsDigitalDialog
-        dlg_osocs = OsocsDigitalDialog(
-            os_id      = os_id,
-            folio      = folio_os,
-            orden_data = os_data or {},
-            parent     = parent,
-        )
-        return dlg_osocs.exec() == QDialog.DialogCode.Accepted
-
-    if (
-        folio_base.startswith("OSOCC-")
-        or tipo_doc_upper == "OSOCC"
-        or "OSOCC" in tipo_srv_upper
-        or ("OBSERVACION" in tipo_srv_upper and "CELDA" in tipo_srv_upper)
-        or ("DIAGNOSTICO" in tipo_srv_upper and "CELDA" in tipo_srv_upper)
-    ):
-        from ui.dialogs.osocc_digital_dialog import OsoccDigitalDialog
-        dlg_osocc = OsoccDigitalDialog(
-            os_id      = os_id,
-            folio      = folio_os,
-            orden_data = os_data or {},
-            parent     = parent,
-        )
-        return dlg_osocc.exec() == QDialog.DialogCode.Accepted
-
-    if folio_base.startswith("OSOB-") or tipo_doc_upper == "OSOB" or "OSOB" in tipo_srv_upper or "OBSERVACION" in tipo_srv_upper or ("INSPECCION" in tipo_srv_upper and "BASCULA" in tipo_srv_upper):
-        from ui.dialogs.osob_digital_dialog import OsobDigitalDialog
-        dlg_osob = OsobDigitalDialog(
-            os_id      = os_id,
-            folio      = folio_os,
-            orden_data = os_data or {},
-            parent     = parent,
-        )
-        return dlg_osob.exec() == QDialog.DialogCode.Accepted
-
-    dlg = DigitalServiceDialog(
-        folio_os   = folio_os,
-        os_data    = os_data or {},
-        os_id      = os_id,
-        id_cliente = id_cliente,
-        parent     = parent,
-    )
-    return dlg.exec() == QDialog.DialogCode.Accepted
+        return (dlg.exec() == QDialog.DialogCode.Accepted) or accepted_any
 

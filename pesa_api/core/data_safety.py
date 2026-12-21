@@ -573,11 +573,22 @@ def _build_os_data_for_regen(
 
         for key in (
             "partidas",
+            "refacciones",
+            "items",
             "celdas",
             "motivo_no_excentricidad",
             "excentricidad_icono",
             "excentricidad_otro_especificacion",
             "observaciones",
+            "observaciones_tecnico",
+            "observaciones_generales",
+            "notas",
+            "notas_remision",
+            "comentarios",
+            "texto_remision",
+            "nombre_receptor",
+            "puesto_receptor",
+            "folio_rma",
             "dictamen",
             "numero_cca",
             "numero_dve",
@@ -688,16 +699,35 @@ def _build_os_data_for_regen(
         merged["tipo_servicio"] = merged["tipo_servicio_nombre"]
     if not clean_non_empty_str(merged.get("tipo_instrumento")) and clean_non_empty_str(merged.get("tipo_instrumento_nombre")):
         merged["tipo_instrumento"] = merged["tipo_instrumento_nombre"]
-    if not clean_non_empty_str(merged.get("nombre_ing")) and clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre")):
-        nom_c = clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre"))
+    if not clean_non_empty_str(merged.get("nombre_ing")) and clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre") or merged.get("nombre_receptor")):
+        nom_c = clean_non_empty_str(merged.get("nombre_cliente_firma") or merged.get("firma_cliente_nombre") or merged.get("nombre_receptor"))
         merged["nombre_ing"] = nom_c
         merged["firma_cliente_nombre"] = nom_c
-    if not clean_non_empty_str(merged.get("puesto_ing")) and clean_non_empty_str(merged.get("puesto_cliente_firma")):
-        merged["puesto_ing"] = merged["puesto_cliente_firma"]
+    if not clean_non_empty_str(merged.get("puesto_ing")) and clean_non_empty_str(merged.get("puesto_cliente_firma") or merged.get("puesto_receptor")):
+        merged["puesto_ing"] = merged.get("puesto_cliente_firma") or merged.get("puesto_receptor")
     if merged.get("div_minima") in (None, "") and merged.get("division_minima") not in (None, ""):
         merged["div_minima"] = merged["division_minima"]
     if merged.get("alcance_max") in (None, "") and merged.get("capacidad_maxima") not in (None, ""):
         merged["alcance_max"] = merged["capacidad_maxima"]
+
+    _fol_chk = clean_non_empty_str(merged.get("folio_os") or merged.get("folio") or merged.get("folio_rma")).upper()
+    if _fol_chk.startswith(("RMA-", "ENT-RMA-")) or str(merged.get("tipo_documento") or "").strip().upper() == "RMA":
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            _rma_norm = normalizar_datos_rma(merged)
+            if _rma_norm.get("observaciones"):
+                merged["observaciones"] = _rma_norm["observaciones"]
+            if _rma_norm.get("partidas"):
+                merged["partidas"] = _rma_norm["partidas"]
+                merged["refacciones"] = _rma_norm["refacciones"]
+                merged["items"] = _rma_norm["items"]
+            if _rma_norm.get("nombre_receptor") and not clean_non_empty_str(merged.get("nombre_receptor")):
+                merged["nombre_receptor"] = _rma_norm["nombre_receptor"]
+            if _rma_norm.get("puesto_receptor") and not clean_non_empty_str(merged.get("puesto_receptor")):
+                merged["puesto_receptor"] = _rma_norm["puesto_receptor"]
+            merged["folio_rma"] = clean_non_empty_str(merged.get("folio_rma") or merged.get("folio_os") or merged.get("folio"))
+        except Exception:
+            pass
 
     return merged, rep, exc, exac
 
@@ -765,7 +795,7 @@ def regenerar_pdf_en_memoria_solo_lectura(
                 gen_path = LPPdfGenerator().generate(os_data=merged, output_path=out_path, force=True)
             elif folio_base.startswith("RMA-"):
                 from services.rma_pdf_generator import RmaPdfGenerator
-                gen_path = RmaPdfGenerator().generate(os_data=merged, output_path=out_path, force=True)
+                gen_path = RmaPdfGenerator().generate(rma_data=merged, output_path=out_path, force=True)
             elif folio_base.startswith("RE-"):
                 from services.re_pdf_generator import RePdfGenerator
                 gen_path = RePdfGenerator().generate(os_data=merged, output_path=out_path, force=True, digital=tiene_firmas)

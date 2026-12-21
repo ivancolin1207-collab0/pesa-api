@@ -168,7 +168,11 @@ class OSCompleta(BaseModel):
     celdas_json:           Optional[Union[str, List[Any]]] = None
     partidas:              Optional[Union[List[dict], List[Any], str, Any]] = None
     refacciones:           Optional[Union[List[dict], List[Any], str, Any]] = None
+    items:                 Optional[Union[List[dict], List[Any], str, Any]] = None
+    nombre_receptor:       Optional[str]   = None
+    puesto_receptor:       Optional[str]   = None
     tipo_documento:        Optional[str]   = None
+    orden_en_lote:         Optional[int]   = None
     pdf_url:               Optional[str]   = None
     # Campos Offline-First v2
     pdf_b64:               Optional[str]   = None   # PDF en Base64 subido por la tablet
@@ -240,6 +244,13 @@ class PushPayload(BaseModel):
 
     # Datos editables en campo
     observaciones:      Optional[str] = None
+    observaciones_tecnico: Optional[str] = None
+    notas:              Optional[str] = None
+    partidas:           Optional[Any] = None
+    refacciones:        Optional[Any] = None
+    items:              Optional[Any] = None
+    nombre_receptor:    Optional[str] = None
+    puesto_receptor:    Optional[str] = None
     valor_repetibilidad: Optional[float] = None
     valor_excentricidad: Optional[float] = None
     clase_exactitud_codigo: Optional[str] = None
@@ -642,6 +653,7 @@ async def sync_pull(
             COALESCE(os.updated_at, NOW())          AS updated_at,
             COALESCE(os.id_lote, '')                AS id_lote,
             COALESCE(os.rango_lote, '')             AS rango_lote,
+            os.orden_en_lote                        AS orden_en_lote,
             COALESCE(
                 cl.razon_social,
                 NULLIF(TRIM(os.cliente), ''),
@@ -1058,8 +1070,28 @@ async def sync_pull(
                 d["pts_exactitud"] = d.get("pts_exactitud") or d.get("puntos_exactitud") or 5
                 d["num_enlaces_sustitucion"] = d.get("num_enlaces_sustitucion") or d.get("cantidad_enlaces")
                 d["num_enlaces"] = d.get("num_enlaces") or d.get("cantidad_enlaces")
+                if (
+                    str(d.get("tipo_documento") or "").strip().upper() == "RMA"
+                    or folio.upper().startswith(("RMA-", "ENT-RMA-"))
+                ):
+                    try:
+                        from services.rma_utils import normalizar_datos_rma
+                        _rma_pull = normalizar_datos_rma(d)
+                        if _rma_pull.get("observaciones"):
+                            d["observaciones"] = _rma_pull["observaciones"]
+                        if _rma_pull.get("partidas"):
+                            partidas_list = _rma_pull["partidas"]
+                        if _rma_pull.get("nombre_receptor") and not d.get("nombre_receptor"):
+                            d["nombre_receptor"] = _rma_pull["nombre_receptor"]
+                        if _rma_pull.get("puesto_receptor") and not d.get("puesto_receptor"):
+                            d["puesto_receptor"] = _rma_pull["puesto_receptor"]
+                        if _rma_pull.get("datos_tecnicos_json"):
+                            d["datos_tecnicos_json"] = json.dumps(_rma_pull["datos_tecnicos_json"], ensure_ascii=False)
+                    except Exception:
+                        pass
                 d["partidas"] = partidas_list
                 d["refacciones"] = partidas_list
+                d["items"] = partidas_list
 
                 raw_fec_mail = d.pop("fecha_envio_correo_raw", None) or d.get("fecha_envio_email")
                 fec_mail_local = formatear_fecha_hora_mexico(raw_fec_mail)
@@ -1120,7 +1152,7 @@ async def sync_push(
                    id_tecnico, id_tipo_servicio, id_clase_exactitud,
                    tecnico_recaba_firma_id,
                    COALESCE(pendiente_firma, FALSE) AS pendiente_firma,
-                   tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+                   tipo_documento, modalidad, observaciones, marca, modelo, ns, id_equipo, ubicacion,
                    alcance_max, capacidad_maxima, div_minima, division_minima,
                    celda_a_marca, celda_a_modelo, celda_a_capacidad, datos_tecnicos_json,
                    firmado_at,
@@ -1339,13 +1371,13 @@ async def sync_push(
                         pass
 
         # Sanitización estricta NEVER-WIPE: "" / "{}" / "null" jamás sobrescriben valores guardados
-        obs_eff = clean_non_empty_str(payload.observaciones)
+        obs_eff = clean_non_empty_str(payload.observaciones or payload.observaciones_tecnico or payload.notas)
         dic_eff = clean_non_empty_str(payload.dictamen)
         f_tec_eff = clean_non_empty_b64(firma_tec_eff)
         f_cli_eff = clean_non_empty_b64(payload.firma_cliente)
         pdf_b64_eff = clean_non_empty_b64(payload.pdf_b64)
-        nom_ing_eff = clean_non_empty_str(payload.nombre_ing or payload.firma_cliente_nombre)
-        pto_ing_eff = clean_non_empty_str(payload.puesto_ing)
+        nom_ing_eff = clean_non_empty_str(payload.nombre_ing or payload.firma_cliente_nombre or payload.nombre_receptor)
+        pto_ing_eff = clean_non_empty_str(payload.puesto_ing or payload.puesto_receptor)
         corr_cli_eff = clean_non_empty_str(payload.correo_cliente)
         mod_eff = clean_non_empty_str(payload.modalidad)
         marca_eff = clean_non_empty_str(payload.marca)
@@ -1354,6 +1386,28 @@ async def sync_push(
         ubic_eff = clean_non_empty_str(payload.ubicacion)
         id_eq_eff = clean_non_empty_str(effective_id_equipo)
         uni_eff = clean_non_empty_str(payload.unidad_medida)
+
+        _payload_dump = payload.model_dump()
+        _es_rma_push = (
+            str(payload.folio_os or "").strip().upper().startswith(("RMA-", "ENT-RMA-"))
+            or str(row.get("tipo_documento") or "").strip().upper() == "RMA"
+            or any(_payload_dump.get(k) not in (None, "", []) for k in ("partidas", "refacciones", "items", "observaciones_tecnico", "notas"))
+        )
+        _dt_incoming_push = payload.datos_tecnicos_json or payload.datos_captura
+        if _es_rma_push:
+            try:
+                from services.rma_utils import normalizar_datos_rma
+                _rma_push = normalizar_datos_rma(_payload_dump, existente=dict(row))
+                if _rma_push.get("observaciones"):
+                    obs_eff = _rma_push["observaciones"]
+                if not nom_ing_eff and _rma_push.get("nombre_receptor"):
+                    nom_ing_eff = _rma_push["nombre_receptor"]
+                if not pto_ing_eff and _rma_push.get("puesto_receptor"):
+                    pto_ing_eff = _rma_push["puesto_receptor"]
+                if _rma_push.get("datos_tecnicos_json"):
+                    _dt_incoming_push = _rma_push["datos_tecnicos_json"]
+            except Exception:
+                pass
 
         # Actualizar OS en el servidor
         # [FIX] Primer intento con sync_version, sync_at, device_id, pdf_b64, unidad_medida.
@@ -1534,7 +1588,7 @@ async def sync_push(
         # Actualizar datos_tecnicos_json con regla estricta NEVER-WIPE ("{}" o "[]" jamás borra mediciones)
         dt_merged_str = merge_datos_json_never_wipe(
             row.get("datos_tecnicos_json"),
-            payload.datos_tecnicos_json or payload.datos_captura,
+            _dt_incoming_push,
         )
         if dt_merged_str:
             try:

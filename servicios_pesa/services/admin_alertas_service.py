@@ -263,11 +263,16 @@ def _folio_sort_key(folio: str) -> tuple[str, int, str]:
 
 
 def _resumir_folios(folios: Sequence[str]) -> str:
-    clean = sorted({str(f).strip() for f in folios if str(f or "").strip()}, key=_folio_sort_key)
+    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+
+    clean = ordenar_folios_lote(list({str(f).strip() for f in folios if str(f or "").strip()}))
     if not clean:
         return ""
     if len(clean) == 1:
         return clean[0]
+    res = formatear_resumen_lote(clean)
+    if res.get("es_lote_mixto"):
+        return res.get("folios_resumen") or ", ".join(clean)
     if len(clean) <= 3:
         return ", ".join(clean)
     return f"{clean[0]} al {clean[-1]}"
@@ -328,10 +333,12 @@ def construir_alertas_os_sin_enviar(
     tecnicos_set: set[str] = set()
 
     for gkey, members in grupos.items():
-        members_sorted = sorted(members, key=lambda x: _folio_sort_key(x["_folio"]))
+        from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+        members_sorted = ordenar_folios_lote(members)
         first = members_sorted[0]
         id_lote = first.get("_id_lote") or ""
         folios = [m["_folio"] for m in members_sorted]
+        res_alert_lote = formatear_resumen_lote(folios)
 
         lote_meta = (lote_totales or {}).get(id_lote, {}) if id_lote else {}
         total_en_lote = int(lote_meta.get("total") or len(folios))
@@ -399,9 +406,11 @@ def construir_alertas_os_sin_enviar(
         items_pre_tecnico.append({
             "key": gkey,
             "tipo": tipo,
+            "es_lote_mixto": bool(res_alert_lote.get("es_lote_mixto")),
+            "desglose_tipos": res_alert_lote.get("desglose_tipos") or "",
             "id_lote": id_lote or None,
             "folios": folios,
-            "folios_resumen": _resumir_folios(folios),
+            "folios_resumen": res_alert_lote.get("folios_resumen") or _resumir_folios(folios),
             "total_en_lote": total_en_lote,
             "concluidas_sin_enviar": len(folios),
             "faltan_por_cerrar": faltan_por_cerrar,

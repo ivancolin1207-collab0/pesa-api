@@ -1787,6 +1787,20 @@ def open_tablet_form(
     Uso desde dashboard:
         completado = open_tablet_form(folio_os="OS-2025-001", os_data={...}, parent=self)
     """
+    fol_up = str(folio_os or (os_data or {}).get("folio_os") or (os_data or {}).get("folio") or "").strip().upper()
+    fol_base = fol_up[4:] if fol_up.startswith("ENT-") else fol_up
+    td_up = str((os_data or {}).get("tipo_documento") or "").strip().upper()
+    ts_up = str((os_data or {}).get("tipo_servicio") or "").strip().upper().replace("Á", "A").replace("Ó", "O")
+    if fol_base.startswith("RMA-") or td_up == "RMA" or "REMISION DE MATERIAL" in ts_up or "ENTREGA REFACCIONES" in ts_up:
+        from ui.dialogs.rma_digital_dialog import RmaDigitalDialog
+        dlg_rma = RmaDigitalDialog(
+            os_id=os_id,
+            folio=folio_os,
+            orden_data=os_data or {},
+            parent=parent,
+        )
+        return dlg_rma.exec() == QDialog.DialogCode.Accepted
+
     dlg = TomDigitalDialog(
         folio_os=folio_os,
         os_data=os_data,

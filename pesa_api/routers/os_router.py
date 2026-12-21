@@ -679,7 +679,7 @@ async def upload_pdf_tablet_os(
     row = await db.fetchrow(
         """
         SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
-               tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+               tipo_documento, modalidad, observaciones, marca, modelo, ns, id_equipo, ubicacion,
                alcance_max, capacidad_maxima, div_minima, division_minima,
                celda_a_marca, celda_a_modelo, celda_a_capacidad,
                datos_tecnicos_json, COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento,
@@ -876,43 +876,64 @@ async def upload_pdf_tablet_os(
             if es_recabador_up and row.get("firma_tecnico_actual"):
                 firma_tec_p = None
             recab_por_p = (str(p.get("firma_recabada_por") or "").strip() or recabada_por_up or None)
+
+            obs_up_os = str(p.get("observaciones") or "").strip() or None
+            nom_ing_os = str(p.get("nombre_ing") or p.get("firma_cliente_nombre") or p.get("nombre_receptor") or "").strip() or None
+            pto_ing_os = str(p.get("puesto_ing") or p.get("puesto_receptor") or "").strip() or None
+            dt_src_os = p.get("datos_tecnicos_json")
+            if actual_folio.upper().startswith(("RMA-", "ENT-RMA-")) or any(
+                k in p for k in ("partidas", "refacciones", "items", "observaciones_tecnico", "notas")
+            ):
+                try:
+                    from services.rma_utils import normalizar_datos_rma
+                    _rma_o = normalizar_datos_rma(p, existente=dict(row))
+                    if _rma_o.get("observaciones"):
+                        obs_up_os = _rma_o["observaciones"]
+                    if not nom_ing_os and _rma_o.get("nombre_receptor"):
+                        nom_ing_os = _rma_o["nombre_receptor"]
+                    if not pto_ing_os and _rma_o.get("puesto_receptor"):
+                        pto_ing_os = _rma_o["puesto_receptor"]
+                    if _rma_o.get("datos_tecnicos_json"):
+                        dt_src_os = _rma_o["datos_tecnicos_json"]
+                except Exception:
+                    pass
+
             await db.execute(
                 """
                 UPDATE ordenes_servicio SET
-                    observaciones        = COALESCE($1, observaciones),
-                    dictamen             = COALESCE($2, dictamen),
-                    firma_tecnico        = COALESCE($3, firma_tecnico),
-                    firma_tecnico_b64    = COALESCE($3, firma_tecnico_b64),
-                    firma_cliente        = COALESCE($4, firma_cliente),
-                    firma_cliente_b64    = COALESCE($4, firma_cliente_b64),
-                    nombre_ing           = COALESCE($5, nombre_ing),
-                    puesto_ing           = COALESCE($6, puesto_ing),
-                    firma_cliente_nombre = COALESCE($5, firma_cliente_nombre),
-                    unidad_medida        = COALESCE($7, unidad_medida),
-                    marca                = COALESCE($9, marca),
-                    modelo               = COALESCE($10, modelo),
-                    id_equipo            = COALESCE($11, id_equipo),
-                    indicador_id         = COALESCE($11, indicador_id),
-                    ns                   = COALESCE($12, ns),
-                    ubicacion            = COALESCE($13, ubicacion),
-                    numero_cca           = COALESCE($14, numero_cca),
-                    numero_dve           = COALESCE($15, numero_dve),
+                    observaciones        = COALESCE(NULLIF(TRIM($1), ''), observaciones),
+                    dictamen             = COALESCE(NULLIF(TRIM($2), ''), dictamen),
+                    firma_tecnico        = COALESCE(NULLIF(TRIM($3), ''), firma_tecnico),
+                    firma_tecnico_b64    = COALESCE(NULLIF(TRIM($3), ''), firma_tecnico_b64),
+                    firma_cliente        = COALESCE(NULLIF(TRIM($4), ''), firma_cliente),
+                    firma_cliente_b64    = COALESCE(NULLIF(TRIM($4), ''), firma_cliente_b64),
+                    nombre_ing           = COALESCE(NULLIF(TRIM($5), ''), nombre_ing),
+                    puesto_ing           = COALESCE(NULLIF(TRIM($6), ''), puesto_ing),
+                    firma_cliente_nombre = COALESCE(NULLIF(TRIM($5), ''), firma_cliente_nombre),
+                    unidad_medida        = COALESCE(NULLIF(TRIM($7), ''), unidad_medida),
+                    marca                = COALESCE(NULLIF(TRIM($9), ''), marca),
+                    modelo               = COALESCE(NULLIF(TRIM($10), ''), modelo),
+                    id_equipo            = COALESCE(NULLIF(TRIM($11), ''), id_equipo),
+                    indicador_id         = COALESCE(NULLIF(TRIM($11), ''), indicador_id),
+                    ns                   = COALESCE(NULLIF(TRIM($12), ''), ns),
+                    ubicacion            = COALESCE(NULLIF(TRIM($13), ''), ubicacion),
+                    numero_cca           = COALESCE(NULLIF(TRIM($14), ''), numero_cca),
+                    numero_dve           = COALESCE(NULLIF(TRIM($15), ''), numero_dve),
                     pendiente_firma      = FALSE,
-                    firma_recabada_por   = COALESCE($16, firma_recabada_por)
+                    firma_recabada_por   = COALESCE(NULLIF(TRIM($16), ''), firma_recabada_por)
                 WHERE id = $8
                 """,
-                p.get("observaciones"), p.get("dictamen"),
+                obs_up_os, p.get("dictamen"),
                 firma_tec_p, p.get("firma_cliente"),
-                p.get("nombre_ing") or p.get("firma_cliente_nombre"), p.get("puesto_ing"),
+                nom_ing_os, pto_ing_os,
                 p.get("unidad_medida"), actual_id,
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
                 recab_por_p,
             )
-            if p.get("datos_tecnicos_json") or p:
+            dt_merged_os = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_os)
+            if dt_merged_os:
                 try:
-                    dt_src = p.get("datos_tecnicos_json") or p
-                    dt_str = json.dumps(dt_src, ensure_ascii=False) if isinstance(dt_src, dict) else str(dt_src)
-                    await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
+                    await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = COALESCE(NULLIF(TRIM($1), ''), datos_tecnicos_json) WHERE id = $2", dt_merged_os, actual_id)
                 except Exception as e_dt:
                     logger.warning("[UPLOAD-PDF OS] No se pudo guardar datos_tecnicos_json: %s", e_dt)
             if any(v is not None for v in (cap_num_up, div_num_up, celda_m_up, celda_mod_up, celda_cap_up, celda_cant_up)):
@@ -1045,7 +1066,7 @@ async def sync_data_os(
     row = await db.fetchrow(
         """
         SELECT id, folio_os, id_tecnico, tecnico_recaba_firma_id,
-               tipo_documento, modalidad, marca, modelo, ns, id_equipo, ubicacion,
+               tipo_documento, modalidad, observaciones, marca, modelo, ns, id_equipo, ubicacion,
                alcance_max, capacidad_maxima, div_minima, division_minima,
                celda_a_marca, celda_a_modelo, celda_a_capacidad,
                datos_tecnicos_json, COALESCE(es_entrenamiento, FALSE) AS es_entrenamiento,
@@ -1094,6 +1115,27 @@ async def sync_data_os(
     actual_id = row["id"]
     actual_folio = row["folio_os"]
 
+    obs_sd = str(payload.get("observaciones") or payload.get("observaciones_tecnico") or payload.get("notas") or "").strip() or None
+    nom_sd = str(payload.get("nombre_ing") or payload.get("firma_cliente_nombre") or payload.get("nombre_receptor") or "").strip() or None
+    pto_sd = str(payload.get("puesto_ing") or payload.get("puesto_receptor") or "").strip() or None
+    dt_src_sd = payload.get("datos_tecnicos_json")
+    if actual_folio.upper().startswith(("RMA-", "ENT-RMA-")) or any(
+        k in payload for k in ("partidas", "refacciones", "items", "observaciones_tecnico", "notas")
+    ):
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            _rma_sd = normalizar_datos_rma(payload, existente=dict(row))
+            if _rma_sd.get("observaciones"):
+                obs_sd = _rma_sd["observaciones"]
+            if not nom_sd and _rma_sd.get("nombre_receptor"):
+                nom_sd = _rma_sd["nombre_receptor"]
+            if not pto_sd and _rma_sd.get("puesto_receptor"):
+                pto_sd = _rma_sd["puesto_receptor"]
+            if _rma_sd.get("datos_tecnicos_json"):
+                dt_src_sd = _rma_sd["datos_tecnicos_json"]
+        except Exception:
+            pass
+
     await db.execute(
         """
         UPDATE ordenes_servicio SET
@@ -1101,16 +1143,16 @@ async def sync_data_os(
             estatus              = CASE WHEN $1 = 'PENDIENTE_FIRMA' THEN 'Pendiente de Firma' ELSE estatus END,
             pendiente_firma      = CASE WHEN $1 = 'PENDIENTE_FIRMA' THEN TRUE ELSE FALSE END,
             firma_recabada_por   = COALESCE($10, firma_recabada_por),
-            observaciones        = COALESCE($2, observaciones),
-            dictamen             = COALESCE($3, dictamen),
-            firma_tecnico        = COALESCE($4, firma_tecnico),
-            firma_tecnico_b64    = COALESCE($4, firma_tecnico_b64),
-            firma_cliente        = COALESCE($5, firma_cliente),
-            firma_cliente_b64    = COALESCE($5, firma_cliente_b64),
-            nombre_ing           = COALESCE($6, nombre_ing),
-            puesto_ing           = COALESCE($7, puesto_ing),
-            firma_cliente_nombre = COALESCE($6, firma_cliente_nombre),
-            unidad_medida        = COALESCE($8, unidad_medida),
+            observaciones        = COALESCE(NULLIF(TRIM($2), ''), observaciones),
+            dictamen             = COALESCE(NULLIF(TRIM($3), ''), dictamen),
+            firma_tecnico        = COALESCE(NULLIF(TRIM($4), ''), firma_tecnico),
+            firma_tecnico_b64    = COALESCE(NULLIF(TRIM($4), ''), firma_tecnico_b64),
+            firma_cliente        = COALESCE(NULLIF(TRIM($5), ''), firma_cliente),
+            firma_cliente_b64    = COALESCE(NULLIF(TRIM($5), ''), firma_cliente_b64),
+            nombre_ing           = COALESCE(NULLIF(TRIM($6), ''), nombre_ing),
+            puesto_ing           = COALESCE(NULLIF(TRIM($7), ''), puesto_ing),
+            firma_cliente_nombre = COALESCE(NULLIF(TRIM($6), ''), firma_cliente_nombre),
+            unidad_medida        = COALESCE(NULLIF(TRIM($8), ''), unidad_medida),
             sync_check_status    = CASE WHEN $11 THEN 'RECIBIDA_TABLET' ELSE 'SUBIDA_SERVIDOR' END,
             fecha_subida_servidor = CASE WHEN $11 THEN fecha_subida_servidor ELSE NOW() END,
             sync_status          = 'SINCRONIZADO',
@@ -1119,22 +1161,25 @@ async def sync_data_os(
         WHERE id = $9
         """,
         estado_final,
-        payload.get("observaciones"),
+        obs_sd,
         payload.get("dictamen"),
         firma_tec_sd,
         payload.get("firma_cliente"),
-        payload.get("nombre_ing") or payload.get("firma_cliente_nombre"),
-        payload.get("puesto_ing"),
+        nom_sd,
+        pto_sd,
         payload.get("unidad_medida"),
         actual_id,
         recabada_por_sd,
         es_pend_firma_sd,
     )
 
-    if payload.get("datos_tecnicos_json"):
+    dt_merged_sd = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_sd)
+    if dt_merged_sd:
         try:
-            dt_str = json.dumps(payload["datos_tecnicos_json"], ensure_ascii=False) if isinstance(payload["datos_tecnicos_json"], dict) else str(payload["datos_tecnicos_json"])
-            await db.execute("UPDATE ordenes_servicio SET datos_tecnicos_json = $1 WHERE id = $2", dt_str, actual_id)
+            await db.execute(
+                "UPDATE ordenes_servicio SET datos_tecnicos_json = COALESCE(NULLIF(TRIM($1), ''), datos_tecnicos_json) WHERE id = $2",
+                dt_merged_sd, actual_id,
+            )
         except Exception as e_dt_sd:
             logger.warning("[SYNC DATA] No se pudo guardar datos_tecnicos_json: %s", e_dt_sd)
 

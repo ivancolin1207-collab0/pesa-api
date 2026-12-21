@@ -341,6 +341,7 @@ async def get_desktop_dashboard(
                     WHEN os.folio_os ~* '^(ENT-)?OSOCS-' THEN 'Revisión Caja Sumadora'
                     WHEN os.folio_os ~* '^(ENT-)?OSOCC-' THEN 'Observaciones Celda'
                     WHEN os.folio_os ~* '^(ENT-)?OSOB-' THEN 'Observaciones'
+                    WHEN os.folio_os ~* '^(ENT-)?RMA-' THEN 'Remisión de Material'
                     ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
                 END AS tipo_servicio_final,
                 COALESCE(os.modalidad, '') AS modalidad,
@@ -591,6 +592,27 @@ async def get_desktop_orden(
     d = _row_to_dict(row)
     for big in ("pdf_base64", "pdf_b64"):
         d.pop(big, None)
+    if (
+        str(d.get("tipo_documento") or "").strip().upper() == "RMA"
+        or str(d.get("folio_os") or "").strip().upper().startswith(("RMA-", "ENT-RMA-"))
+    ):
+        try:
+            from services.rma_utils import normalizar_datos_rma
+            _rma_d = normalizar_datos_rma(d)
+            if _rma_d.get("observaciones"):
+                d["observaciones"] = _rma_d["observaciones"]
+            d["partidas"] = _rma_d.get("partidas") or []
+            d["refacciones"] = d["partidas"]
+            d["items"] = d["partidas"]
+            if _rma_d.get("nombre_receptor") and not d.get("nombre_receptor"):
+                d["nombre_receptor"] = _rma_d["nombre_receptor"]
+            if _rma_d.get("puesto_receptor") and not d.get("puesto_receptor"):
+                d["puesto_receptor"] = _rma_d["puesto_receptor"]
+            if _rma_d.get("datos_tecnicos_json"):
+                import json as _json_dr
+                d["datos_tecnicos_json"] = _json_dr.dumps(_rma_d["datos_tecnicos_json"], ensure_ascii=False)
+        except Exception:
+            pass
     res_f = calcular_resumen_fechas(
         d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
         d.get("firmado_at"),

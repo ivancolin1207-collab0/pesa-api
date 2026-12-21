@@ -10,9 +10,37 @@ import '../services/sync_service.dart';
 import '../services/tipo_servicio_rules.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/lote_format_helper.dart';
+import '../utils/rma_helper.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/equipo_expediente_widgets.dart';
+
+class _RmaPartidaDraft {
+  final TextEditingController cantCtrl = TextEditingController(text: '1');
+  final TextEditingController parteCtrl = TextEditingController();
+  final TextEditingController descCtrl = TextEditingController();
+  final TextEditingController serieCtrl = TextEditingController();
+
+  void dispose() {
+    cantCtrl.dispose();
+    parteCtrl.dispose();
+    descCtrl.dispose();
+    serieCtrl.dispose();
+  }
+
+  Map<String, dynamic> toMap() {
+    final c = cantCtrl.text.trim();
+    return {
+      'cantidad': int.tryParse(c) ?? (c.isNotEmpty ? c : '1'),
+      'no_parte': parteCtrl.text.trim(),
+      'numero_parte': parteCtrl.text.trim(),
+      'descripcion': descCtrl.text.trim(),
+      'serie': serieCtrl.text.trim(),
+      'numero_serie': serieCtrl.text.trim(),
+    };
+  }
+}
 
 class _InstrumentoDraft {
   bool expanded = true;
@@ -304,9 +332,28 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   String _tipoDoc = 'OS';
   String _obsSubtipo = 'OSOB';
   bool _modoEntrenamiento = false;
+  bool _modoLoteMixto = false;
+  final Map<String, int> _mixCounts = <String, int>{
+    for (final p in kDocPrefixOrder) p: 0,
+  };
+  final List<_RmaPartidaDraft> _rmaPartidas = [_RmaPartidaDraft()];
 
   bool get _esCualquierObs => const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(_tipoDoc);
   bool get _esMultiObs => const {'OSOCC', 'OSOI', 'OSOCS'}.contains(_tipoDoc);
+  int get _mixTotal => _mixCounts.values.fold<int>(0, (s, v) => s + v);
+  bool get _mixHasOs => _modoLoteMixto ? ((_mixCounts['OS'] ?? 0) > 0) : (_tipoDoc == 'OS');
+  bool get _mixHasRma => _modoLoteMixto ? ((_mixCounts['RMA'] ?? 0) > 0) : (_tipoDoc == 'RMA');
+  bool get _mixHasMultiObs => _modoLoteMixto
+      ? (((_mixCounts['OSOCC'] ?? 0) + (_mixCounts['OSOI'] ?? 0) + (_mixCounts['OSOCS'] ?? 0)) > 0)
+      : _esMultiObs;
+  bool get _mixHasEquipos => _modoLoteMixto
+      ? (((_mixCounts['OS'] ?? 0) + (_mixCounts['OSOB'] ?? 0) + (_mixCounts['OSOCC'] ?? 0)) > 0)
+      : !const {'RMA', 'LP', 'LV', 'OSOI', 'OSOCS'}.contains(_tipoDoc);
+  bool get _esSoloStockElegible => _modoLoteMixto
+      ? (_mixTotal > 0 &&
+          _mixCounts.entries.every((e) => e.value == 0 || const {'OSOCC', 'OSOI', 'OSOCS'}.contains(e.key)) &&
+          _osoccDestino == 'Stock')
+      : (_esMultiObs && _osoccDestino == 'Stock');
 
   bool get _esAdminActual => AuthService.usuarioActual?.isAdmin == true;
 
@@ -387,7 +434,42 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     for (final eq in _equipos) {
       eq.dispose();
     }
+    for (final rp in _rmaPartidas) {
+      rp.dispose();
+    }
     super.dispose();
+  }
+
+  void _syncEquiposMix() {
+    if (!_modoLoteMixto) return;
+    final needed = ((_mixCounts['OS'] ?? 0) + (_mixCounts['OSOB'] ?? 0) + (_mixCounts['OSOCC'] ?? 0)).clamp(1, 50);
+    while (_equipos.length < needed) {
+      _equipos.add(_InstrumentoDraft());
+    }
+    while (_equipos.length > needed) {
+      final removed = _equipos.removeLast();
+      removed.dispose();
+    }
+  }
+
+  void _setMixCount(String code, int nextVal) {
+    final otros = _mixCounts.entries
+        .where((e) => e.key != code)
+        .fold<int>(0, (s, e) => s + e.value);
+    final capped = nextVal.clamp(0, (50 - otros).clamp(0, 20));
+    setState(() {
+      _mixCounts[code] = capped;
+      _syncEquiposMix();
+    });
+  }
+
+  void _applyMixPreset(Map<String, int> preset) {
+    setState(() {
+      for (final k in _mixCounts.keys) {
+        _mixCounts[k] = (preset[k] ?? 0).clamp(0, 20);
+      }
+      _syncEquiposMix();
+    });
   }
 
   void _salir([bool creado = false]) {
@@ -440,6 +522,14 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       _equipos
         ..clear()
         ..add(_InstrumentoDraft());
+      for (final rp in _rmaPartidas) {
+        rp.dispose();
+      }
+      _rmaPartidas
+        ..clear()
+        ..add(_RmaPartidaDraft());
+      _modoLoteMixto = false;
+      _mixCounts.updateAll((_, __) => 0);
       _cantidad = 1;
     });
     _cargarSiguienteFolio('OS');
@@ -1013,16 +1103,20 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   }
 
   Future<void> _submit() async {
-    final esMultiObsStock = _esMultiObs && _osoccDestino == 'Stock';
+    final esMultiObsStock = _esSoloStockElegible;
+    if (_modoLoteMixto && _mixTotal < 1) {
+      setState(() => _error = 'Agrega al menos 1 tipo de documento en el Lote Mixto.');
+      return;
+    }
     if (!esMultiObsStock && (_clienteId == null || _clienteNombre.isEmpty)) {
       setState(() => _error = 'Selecciona un cliente del catálogo antes de generar.');
       return;
     }
-    if (_tipoDoc == 'OS' && (_tipoServId == null || _tipoServId! <= 0)) {
+    if (_mixHasOs && (_tipoServId == null || _tipoServId! <= 0)) {
       setState(() => _error = 'Selecciona el Tipo de Servicio para la Orden de Servicio.');
       return;
     }
-    if (_folioInicialCtrl.text.trim().isEmpty) {
+    if (!_modoLoteMixto && _folioInicialCtrl.text.trim().isEmpty) {
       setState(() => _error = 'Ingresa o consulta el Folio Inicial (Consecutivo).');
       return;
     }
@@ -1035,78 +1129,191 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
 
     try {
       final rules = _activeRules;
-      final allowCca = _tipoDoc == 'OS' && rules.tieneCalibracion;
-      final allowDve = _tipoDoc == 'OS' && rules.tieneInspeccion;
+      final allowCca = _mixHasOs && rules.tieneCalibracion;
+      final allowDve = _mixHasOs && rules.tieneInspeccion;
 
       final equiposPayload = _equipos
           .map((eq) => eq.toPayload(allowCca: allowCca, allowDve: allowDve))
           .toList();
       final eq0 = equiposPayload.first;
       final correoVal = _correoCtrl.text.trim();
+      final obsVal = _observCtrl.text.trim();
+      final rmaPartidasVal = RmaHelper.normalizarPartidasRma(
+        _rmaPartidas.map((rp) => rp.toMap()).toList(),
+      );
 
       final bool entActivo = _modoEntrenamiento && _esAdminActual;
-      final payload = <String, dynamic>{
-        'tipo_documento': _tipoDoc,
-        'tipo': _cantidad > 1 ? 'Lote' : 'Individual',
-        'cantidad': _cantidad,
-        'modalidad': _modalidad,
-        'folio_inicial': _folioInicialCtrl.text.trim().toUpperCase(),
-        'entrenamiento': entActivo,
-        'es_entrenamiento': entActivo,
-        'id_cliente': _clienteId,
-        'sucursal_id': _sucursalId,
-        'sucursal': _sucursalCtrl.text.trim(),
-        'direccion': _direccionCtrl.text.trim().isNotEmpty
-            ? _direccionCtrl.text.trim()
-            : _sucursalCtrl.text.trim(),
-        'id_tecnico': _tecnicoId,
-        if (_tipoServId != null && _tipoServId! > 0) 'id_tipo_servicio': _tipoServId,
-        'observaciones': _observCtrl.text.trim(),
-        'estado': 'ASIGNADA',
-        'fecha': _fechaCtrl.text.trim(),
-        if (correoVal.isNotEmpty) ...{
-          'correo_destino': correoVal,
-          'correo_cliente': correoVal,
-        },
-        if (_tipoDoc == 'OSOCC') ...{
-          'cantidad_celdas': _cantidadCeldasOsocc,
-          'destino_celda': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
-          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
-              ? _osoccClienteDestinoCtrl.text.trim()
-              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Básculas PESA - Laboratorio de Celdas'),
-          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'celda_marca': _osoccBaseMarcaCtrl.text.trim(),
-          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'celda_modelo': _osoccBaseModeloCtrl.text.trim(),
-          if (_osoccBaseCapCtrl.text.trim().isNotEmpty) 'celda_capacidad': _osoccBaseCapCtrl.text.trim(),
-          'celda_unidad_capacidad': _osoccBaseUnidad,
-        },
-        if (_tipoDoc == 'OSOI') ...{
-          'cantidad_indicadores': _cantidadCeldasOsocc,
-          'cantidad_equipos': _cantidadCeldasOsocc,
-          'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
-          'destino_tipo': _osoccDestino,
-          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
-              ? _osoccClienteDestinoCtrl.text.trim()
-              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
-          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
-          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
-        },
-        if (_tipoDoc == 'OSOCS') ...{
-          'cantidad_cajas': _cantidadCeldasOsocc,
-          'cantidad_equipos': _cantidadCeldasOsocc,
-          'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
-          'destino_tipo': _osoccDestino,
-          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
-              ? _osoccClienteDestinoCtrl.text.trim()
-              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
-          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
-          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
-          'canales': _osocsBaseCanales,
-        },
-        ...eq0,
-        'equipos': equiposPayload,
-      };
+      late final Map<String, dynamic> result;
+      Map<String, dynamic> payloadSnapshot = <String, dynamic>{};
 
-      final result = await ApiService.instance.crearOrden(payload);
+      if (_modoLoteMixto) {
+        int eqCursor = 0;
+        final List<Map<String, dynamic>> mixItems = [];
+        for (final pref in kDocPrefixOrder) {
+          final qty = _mixCounts[pref] ?? 0;
+          if (qty <= 0) continue;
+          final it = <String, dynamic>{
+            'tipo_documento': pref,
+            'cantidad': qty,
+            'observaciones': obsVal,
+            'observaciones_tecnico': obsVal,
+          };
+          if (pref == 'OS') {
+            final endIdx = (eqCursor + qty).clamp(0, equiposPayload.length);
+            final slice = eqCursor < endIdx
+                ? equiposPayload.sublist(eqCursor, endIdx)
+                : <Map<String, dynamic>>[eq0];
+            eqCursor = endIdx;
+            if (_tipoServId != null && _tipoServId! > 0) {
+              it['id_tipo_servicio'] = _tipoServId;
+            }
+            it['equipos'] = slice;
+          } else if (pref == 'RMA') {
+            it['tipo_servicio'] = 'Entrega Refacciones';
+            it['partidas'] = rmaPartidasVal;
+            it['refacciones'] = rmaPartidasVal;
+            it['items'] = rmaPartidasVal;
+          } else if (pref == 'OSOCC') {
+            it['cantidad_celdas'] = _cantidadCeldasOsocc;
+            it['destino_celda'] = _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE';
+            it['cliente_destino'] = _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Básculas PESA - Laboratorio de Celdas');
+          } else if (pref == 'OSOI') {
+            it['cantidad_indicadores'] = _cantidadCeldasOsocc;
+            it['origen'] = _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE';
+            it['cliente_destino'] = _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA');
+            if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) it['base_marca'] = _osoccBaseMarcaCtrl.text.trim();
+            if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) it['base_modelo'] = _osoccBaseModeloCtrl.text.trim();
+          } else if (pref == 'OSOCS') {
+            it['cantidad_cajas'] = _cantidadCeldasOsocc;
+            it['origen'] = _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE';
+            it['cliente_destino'] = _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA');
+            if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) it['base_marca'] = _osoccBaseMarcaCtrl.text.trim();
+            if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) it['base_modelo'] = _osoccBaseModeloCtrl.text.trim();
+            it['canales'] = _osocsBaseCanales;
+          } else if (pref == 'OSOB') {
+            final endIdx = (eqCursor + qty).clamp(0, equiposPayload.length);
+            final slice = eqCursor < endIdx
+                ? equiposPayload.sublist(eqCursor, endIdx)
+                : <Map<String, dynamic>>[eq0];
+            eqCursor = endIdx;
+            it['equipos'] = slice;
+          }
+          mixItems.add(it);
+        }
+
+        final payloadMix = <String, dynamic>{
+          'modalidad': _modalidad,
+          'entrenamiento': entActivo,
+          'es_entrenamiento': entActivo,
+          'cliente_id': _clienteId,
+          'id_cliente': _clienteId,
+          'sucursal_id': _sucursalId,
+          'sucursal': _sucursalCtrl.text.trim(),
+          'direccion': _direccionCtrl.text.trim().isNotEmpty
+              ? _direccionCtrl.text.trim()
+              : _sucursalCtrl.text.trim(),
+          'tecnico_id': _tecnicoId,
+          'id_tecnico': _tecnicoId,
+          'fecha': _fechaCtrl.text.trim(),
+          'observaciones': obsVal,
+          'observaciones_tecnico': obsVal,
+          'partidas': rmaPartidasVal,
+          'refacciones': rmaPartidasVal,
+          if (correoVal.isNotEmpty) ...{
+            'correo_destino': correoVal,
+            'correo_cliente': correoVal,
+          },
+          'items': mixItems,
+        };
+        payloadSnapshot = payloadMix;
+        result = await ApiService.instance.crearLoteMixto(payloadMix);
+      } else {
+        final bool isRmaSingle = _tipoDoc == 'RMA';
+        final payload = <String, dynamic>{
+          'tipo_documento': _tipoDoc,
+          'tipo': _cantidad > 1 ? 'Lote' : 'Individual',
+          'cantidad': _cantidad,
+          'modalidad': _modalidad,
+          'folio_inicial': _folioInicialCtrl.text.trim().toUpperCase(),
+          'entrenamiento': entActivo,
+          'es_entrenamiento': entActivo,
+          'id_cliente': _clienteId,
+          'sucursal_id': _sucursalId,
+          'sucursal': _sucursalCtrl.text.trim(),
+          'direccion': _direccionCtrl.text.trim().isNotEmpty
+              ? _direccionCtrl.text.trim()
+              : _sucursalCtrl.text.trim(),
+          'id_tecnico': _tecnicoId,
+          if (!isRmaSingle && _tipoServId != null && _tipoServId! > 0) 'id_tipo_servicio': _tipoServId,
+          'observaciones': obsVal,
+          'observaciones_tecnico': obsVal,
+          'estado': 'ASIGNADA',
+          'fecha': _fechaCtrl.text.trim(),
+          if (correoVal.isNotEmpty) ...{
+            'correo_destino': correoVal,
+            'correo_cliente': correoVal,
+          },
+          if (isRmaSingle) ...{
+            'tipo_servicio': 'Entrega Refacciones',
+            'partidas': rmaPartidasVal,
+            'refacciones': rmaPartidasVal,
+            'items': rmaPartidasVal,
+            'datos_tecnicos_json': <String, dynamic>{
+              'folio_os': _folioInicialCtrl.text.trim().toUpperCase(),
+              'folio_rma': _folioInicialCtrl.text.trim().toUpperCase(),
+              'partidas': rmaPartidasVal,
+              'refacciones': rmaPartidasVal,
+              'items': rmaPartidasVal,
+              'observaciones': obsVal,
+              'observaciones_tecnico': obsVal,
+            },
+          },
+          if (_tipoDoc == 'OSOCC') ...{
+            'cantidad_celdas': _cantidadCeldasOsocc,
+            'destino_celda': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+            'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Básculas PESA - Laboratorio de Celdas'),
+            if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'celda_marca': _osoccBaseMarcaCtrl.text.trim(),
+            if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'celda_modelo': _osoccBaseModeloCtrl.text.trim(),
+            if (_osoccBaseCapCtrl.text.trim().isNotEmpty) 'celda_capacidad': _osoccBaseCapCtrl.text.trim(),
+            'celda_unidad_capacidad': _osoccBaseUnidad,
+          },
+          if (_tipoDoc == 'OSOI') ...{
+            'cantidad_indicadores': _cantidadCeldasOsocc,
+            'cantidad_equipos': _cantidadCeldasOsocc,
+            'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+            'destino_tipo': _osoccDestino,
+            'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
+            if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
+            if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
+          },
+          if (_tipoDoc == 'OSOCS') ...{
+            'cantidad_cajas': _cantidadCeldasOsocc,
+            'cantidad_equipos': _cantidadCeldasOsocc,
+            'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+            'destino_tipo': _osoccDestino,
+            'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+                ? _osoccClienteDestinoCtrl.text.trim()
+                : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
+            if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
+            if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
+            'canales': _osocsBaseCanales,
+          },
+          if (!isRmaSingle) ...eq0,
+          if (!isRmaSingle) 'equipos': equiposPayload,
+        };
+        payloadSnapshot = payload;
+        result = await ApiService.instance.crearOrden(payload);
+      }
 
       final rawOrdenes = (result['ordenes'] as List?) ?? const [];
       if (rawOrdenes.isNotEmpty) {
@@ -1124,7 +1331,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
               : '';
           await LocalDbService.instance.insertOrdenesBatch([
             {
-              ...payload,
+              ...payloadSnapshot,
               'folio_os': folioRes,
               'cliente': _clienteNombre,
               'tecnico': tecNombre,
@@ -1140,7 +1347,13 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       }
 
       if (mounted) {
-        final folio = result['folio_os'] ?? result['folio'] ?? _folioInicialCtrl.text.trim();
+        final foliosRes = ((result['folios'] as List?) ?? const [])
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        final folio = foliosRes.isNotEmpty
+            ? LoteFormatHelper.formatearResumenLote(foliosRes, modalidad: _modalidad).etiquetaLote
+            : (result['resumen_lote'] ?? result['folio_os'] ?? result['folio'] ?? _folioInicialCtrl.text.trim()).toString();
         await showDialog<void>(
           context: context,
           builder: (dlgCtx) {
@@ -1543,103 +1756,404 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     final c = PesaColors.of(context);
     final int cols = width >= 760 ? 3 : (width >= 520 ? 2 : 1);
     final int subCols = width >= 620 ? 2 : 1;
+    final allMixSpecs = <Map<String, String>>[
+      ..._tiposDocDef.where((d) => d['code'] != 'OBS'),
+      ..._obsSubTiposDef,
+    ];
     return _buildStepCard(
       stepNumber: 2,
       title: 'Tipo de Documento',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _ResponsiveGrid(
-            columns: cols,
-            spacing: 10,
-            runSpacing: 10,
-            children: _tiposDocDef.map((d) {
-              final code = d['code']!;
-              final selected = code == 'OBS' ? _esCualquierObs : (_tipoDoc == code);
-              return _SelectableOptionCard(
-                badge: code,
-                title: d['title']!,
-                subtitle: d['desc']!,
-                selected: selected,
-                onTap: () {
-                  if (code == 'OBS') {
-                    if (_esCualquierObs) return;
-                    final nextCode = _obsSubtipo;
+          Container(
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: c.surfaceMuted,
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: c.border),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    key: const Key('btn_mode_single'),
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () {
+                      if (!_modoLoteMixto) return;
+                      setState(() => _modoLoteMixto = false);
+                      _cargarSiguienteFolio(_tipoDoc);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                      decoration: BoxDecoration(
+                        color: !_modoLoteMixto ? c.surface : Colors.transparent,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: !_modoLoteMixto ? c.borderStrong : Colors.transparent),
+                      ),
+                      child: Text(
+                        'Un solo tipo',
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: !_modoLoteMixto ? FontWeight.w700 : FontWeight.w500,
+                          color: !_modoLoteMixto ? c.textPrimary : c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: InkWell(
+                    key: const Key('btn_mode_mixed'),
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () {
+                      if (_modoLoteMixto) return;
+                      setState(() {
+                        _modoLoteMixto = true;
+                        if (_mixTotal == 0) {
+                          _mixCounts[_tipoDoc] = 1;
+                        }
+                        _syncEquiposMix();
+                      });
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+                      decoration: BoxDecoration(
+                        color: _modoLoteMixto ? c.surface : Colors.transparent,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: _modoLoteMixto ? c.borderStrong : Colors.transparent),
+                      ),
+                      child: Text(
+                        'Lote Mixto (Combinar)',
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: _modoLoteMixto ? FontWeight.w700 : FontWeight.w500,
+                          color: _modoLoteMixto ? c.textPrimary : c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (!_modoLoteMixto) ...[
+            _ResponsiveGrid(
+              columns: cols,
+              spacing: 10,
+              runSpacing: 10,
+              children: _tiposDocDef.map((d) {
+                final code = d['code']!;
+                final selected = code == 'OBS' ? _esCualquierObs : (_tipoDoc == code);
+                return _SelectableOptionCard(
+                  badge: code,
+                  title: d['title']!,
+                  subtitle: d['desc']!,
+                  selected: selected,
+                  onTap: () {
+                    if (code == 'OBS') {
+                      if (_esCualquierObs) return;
+                      final nextCode = _obsSubtipo;
+                      setState(() {
+                        _tipoDoc = nextCode;
+                        if (_esMultiObs && _clienteNombre.isNotEmpty) {
+                          _osoccDestino = 'Cliente';
+                          _osoccClienteDestinoCtrl.text = _clienteNombre;
+                        }
+                        for (final eq in _equipos) {
+                          eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                        }
+                      });
+                      _cargarSiguienteFolio(nextCode);
+                      return;
+                    }
+                    if (_tipoDoc == code) return;
                     setState(() {
-                      _tipoDoc = nextCode;
-                      if (_esMultiObs && _clienteNombre.isNotEmpty) {
-                        _osoccDestino = 'Cliente';
-                        _osoccClienteDestinoCtrl.text = _clienteNombre;
-                      }
-                      for (final eq in _equipos) {
-                        eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                      _tipoDoc = code;
+                      if (_tipoDoc != 'OS') {
+                        for (final eq in _equipos) {
+                          eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                        }
                       }
                     });
-                    _cargarSiguienteFolio(nextCode);
-                    return;
-                  }
-                  if (_tipoDoc == code) return;
-                  setState(() {
-                    _tipoDoc = code;
-                    if (_tipoDoc != 'OS') {
-                      for (final eq in _equipos) {
-                        eq.limpiarRegulatorios(allowCca: false, allowDve: false);
-                      }
-                    }
-                  });
-                  _cargarSiguienteFolio(code);
-                },
-              );
-            }).toList(),
-          ),
-          if (_esCualquierObs) ...[
-            const SizedBox(height: 12),
+                    _cargarSiguienteFolio(code);
+                  },
+                );
+              }).toList(),
+            ),
+            if (_esCualquierObs) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: c.surfaceMuted,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.borderStrong),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const _FieldLabel('Subgrupo de Observaciones *'),
+                    const SizedBox(height: 8),
+                    _ResponsiveGrid(
+                      columns: subCols,
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: _obsSubTiposDef.map((sub) {
+                        final subCode = sub['code']!;
+                        final selected = _tipoDoc == subCode;
+                        return _SelectableOptionCard(
+                          badge: subCode,
+                          title: sub['title']!,
+                          subtitle: sub['desc']!,
+                          selected: selected,
+                          onTap: () {
+                            if (_tipoDoc == subCode) return;
+                            setState(() {
+                              _obsSubtipo = subCode;
+                              _tipoDoc = subCode;
+                              if (_esMultiObs && _clienteNombre.isNotEmpty) {
+                                _osoccDestino = 'Cliente';
+                                _osoccClienteDestinoCtrl.text = _clienteNombre;
+                              } else if (_esMultiObs && _osoccClienteDestinoCtrl.text.trim().isEmpty) {
+                                _osoccClienteDestinoCtrl.text = subCode == 'OSOCC'
+                                    ? 'Básculas PESA - Laboratorio de Celdas'
+                                    : 'Stock / Laboratorio Interno Básculas PESA';
+                              }
+                              for (final eq in _equipos) {
+                                eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                              }
+                            });
+                            _cargarSiguienteFolio(subCode);
+                          },
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ] else ...[
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                ActionChip(
+                  label: const Text('+ 1 OS + 1 RMA', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  backgroundColor: c.surfaceElevated,
+                  side: BorderSide(color: c.borderStrong),
+                  onPressed: () => _applyMixPreset({'OS': 1, 'RMA': 1}),
+                ),
+                ActionChip(
+                  label: const Text('+ 1 OS + 1 OSOCC', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  backgroundColor: c.surfaceElevated,
+                  side: BorderSide(color: c.borderStrong),
+                  onPressed: () => _applyMixPreset({'OS': 1, 'OSOCC': 1}),
+                ),
+                ActionChip(
+                  label: const Text('Limpiar', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  backgroundColor: c.surfaceMuted,
+                  side: BorderSide(color: c.border),
+                  onPressed: () => _applyMixPreset({}),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            _ResponsiveGrid(
+              columns: cols,
+              spacing: 10,
+              runSpacing: 10,
+              children: allMixSpecs.map((d) {
+                final code = d['code']!;
+                final qty = _mixCounts[code] ?? 0;
+                final active = qty > 0;
+                return InkWell(
+                  key: Key('mix_card_$code'),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () => _setMixCount(code, qty + 1),
+                  child: Container(
+                    padding: const EdgeInsets.all(11),
+                    decoration: BoxDecoration(
+                      color: active ? c.surfaceElevated : c.surface,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: active ? c.brandAccent : c.border,
+                        width: active ? 1.8 : 1,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: c.surfaceMuted,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: c.border),
+                              ),
+                              child: Text(
+                                code,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                  color: active ? c.brandAccent : c.textSecondary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                d['title']!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (active)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: c.brand,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '×$qty',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          d['desc']!,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: c.textSecondary, height: 1.25),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            SizedBox(
+                              width: 30,
+                              height: 28,
+                              child: OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  padding: EdgeInsets.zero,
+                                  side: BorderSide(color: c.borderStrong),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                                ),
+                                onPressed: qty > 0 ? () => _setMixCount(code, qty - 1) : null,
+                                child: const Icon(Icons.remove_rounded, size: 15),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 30,
+                              child: Text(
+                                '$qty',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: active ? c.brandAccent : c.textSecondary,
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 30,
+                              height: 28,
+                              child: OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  padding: EdgeInsets.zero,
+                                  side: BorderSide(color: c.borderStrong),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                                ),
+                                onPressed: _mixTotal < 50 && qty < 20
+                                    ? () => _setMixCount(code, qty + 1)
+                                    : null,
+                                child: const Icon(Icons.add_rounded, size: 15),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 10),
             Container(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
               decoration: BoxDecoration(
-                color: c.surfaceMuted,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: c.borderStrong),
+                color: c.surfaceElevated,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.border),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const _FieldLabel('Subgrupo de Observaciones *'),
-                  const SizedBox(height: 8),
-                  _ResponsiveGrid(
-                    columns: subCols,
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: _obsSubTiposDef.map((sub) {
-                      final subCode = sub['code']!;
-                      final selected = _tipoDoc == subCode;
-                      return _SelectableOptionCard(
-                        badge: subCode,
-                        title: sub['title']!,
-                        subtitle: sub['desc']!,
-                        selected: selected,
-                        onTap: () {
-                          if (_tipoDoc == subCode) return;
-                          setState(() {
-                            _obsSubtipo = subCode;
-                            _tipoDoc = subCode;
-                            if (_esMultiObs && _clienteNombre.isNotEmpty) {
-                              _osoccDestino = 'Cliente';
-                              _osoccClienteDestinoCtrl.text = _clienteNombre;
-                            } else if (_esMultiObs && _osoccClienteDestinoCtrl.text.trim().isEmpty) {
-                              _osoccClienteDestinoCtrl.text = subCode == 'OSOCC'
-                                  ? 'Básculas PESA - Laboratorio de Celdas'
-                                  : 'Stock / Laboratorio Interno Básculas PESA';
-                            }
-                            for (final eq in _equipos) {
-                              eq.limpiarRegulatorios(allowCca: false, allowDve: false);
-                            }
-                          });
-                          _cargarSiguienteFolio(subCode);
-                        },
-                      );
-                    }).toList(),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Composición del Lote Mixto',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c.textPrimary),
+                        ),
+                      ),
+                      Text(
+                        '$_mixTotal / 50 doc(s)',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: _mixTotal > 0 ? c.brandAccent : c.textTertiary,
+                        ),
+                      ),
+                    ],
                   ),
+                  const SizedBox(height: 6),
+                  if (_mixTotal == 0)
+                    Text(
+                      'Selecciona al menos 1 documento arriba.',
+                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                    )
+                  else
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final p in kDocPrefixOrder)
+                          if ((_mixCounts[p] ?? 0) > 0)
+                            InputChip(
+                              label: Text(
+                                '${_mixCounts[p]} × $p',
+                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textPrimary),
+                              ),
+                              backgroundColor: c.surface,
+                              side: BorderSide(color: c.borderStrong),
+                              visualDensity: VisualDensity.compact,
+                              onDeleted: () => _setMixCount(p, 0),
+                            ),
+                      ],
+                    ),
                 ],
               ),
             ),
@@ -1653,8 +2167,8 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     final c = PesaColors.of(context);
     final int cols3 = width >= 760 ? 3 : 1;
     final rules = _activeRules;
-    final bool allowCca = _tipoDoc == 'OS' && rules.tieneCalibracion;
-    final bool allowDve = _tipoDoc == 'OS' && rules.tieneInspeccion;
+    final bool allowCca = _mixHasOs && rules.tieneCalibracion;
+    final bool allowDve = _mixHasOs && rules.tieneInspeccion;
 
     return _buildStepCard(
       stepNumber: 3,
@@ -1834,7 +2348,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
             spacing: 12,
             runSpacing: 12,
             children: [
-              if (_tipoDoc == 'OS')
+              if (_mixHasOs)
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1894,25 +2408,25 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                 ],
               ),
 
-              // Cantidad (1..50)
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const _FieldLabel('Cantidad de Formatos *'),
-                  const SizedBox(height: 5),
-                  _CompactIntStepper(
-                    value: _cantidad,
-                    min: 1,
-                    max: 50,
-                    suffix: _cantidad == 1 ? 'formato' : 'formatos',
-                    onChanged: _ajustarCantidadEquipos,
-                  ),
-                ],
-              ),
+              if (!_modoLoteMixto)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const _FieldLabel('Cantidad de Formatos *'),
+                    const SizedBox(height: 5),
+                    _CompactIntStepper(
+                      value: _cantidad,
+                      min: 1,
+                      max: 50,
+                      suffix: _cantidad == 1 ? 'formato' : 'formatos',
+                      onChanged: _ajustarCantidadEquipos,
+                    ),
+                  ],
+                ),
             ],
           ),
 
-          if (_esMultiObs) ...[
+          if (_mixHasMultiObs) ...[
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(12),
@@ -2153,81 +2667,177 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
             ],
           ),
 
-          const SizedBox(height: 16),
-          Divider(height: 1, color: c.divider),
-          const SizedBox(height: 12),
-
-          // ── Subtítulo de Equipos + Selector Inteligente de Básculas ──────
-          Row(
-            children: [
-              Expanded(
-                child: RichText(
-                  text: TextSpan(
+          if (_mixHasRma) ...[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.surfaceMuted,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: c.borderStrong),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      TextSpan(
-                        text: 'Datos del Instrumento por Equipo  ',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
+                      Expanded(
+                        child: Text(
+                          'Partidas / Refacciones a Entregar (RMA)',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: c.textPrimary),
                         ),
                       ),
-                      TextSpan(
-                        text: '(todos los campos son opcionales — el técnico puede completarlos en campo)',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: c.textSecondary,
-                        ),
+                      TextButton.icon(
+                        onPressed: () => setState(() => _rmaPartidas.add(_RmaPartidaDraft())),
+                        icon: const Icon(Icons.add_rounded, size: 16),
+                        label: const Text('Agregar partida', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
                       ),
                     ],
                   ),
-                ),
+                  const SizedBox(height: 8),
+                  for (int idxR = 0; idxR < _rmaPartidas.length; idxR++) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              SizedBox(
+                                width: 68,
+                                child: TextFormField(
+                                  controller: _rmaPartidas[idxR].cantCtrl,
+                                  keyboardType: TextInputType.number,
+                                  decoration: _inputDeco(context, hint: 'Cant.'),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: TextFormField(
+                                  controller: _rmaPartidas[idxR].parteCtrl,
+                                  decoration: _inputDeco(context, hint: 'N° Parte'),
+                                ),
+                              ),
+                              if (_rmaPartidas.length > 1) ...[
+                                const SizedBox(width: 6),
+                                IconButton(
+                                  tooltip: 'Quitar partida',
+                                  onPressed: () => setState(() {
+                                    final rem = _rmaPartidas.removeAt(idxR);
+                                    rem.dispose();
+                                  }),
+                                  icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.dotRed),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          _ResponsiveGrid(
+                            columns: width >= 620 ? 2 : 1,
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              TextFormField(
+                                controller: _rmaPartidas[idxR].descCtrl,
+                                decoration: _inputDeco(context, hint: 'Descripción del material'),
+                              ),
+                              TextFormField(
+                                controller: _rmaPartidas[idxR].serieCtrl,
+                                decoration: _inputDeco(context, hint: 'N° Serie (opcional)'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              if (_equiposCliente.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    final sel = await showSelectorBasculasSheet(
-                      context,
-                      _equiposCliente,
-                      multiSelect: true,
-                      title: 'Seleccionar básculas del cliente (${_equiposCliente.length})',
-                    );
-                    if (sel == null || sel.isEmpty || !mounted) return;
-                    _ajustarCantidadEquipos(sel.length);
-                    setState(() {
-                      for (int i = 0; i < sel.length && i < _equipos.length; i++) {
-                        _aplicarEquipoADraft(_equipos[i], sel[i]);
-                      }
-                    });
-                  },
-                  icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
-                  label: Text(
-                    'Seleccionar básculas (${_equiposCliente.length})',
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: c.textPrimary,
-                    side: BorderSide(color: c.borderStrong),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    visualDensity: VisualDensity.compact,
+            ),
+          ],
+
+          if (_mixHasEquipos) ...[
+            const SizedBox(height: 16),
+            Divider(height: 1, color: c.divider),
+            const SizedBox(height: 12),
+
+            // ── Subtítulo de Equipos + Selector Inteligente de Básculas ──────
+            Row(
+              children: [
+                Expanded(
+                  child: RichText(
+                    text: TextSpan(
+                      children: [
+                        TextSpan(
+                          text: 'Datos del Instrumento por Equipo  ',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        TextSpan(
+                          text: '(todos los campos son opcionales — el técnico puede completarlos en campo)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
+                if (_equiposCliente.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final sel = await showSelectorBasculasSheet(
+                        context,
+                        _equiposCliente,
+                        multiSelect: true,
+                        title: 'Seleccionar básculas del cliente (${_equiposCliente.length})',
+                      );
+                      if (sel == null || sel.isEmpty || !mounted) return;
+                      _ajustarCantidadEquipos(sel.length);
+                      setState(() {
+                        for (int i = 0; i < sel.length && i < _equipos.length; i++) {
+                          _aplicarEquipoADraft(_equipos[i], sel[i]);
+                        }
+                      });
+                    },
+                    icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
+                    label: Text(
+                      'Seleccionar básculas (${_equiposCliente.length})',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: c.textPrimary,
+                      side: BorderSide(color: c.borderStrong),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+                ],
               ],
-            ],
-          ),
-          const SizedBox(height: 10),
-
-          // ── Tarjetas dinámicas Instrumento 1 .. N ────────────────────────
-          for (int i = 0; i < _equipos.length; i++) ...[
-            _buildInstrumentoCard(
-              index: i,
-              eq: _equipos[i],
-              width: width,
-              allowCca: allowCca,
-              allowDve: allowDve,
             ),
-            if (i < _equipos.length - 1) const SizedBox(height: 10),
+            const SizedBox(height: 10),
+
+            // ── Tarjetas dinámicas Instrumento 1 .. N ────────────────────────
+            for (int i = 0; i < _equipos.length; i++) ...[
+              _buildInstrumentoCard(
+                index: i,
+                eq: _equipos[i],
+                width: width,
+                allowCca: allowCca,
+                allowDve: allowDve,
+              ),
+              if (i < _equipos.length - 1) const SizedBox(height: 10),
+            ],
           ],
         ],
       ),
@@ -2881,103 +3491,123 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 12,
-            runSpacing: 10,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                'Folio Inicial (Consecutivo) *',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                  color: c.textPrimary,
-                ),
-              ),
-              SizedBox(
-                width: width < 480 ? double.infinity : 220,
-                child: TextFormField(
-                  key: const Key('folio_inicial_input'),
-                  controller: _folioInicialCtrl,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                  decoration: _inputDeco(
-                    context,
-                    hint: _loadingFolio ? 'Consultando…' : 'Ej: OS-26-863',
-                    suffixIcon: _loadingFolio
-                        ? const Padding(
-                            padding: EdgeInsets.all(11),
-                            child: SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: _red),
-                            ),
-                          )
-                        : IconButton(
-                            tooltip: 'Consultar consecutivo en vivo',
-                            icon: Icon(Icons.refresh_rounded, size: 17, color: c.textSecondary),
-                            onPressed: () => _cargarSiguienteFolio(_tipoDoc),
-                          ),
-                  ),
-                  onChanged: (_) => setState(() {}),
-                ),
-              ),
-              if (_folioOrigen.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: c.surfaceMuted,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: c.border),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: _folioOrigen.contains('vivo') ? c.dotGreen : c.dotAmber,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        _folioOrigen,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-          if (rango != null) ...[
-            const SizedBox(height: 10),
+          if (_modoLoteMixto) ...[
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: c.surfaceMuted,
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: c.border),
               ),
               child: Text(
-                'Rango de folios a reservar: $rango',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                  color: c.textPrimary,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
+                _mixTotal > 0
+                    ? 'Lote Mixto de $_mixTotal documento(s): '
+                        '${kDocPrefixOrder.where((p) => (_mixCounts[p] ?? 0) > 0).map((p) => '${_mixCounts[p]} $p').join(' · ')}. '
+                        'Consecutivos independientes se asignarán en una sola transacción SQL.'
+                    : 'Selecciona al menos 1 tipo de documento en el Paso 2.',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.textPrimary),
               ),
             ),
+          ] else ...[
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  'Folio Inicial (Consecutivo) *',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+                SizedBox(
+                  width: width < 480 ? double.infinity : 220,
+                  child: TextFormField(
+                    key: const Key('folio_inicial_input'),
+                    controller: _folioInicialCtrl,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                    decoration: _inputDeco(
+                      context,
+                      hint: _loadingFolio ? 'Consultando…' : 'Ej: OS-26-863',
+                      suffixIcon: _loadingFolio
+                          ? const Padding(
+                              padding: EdgeInsets.all(11),
+                              child: SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: _red),
+                              ),
+                            )
+                          : IconButton(
+                              tooltip: 'Consultar consecutivo en vivo',
+                              icon: Icon(Icons.refresh_rounded, size: 17, color: c.textSecondary),
+                              onPressed: () => _cargarSiguienteFolio(_tipoDoc),
+                            ),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                if (_folioOrigen.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: c.surfaceMuted,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: c.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: _folioOrigen.contains('vivo') ? c.dotGreen : c.dotAmber,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _folioOrigen,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+            if (rango != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: c.surfaceMuted,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: c.border),
+                ),
+                child: Text(
+                  'Rango de folios a reservar: $rango',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
           ],
         ],
       ),
