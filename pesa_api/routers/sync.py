@@ -63,11 +63,17 @@ logger = logging.getLogger("pesa_api.sync")
 # "Calibración + Ajuste") que harían que la tablet exigiera CCA/DVE.
 _TIPO_SERVICIO_SQL = """
             CASE
+                WHEN UPPER(COALESCE(os.tipo_documento, '')) = 'OSOI'
+                  OR os.folio_os ~* '^(ENT-)?OSOI-'
+                THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Indicadores')
+                WHEN UPPER(COALESCE(os.tipo_documento, '')) = 'OSOCS'
+                  OR os.folio_os ~* '^(ENT-)?OSOCS-'
+                THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Caja Sumadora')
                 WHEN UPPER(COALESCE(os.tipo_documento, '')) = 'OSOCC'
-                  OR os.folio_os ~* '^OSOCC-'
+                  OR os.folio_os ~* '^(ENT-)?OSOCC-'
                 THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Observaciones Celda')
                 WHEN UPPER(COALESCE(os.tipo_documento, '')) IN ('RE', 'RMA', 'LV', 'OSOB')
-                  OR os.folio_os ~* '^(RE|RMA|LV|OSOB)-'
+                  OR os.folio_os ~* '^(ENT-)?(RE|RMA|LV|OSOB)-'
                 THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), ts.nombre, '')
                 ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
             END"""
@@ -639,12 +645,12 @@ async def sync_pull(
             COALESCE(
                 cl.razon_social,
                 NULLIF(TRIM(os.cliente), ''),
-                CASE WHEN os.folio_os ~* '^OSOCC-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
+                CASE WHEN os.folio_os ~* '^(ENT-)?(OSOCC|OSOI|OSOCS)-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
             ) AS cliente,
             COALESCE(
                 cl.razon_social,
                 NULLIF(TRIM(os.cliente), ''),
-                CASE WHEN os.folio_os ~* '^OSOCC-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
+                CASE WHEN os.folio_os ~* '^(ENT-)?(OSOCC|OSOI|OSOCS)-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
             ) AS cliente_nombre,
             COALESCE(suc.direccion, cl.direccion, '') AS direccion,
             COALESCE(suc.direccion, cl.direccion, '') AS direccion_cliente,
@@ -2145,7 +2151,7 @@ async def upload_firmas(
     summary        = "Reservar el siguiente folio para uso offline",
 )
 async def folio_lock(
-    tipo:         str         = Query(..., pattern="^(OS|RMA|RE|OSOB|OSOCC|LV|LP)$"),
+    tipo:         str         = Query(..., pattern="^(OS|RMA|RE|OSOB|OSOCC|OSOI|OSOCS|LV|LP)$"),
     db            = Depends(get_db),
     current_user: dict = Depends(require_roles("servicio", "logistica", "admin")),
 ) -> FolioLockResponse:
@@ -2165,7 +2171,7 @@ async def folio_lock(
         "SELECT generate_folio($1::VARCHAR, $2::SMALLINT)",
         tipo, anio,
     )
-    if tipo.upper() in ("OSOB", "OSOCC") and folio:
+    if tipo.upper() in ("OSOB", "OSOCC", "OSOI", "OSOCS") and folio:
         try:
             parts = str(folio).split("-")
             if len(parts) == 3:

@@ -281,6 +281,10 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS pdf_base64 TEXT;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT;",
+            "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_tipo_documento;",
+            "ALTER TABLE control_folios ALTER COLUMN tipo_folio TYPE VARCHAR(16);",
+            "ALTER TABLE control_folios DROP CONSTRAINT IF EXISTS chk_tipo_folio;",
+            "ALTER TABLE control_folios ADD CONSTRAINT chk_tipo_folio CHECK (UPPER(TRIM(tipo_folio)) IN ('OS', 'RMA', 'RE', 'LP', 'LV', 'OSOB', 'OSOCC', 'OSOI', 'OSOCS'));",
         ]
         try:
             from services.equipo_service import DDL_EQUIPOS_PG_STATEMENTS

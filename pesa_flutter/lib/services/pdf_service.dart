@@ -15,6 +15,8 @@ import 'metrology_helper.dart';
 import 'tipo_servicio_rules.dart' as tsr;
 import '../utils/osocc_helper.dart';
 import '../utils/signature_png_exporter.dart';
+import 'osoi_pdf_builder.dart' as osoi_pdf;
+import 'osocs_pdf_builder.dart' as osocs_pdf;
 
 
 String formatoMilesEspacio(dynamic valor) {
@@ -203,8 +205,25 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String folioCheck = (osData['folio_os'] ?? osData['folio'] ?? '').toString().trim().toUpperCase();
+    var folioCheck = (osData['folio_os'] ?? osData['folio'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('ENT-')) folioCheck = folioCheck.substring(4);
     final String tipoDocCheck = (osData['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('OSOI-') || tipoDocCheck == 'OSOI') {
+      return generarPdfOsoi(
+        osData: osData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
+    if (folioCheck.startsWith('OSOCS-') || tipoDocCheck == 'OSOCS') {
+      return generarPdfOsocs(
+        osData: osData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
     if (folioCheck.startsWith('OSOCC-') || tipoDocCheck == 'OSOCC') {
       return generarPdfObservacionesCelda(
         osData: osData,
@@ -249,8 +268,25 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String folioCheck = (osData['folio_os'] ?? osData['folio'] ?? '').toString().trim().toUpperCase();
+    var folioCheck = (osData['folio_os'] ?? osData['folio'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('ENT-')) folioCheck = folioCheck.substring(4);
     final String tipoDocCheck = (osData['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('OSOI-') || tipoDocCheck == 'OSOI') {
+      return buildPdfOsoiBytes(
+        osData: osData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
+    if (folioCheck.startsWith('OSOCS-') || tipoDocCheck == 'OSOCS') {
+      return buildPdfOsocsBytes(
+        osData: osData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
     if (folioCheck.startsWith('OSOCC-') || tipoDocCheck == 'OSOCC') {
       return buildPdfObservacionesCeldaBytes(
         osData: osData,
@@ -4521,6 +4557,103 @@ class PdfService {
     );
 
     return doc.save();
+  }
+
+  Future<String> _guardarPdfGenericObservaciones(
+    Map<String, dynamic> osData,
+    Uint8List bytes,
+    String fallbackFolio,
+  ) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final pdfDir = Directory('${dir.path}/pdfs');
+    if (!await pdfDir.exists()) {
+      await pdfDir.create(recursive: true);
+    }
+    final folio = _s(osData, 'folio_os', _s(osData, 'folio', fallbackFolio)).trim();
+    final safeFolio = folio.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final fileName = '$safeFolio.pdf';
+    final filePath = '${pdfDir.path}/$fileName';
+    await _writeAtomic(File(filePath), bytes);
+    try {
+      final legacyDir = Directory('${dir.path}/Pesa_PDFs');
+      if (!await legacyDir.exists()) await legacyDir.create(recursive: true);
+      await _writeAtomic(File('${legacyDir.path}/$fileName'), bytes);
+    } catch (_) {}
+    return filePath;
+  }
+
+  Future<String> generarPdfOsoi({
+    required Map<String, dynamic> osData,
+    String? firmaTecBase64,
+    String? firmaCliBase64,
+    bool modoPreviewSinFirma = false,
+  }) async {
+    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    osData['fecha_creacion_logistica'] ??= osData['fecha'];
+    osData['fecha'] = fechaEjecucionHoy;
+    osData['fecha_servicio'] = fechaEjecucionHoy;
+    if (!modoPreviewSinFirma) {
+      osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+    }
+    final bytes = await buildPdfOsoiBytes(
+      osData: osData,
+      firmaTecBase64: firmaTecBase64,
+      firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+      modoPreviewSinFirma: modoPreviewSinFirma,
+    );
+    return _guardarPdfGenericObservaciones(osData, bytes, 'OSOI-26-001');
+  }
+
+  Future<Uint8List> buildPdfOsoiBytes({
+    required Map<String, dynamic> osData,
+    String? firmaTecBase64,
+    String? firmaCliBase64,
+    bool modoPreviewSinFirma = false,
+  }) {
+    return osoi_pdf.buildOsoiPdfBytes(
+      osData: osData,
+      pageThemeBuilder: buildPageThemeEntrenamiento,
+      firmaTecBase64: firmaTecBase64,
+      firmaCliBase64: firmaCliBase64,
+      modoPreviewSinFirma: modoPreviewSinFirma,
+    );
+  }
+
+  Future<String> generarPdfOsocs({
+    required Map<String, dynamic> osData,
+    String? firmaTecBase64,
+    String? firmaCliBase64,
+    bool modoPreviewSinFirma = false,
+  }) async {
+    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    osData['fecha_creacion_logistica'] ??= osData['fecha'];
+    osData['fecha'] = fechaEjecucionHoy;
+    osData['fecha_servicio'] = fechaEjecucionHoy;
+    if (!modoPreviewSinFirma) {
+      osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+    }
+    final bytes = await buildPdfOsocsBytes(
+      osData: osData,
+      firmaTecBase64: firmaTecBase64,
+      firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+      modoPreviewSinFirma: modoPreviewSinFirma,
+    );
+    return _guardarPdfGenericObservaciones(osData, bytes, 'OSOCS-26-001');
+  }
+
+  Future<Uint8List> buildPdfOsocsBytes({
+    required Map<String, dynamic> osData,
+    String? firmaTecBase64,
+    String? firmaCliBase64,
+    bool modoPreviewSinFirma = false,
+  }) {
+    return osocs_pdf.buildOsocsPdfBytes(
+      osData: osData,
+      pageThemeBuilder: buildPageThemeEntrenamiento,
+      firmaTecBase64: firmaTecBase64,
+      firmaCliBase64: firmaCliBase64,
+      modoPreviewSinFirma: modoPreviewSinFirma,
+    );
   }
 }
 

@@ -321,7 +321,7 @@ async def ejecutar_get_control_recepcion(
                 COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
                 COALESCE(
                     cl.razon_social,
-                    CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+                    CASE WHEN (os.folio_os ILIKE 'OSOCC-%' OR os.folio_os ILIKE 'OSOI-%' OR os.folio_os ILIKE 'OSOCS-%')
                          THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
                          ELSE 'Sin cliente' END
                 ) AS empresa,
@@ -617,7 +617,7 @@ async def _resolver_pdf_y_meta_folio(
                     emp_val = str(dict(cr).get("razon_social") or "").strip()
             except Exception:
                 pass
-        if not emp_val and actual_folio.upper().startswith("OSOCC-"):
+        if not emp_val and actual_folio.upper().startswith(("OSOCC-", "OSOI-", "OSOCS-")):
             emp_val = str(r.get("ubicacion") or "Stock / Taller Básculas PESA").strip()
         r["empresa"] = emp_val or str(r.get("cliente") or "").strip()
 
@@ -1357,7 +1357,7 @@ async def ejecutar_registrar_descarga_externa(
         emp_nom = str(
             body.empresa
             or rd.get("cliente_razon")
-            or ("Stock / Taller Básculas PESA" if actual_fol.upper().startswith("OSOCC-") and not rd.get("ubicacion") else rd.get("ubicacion") or "")
+            or ("Stock / Taller Básculas PESA" if actual_fol.upper().startswith(("OSOCC-", "OSOI-", "OSOCS-")) and not rd.get("ubicacion") else rd.get("ubicacion") or "")
         ).strip()
         srv_raw = str(body.servicio or rd.get("tipo_srv_cat") or rd.get("tipo_servicio") or "").strip()
         srv_nom = formatear_tipo_servicio_recepcion(srv_raw, actual_fol)
@@ -1554,7 +1554,7 @@ async def ejecutar_buscar_facturas(
                 COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
                 COALESCE(
                     cl.razon_social,
-                    CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+                    CASE WHEN (os.folio_os ILIKE 'OSOCC-%' OR os.folio_os ILIKE 'OSOI-%' OR os.folio_os ILIKE 'OSOCS-%')
                          THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
                          ELSE 'Sin cliente' END
                 ) AS empresa,

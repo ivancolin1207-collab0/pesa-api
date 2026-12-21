@@ -157,6 +157,46 @@ async def lifespan(app: FastAPI):
                 # v4.3.5: Formato OSOCC multi-celda (1..50 celdas en 1 folio/PDF)
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT",
+                # v4.6.0: Tipos de documento OSOI y OSOCS (Subgrupo Observaciones) — seguro ante vistas y permisos
+                """DO $$
+                BEGIN
+                    ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_tipo_documento;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;""",
+                """DO $$
+                BEGIN
+                    ALTER TABLE control_folios ALTER COLUMN tipo_folio TYPE VARCHAR(16);
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;""",
+                """DO $$
+                BEGIN
+                    ALTER TABLE control_folios DROP CONSTRAINT IF EXISTS chk_tipo_folio;
+                    ALTER TABLE control_folios ADD CONSTRAINT chk_tipo_folio
+                        CHECK (UPPER(TRIM(tipo_folio)) IN ('OS', 'RMA', 'RE', 'LP', 'LV', 'OSOB', 'OSOCC', 'OSOI', 'OSOCS'));
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;""",
+                """DO $$
+                BEGIN
+                    CREATE OR REPLACE FUNCTION generate_folio(p_tipo VARCHAR, p_anio SMALLINT)
+                    RETURNS VARCHAR AS $fn$
+                    DECLARE
+                        v_consecutivo INTEGER;
+                        v_anio_corto TEXT;
+                        v_tipo_clean TEXT;
+                    BEGIN
+                        v_tipo_clean := UPPER(TRIM(p_tipo));
+                        v_anio_corto := LPAD((p_anio % 100)::TEXT, 2, '0');
+                        INSERT INTO control_folios (tipo_folio, anio, ultimo_consecutivo, updated_at)
+                        VALUES (v_tipo_clean, p_anio, 1, NOW())
+                        ON CONFLICT (tipo_folio, anio) DO UPDATE
+                            SET ultimo_consecutivo = control_folios.ultimo_consecutivo + 1,
+                                updated_at = NOW()
+                        RETURNING ultimo_consecutivo INTO v_consecutivo;
+                        RETURN v_tipo_clean || '-' || v_anio_corto || '-' || v_consecutivo::TEXT;
+                    END;
+                    $fn$ LANGUAGE plpgsql;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;""",
                 # v4.5.7: Trazabilidad de descargas en Recepción y fechas Creación vs Realizado/Firmado
                 """CREATE TABLE IF NOT EXISTS recepcion_descargas (
                     id SERIAL PRIMARY KEY,

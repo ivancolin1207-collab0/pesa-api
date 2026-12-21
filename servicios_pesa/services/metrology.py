@@ -531,6 +531,12 @@ def armar_correo_institucional(
 def _nombre_tipo_documento_correo(folios: list[str]) -> str:
     """Determina el nombre institucional del formato según el prefijo del folio."""
     f0 = (folios[0] if folios else "").strip().upper()
+    if f0.startswith("ENT-"):
+        f0 = f0[4:]
+    if f0.startswith("OSOI-"):
+        return "Revisión de Indicador(es)"
+    if f0.startswith("OSOCS-"):
+        return "Revisión de Caja Sumadora(s)"
     if f0.startswith("OSOCC-"):
         return "Diagnóstico de Celda de Carga"
     if f0.startswith("OSOB-"):

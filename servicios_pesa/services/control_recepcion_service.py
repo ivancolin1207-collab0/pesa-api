@@ -321,7 +321,7 @@ FROM (
         UPPER(TRIM(os.folio_os)) AS f_key,
         COALESCE(
             cl.razon_social,
-            CASE WHEN os.folio_os ILIKE 'OSOCC-%'
+            CASE WHEN (os.folio_os ILIKE 'OSOCC-%' OR os.folio_os ILIKE 'OSOI-%' OR os.folio_os ILIKE 'OSOCS-%')
                  THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
                  ELSE 'Sin cliente' END
         ) AS empresa,
@@ -621,7 +621,9 @@ def requiere_certificado_bs(
         refacciones (RMA), Observaciones (OSOB/OSOCC) y Levantamientos (LP/LV).
     """
     folio_up = str(folio_os or "").strip().upper()
-    if folio_up.startswith(("RMA-", "RE-", "OSOB-", "OSOCC-", "LP-", "LV-")):
+    if folio_up.startswith("ENT-"):
+        folio_up = folio_up[4:]
+    if folio_up.startswith(("RMA-", "RE-", "OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "LP-", "LV-")):
         return False
 
     if str(numero_cca or "").strip() or str(numero_dve or "").strip():
@@ -681,11 +683,17 @@ def normalizar_factura_estatus(valor_guardado: Any) -> str:
 def formatear_tipo_servicio_recepcion(tipo_servicio: Any, folio_os: str = "") -> str:
     """Etiqueta descriptiva limpia compatible 1:1 con la hoja de Excel de Recepción."""
     folio_up = str(folio_os or "").strip().upper()
+    if folio_up.startswith("ENT-"):
+        folio_up = folio_up[4:]
     raw = str(tipo_servicio or "").strip()
     ts = _norm_txt(raw)
 
     if folio_up.startswith("RMA-") or "remision" in ts or "refaccion" in ts:
         return "Remisión Refacciones"
+    if folio_up.startswith("OSOI-") or ("indicador" in ts and ("observac" in ts or "diagnost" in ts or "revis" in ts)):
+        return "Revisión Indicadores"
+    if folio_up.startswith("OSOCS-") or ("caja" in ts and "sumadora" in ts):
+        return "Revisión Caja Sumadora"
     if folio_up.startswith("OSOCC-") or ("celda" in ts and ("observac" in ts or "diagnost" in ts or "revis" in ts)):
         return "Revisión Celdas"
     if folio_up.startswith("RE-"):
@@ -2447,7 +2455,7 @@ FROM (
         COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
         os.id_tecnico,
         COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
-        COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+        COALESCE(cl.razon_social, CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%') THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
         COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
         COALESCE(os.id_equipo, '') AS id_equipo,
         COALESCE(os.modelo, '') AS modelo,
@@ -2799,7 +2807,7 @@ class ControlRecepcionDesktopRepo:
                 cur.execute(
                     """
                     SELECT os.id, os.folio_os, os.pdf_b64, os.pdf_base64, os.pdf_path,
-                           COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+                           COALESCE(cl.razon_social, CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%') THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
                            COALESCE(os.id_equipo, '') AS id_equipo,
                            COALESCE(os.modelo, '') AS modelo,
                            COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
@@ -2994,7 +3002,7 @@ class ControlRecepcionDesktopRepo:
                         cur.execute(
                             """
                             SELECT os.folio_os, os.pdf_b64, os.pdf_base64, os.pdf_path,
-                                   COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
+                                   COALESCE(cl.razon_social, CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%') THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE 'Sin cliente' END) AS empresa,
                                    COALESCE(os.id_equipo, '') AS id_equipo,
                                    COALESCE(os.modelo, '') AS modelo,
                                    COALESCE(ts.nombre, os.tipo_servicio, '') AS tipo_servicio,
@@ -3575,7 +3583,7 @@ class ControlRecepcionDesktopRepo:
                     COALESCE(tc.nombre_completo, 'Sin asignar') AS responsable,
                     COALESCE(
                         cl.razon_social,
-                        CASE WHEN os.folio_os ILIKE 'OSOCC-%%'
+                        CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%')
                              THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA')
                              ELSE 'Sin cliente' END
                     ) AS empresa,

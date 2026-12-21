@@ -652,7 +652,10 @@ String _escapeHtml(String s) => s
     .replaceAll("'", '&#39;');
 
 String _nombreTipoDocumentoCorreo(List<String> folios) {
-  final primero = folios.isNotEmpty ? folios.first.trim().toUpperCase() : '';
+  var primero = folios.isNotEmpty ? folios.first.trim().toUpperCase() : '';
+  if (primero.startsWith('ENT-')) primero = primero.substring(4);
+  if (primero.startsWith('OSOI-')) return 'Revisión de Indicador(es)';
+  if (primero.startsWith('OSOCS-')) return 'Revisión de Caja Sumadora(s)';
   if (primero.startsWith('OSOCC-')) return 'Diagnóstico de Celda de Carga';
   if (primero.startsWith('OSOB-')) return 'Inspección de Báscula';
   if (primero.startsWith('RMA-')) return 'Remisión de Material';

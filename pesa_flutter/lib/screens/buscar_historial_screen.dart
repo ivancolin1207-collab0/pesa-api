@@ -125,7 +125,8 @@ class _BuscarHistorialScreenState extends State<BuscarHistorialScreen> {
   List<Map<String, dynamic>> get _filtered {
     final q = LocalDbService.normalizarTexto(_query);
     return _all.where((os) {
-      final folio = (os['folio_os'] ?? os['folio'] ?? '').toString().toUpperCase().trim();
+      var folio = (os['folio_os'] ?? os['folio'] ?? '').toString().toUpperCase().trim();
+      if (folio.startsWith('ENT-')) folio = folio.substring(4);
       if (_filtroFormato != 'TODOS') {
         final td = (os['tipo_documento'] ?? '').toString().toUpperCase().trim();
         if (td != _filtroFormato && !folio.startsWith('$_filtroFormato-')) {
@@ -338,7 +339,7 @@ class _BuscarHistorialScreenState extends State<BuscarHistorialScreen> {
               physics: const BouncingScrollPhysics(),
               child: Row(
                 children: [
-                  for (final fmt in const ['TODOS', 'OS', 'OSOB', 'OSOCC', 'RMA', 'RE', 'LP', 'LV'])
+                  for (final fmt in const ['TODOS', 'OS', 'OSOB', 'OSOCC', 'OSOI', 'OSOCS', 'RMA', 'RE', 'LP', 'LV'])
                     Padding(
                       padding: const EdgeInsets.only(right: 6),
                       child: ChoiceChip(

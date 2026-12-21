@@ -128,11 +128,13 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
       );
 
   String get _formatoLabel => switch (_formato) {
-        FormatoDocumento.remision             => 'Remisión de Servicio',
-        FormatoDocumento.revisionCeldas       => 'Revisión de Celdas de Carga',
-        FormatoDocumento.observacionesBascula => 'Formato de Inspección y Revisión de Básculas (OSOB)',
-        FormatoDocumento.observacionesCelda   => 'Formato de Diagnóstico y Revisión de Celda de Carga (OSOCC)',
-        FormatoDocumento.ordenServicio        => 'Orden de Servicio',
+        FormatoDocumento.remision                   => 'Remisión de Servicio',
+        FormatoDocumento.revisionCeldas             => 'Revisión de Celdas de Carga',
+        FormatoDocumento.observacionesBascula       => 'Formato de Inspección y Revisión de Básculas (OSOB)',
+        FormatoDocumento.observacionesCelda         => 'Formato de Diagnóstico y Revisión de Celda de Carga (OSOCC)',
+        FormatoDocumento.observacionesIndicador     => 'Formato de Revisión de Indicador(es) (OSOI)',
+        FormatoDocumento.observacionesCajaSumadora  => 'Formato de Revisión de Caja Sumadora(s) (OSOCS)',
+        FormatoDocumento.ordenServicio              => 'Orden de Servicio',
       };
 
   /// Campos que el formato físico debe contener (verificación visual previa).
@@ -159,6 +161,18 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
           'Pruebas y Mediciones Eléctricas Unitarias (12 parámetros)',
           'Dictamen Técnico y Observaciones',
           'Firmas de Responsabilidad',
+        ],
+        FormatoDocumento.observacionesIndicador => const [
+          'Identificación de Indicador(es) (Cliente o Stock)',
+          'Inspección Física (Gabinete, Display, Teclado, Sellado)',
+          'Pruebas Eléctricas (Alimentación, Batería, Simulador mV, PCB)',
+          'Dictamen y Firmas',
+        ],
+        FormatoDocumento.observacionesCajaSumadora => const [
+          'Identificación de Caja Sumadora (Cliente o Stock)',
+          'Inspección Física y Hermeticidad',
+          'Revisión Canal por Canal y Potenciómetros',
+          'Mantenimiento, Dictamen y Firmas',
         ],
         FormatoDocumento.ordenServicio => const [
           'Datos del instrumento', 'Lecturas de prueba', 'Dictamen', 'Firmas',

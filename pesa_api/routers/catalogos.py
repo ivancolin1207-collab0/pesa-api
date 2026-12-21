@@ -96,7 +96,7 @@ class TipoInstrumentoOut(BaseModel):
 class CrearOrdenBody(BaseModel):
     tipo:                    str = "Individual"   # Individual | Lote
     modalidad:               str = "Digital"      # Digital | Físico | Híbrido
-    tipo_documento:          Optional[str] = None # OS | RMA | RE | OSOB | OSOCC | LV | LP
+    tipo_documento:          Optional[str] = None # OS | RMA | RE | OSOB | OSOCC | OSOI | OSOCS | LV | LP
     folio_inicial:           Optional[str] = None # Ej: OS-26-863 (editable)
     folio_base:              Optional[str] = None # Alias Windows
     id_cliente:              Optional[int] = None
@@ -159,6 +159,14 @@ class CrearOrdenBody(BaseModel):
     destino_celda:           Optional[str] = None
     cliente_destino:         Optional[str] = None
     celdas:                  Optional[List[Dict[str, Any]]] = None
+    # OSOI / OSOCS multi-equipo (1..50 indicadores o cajas sumadoras en 1 folio/PDF)
+    origen:                  Optional[str] = None
+    referencia:              Optional[str] = None
+    observaciones_generales: Optional[str] = None
+    cantidad_indicadores:    Optional[int] = 1
+    indicadores:             Optional[List[Dict[str, Any]]] = None
+    cantidad_cajas:          Optional[int] = 1
+    cajas_sumadoras:         Optional[List[Dict[str, Any]]] = None
     # Lista por instrumento para lotes 1:1 con Windows (Instrumento 1 .. N)
     equipos:                 Optional[list[dict]] = None
 
@@ -1048,18 +1056,20 @@ async def get_ordenes(
             COALESCE(
                 cl.razon_social,
                 NULLIF(TRIM(os.cliente), ''),
-                CASE WHEN os.folio_os ~* '^OSOCC-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
+                CASE WHEN os.folio_os ~* '^(ENT-)?(OSOCC|OSOI|OSOCS)-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
             ) AS cliente,
             COALESCE(
                 cl.razon_social,
                 NULLIF(TRIM(os.cliente), ''),
-                CASE WHEN os.folio_os ~* '^OSOCC-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
+                CASE WHEN os.folio_os ~* '^(ENT-)?(OSOCC|OSOI|OSOCS)-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA') ELSE '' END
             ) AS cliente_nombre,
             COALESCE(tc.nombre_completo, '') AS tecnico,
             COALESCE(tc.nombre_completo, '') AS tecnico_nombre,
             os.id_tipo_servicio,
             CASE
-                WHEN os.folio_os ~* '^OSOCC-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Observaciones Celda')
+                WHEN os.folio_os ~* '^(ENT-)?OSOI-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Indicadores')
+                WHEN os.folio_os ~* '^(ENT-)?OSOCS-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Revisión Caja Sumadora')
+                WHEN os.folio_os ~* '^(ENT-)?OSOCC-' THEN COALESCE(NULLIF(TRIM(os.tipo_servicio), ''), 'Observaciones Celda')
                 ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
             END AS tipo_servicio,
             os.id_tipo_instrumento,
@@ -1342,14 +1352,14 @@ async def get_ordenes(
 
 # ── Consecutivo Real de Folios (Paridad 1:1 con Windows batch_generator_widget) ──
 
-_VALID_TIPOS_FOLIO = ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC")
+_VALID_TIPOS_FOLIO = ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC", "OSOI", "OSOCS")
 
 
 def _formatear_folio_consecutivo(tipo: str, anio2: str, consec: int, entrenamiento: bool = False) -> str:
     t = str(tipo or "OS").strip().upper()
     if entrenamiento:
         return f"ENT-{t}-{anio2}-{int(consec):03d}"
-    if t in ("OSOB", "OSOCC"):
+    if t in ("OSOB", "OSOCC", "OSOI", "OSOCS"):
         return f"{t}-{anio2}-{int(consec):03d}"
     return f"{t}-{anio2}-{int(consec)}"
 
@@ -1635,8 +1645,8 @@ async def _crear_orden_en_transaccion(
 
     is_padded_3 = (
         es_entrenamiento_val
-        or pref in ("OSOB", "OSOCC")
-        or prefix_eff.startswith(("OSOB", "OSOCC", "ENT-"))
+        or pref in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+        or prefix_eff.startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
     )
     folios_creados = [
         f"{prefix_eff}-{siguiente + i:03d}" if is_padded_3 else f"{prefix_eff}-{siguiente + i}"
@@ -1696,6 +1706,10 @@ async def _crear_orden_en_transaccion(
         tipo_srv_txt = "Formato de Inspección y Revisión de Básculas"
     elif pref == "OSOCC":
         tipo_srv_txt = "Formato de Diagnóstico y Revisión de Celda de Carga"
+    elif pref == "OSOI":
+        tipo_srv_txt = "Revisión Indicadores"
+    elif pref == "OSOCS":
+        tipo_srv_txt = "Revisión Caja Sumadora"
     elif pref == "RMA":
         tipo_srv_txt = "Remisión de Material"
     elif pref == "RE":
@@ -1967,6 +1981,13 @@ async def _crear_orden_en_transaccion(
         f_osocc_celdas_json = None
         f_osocc_dest = None
         f_osocc_cli_dest = None
+        f_osoi_indicadores = None
+        f_osoi_n = 1
+        f_osocs_cajas = None
+        f_osocs_n = 1
+        f_obs_origen = (body.origen or body.destino_celda or "").strip() or None
+        f_obs_ref = (body.referencia or "").strip() or None
+        f_obs_gen = (body.observaciones_generales or body.observaciones or "").strip() or None
         if pref == "OSOCC":
             import sys as _sys_osocc
             from pathlib import Path as _Path_osocc
@@ -2003,6 +2024,49 @@ async def _crear_orden_en_transaccion(
                 f_cap_num = _parse_float_opt(_c_cap)
             if not f_ubic and f_osocc_cli_dest:
                 f_ubic = f_osocc_cli_dest
+        elif pref in ("OSOI", "OSOCS"):
+            import sys as _sys_obs
+            from pathlib import Path as _Path_obs
+            _srv_dir_obs = str(_Path_obs(__file__).resolve().parents[2] / "servicios_pesa")
+            if _srv_dir_obs not in _sys_obs.path:
+                _sys_obs.path.insert(0, _srv_dir_obs)
+            from services.observaciones_equipos_utils import normalizar_osocs_payload, normalizar_osoi_payload
+            f_obs_origen = (body.origen or body.destino_celda or ("STOCK" if not body.id_cliente else "CLIENTE")).strip()
+            f_osocc_cli_dest = (
+                body.cliente_destino
+                or cliente_nom
+                or ("Stock / Laboratorio Interno Básculas PESA" if "STOCK" in f_obs_origen.upper() else "")
+            )
+            if not f_ubic and f_osocc_cli_dest:
+                f_ubic = f_osocc_cli_dest
+            if pref == "OSOI":
+                _raw_ind = body.indicadores if isinstance(body.indicadores, list) else eq_raw.get("indicadores")
+                f_osoi_n, f_osoi_indicadores = normalizar_osoi_payload(
+                    {"indicadores": _raw_ind, "cantidad_indicadores": body.cantidad_indicadores or len(_raw_ind or []) or 1},
+                    cantidad_hint=body.cantidad_indicadores,
+                    base_marca=f_marca or "",
+                    base_modelo=f_modelo or "",
+                )
+                if f_osoi_indicadores:
+                    ind0 = f_osoi_indicadores[0]
+                    f_marca = f_marca or ind0.get("marca") or None
+                    f_modelo = f_modelo or ind0.get("modelo") or None
+                    f_serie = f_serie or ind0.get("serie") or None
+                    f_ideq = f_ideq or ind0.get("tag_bascula") or None
+            else:
+                _raw_caj = body.cajas_sumadoras if isinstance(body.cajas_sumadoras, list) else eq_raw.get("cajas_sumadoras")
+                f_osocs_n, f_osocs_cajas = normalizar_osocs_payload(
+                    {"cajas_sumadoras": _raw_caj, "cantidad_cajas": body.cantidad_cajas or len(_raw_caj or []) or 1},
+                    cantidad_hint=body.cantidad_cajas,
+                    base_marca=f_marca or "",
+                    base_modelo=f_modelo or "",
+                )
+                if f_osocs_cajas:
+                    caj0 = f_osocs_cajas[0]
+                    f_marca = f_marca or caj0.get("marca") or None
+                    f_modelo = f_modelo or caj0.get("modelo") or None
+                    f_serie = f_serie or caj0.get("serie_id") or None
+                    f_ideq = f_ideq or caj0.get("serie_id") or None
 
         f_dt_dict = {
             k: v
@@ -2060,7 +2124,14 @@ async def _crear_orden_en_transaccion(
                 "celdas": f_osocc_celdas if pref == "OSOCC" else None,
                 "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
                 "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
-                "cliente_destino": f_osocc_cli_dest if pref == "OSOCC" else None,
+                "cliente_destino": f_osocc_cli_dest if pref in ("OSOCC", "OSOI", "OSOCS") else None,
+                "origen": f_obs_origen if pref in ("OSOI", "OSOCS") else None,
+                "referencia": f_obs_ref if pref in ("OSOI", "OSOCS") else None,
+                "observaciones_generales": f_obs_gen if pref in ("OSOI", "OSOCS") else None,
+                "cantidad_indicadores": f_osoi_n if pref == "OSOI" else None,
+                "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
+                "cantidad_cajas": f_osocs_n if pref == "OSOCS" else None,
+                "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
             }.items()
             if v is not None and v != ""
         }
@@ -2277,7 +2348,12 @@ async def _crear_orden_en_transaccion(
             "celdas": f_osocc_celdas if pref == "OSOCC" else None,
             "celdas_json": f_osocc_celdas_json if pref == "OSOCC" else None,
             "destino_celda": f_osocc_dest if pref == "OSOCC" else None,
-            "cliente_destino": f_osocc_cli_dest if pref == "OSOCC" else None,
+            "cliente_destino": f_osocc_cli_dest if pref in ("OSOCC", "OSOI", "OSOCS") else None,
+            "origen": f_obs_origen if pref in ("OSOI", "OSOCS") else None,
+            "cantidad_indicadores": f_osoi_n if pref == "OSOI" else None,
+            "indicadores": f_osoi_indicadores if pref == "OSOI" else None,
+            "cantidad_cajas": f_osocs_n if pref == "OSOCS" else None,
+            "cajas_sumadoras": f_osocs_cajas if pref == "OSOCS" else None,
             "tipo_servicio": tipo_srv_txt or "",
             "id_tipo_servicio": body.id_tipo_servicio,
             "estado": "PROCESO",

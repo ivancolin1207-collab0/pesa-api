@@ -204,10 +204,17 @@ def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", 
 
     id_limpio = limpiar(id_equipo)
     s_limpio = limpiar(servicio)
-    if f_limpio.upper().startswith("OSOCC-"):
+    f_no_ent = f_limpio.upper()[4:] if f_limpio.upper().startswith("ENT-") else f_limpio.upper()
+    if f_no_ent.startswith("OSOI-"):
+        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'osoi', 'revisión de indicador(es)', 'revision de indicador(es)']:
+            s_limpio = "Revision Indicadores"
+    elif f_no_ent.startswith("OSOCS-"):
+        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'osocs', 'revisión de caja sumadora(s)', 'revision de caja sumadora(s)']:
+            s_limpio = "Revision Caja Sumadora"
+    elif f_no_ent.startswith("OSOCC-"):
         if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de diagnóstico y revisión de celda de carga', 'observaciones celda (osocc)']:
             s_limpio = "Observaciones Celda"
-    elif f_limpio.upper().startswith("OSOB-"):
+    elif f_no_ent.startswith("OSOB-"):
         if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de inspección y revisión de básculas', 'inspección y revisión de básculas (osob)']:
             s_limpio = "Observaciones"
     elif not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null']:
@@ -252,6 +259,10 @@ except Exception:
 
 # Diccionario monocromático sobrio para tipos de servicio (cero colores pastel/IA)
 COLOR_TIPO_SERVICIO = {
+    'Revisión Indicadores': '#111827',
+    'OSOI': '#111827',
+    'Revisión Caja Sumadora': '#111827',
+    'OSOCS': '#111827',
     'Observaciones Celda': '#111827',
     'OSOCC': '#111827',
     'Observaciones Celda (OSOCC)': '#111827',
@@ -604,6 +615,12 @@ class StatusBadgeDelegate(QStyledItemDelegate):
             "Formato de Diagnóstico y Revisión de Celda de Carga": "Observaciones Celda",
             "Observaciones Celda (OSOCC)": "Observaciones Celda",
             "OSOCC": "Observaciones Celda",
+            "Revisión de Indicador(es)": "Revisión Indicadores",
+            "Observaciones Indicadores": "Revisión Indicadores",
+            "OSOI": "Revisión Indicadores",
+            "Revisión de Caja Sumadora(s)": "Revisión Caja Sumadora",
+            "Observaciones Caja Sumadora": "Revisión Caja Sumadora",
+            "OSOCS": "Revisión Caja Sumadora",
             "Formato de Inspección y Revisión de Básculas (Observaciones)": "Observaciones",
             "Formato de Inspección y Revisión de Básculas": "Observaciones",
             "Inspección y Revisión de Básculas (OSOB)": "Observaciones",
@@ -2252,7 +2269,7 @@ class _DashboardLoader(QThread):
                     COALESCE(
                         cl.razon_social,
                         CASE
-                            WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
+                            WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%' OR os.folio_os ILIKE 'ENT-OSOCC-%%' OR os.folio_os ILIKE 'ENT-OSOI-%%' OR os.folio_os ILIKE 'ENT-OSOCS-%%') THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
                             ELSE NULL
                         END
                     ) AS razon_social,
@@ -2267,6 +2284,8 @@ class _DashboardLoader(QThread):
                     ) AS ubicacion_final,
                     tc.nombre_completo,
                     CASE
+                        WHEN os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'ENT-OSOI-%%' THEN 'Revisión Indicadores'
+                        WHEN os.folio_os ILIKE 'OSOCS-%%' OR os.folio_os ILIKE 'ENT-OSOCS-%%' THEN 'Revisión Caja Sumadora'
                         WHEN os.folio_os ILIKE 'OSOCC-%%' THEN 'Observaciones Celda'
                         WHEN os.folio_os ILIKE 'OSOB-%%' THEN 'Observaciones'
                         ELSE COALESCE(ts.nombre, os.tipo_servicio)
@@ -3035,18 +3054,23 @@ class DashboardWidget(QWidget):
                 filtered_ts = []
                 for row in rows:
                     f_str = str(row[0] or "").strip().upper()
+                    f_no_ent = f_str[4:] if f_str.startswith("ENT-") else f_str
                     s_str = str(row[5] or "").strip().upper() if len(row) > 5 else ""
-                    if filtro_ts == "OSOCC" and not (f_str.startswith("OSOCC-") or "OSOCC" in s_str or "OBSERVACIONES CELDA" in s_str):
+                    if filtro_ts == "OSOI" and not (f_no_ent.startswith("OSOI-") or "OSOI" in s_str or "INDICADOR" in s_str):
                         continue
-                    elif filtro_ts == "OSOB" and (f_str.startswith("OSOCC-") or not (f_str.startswith("OSOB-") or "OSOB" in s_str or "OBSERVACION" in s_str)):
+                    elif filtro_ts == "OSOCS" and not (f_no_ent.startswith("OSOCS-") or "OSOCS" in s_str or ("CAJA" in s_str and "SUMADORA" in s_str)):
                         continue
-                    elif filtro_ts == "RMA" and not (f_str.startswith("RMA-") or "REFACCION" in s_str or "REMISI" in s_str):
+                    elif filtro_ts == "OSOCC" and not (f_no_ent.startswith("OSOCC-") or "OSOCC" in s_str or "OBSERVACIONES CELDA" in s_str):
                         continue
-                    elif filtro_ts == "RE" and not (f_str.startswith("RE-") or "REVISI" in s_str):
+                    elif filtro_ts == "OSOB" and (f_no_ent.startswith(("OSOCC-", "OSOI-", "OSOCS-")) or not (f_no_ent.startswith("OSOB-") or "OSOB" in s_str or "OBSERVACION" in s_str)):
                         continue
-                    elif filtro_ts == "LV" and not (f_str.startswith("LV-") or f_str.startswith("LP-") or "LEVANTAMIENTO" in s_str):
+                    elif filtro_ts == "RMA" and not (f_no_ent.startswith("RMA-") or "REFACCION" in s_str or "REMISI" in s_str):
                         continue
-                    elif filtro_ts == "OS" and not f_str.startswith("OS-"):
+                    elif filtro_ts == "RE" and not (f_no_ent.startswith("RE-") or "REVISI" in s_str):
+                        continue
+                    elif filtro_ts == "LV" and not (f_no_ent.startswith("LV-") or f_no_ent.startswith("LP-") or "LEVANTAMIENTO" in s_str):
+                        continue
+                    elif filtro_ts == "OS" and not f_no_ent.startswith("OS-"):
                         continue
                     filtered_ts.append(row)
                 rows = filtered_ts
@@ -3139,8 +3163,10 @@ class DashboardWidget(QWidget):
             act_os    = menu.addAction("Orden de Servicio (OS)")
             act_rma   = menu.addAction("Remisión (RMA)")
             act_re    = menu.addAction("Revisión (RE)")
-            act_osob  = menu.addAction("Observaciones (OSOB)")
-            act_osocc = menu.addAction("Observaciones Celda (OSOCC)")
+            act_osob  = menu.addAction("Observaciones — Básculas (OSOB)")
+            act_osocc = menu.addAction("Observaciones — Celda(s) (OSOCC)")
+            act_osoi  = menu.addAction("Observaciones — Indicador(es) (OSOI)")
+            act_osocs = menu.addAction("Observaciones — Caja Sumadora(s) (OSOCS)")
             menu.addSeparator()
             act_lp    = menu.addAction("Levantamiento de Planta (LP)")
             act_os.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("OS"))
@@ -3148,6 +3174,8 @@ class DashboardWidget(QWidget):
             act_re.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("RE"))
             act_osob.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("OSOB"))
             act_osocc.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("OSOCC"))
+            act_osoi.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("OSOI"))
+            act_osocs.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("OSOCS"))
             act_lp.triggered.connect(lambda: self.solicitar_nuevo_formato.emit("LP"))
             self.btn_nueva_os.setMenu(menu)
             lay.addWidget(self.btn_nueva_os)
@@ -3648,6 +3676,8 @@ class DashboardWidget(QWidget):
             ("Orden de Servicio (OS)", "OS"),
             ("Observaciones (OSOB)", "OSOB"),
             ("Observaciones Celda (OSOCC)", "OSOCC"),
+            ("Revisión Indicadores (OSOI)", "OSOI"),
+            ("Revisión Caja Sumadora (OSOCS)", "OSOCS"),
             ("Remisión de Material (RMA)", "RMA"),
             ("Revisión de Báscula (RE)", "RE"),
             ("Levantamiento (LV / LP)", "LV"),
@@ -5513,6 +5543,28 @@ class DashboardWidget(QWidget):
             servicio = "Levantamiento Metrológico"
             item.setText(self._COL_SERVICIO, servicio)
         elif (
+            folio_clean.startswith("OSOI-")
+            or "OSOI-" in folio_text
+            or srv_clean in ("Revisión Indicadores", "OSOI", "Revisión de Indicador(es)", "Observaciones Indicadores")
+        ):
+            servicio = "Revisión Indicadores"
+            item.setText(self._COL_SERVICIO, servicio)
+            item.setToolTip(
+                self._COL_SERVICIO,
+                "Formato Oficial de Revisión de Indicador(es) (OSOI)\nAsignado: Revisión Indicadores",
+            )
+        elif (
+            folio_clean.startswith("OSOCS-")
+            or "OSOCS-" in folio_text
+            or srv_clean in ("Revisión Caja Sumadora", "OSOCS", "Revisión de Caja Sumadora(s)", "Observaciones Caja Sumadora")
+        ):
+            servicio = "Revisión Caja Sumadora"
+            item.setText(self._COL_SERVICIO, servicio)
+            item.setToolTip(
+                self._COL_SERVICIO,
+                "Formato Oficial de Revisión de Caja Sumadora(s) (OSOCS)\nAsignado: Revisión Caja Sumadora",
+            )
+        elif (
             folio_clean.startswith("OSOCC-")
             or "OSOCC-" in folio_text
             or srv_clean in (
@@ -6399,7 +6451,7 @@ class DashboardWidget(QWidget):
 
         is_canc_row = str(estado or "").strip().upper() in ("CANCELADA", "CANCELADO") or self._is_row_cancelada(row_data)
         has_real_pdf = False if is_canc_row else self._check_real_has_pdf(folio, row_data)
-        is_osob_folio = str(folio or "").strip().upper().startswith(("OSOB-", "OSOCC-")) and not is_canc_row
+        is_osob_folio = str(folio or "").strip().upper().lstrip().startswith(("OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "ENT-OSOB-", "ENT-OSOCC-", "ENT-OSOI-", "ENT-OSOCS-")) and not is_canc_row
         modalidad_row = str(row_data[6] or "FISICO").strip().upper() if row_data and len(row_data) > 6 else "FISICO"
 
         # ── Acción 1: [ PDF ] ─────────────────────────────────────────────────
@@ -8428,7 +8480,7 @@ class DashboardWidget(QWidget):
                     pdf_src = str(candidate)
                     break
 
-        if (not pdf_src or not _os.path.exists(pdf_src)) and clean_folio.upper().startswith(("OSOB-", "OSOCC-")):
+        if (not pdf_src or not _os.path.exists(pdf_src)) and clean_folio.upper().startswith(("OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "ENT-OSOB-", "ENT-OSOCC-", "ENT-OSOI-", "ENT-OSOCS-")):
             try:
                 from services.pdf_router import regenerar_pdf_orden
                 gen_path = regenerar_pdf_orden(clean_folio, force=False)
@@ -8650,8 +8702,33 @@ class DashboardWidget(QWidget):
                 orden_dict['modelo'] = row_data[15]
 
         folio_upper = str(folio or "").strip().upper()
-        tipo_srv_upper = str(orden_dict.get('tipo_servicio') or "").strip().upper()
-        if folio_upper.startswith("OSOCC-") or "OSOCC" in tipo_srv_upper or "OBSERVACIONES CELDA" in tipo_srv_upper or ("DIAGNOSTICO" in tipo_srv_upper.replace("Ó", "O") and "CELDA" in tipo_srv_upper):
+        folio_base = folio_upper[4:] if folio_upper.startswith("ENT-") else folio_upper
+        tipo_srv_upper = str(orden_dict.get('tipo_servicio') or "").strip().upper().replace("Á", "A").replace("Ó", "O")
+        if folio_base.startswith("OSOI-") or "OSOI" in tipo_srv_upper or ("INDICADOR" in tipo_srv_upper and any(k in tipo_srv_upper for k in ("REVISION", "OBSERVACION", "DIAGNOSTICO"))):
+            try:
+                from ui.dialogs.osoi_digital_dialog import OsoiDigitalDialog
+                dlg_osoi = OsoiDigitalDialog(os_id=os_id, folio=folio, orden_data=orden_dict, parent=self)
+                dlg_osoi.captura_guardada.connect(self.refresh)
+                dlg_osoi.exec()
+                return
+            except Exception as exc_osoi:
+                logger.error("Error abriendo OsoiDigitalDialog: %s", exc_osoi)
+                QMessageBox.critical(self, "Error", f"No se pudo abrir el Formato de Revisión de Indicador(es):\n{exc_osoi}")
+                return
+
+        if folio_base.startswith("OSOCS-") or "OSOCS" in tipo_srv_upper or ("CAJA" in tipo_srv_upper and "SUMADORA" in tipo_srv_upper):
+            try:
+                from ui.dialogs.osocs_digital_dialog import OsocsDigitalDialog
+                dlg_osocs = OsocsDigitalDialog(os_id=os_id, folio=folio, orden_data=orden_dict, parent=self)
+                dlg_osocs.captura_guardada.connect(self.refresh)
+                dlg_osocs.exec()
+                return
+            except Exception as exc_osocs:
+                logger.error("Error abriendo OsocsDigitalDialog: %s", exc_osocs)
+                QMessageBox.critical(self, "Error", f"No se pudo abrir el Formato de Revisión de Caja Sumadora(s):\n{exc_osocs}")
+                return
+
+        if folio_base.startswith("OSOCC-") or "OSOCC" in tipo_srv_upper or "OBSERVACIONES CELDA" in tipo_srv_upper or ("DIAGNOSTICO" in tipo_srv_upper and "CELDA" in tipo_srv_upper):
             try:
                 from ui.dialogs.osocc_digital_dialog import OsoccDigitalDialog
                 dlg_osocc = OsoccDigitalDialog(os_id=os_id, folio=folio, orden_data=orden_dict, parent=self)
@@ -8733,7 +8810,7 @@ class DashboardWidget(QWidget):
 
         words = term.split()
         _is_numeric_search = term.isdigit()
-        _FOLIO_PREFIXES = ("os-", "rma-", "re-", "lp-", "lv-", "osob-", "osocc-", "ent-")
+        _FOLIO_PREFIXES = ("os-", "rma-", "re-", "lp-", "lv-", "osob-", "osocc-", "osoi-", "osocs-", "ent-")
         _is_folio_prefix = any(term.startswith(p) for p in _FOLIO_PREFIXES)
         _folio_only = _is_numeric_search or _is_folio_prefix
 
@@ -9050,7 +9127,7 @@ class DashboardWidget(QWidget):
             logger.debug("No se pudo descargar PDF desde Render para %s: %s", clean_folio, exc_render)
 
         # 4. Si es OSOB, generar vista previa con osob_pdf_generator si aún no existe en disco
-        if clean_folio.upper().startswith("OSOB-"):
+        if clean_folio.upper().startswith(("OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "ENT-OSOB-", "ENT-OSOCC-", "ENT-OSOI-", "ENT-OSOCS-")):
             try:
                 from services.pdf_router import regenerar_pdf_orden
                 gen_path = regenerar_pdf_orden(clean_folio, force=False)
@@ -9834,8 +9911,8 @@ class DashboardWidget(QWidget):
             _open_file(str(target_path))
             return True
 
-        # 6. Si es un folio OSOB- u OSOCC-, generar vista previa oficial
-        if clean_folio.upper().startswith(("OSOB-", "OSOCC-")):
+        # 6. Si es un folio OSOB-, OSOCC-, OSOI- u OSOCS-, generar vista previa oficial
+        if clean_folio.upper().startswith(("OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "ENT-OSOB-", "ENT-OSOCC-", "ENT-OSOI-", "ENT-OSOCS-")):
             try:
                 from services.pdf_router import regenerar_pdf_orden
                 gen_path = regenerar_pdf_orden(clean_folio, force=False)
@@ -9972,7 +10049,7 @@ class DashboardWidget(QWidget):
             self.lp_selected.emit(int(os_id))
             return
 
-        if folio.upper().startswith(("OSOB-", "OSOCC-")):
+        if folio.upper().startswith(("OSOB-", "OSOCC-", "OSOI-", "OSOCS-", "ENT-OSOB-", "ENT-OSOCC-", "ENT-OSOI-", "ENT-OSOCS-")):
             self._abrir_captura_digital(os_id, folio)
             return
 

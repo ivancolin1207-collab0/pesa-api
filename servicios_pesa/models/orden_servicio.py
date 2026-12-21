@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 _V_OS_QUERY = """
     SELECT 
         os.*,
-        COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE NULL END) AS cliente,
+        COALESCE(cl.razon_social, CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%' OR os.folio_os ILIKE 'ENT-OSOCC-%%' OR os.folio_os ILIKE 'ENT-OSOI-%%' OR os.folio_os ILIKE 'ENT-OSOCS-%%') THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE NULL END) AS cliente,
         cl.direccion AS direccion_cliente,
         su.nombre_sucursal AS sucursal_nombre,
         su.direccion AS sucursal_direccion,
@@ -96,7 +96,7 @@ _V_OS_LIGHT_QUERY = """
         (os.firma_tecnico IS NOT NULL OR os.firma_tecnico_b64 IS NOT NULL) AS tiene_firma_tecnico,
         os.created_at,
         os.updated_at,
-        COALESCE(cl.razon_social, CASE WHEN os.folio_os ILIKE 'OSOCC-%%' THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE NULL END) AS cliente,
+        COALESCE(cl.razon_social, CASE WHEN (os.folio_os ILIKE 'OSOCC-%%' OR os.folio_os ILIKE 'OSOI-%%' OR os.folio_os ILIKE 'OSOCS-%%' OR os.folio_os ILIKE 'ENT-OSOCC-%%' OR os.folio_os ILIKE 'ENT-OSOI-%%' OR os.folio_os ILIKE 'ENT-OSOCS-%%') THEN COALESCE(os.ubicacion, 'Stock / Taller Básculas PESA') ELSE NULL END) AS cliente,
         cl.direccion AS direccion_cliente,
         su.nombre_sucursal AS sucursal_nombre,
         su.direccion AS sucursal_direccion,
@@ -475,17 +475,22 @@ class OrdenServicioRepository(BaseRepository):
                     cur.execute("SELECT folio_os FROM ordenes_servicio WHERE id = %s", (record_id,))
                     folio_row = cur.fetchone()
                     folio_actual = (folio_row["folio_os"] if folio_row else "") or ""
-                    if folio_actual.startswith("LP-"):
+                    folio_chk = folio_actual[4:] if folio_actual.upper().startswith("ENT-") else folio_actual
+                    if folio_chk.startswith("LP-"):
                         tipo_doc_data = "LP"
-                    elif folio_actual.startswith("LV-"):
+                    elif folio_chk.startswith("LV-"):
                         tipo_doc_data = "LV"
-                    elif folio_actual.startswith("RMA-"):
+                    elif folio_chk.startswith("RMA-"):
                         tipo_doc_data = "RMA"
-                    elif folio_actual.startswith("RE-"):
+                    elif folio_chk.startswith("RE-"):
                         tipo_doc_data = "RE"
-                    elif folio_actual.startswith("OSOCC-"):
+                    elif folio_chk.startswith("OSOI-"):
+                        tipo_doc_data = "OSOI"
+                    elif folio_chk.startswith("OSOCS-"):
+                        tipo_doc_data = "OSOCS"
+                    elif folio_chk.startswith("OSOCC-"):
                         tipo_doc_data = "OSOCC"
-                    elif folio_actual.startswith("OSOB-"):
+                    elif folio_chk.startswith("OSOB-"):
                         tipo_doc_data = "OSOB"
                     else:
                         tipo_doc_data = "OS"

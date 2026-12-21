@@ -65,7 +65,7 @@ class FolioManager:
             )
 
         folio = row["folio"]
-        if tipo in ("OSOB", "OSOCC"):
+        if tipo in ("OSOB", "OSOCC", "OSOI", "OSOCS"):
             try:
                 parts = str(folio).split("-")
                 if len(parts) == 3:

@@ -204,7 +204,7 @@ class KpiCalidadTab(QWidget):
         self.lbl_title = QLabel("KPI Revisión Formatos")
         self.lbl_title.setProperty("role", "pageTitle")
         self.lbl_sub = QLabel(
-            "Auditoría visual de PDFs emitidos (OS, RE, OSOCC, RMA, OSOB, LP, LV e Informes de Ajuste) — exclusivo Administrador."
+            "Auditoría visual de PDFs emitidos (OS, RE, OSOCC, OSOB, OSOI, OSOCS, RMA, LP, LV e Informes de Ajuste) — exclusivo Administrador."
         )
         self.lbl_sub.setProperty("role", "muted")
         tcol.addWidget(self.lbl_title)
@@ -339,6 +339,8 @@ class KpiCalidadTab(QWidget):
             ("OSOCC", "OSOCC"),
             ("RMA", "RMA"),
             ("OSOB", "OSOB"),
+            ("OSOI", "OSOI"),
+            ("OSOCS", "OSOCS"),
             ("LP", "LP"),
             ("LV", "LV"),
             ("Informe Ajuste", "INFORME_AJUSTE"),

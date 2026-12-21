@@ -185,12 +185,18 @@ def extraer_id_instrumento(orden: Mapping[str, Any]) -> str:
         sub = dt.get(sub_k)
         if isinstance(sub, Mapping):
             sub_dicts.append(sub)
+    for arr_k in ("indicadores", "cajas_sumadoras"):
+        arr_v = dt.get(arr_k)
+        if isinstance(arr_v, list) and arr_v and isinstance(arr_v[0], Mapping):
+            sub_dicts.append(arr_v[0])
 
     keys_prioridad = (
         "id_instrumento",
         "id_equipo",
         "id_indicador",
         "id_indicador_equipo",
+        "tag_bascula",
+        "serie_id",
         "identificacion",
         "tag",
         "equipo_id",
@@ -256,10 +262,28 @@ def extraer_cca_anotado(
 
 def _normalizar_servicio_archivo(servicio: Any, folio: str) -> str:
     folio_up = str(folio or "").strip().upper()
+    if folio_up.startswith("ENT-"):
+        folio_up = folio_up[4:]
     raw = str(servicio or "").strip()
     raw_low = _strip_accents(raw).lower()
 
-    if folio_up.startswith("OSOCC-"):
+    if folio_up.startswith("OSOI-"):
+        if not raw_low or raw_low in (
+            "servicio", "none", "null", "osoi",
+            "revision indicadores", "observaciones indicadores",
+            "formato de revision de indicador(es)",
+            "revision de indicador(es)",
+        ):
+            return "Revision Indicadores"
+    elif folio_up.startswith("OSOCS-"):
+        if not raw_low or raw_low in (
+            "servicio", "none", "null", "osocs",
+            "revision caja sumadora", "observaciones caja sumadora",
+            "formato de revision de caja sumadora(s)",
+            "revision de caja sumadora(s)",
+        ):
+            return "Revision Caja Sumadora"
+    elif folio_up.startswith("OSOCC-"):
         if not raw_low or raw_low in (
             "servicio", "none", "null", "observaciones celda",
             "formato de diagnostico y revision de celda de carga",
@@ -292,6 +316,8 @@ def _resolver_empresa_archivo(
     max_len: int = 55,
 ) -> str:
     folio_up = str(folio or "").strip().upper()
+    if folio_up.startswith("ENT-"):
+        folio_up = folio_up[4:]
     s = sanitizar_segmento_archivo(
         empresa_raw,
         max_len=max_len,
@@ -300,7 +326,7 @@ def _resolver_empresa_archivo(
     )
     low = s.lower()
     if not s or low in ("cliente", "none", "null", "empresa", "sin cliente"):
-        if folio_up.startswith("OSOCC-"):
+        if folio_up.startswith(("OSOCC-", "OSOI-", "OSOCS-")):
             return "Basculas PESA"
         if "pilgrim" in str(empresa_raw or "").lower():
             return "Pilgrims Pride"

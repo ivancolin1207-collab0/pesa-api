@@ -234,9 +234,12 @@ def generate_stylesheet(modo: str = "light") -> str:
     opt_sel_border = "#F43F5E" if is_dark else "#C8102E"
     opt_sel_title = "#FFFFFF" if is_dark else "#C8102E"
     opt_desc = "#9CA3AF" if is_dark else "#64748B"
-    opt_sel_desc = "#D1D5DB" if is_dark else "#64748B"
-    opt_badge_bg = "#1C2230" if is_dark else "#F1F5F9"
-    opt_badge_fg = "#E5E7EB" if is_dark else "#64748B"
+    opt_sel_desc = "#D1D5DB" if is_dark else "#374151"
+    opt_badge_bg = "#1E2533" if is_dark else "#F1F5F9"
+    opt_badge_fg = "#CBD5E1" if is_dark else "#475569"
+    opt_sel_badge_bg = "#3D1520" if is_dark else "#FEE2E2"
+    opt_sel_badge_fg = "#FCA5A5" if is_dark else "#C8102E"
+    opt_sel_badge_bd = "#7F1D1D" if is_dark else "#FECACA"
     field_label_fg = "#D1D5DB" if is_dark else "#64748B"
     input_border = "#2E3648" if is_dark else "#D1D5DB"
     sep_color = "#232938" if is_dark else "#EEF2F6"
@@ -292,8 +295,8 @@ QFrame[equipoCard="true"] {{
     border: 1px solid {subcard_border};
     border-radius: 12px;
 }}
-QFrame[card="true"] QLabel, QFrame#section_card QLabel,
-QFrame[subCard="true"] QLabel, QFrame[equipoCard="true"] QLabel {{
+QFrame[card="true"] > QLabel, QFrame#section_card > QLabel,
+QFrame[subCard="true"] > QLabel, QFrame[equipoCard="true"] > QLabel {{
     border: none;
     background-color: transparent;
 }}
@@ -344,6 +347,7 @@ QPushButton[cardOption="true"] QLabel[role="cardDesc"] {{
 QPushButton[cardOption="true"][selected="true"] QLabel[role="cardDesc"] {{
     color: {opt_sel_desc};
 }}
+QPushButton[cardOption="true"] QLabel#select_card_badge,
 QPushButton[cardOption="true"] QLabel[role="cardBadge"] {{
     background-color: {opt_badge_bg};
     color: {opt_badge_fg};
@@ -353,11 +357,12 @@ QPushButton[cardOption="true"] QLabel[role="cardBadge"] {{
     font-size: 11px;
     font-weight: 700;
 }}
+QPushButton[cardOption="true"][selected="true"] QLabel#select_card_badge,
 QPushButton[cardOption="true"][selected="true"] QLabel[role="cardBadge"],
 QLabel[role="cardBadge"][selected="true"] {{
-    background-color: #C8102E;
-    color: #FFFFFF;
-    border: 1px solid #C8102E;
+    background-color: {opt_sel_badge_bg};
+    color: {opt_sel_badge_fg};
+    border: 1px solid {opt_sel_badge_bd};
     border-radius: 6px;
     padding: 2px 8px;
     font-size: 11px;

@@ -434,6 +434,10 @@ def _nombre_tipo_documento_correo(folios: List[str]) -> str:
     f0 = (folios[0] if folios else "").strip().upper()
     if f0.startswith("ENT-"):
         f0 = f0[4:]
+    if f0.startswith("OSOI-"):
+        return "Revisión de Indicador(es)"
+    if f0.startswith("OSOCS-"):
+        return "Revisión de Caja Sumadora(s)"
     if f0.startswith("OSOCC-"):
         return "Diagnóstico de Celda de Carga"
     if f0.startswith("OSOB-"):
@@ -2187,9 +2191,14 @@ async def enviar_email_orden(
         cliente_mostrar = str(row["cliente"] or "Cliente").strip() or "Cliente"
         empresa = sanear_nombre_cliente(cliente_mostrar)
         folio_up = str(folio or "").strip().upper()
-        if folio_up.startswith("OSOCC-"):
+        folio_up_no_ent = folio_up[4:] if folio_up.startswith("ENT-") else folio_up
+        if folio_up_no_ent.startswith("OSOI-"):
+            servicio_default = "Revisión Indicadores"
+        elif folio_up_no_ent.startswith("OSOCS-"):
+            servicio_default = "Revisión Caja Sumadora"
+        elif folio_up_no_ent.startswith("OSOCC-"):
             servicio_default = "Diagnóstico y Revisión de Celda de Carga"
-        elif folio_up.startswith("OSOB-"):
+        elif folio_up_no_ent.startswith("OSOB-"):
             servicio_default = "Inspección y Revisión de Básculas"
         else:
             servicio_default = "Calibración"

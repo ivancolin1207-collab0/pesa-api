@@ -1910,10 +1910,41 @@ def open_digital_form(
     Abre el formulario digital de forma conveniente desde cualquier módulo.
     """
     folio_upper = str(folio_os or (os_data or {}).get("folio_os") or (os_data or {}).get("folio") or "").strip().upper()
+    folio_base = folio_upper[4:] if folio_upper.startswith("ENT-") else folio_upper
     tipo_doc_upper = str((os_data or {}).get("tipo_documento") or "").strip().upper()
     tipo_srv_upper = str((os_data or {}).get("tipo_servicio") or "").strip().upper().replace("Á", "A").replace("Ó", "O")
     if (
-        folio_upper.startswith("OSOCC-")
+        folio_base.startswith("OSOI-")
+        or tipo_doc_upper == "OSOI"
+        or "OSOI" in tipo_srv_upper
+        or ("INDICADOR" in tipo_srv_upper and any(k in tipo_srv_upper for k in ("REVISION", "OBSERVACION", "DIAGNOSTICO")))
+    ):
+        from ui.dialogs.osoi_digital_dialog import OsoiDigitalDialog
+        dlg_osoi = OsoiDigitalDialog(
+            os_id      = os_id,
+            folio      = folio_os,
+            orden_data = os_data or {},
+            parent     = parent,
+        )
+        return dlg_osoi.exec() == QDialog.DialogCode.Accepted
+
+    if (
+        folio_base.startswith("OSOCS-")
+        or tipo_doc_upper == "OSOCS"
+        or "OSOCS" in tipo_srv_upper
+        or ("CAJA" in tipo_srv_upper and "SUMADORA" in tipo_srv_upper)
+    ):
+        from ui.dialogs.osocs_digital_dialog import OsocsDigitalDialog
+        dlg_osocs = OsocsDigitalDialog(
+            os_id      = os_id,
+            folio      = folio_os,
+            orden_data = os_data or {},
+            parent     = parent,
+        )
+        return dlg_osocs.exec() == QDialog.DialogCode.Accepted
+
+    if (
+        folio_base.startswith("OSOCC-")
         or tipo_doc_upper == "OSOCC"
         or "OSOCC" in tipo_srv_upper
         or ("OBSERVACION" in tipo_srv_upper and "CELDA" in tipo_srv_upper)
@@ -1928,7 +1959,7 @@ def open_digital_form(
         )
         return dlg_osocc.exec() == QDialog.DialogCode.Accepted
 
-    if folio_upper.startswith("OSOB-") or tipo_doc_upper == "OSOB" or "OSOB" in tipo_srv_upper or "OBSERVACION" in tipo_srv_upper or ("INSPECCION" in tipo_srv_upper and "BASCULA" in tipo_srv_upper):
+    if folio_base.startswith("OSOB-") or tipo_doc_upper == "OSOB" or "OSOB" in tipo_srv_upper or "OBSERVACION" in tipo_srv_upper or ("INSPECCION" in tipo_srv_upper and "BASCULA" in tipo_srv_upper):
         from ui.dialogs.osob_digital_dialog import OsobDigitalDialog
         dlg_osob = OsobDigitalDialog(
             os_id      = os_id,

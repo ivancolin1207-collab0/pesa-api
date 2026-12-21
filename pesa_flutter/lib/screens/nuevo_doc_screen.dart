@@ -253,14 +253,32 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       'desc': 'Pre-visita, básculas y logística de pesas patrón.',
     },
     {
-      'code': 'OSOB',
+      'code': 'OBS',
       'title': 'Observaciones',
+      'desc': 'Inspección y diagnóstico técnico de básculas, celdas, indicadores y cajas sumadoras.',
+    },
+  ];
+
+  static const _obsSubTiposDef = <Map<String, String>>[
+    {
+      'code': 'OSOB',
+      'title': 'Revisión de Básculas',
       'desc': 'Formato de inspección y revisión de básculas.',
     },
     {
       'code': 'OSOCC',
-      'title': 'Observaciones Celda',
+      'title': 'Observaciones de Celda(s)',
       'desc': 'Diagnóstico de 1 a N celdas (Stock o Cliente).',
+    },
+    {
+      'code': 'OSOI',
+      'title': 'Revisión de Indicador(es)',
+      'desc': 'Diagnóstico físico y eléctrico de 1 a N indicadores (Cliente o Stock).',
+    },
+    {
+      'code': 'OSOCS',
+      'title': 'Revisión de Caja Sumadora(s)',
+      'desc': 'Hermeticidad, canales y ajuste de 1 a N cajas (Cliente o Stock).',
     },
   ];
 
@@ -284,7 +302,11 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   // ── Estado Paso 1 y 2 ─────────────────────────────────────────────────────
   String _modalidad = 'Digital';
   String _tipoDoc = 'OS';
+  String _obsSubtipo = 'OSOB';
   bool _modoEntrenamiento = false;
+
+  bool get _esCualquierObs => const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(_tipoDoc);
+  bool get _esMultiObs => const {'OSOCC', 'OSOI', 'OSOCS'}.contains(_tipoDoc);
 
   bool get _esAdminActual => AuthService.usuarioActual?.isAdmin == true;
 
@@ -305,6 +327,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   final _osoccBaseModeloCtrl = TextEditingController();
   final _osoccBaseCapCtrl = TextEditingController();
   String _osoccBaseUnidad = 'kg';
+  String _osocsBaseCanales = '4';
 
   final _sucursalCtrl = TextEditingController();
   final _direccionCtrl = TextEditingController();
@@ -412,6 +435,8 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       for (final eq in _equipos) {
         eq.dispose();
       }
+      _obsSubtipo = 'OSOB';
+      _osocsBaseCanales = '4';
       _equipos
         ..clear()
         ..add(_InstrumentoDraft());
@@ -448,7 +473,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
         _folioInicialCtrl.text = folioStr;
       } else {
         final yy = (DateTime.now().year % 100).toString().padLeft(2, '0');
-        final suffix = (entActivo || tipo == 'OSOB' || tipo == 'OSOCC') ? '001' : '1';
+        final suffix = (entActivo || const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(tipo)) ? '001' : '1';
         _folioInicialCtrl.text = entActivo ? 'ENT-$tipo-$yy-$suffix' : '$tipo-$yy-$suffix';
       }
       _folioOrigen = origen;
@@ -466,7 +491,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
     if (startNum == null) return null;
     final endNum = startNum + _cantidad - 1;
     final prefix = parts.sublist(0, parts.length - 1).join('-');
-    final endStr = (_tipoDoc == 'OSOB' || _tipoDoc == 'OSOCC' || (numPart.startsWith('0') && numPart.length >= 3))
+    final endStr = (const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(_tipoDoc) || (numPart.startsWith('0') && numPart.length >= 3))
         ? endNum.toString().padLeft(3, '0')
         : endNum.toString();
     return '$raw al $prefix-$endStr ($_cantidad formatos)';
@@ -662,7 +687,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
         _clienteId = cid;
         _clienteNombre = cnom;
         _correoCtrl.clear();
-        if (_tipoDoc == 'OSOCC' && cnom.isNotEmpty) {
+        if (_esMultiObs && cnom.isNotEmpty) {
           _osoccDestino = 'Cliente';
           _osoccClienteDestinoCtrl.text = cnom;
         }
@@ -988,8 +1013,8 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   }
 
   Future<void> _submit() async {
-    final esOsoccStock = _tipoDoc == 'OSOCC' && _osoccDestino == 'Stock';
-    if (!esOsoccStock && (_clienteId == null || _clienteNombre.isEmpty)) {
+    final esMultiObsStock = _esMultiObs && _osoccDestino == 'Stock';
+    if (!esMultiObsStock && (_clienteId == null || _clienteNombre.isEmpty)) {
       setState(() => _error = 'Selecciona un cliente del catálogo antes de generar.');
       return;
     }
@@ -1053,6 +1078,29 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
           if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'celda_modelo': _osoccBaseModeloCtrl.text.trim(),
           if (_osoccBaseCapCtrl.text.trim().isNotEmpty) 'celda_capacidad': _osoccBaseCapCtrl.text.trim(),
           'celda_unidad_capacidad': _osoccBaseUnidad,
+        },
+        if (_tipoDoc == 'OSOI') ...{
+          'cantidad_indicadores': _cantidadCeldasOsocc,
+          'cantidad_equipos': _cantidadCeldasOsocc,
+          'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+          'destino_tipo': _osoccDestino,
+          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+              ? _osoccClienteDestinoCtrl.text.trim()
+              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
+          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
+          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
+        },
+        if (_tipoDoc == 'OSOCS') ...{
+          'cantidad_cajas': _cantidadCeldasOsocc,
+          'cantidad_equipos': _cantidadCeldasOsocc,
+          'origen': _osoccDestino == 'Stock' ? 'STOCK' : 'CLIENTE',
+          'destino_tipo': _osoccDestino,
+          'cliente_destino': _osoccClienteDestinoCtrl.text.trim().isNotEmpty
+              ? _osoccClienteDestinoCtrl.text.trim()
+              : (_clienteNombre.isNotEmpty ? _clienteNombre : 'Stock / Laboratorio Interno Básculas PESA'),
+          if (_osoccBaseMarcaCtrl.text.trim().isNotEmpty) 'base_marca': _osoccBaseMarcaCtrl.text.trim(),
+          if (_osoccBaseModeloCtrl.text.trim().isNotEmpty) 'base_modelo': _osoccBaseModeloCtrl.text.trim(),
+          'canales': _osocsBaseCanales,
         },
         ...eq0,
         'equipos': equiposPayload,
@@ -1492,40 +1540,111 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   }
 
   Widget _buildStep2TipoDocumento(double width) {
-    final int cols = width >= 920 ? 4 : (width >= 520 ? 2 : 1);
+    final c = PesaColors.of(context);
+    final int cols = width >= 760 ? 3 : (width >= 520 ? 2 : 1);
+    final int subCols = width >= 620 ? 2 : 1;
     return _buildStepCard(
       stepNumber: 2,
       title: 'Tipo de Documento',
-      child: _ResponsiveGrid(
-        columns: cols,
-        spacing: 10,
-        runSpacing: 10,
-        children: _tiposDocDef.map((d) {
-          final code = d['code']!;
-          final selected = _tipoDoc == code;
-          return _SelectableOptionCard(
-            badge: code,
-            title: d['title']!,
-            subtitle: d['desc']!,
-            selected: selected,
-            onTap: () {
-              if (_tipoDoc == code) return;
-              setState(() {
-                _tipoDoc = code;
-                if (_tipoDoc == 'OSOCC' && _clienteNombre.isNotEmpty) {
-                  _osoccDestino = 'Cliente';
-                  _osoccClienteDestinoCtrl.text = _clienteNombre;
-                }
-                if (_tipoDoc != 'OS') {
-                  for (final eq in _equipos) {
-                    eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _ResponsiveGrid(
+            columns: cols,
+            spacing: 10,
+            runSpacing: 10,
+            children: _tiposDocDef.map((d) {
+              final code = d['code']!;
+              final selected = code == 'OBS' ? _esCualquierObs : (_tipoDoc == code);
+              return _SelectableOptionCard(
+                badge: code,
+                title: d['title']!,
+                subtitle: d['desc']!,
+                selected: selected,
+                onTap: () {
+                  if (code == 'OBS') {
+                    if (_esCualquierObs) return;
+                    final nextCode = _obsSubtipo;
+                    setState(() {
+                      _tipoDoc = nextCode;
+                      if (_esMultiObs && _clienteNombre.isNotEmpty) {
+                        _osoccDestino = 'Cliente';
+                        _osoccClienteDestinoCtrl.text = _clienteNombre;
+                      }
+                      for (final eq in _equipos) {
+                        eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                      }
+                    });
+                    _cargarSiguienteFolio(nextCode);
+                    return;
                   }
-                }
-              });
-              _cargarSiguienteFolio(code);
-            },
-          );
-        }).toList(),
+                  if (_tipoDoc == code) return;
+                  setState(() {
+                    _tipoDoc = code;
+                    if (_tipoDoc != 'OS') {
+                      for (final eq in _equipos) {
+                        eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                      }
+                    }
+                  });
+                  _cargarSiguienteFolio(code);
+                },
+              );
+            }).toList(),
+          ),
+          if (_esCualquierObs) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.surfaceMuted,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: c.borderStrong),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const _FieldLabel('Subgrupo de Observaciones *'),
+                  const SizedBox(height: 8),
+                  _ResponsiveGrid(
+                    columns: subCols,
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: _obsSubTiposDef.map((sub) {
+                      final subCode = sub['code']!;
+                      final selected = _tipoDoc == subCode;
+                      return _SelectableOptionCard(
+                        badge: subCode,
+                        title: sub['title']!,
+                        subtitle: sub['desc']!,
+                        selected: selected,
+                        onTap: () {
+                          if (_tipoDoc == subCode) return;
+                          setState(() {
+                            _obsSubtipo = subCode;
+                            _tipoDoc = subCode;
+                            if (_esMultiObs && _clienteNombre.isNotEmpty) {
+                              _osoccDestino = 'Cliente';
+                              _osoccClienteDestinoCtrl.text = _clienteNombre;
+                            } else if (_esMultiObs && _osoccClienteDestinoCtrl.text.trim().isEmpty) {
+                              _osoccClienteDestinoCtrl.text = subCode == 'OSOCC'
+                                  ? 'Básculas PESA - Laboratorio de Celdas'
+                                  : 'Stock / Laboratorio Interno Básculas PESA';
+                            }
+                            for (final eq in _equipos) {
+                              eq.limpiarRegulatorios(allowCca: false, allowDve: false);
+                            }
+                          });
+                          _cargarSiguienteFolio(subCode);
+                        },
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -1793,7 +1912,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
             ],
           ),
 
-          if (_tipoDoc == 'OSOCC') ...[
+          if (_esMultiObs) ...[
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(12),
@@ -1806,7 +1925,11 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Configuración OSOCC Multi-Celda',
+                    _tipoDoc == 'OSOI'
+                        ? 'Configuración OSOI — Indicador(es)'
+                        : (_tipoDoc == 'OSOCS'
+                            ? 'Configuración OSOCS — Caja Sumadora(s)'
+                            : 'Configuración OSOCC Multi-Celda'),
                     style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: c.textPrimary),
                   ),
                   const SizedBox(height: 10),
@@ -1818,7 +1941,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const _FieldLabel('Destino de la Celda (OSOCC) *'),
+                          const _FieldLabel('Origen del Equipo *'),
                           const SizedBox(height: 5),
                           Wrap(
                             spacing: 8,
@@ -1843,7 +1966,9 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                                     if (opt == 'Cliente' && _clienteNombre.isNotEmpty) {
                                       _osoccClienteDestinoCtrl.text = _clienteNombre;
                                     } else if (opt == 'Stock' && _osoccClienteDestinoCtrl.text.trim().isEmpty) {
-                                      _osoccClienteDestinoCtrl.text = 'Básculas PESA - Laboratorio de Celdas';
+                                      _osoccClienteDestinoCtrl.text = _tipoDoc == 'OSOCC'
+                                          ? 'Básculas PESA - Laboratorio de Celdas'
+                                          : 'Stock / Laboratorio Interno Básculas PESA';
                                     }
                                   });
                                 },
@@ -1859,20 +1984,28 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                           const SizedBox(height: 5),
                           TextFormField(
                             controller: _osoccClienteDestinoCtrl,
-                            decoration: _inputDeco(context, hint: 'Básculas PESA - Laboratorio de Celdas'),
+                            decoration: _inputDeco(context, hint: 'Stock / Laboratorio Interno Básculas PESA'),
                           ),
                         ],
                       ),
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const _FieldLabel('Cantidad de Celdas en el Formato *'),
+                          _FieldLabel(
+                            _tipoDoc == 'OSOI'
+                                ? 'Cantidad de Indicadores *'
+                                : (_tipoDoc == 'OSOCS' ? 'Cantidad de Cajas Sumadoras *' : 'Cantidad de Celdas *'),
+                          ),
                           const SizedBox(height: 5),
                           _CompactIntStepper(
                             value: _cantidadCeldasOsocc,
                             min: 1,
                             max: 50,
-                            suffix: _cantidadCeldasOsocc == 1 ? 'celda' : 'celdas',
+                            suffix: _tipoDoc == 'OSOI'
+                                ? (_cantidadCeldasOsocc == 1 ? 'indicador' : 'indicadores')
+                                : (_tipoDoc == 'OSOCS'
+                                    ? (_cantidadCeldasOsocc == 1 ? 'caja' : 'cajas')
+                                    : (_cantidadCeldasOsocc == 1 ? 'celda' : 'celdas')),
                             onChanged: (v) => setState(() => _cantidadCeldasOsocc = v.clamp(1, 50)),
                           ),
                           const SizedBox(height: 3),
@@ -1886,7 +2019,7 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                   ),
                   const SizedBox(height: 10),
                   Text(
-                    'Datos base de las celdas (opcional — se precargan en las $_cantidadCeldasOsocc celdas)',
+                    'Datos base (opcionales — se precargan en los $_cantidadCeldasOsocc equipos)',
                     style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.textSecondary),
                   ),
                   const SizedBox(height: 6),
@@ -1903,33 +2036,49 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                         controller: _osoccBaseModeloCtrl,
                         decoration: _inputDeco(context, hint: 'Modelo base (opcional)'),
                       ),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextFormField(
-                              controller: _osoccBaseCapCtrl,
-                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                              decoration: _inputDeco(context, hint: 'Capacidad (opcional)'),
+                      if (_tipoDoc == 'OSOCC')
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _osoccBaseCapCtrl,
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                decoration: _inputDeco(context, hint: 'Capacidad (opcional)'),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          SizedBox(
-                            width: 78,
-                            child: DropdownButtonFormField<String>(
-                              value: _osoccBaseUnidad,
-                              decoration: _inputDeco(context),
-                              items: const [
-                                DropdownMenuItem(value: 'kg', child: Text('kg')),
-                                DropdownMenuItem(value: 'lb', child: Text('lb')),
-                                DropdownMenuItem(value: 't', child: Text('t')),
-                              ],
-                              onChanged: (v) {
-                                if (v != null) setState(() => _osoccBaseUnidad = v);
-                              },
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 78,
+                              child: DropdownButtonFormField<String>(
+                                value: _osoccBaseUnidad,
+                                decoration: _inputDeco(context),
+                                items: const [
+                                  DropdownMenuItem(value: 'kg', child: Text('kg')),
+                                  DropdownMenuItem(value: 'lb', child: Text('lb')),
+                                  DropdownMenuItem(value: 't', child: Text('t')),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) setState(() => _osoccBaseUnidad = v);
+                                },
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        )
+                      else if (_tipoDoc == 'OSOCS')
+                        DropdownButtonFormField<String>(
+                          value: _osocsBaseCanales,
+                          decoration: _inputDeco(context, hint: 'Canales base'),
+                          items: const [
+                            DropdownMenuItem(value: '4', child: Text('4 canales')),
+                            DropdownMenuItem(value: '6', child: Text('6 canales')),
+                            DropdownMenuItem(value: '8', child: Text('8 canales')),
+                            DropdownMenuItem(value: '10', child: Text('10 canales')),
+                            DropdownMenuItem(value: 'Otro', child: Text('Otro')),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) setState(() => _osocsBaseCanales = v);
+                          },
+                        ),
                     ],
                   ),
                 ],

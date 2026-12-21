@@ -22,7 +22,15 @@
 import 'package:flutter/foundation.dart';
 
 /// Formato del documento según folio / tipo de servicio.
-enum FormatoDocumento { ordenServicio, remision, revisionCeldas, observacionesBascula, observacionesCelda }
+enum FormatoDocumento {
+  ordenServicio,
+  remision,
+  revisionCeldas,
+  observacionesBascula,
+  observacionesCelda,
+  observacionesIndicador,
+  observacionesCajaSumadora,
+}
 
 class ServiceRules {
   final int    tipoServicioId;
@@ -58,10 +66,17 @@ class ServiceRules {
   /// Solo ajuste/mantenimiento: ningún campo metrológico adicional.
   bool get esSoloAjuste        => !pideCca && !pideHologramaAnterior;
 
-  bool get esRemision          => formato == FormatoDocumento.remision;
-  bool get esRevisionCeldas    => formato == FormatoDocumento.revisionCeldas;
-  bool get esObservaciones     => formato == FormatoDocumento.observacionesBascula;
-  bool get esObservacionesCelda => formato == FormatoDocumento.observacionesCelda;
+  bool get esRemision               => formato == FormatoDocumento.remision;
+  bool get esRevisionCeldas         => formato == FormatoDocumento.revisionCeldas;
+  bool get esObservaciones          => formato == FormatoDocumento.observacionesBascula;
+  bool get esObservacionesCelda     => formato == FormatoDocumento.observacionesCelda;
+  bool get esObservacionesIndicador => formato == FormatoDocumento.observacionesIndicador;
+  bool get esObservacionesCaja      => formato == FormatoDocumento.observacionesCajaSumadora;
+  bool get esCualquierObservacion =>
+      esObservaciones ||
+      esObservacionesCelda ||
+      esObservacionesIndicador ||
+      esObservacionesCaja;
 
   /// True si la OS llegó sin tipo de servicio (ni nombre ni ID).
   bool get sinTipo             => tipoServicioId == 0 && formato == FormatoDocumento.ordenServicio;
@@ -80,6 +95,8 @@ class ServiceRules {
   ///   Calibración + Ajuste · Ajuste (y variantes sin Ajuste).
   String get etiquetaCorta {
     if (esRemision) return 'Remisión';
+    if (esObservacionesIndicador) return 'Revisión Indicadores';
+    if (esObservacionesCaja) return 'Revisión Caja Sumadora';
     if (esObservacionesCelda) return 'Observaciones Celda';
     if (esRevisionCeldas) return 'Revisión';
     if (esObservaciones) return 'Observaciones';
@@ -95,6 +112,8 @@ class ServiceRules {
   /// Etiqueta descriptiva para el banner de captura.
   String get etiquetaLarga {
     if (esRemision) return 'Remisión — sin CCA ni DVE';
+    if (esObservacionesIndicador) return 'Formato de Revisión de Indicador(es) de Peso (OSOI)';
+    if (esObservacionesCaja) return 'Formato de Revisión de Caja Sumadora(s) (OSOCS)';
     if (esObservacionesCelda) return 'Formato de Diagnóstico y Revisión de Celda de Carga (OSOCC)';
     if (esRevisionCeldas) return 'Revisión de Celdas — sin CCA ni DVE';
     if (esObservaciones) return 'Formato de Inspección y Revisión de Básculas (OSOB)';
@@ -160,13 +179,22 @@ String _normalize(String s) => s
 
 /// Detecta Remisión / Revisión de Celdas / Observaciones por prefijo de folio o por nombre.
 FormatoDocumento detectarFormato({String? folio, String? nombre}) {
-  final f = (folio ?? '').trim().toUpperCase();
+  var f = (folio ?? '').trim().toUpperCase();
+  if (f.startsWith('ENT-'))   f = f.substring(4);
   if (f.startsWith('RMA-'))   return FormatoDocumento.remision;
+  if (f.startsWith('OSOI-'))  return FormatoDocumento.observacionesIndicador;
+  if (f.startsWith('OSOCS-')) return FormatoDocumento.observacionesCajaSumadora;
   if (f.startsWith('OSOCC-')) return FormatoDocumento.observacionesCelda;
   if (f.startsWith('OSOB-'))  return FormatoDocumento.observacionesBascula;
   if (f.startsWith('RE-'))    return FormatoDocumento.revisionCeldas;
   final n = _normalize(nombre ?? '');
   if (n.contains('refacci') || n.contains('remisi')) return FormatoDocumento.remision;
+  if (n.contains('osoi') || ((n.contains('revisi') || n.contains('observacion')) && n.contains('indicador'))) {
+    return FormatoDocumento.observacionesIndicador;
+  }
+  if (n.contains('osocs') || n.contains('caja sumadora') || n.contains('cajas sumadoras')) {
+    return FormatoDocumento.observacionesCajaSumadora;
+  }
   if (n.contains('osocc') || n.contains('observaciones celda') || (n.contains('diagnostico') && n.contains('celda'))) {
     return FormatoDocumento.observacionesCelda;
   }
@@ -206,11 +234,15 @@ ServiceRules _formatoSinMetrologia(FormatoDocumento formato, String nombre) => S
           ? nombre
           : (formato == FormatoDocumento.remision
               ? 'Remisión de Servicio'
-              : (formato == FormatoDocumento.observacionesCelda
-                  ? 'Formato de Diagnóstico y Revisión de Celda de Carga'
-                  : (formato == FormatoDocumento.observacionesBascula
-                      ? 'Formato de Inspección y Revisión de Básculas'
-                      : 'Revisión de Celdas'))),
+              : (formato == FormatoDocumento.observacionesIndicador
+                  ? 'Revisión Indicadores'
+                  : (formato == FormatoDocumento.observacionesCajaSumadora
+                      ? 'Revisión Caja Sumadora'
+                      : (formato == FormatoDocumento.observacionesCelda
+                          ? 'Formato de Diagnóstico y Revisión de Celda de Carga'
+                          : (formato == FormatoDocumento.observacionesBascula
+                              ? 'Formato de Inspección y Revisión de Básculas'
+                              : 'Revisión de Celdas'))))),
       pideCca: false,
       pideHologramaAnterior: false,
       pideHologramaActualizado: false,

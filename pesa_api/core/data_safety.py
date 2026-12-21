@@ -624,6 +624,25 @@ def _build_os_data_for_regen(
             "tipo_exactitud",
             "formato_linealidad",
             "modo_linealidad",
+            "osoi_digital",
+            "osocs_digital",
+            "osocc_digital",
+            "indicadores",
+            "cajas_sumadoras",
+            "cantidad_indicadores",
+            "cantidad_cajas",
+            "origen",
+            "observaciones_generales",
+            "observaciones_diagnostico",
+            "referencia",
+            "orden_referencia",
+            "cliente_destino",
+            "destino_celda",
+            "celdas",
+            "celdas_json",
+            "cantidad_celdas",
+            "firma_tecnico_base64",
+            "firma_cliente_base64",
         ):
             if merged.get(key) in (None, "", []) and dtj.get(key) not in (None, "", []):
                 merged[key] = dtj[key]
@@ -726,10 +745,11 @@ def regenerar_pdf_en_memoria_solo_lectura(
 
     folio = clean_non_empty_str(merged.get("folio_os") or merged.get("folio")) or "OS-SIN-FOLIO"
     folio_up = folio.upper()
+    folio_base = folio_up[4:] if folio_up.startswith("ENT-") else folio_up
     tipo_doc = str(merged.get("tipo_documento") or "").strip().upper()
     tiene_firmas = bool(
-        clean_non_empty_b64(merged.get("firma_cliente") or merged.get("firma_cliente_b64"))
-        or clean_non_empty_b64(merged.get("firma_tecnico") or merged.get("firma_tecnico_b64"))
+        clean_non_empty_b64(merged.get("firma_cliente") or merged.get("firma_cliente_b64") or merged.get("firma_cliente_base64"))
+        or clean_non_empty_b64(merged.get("firma_tecnico") or merged.get("firma_tecnico_b64") or merged.get("firma_tecnico_base64"))
         or es_estado_cerrado_o_firmado(merged.get("estado"), merged.get("estatus"), None, merged.get("firmado_at"))
     )
 
@@ -740,22 +760,28 @@ def regenerar_pdf_en_memoria_solo_lectura(
         out_path = os.path.join(tmpdir, f"{folio}.pdf")
         try:
             gen_path: Optional[str] = None
-            if folio_up.startswith("LP-"):
+            if folio_base.startswith("LP-"):
                 from services.lp_pdf_generator import LPPdfGenerator
                 gen_path = LPPdfGenerator().generate(os_data=merged, output_path=out_path, force=True)
-            elif folio_up.startswith("RMA-"):
+            elif folio_base.startswith("RMA-"):
                 from services.rma_pdf_generator import RmaPdfGenerator
                 gen_path = RmaPdfGenerator().generate(os_data=merged, output_path=out_path, force=True)
-            elif folio_up.startswith("RE-"):
+            elif folio_base.startswith("RE-"):
                 from services.re_pdf_generator import RePdfGenerator
                 gen_path = RePdfGenerator().generate(os_data=merged, output_path=out_path, force=True, digital=tiene_firmas)
-            elif folio_up.startswith("LV-"):
+            elif folio_base.startswith("LV-"):
                 from services.lv_pdf_generator import LvPdfGenerator
                 gen_path = LvPdfGenerator().generate(os_data=merged, output_path=out_path, force=True)
-            elif folio_up.startswith("OSOCC-") or tipo_doc == "OSOCC":
+            elif folio_base.startswith("OSOI-") or tipo_doc == "OSOI":
+                from services.osoi_pdf_generator import osoi_pdf_generator
+                gen_path = osoi_pdf_generator.generate(os_data=merged, output_path=out_path, force=True, digital=tiene_firmas if tiene_firmas else None)
+            elif folio_base.startswith("OSOCS-") or tipo_doc == "OSOCS":
+                from services.osocs_pdf_generator import osocs_pdf_generator
+                gen_path = osocs_pdf_generator.generate(os_data=merged, output_path=out_path, force=True, digital=tiene_firmas if tiene_firmas else None)
+            elif folio_base.startswith("OSOCC-") or tipo_doc == "OSOCC":
                 from services.os_pdf_generator import osocc_pdf_generator
                 gen_path = osocc_pdf_generator.generate(os_data=merged, output_path=out_path, force=True)
-            elif folio_up.startswith("OSOB-") or tipo_doc == "OSOB":
+            elif folio_base.startswith("OSOB-") or tipo_doc == "OSOB":
                 from services.os_pdf_generator import osob_pdf_generator
                 gen_path = osob_pdf_generator.generate(os_data=merged, output_path=out_path, force=True, digital=tiene_firmas)
             else:
@@ -805,7 +831,8 @@ async def resolver_pdf_os_digital_vigente(
         return pdf_bytes_actual, "physical-original"
 
     folio_up = folio.upper()
-    if not folio_up.startswith("OS-") or folio_up.startswith("OSOCC-") or folio_up.startswith("OSOB-"):
+    folio_base = folio_up[4:] if folio_up.startswith("ENT-") else folio_up
+    if not folio_base.startswith("OS-") or folio_base.startswith(("OSOCC-", "OSOB-", "OSOI-", "OSOCS-")):
         return pdf_bytes_actual, "cached"
 
     try:

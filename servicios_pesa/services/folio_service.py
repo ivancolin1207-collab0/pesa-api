@@ -38,6 +38,16 @@ class FolioService:
         """Genera el siguiente folio de Formato de Diagnóstico y Revisión de Celda de Carga (OSOCC)."""
         return FolioManager.get_next_folio("OSOCC", anio)
 
+    @staticmethod
+    def nuevo_folio_osoi(anio: int | None = None) -> str:
+        """Genera el siguiente folio de Revisión de Indicador(es) (OSOI)."""
+        return FolioManager.get_next_folio("OSOI", anio)
+
+    @staticmethod
+    def nuevo_folio_osocs(anio: int | None = None) -> str:
+        """Genera el siguiente folio de Revisión de Caja Sumadora(s) (OSOCS)."""
+        return FolioManager.get_next_folio("OSOCS", anio)
+
 
     @staticmethod
     def get_resumen() -> list[dict]:

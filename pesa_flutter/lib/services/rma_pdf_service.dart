@@ -24,8 +24,25 @@ class RmaPdfService {
     String? observaciones,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String folioCheck = (rmaData['folio_os'] ?? rmaData['folio_rma'] ?? rmaData['folio'] ?? '').toString().trim().toUpperCase();
+    var folioCheck = (rmaData['folio_os'] ?? rmaData['folio_rma'] ?? rmaData['folio'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('ENT-')) folioCheck = folioCheck.substring(4);
     final String tipoDocCheck = (rmaData['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    if (folioCheck.startsWith('OSOI-') || tipoDocCheck == 'OSOI') {
+      return PdfService.instance.buildPdfOsoiBytes(
+        osData: rmaData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
+    if (folioCheck.startsWith('OSOCS-') || tipoDocCheck == 'OSOCS') {
+      return PdfService.instance.buildPdfOsocsBytes(
+        osData: rmaData,
+        firmaTecBase64: firmaTecBase64,
+        firmaCliBase64: modoPreviewSinFirma ? null : firmaCliBase64,
+        modoPreviewSinFirma: modoPreviewSinFirma,
+      );
+    }
     if (folioCheck.startsWith('OSOCC-') || tipoDocCheck == 'OSOCC') {
       return PdfService.instance.buildPdfObservacionesCeldaBytes(
         osData: rmaData,

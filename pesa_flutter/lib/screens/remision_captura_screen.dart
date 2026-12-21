@@ -24,6 +24,8 @@ import '../utils/fechas_trazabilidad.dart';
 import '../utils/signature_png_exporter.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
+import 'osoi_form_screen.dart';
+import 'osocs_form_screen.dart';
 import 'pdf_preview_aprobacion_screen.dart';
 
 class RemisionCapturaScreen extends StatefulWidget {
@@ -96,23 +98,49 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
   bool _vistaPreviaAprobada = false;
   Uint8List? _firmaTecnicoExistente;
 
+  String get _cleanFolioUpper {
+    final raw = (widget.orden['folio'] ?? widget.orden['folio_os'] ?? widget.orden['folio_rma'] ?? '').toString().trim().toUpperCase();
+    return raw.startsWith('ENT-') ? raw.substring(4) : raw;
+  }
+
+  bool get _esOsoi {
+    final folioUpper = _cleanFolioUpper;
+    final tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    final tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
+    return folioUpper.startsWith('OSOI-') ||
+        tipoDocUpper == 'OSOI' ||
+        tipoUpper.contains('OSOI') ||
+        ((tipoUpper.contains('REVISI') || tipoUpper.contains('OBSERVACION')) && tipoUpper.contains('INDICADOR'));
+  }
+
+  bool get _esOsocs {
+    final folioUpper = _cleanFolioUpper;
+    final tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    final tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
+    return folioUpper.startsWith('OSOCS-') ||
+        tipoDocUpper == 'OSOCS' ||
+        tipoUpper.contains('OSOCS') ||
+        tipoUpper.contains('CAJA SUMADORA') ||
+        tipoUpper.contains('CAJAS SUMADORAS');
+  }
+
   bool get _esOsocc {
-    final String folioUpper = (widget.orden['folio'] ?? widget.orden['folio_os'] ?? widget.orden['folio_rma'] ?? '').toString().trim().toUpperCase();
-    final String tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
-    final String tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
-    return folioUpper.startsWith('OSOCC-') ||
+    final folioUpper = _cleanFolioUpper;
+    final tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    final tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
+    return !_esOsoi && !_esOsocs && (folioUpper.startsWith('OSOCC-') ||
         tipoDocUpper == 'OSOCC' ||
         tipoUpper.contains('OSOCC') ||
         tipoUpper.contains('OBSERVACIONES CELDA') ||
         (tipoUpper.contains('DIAGNOSTICO') && tipoUpper.contains('CELDA')) ||
-        (tipoUpper.contains('DIAGNÓSTICO') && tipoUpper.contains('CELDA'));
+        (tipoUpper.contains('DIAGNÓSTICO') && tipoUpper.contains('CELDA')));
   }
 
   bool get _esOsob {
-    final String folioUpper = (widget.orden['folio'] ?? widget.orden['folio_os'] ?? widget.orden['folio_rma'] ?? '').toString().trim().toUpperCase();
-    final String tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
-    final String tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
-    return !_esOsocc && (folioUpper.startsWith('OSOB-') ||
+    final folioUpper = _cleanFolioUpper;
+    final tipoDocUpper = (widget.orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
+    final tipoUpper = (widget.orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
+    return !_esOsoi && !_esOsocs && !_esOsocc && (folioUpper.startsWith('OSOB-') ||
         tipoDocUpper == 'OSOB' ||
         tipoUpper.contains('OSOB') ||
         tipoUpper.contains('OBSERVACION') ||
@@ -126,7 +154,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
   void initState() {
     super.initState();
     _tabFirmasCtrl = TabController(length: 2, vsync: this);
-    if (!_esOsocc && !_esOsob) {
+    if (!_esOsoi && !_esOsocs && !_esOsocc && !_esOsob) {
       _cargarDatosIniciales();
       _correoCtrl.inicializarDesdeOrden(widget.orden);
     }
@@ -738,6 +766,12 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
 
   @override
   Widget build(BuildContext context) {
+    if (_esOsoi) {
+      return OsoiFormScreen(orden: widget.orden);
+    }
+    if (_esOsocs) {
+      return OsocsFormScreen(orden: widget.orden);
+    }
     if (_esOsocc) {
       return ObservacionesCeldaScreen(orden: widget.orden);
     }

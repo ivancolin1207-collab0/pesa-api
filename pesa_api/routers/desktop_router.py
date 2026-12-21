@@ -319,7 +319,7 @@ async def get_desktop_dashboard(
                 COALESCE(
                     cl.razon_social,
                     CASE
-                        WHEN os.folio_os ILIKE 'OSOCC-%' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
+                        WHEN os.folio_os ~* '^(ENT-)?(OSOCC|OSOI|OSOCS)-' THEN COALESCE(NULLIF(TRIM(os.ubicacion), ''), 'Stock / Taller Básculas PESA')
                         ELSE NULL
                     END,
                     os.cliente,
@@ -337,8 +337,10 @@ async def get_desktop_dashboard(
                 ) AS ubicacion_final,
                 COALESCE(tc.nombre_completo, os.tecnico, '') AS nombre_completo,
                 CASE
-                    WHEN os.folio_os ILIKE 'OSOCC-%' THEN 'Observaciones Celda'
-                    WHEN os.folio_os ILIKE 'OSOB-%' THEN 'Observaciones'
+                    WHEN os.folio_os ~* '^(ENT-)?OSOI-' THEN 'Revisión Indicadores'
+                    WHEN os.folio_os ~* '^(ENT-)?OSOCS-' THEN 'Revisión Caja Sumadora'
+                    WHEN os.folio_os ~* '^(ENT-)?OSOCC-' THEN 'Observaciones Celda'
+                    WHEN os.folio_os ~* '^(ENT-)?OSOB-' THEN 'Observaciones'
                     ELSE COALESCE(ts.nombre, os.tipo_servicio, '')
                 END AS tipo_servicio_final,
                 COALESCE(os.modalidad, '') AS modalidad,

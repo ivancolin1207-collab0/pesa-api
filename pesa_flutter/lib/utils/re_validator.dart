@@ -256,3 +256,101 @@ ReValidationResult validarCamposObligatoriosOsoccMap(Map<String, dynamic> data) 
 
   return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
 }
+
+/// Valida campos obligatorios de `OSOI` (Revisión de Indicador(es), N=1..50).
+ReValidationResult validarCamposObligatoriosOsoiMap(Map<String, dynamic> data) {
+  final faltantes = <String>[];
+  final missingKeys = <String>[];
+
+  void addMissing(String label, String key) {
+    faltantes.add(label);
+    missingKeys.add(key);
+  }
+
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['cliente_destino', 'cliente', 'ubicacion']))) {
+    addMissing('Cliente / Origen', 'cliente_destino');
+  }
+
+  final rawList = data['indicadores'];
+  if (rawList is List && rawList.isNotEmpty) {
+    for (var i = 0; i < rawList.length; i++) {
+      final rawItem = rawList[i];
+      if (rawItem is! Map) continue;
+      final item = Map<String, dynamic>.from(rawItem);
+      final n = i + 1;
+      final pref = rawList.length > 1 ? 'Indicador I-$n: ' : '';
+      if (!esTextoObligatorioReValido(item['marca'])) {
+        addMissing('${pref}Marca', 'indicador_${n}_marca');
+      }
+      if (!esTextoObligatorioReValido(item['modelo'])) {
+        addMissing('${pref}Modelo', 'indicador_${n}_modelo');
+      }
+      final serieOk = esTextoObligatorioReValido(_pickFirstMap(item, ['serie', 'numero_serie', 'ns']));
+      final tagOk = esTextoObligatorioReValido(_pickFirstMap(item, ['tag_bascula', 'id_indicador', 'id_equipo', 'tag']));
+      if (!serieOk && !tagOk) {
+        addMissing('${pref}No. Serie o ID/Tag', 'indicador_${n}_serie');
+      }
+    }
+    return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+  }
+
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['marca', 'indicador_marca']))) {
+    addMissing('Marca', 'marca');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['modelo', 'indicador_modelo']))) {
+    addMissing('Modelo', 'modelo');
+  }
+  final serieOk = esTextoObligatorioReValido(_pickFirstMap(data, ['serie', 'ns', 'numero_serie']));
+  final tagOk = esTextoObligatorioReValido(_pickFirstMap(data, ['tag_bascula', 'id_indicador', 'id_equipo']));
+  if (!serieOk && !tagOk) {
+    addMissing('No. Serie o ID/Tag', 'serie');
+  }
+  return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+}
+
+/// Valida campos obligatorios de `OSOCS` (Revisión de Caja Sumadora(s), N=1..50).
+ReValidationResult validarCamposObligatoriosOsocsMap(Map<String, dynamic> data) {
+  final faltantes = <String>[];
+  final missingKeys = <String>[];
+
+  void addMissing(String label, String key) {
+    faltantes.add(label);
+    missingKeys.add(key);
+  }
+
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['cliente_destino', 'cliente', 'ubicacion']))) {
+    addMissing('Cliente / Origen', 'cliente_destino');
+  }
+
+  final rawList = data['cajas_sumadoras'];
+  if (rawList is List && rawList.isNotEmpty) {
+    for (var i = 0; i < rawList.length; i++) {
+      final rawItem = rawList[i];
+      if (rawItem is! Map) continue;
+      final item = Map<String, dynamic>.from(rawItem);
+      final n = i + 1;
+      final pref = rawList.length > 1 ? 'Caja CS-$n: ' : '';
+      if (!esTextoObligatorioReValido(item['marca'])) {
+        addMissing('${pref}Marca', 'caja_${n}_marca');
+      }
+      if (!esTextoObligatorioReValido(item['modelo'])) {
+        addMissing('${pref}Modelo', 'caja_${n}_modelo');
+      }
+      if (!esTextoObligatorioReValido(_pickFirstMap(item, ['serie_id', 'serie', 'numero_serie', 'ns', 'id_equipo']))) {
+        addMissing('${pref}Serie / ID', 'caja_${n}_serie_id');
+      }
+    }
+    return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+  }
+
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['marca']))) {
+    addMissing('Marca', 'marca');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['modelo']))) {
+    addMissing('Modelo', 'modelo');
+  }
+  if (!esTextoObligatorioReValido(_pickFirstMap(data, ['serie_id', 'serie', 'ns', 'numero_serie', 'id_equipo']))) {
+    addMissing('Serie / ID', 'serie_id');
+  }
+  return ReValidationResult(faltantes: faltantes, missingKeys: missingKeys);
+}

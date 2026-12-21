@@ -35,6 +35,8 @@ import 'screens/remision_captura_screen.dart';
 import 'screens/revision_bascula_screen.dart';
 import 'screens/observaciones_bascula_screen.dart';
 import 'screens/observaciones_celda_screen.dart';
+import 'screens/osoi_form_screen.dart';
+import 'screens/osocs_form_screen.dart';
 import 'screens/levantamiento_proyecto_screen.dart';
 import 'screens/levantamiento_metrologico_screen.dart';
 import 'widgets/captura_firma_tecnico_dialog.dart';
@@ -145,7 +147,8 @@ final _router = GoRouter(
       builder: (ctx, state) {
         final osId = int.tryParse(state.pathParameters['osId'] ?? '') ?? 0;
         final extra = state.extra as Map<String, dynamic>? ?? {'local_id': osId};
-        final String folioUpper = (extra['folio'] ?? extra['folio_os'] ?? extra['folio_rma'] ?? '').toString().trim().toUpperCase();
+        final String rawFolioUpper = (extra['folio'] ?? extra['folio_os'] ?? extra['folio_rma'] ?? '').toString().trim().toUpperCase();
+        final String folioUpper = rawFolioUpper.startsWith('ENT-') ? rawFolioUpper.substring(4) : rawFolioUpper;
         final String tipoDocUpper = (extra['tipo_documento'] ?? '').toString().trim().toUpperCase();
         final String tipoUpper = (extra['tipo_servicio'] ?? '').toString().trim().toUpperCase();
 
@@ -156,8 +159,18 @@ final _router = GoRouter(
           extra['folio_os'] = extra['folio'];
         }
 
-        // 0. PRIMERA CONDICIÓN EXPLÍCITA: OSOCC (Formato de Diagnóstico y Revisión de Celda de Carga)
-        if (folioUpper.startsWith('OSOCC-') ||
+        if (folioUpper.startsWith('OSOI-') ||
+            tipoDocUpper == 'OSOI' ||
+            tipoUpper.contains('OSOI') ||
+            ((tipoUpper.contains('REVISI') || tipoUpper.contains('OBSERVACION')) && tipoUpper.contains('INDICADOR'))) {
+          return OsoiFormScreen(orden: extra);
+        } else if (folioUpper.startsWith('OSOCS-') ||
+            tipoDocUpper == 'OSOCS' ||
+            tipoUpper.contains('OSOCS') ||
+            tipoUpper.contains('CAJA SUMADORA') ||
+            tipoUpper.contains('CAJAS SUMADORAS')) {
+          return OsocsFormScreen(orden: extra);
+        } else if (folioUpper.startsWith('OSOCC-') ||
             tipoDocUpper == 'OSOCC' ||
             tipoUpper.contains('OSOCC') ||
             tipoUpper.contains('OBSERVACIONES CELDA') ||

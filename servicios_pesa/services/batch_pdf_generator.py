@@ -102,6 +102,8 @@ class BatchPdfGenerator:
             "RMA":   self._draw_rma_page,
             "OSOB":  self._draw_osob_page,
             "OSOCC": self._draw_osocc_page,
+            "OSOI":  self._draw_osoi_page,
+            "OSOCS": self._draw_osocs_page,
         }.get(tipo.upper(), self._draw_os_page)
 
         from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
@@ -182,6 +184,42 @@ class BatchPdfGenerator:
                 "modalidad": "FISICO",
             },
             digital=False,
+        )
+
+    def _draw_osoi_page(
+        self, c, folio: str, cliente: str, direccion: str,
+        tecnico: str, fecha: date
+    ) -> None:
+        from services.osoi_pdf_generator import osoi_pdf_generator
+        osoi_pdf_generator._draw_blank_template(
+            c,
+            {
+                "folio_os": folio,
+                "cliente": cliente,
+                "planta": direccion,
+                "tecnico_nombre": tecnico,
+                "fecha": fecha,
+                "modalidad": "FISICO",
+            },
+            finish_page=False,
+        )
+
+    def _draw_osocs_page(
+        self, c, folio: str, cliente: str, direccion: str,
+        tecnico: str, fecha: date
+    ) -> None:
+        from services.osocs_pdf_generator import osocs_pdf_generator
+        osocs_pdf_generator._draw_blank_template(
+            c,
+            {
+                "folio_os": folio,
+                "cliente": cliente,
+                "planta": direccion,
+                "tecnico_nombre": tecnico,
+                "fecha": fecha,
+                "modalidad": "FISICO",
+            },
+            finish_page=False,
         )
 
     def _draw_os_page(

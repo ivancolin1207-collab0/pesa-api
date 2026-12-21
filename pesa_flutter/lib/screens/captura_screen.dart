@@ -32,6 +32,8 @@ import 'levantamiento_proyecto_screen.dart';
 import 'levantamiento_metrologico_screen.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
+import 'osoi_form_screen.dart';
+import 'osocs_form_screen.dart';
 
 class CalibracionAjusteScreen extends StatelessWidget {
   final Map<String, dynamic> orden;
@@ -39,10 +41,24 @@ class CalibracionAjusteScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final String folioUpper = (orden['folio'] ?? orden['folio_os'] ?? orden['folio_rma'] ?? '').toString().trim().toUpperCase();
+    final String rawFolioUpper = (orden['folio'] ?? orden['folio_os'] ?? orden['folio_rma'] ?? '').toString().trim().toUpperCase();
+    final String folioUpper = rawFolioUpper.startsWith('ENT-') ? rawFolioUpper.substring(4) : rawFolioUpper;
     final String tipoDocUpper = (orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
     final String tipoUpper = (orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
 
+    if (folioUpper.startsWith('OSOI-') ||
+        tipoDocUpper == 'OSOI' ||
+        tipoUpper.contains('OSOI') ||
+        ((tipoUpper.contains('REVISI') || tipoUpper.contains('OBSERVACION')) && tipoUpper.contains('INDICADOR'))) {
+      return OsoiFormScreen(orden: orden);
+    }
+    if (folioUpper.startsWith('OSOCS-') ||
+        tipoDocUpper == 'OSOCS' ||
+        tipoUpper.contains('OSOCS') ||
+        tipoUpper.contains('CAJA SUMADORA') ||
+        tipoUpper.contains('CAJAS SUMADORAS')) {
+      return OsocsFormScreen(orden: orden);
+    }
     if (folioUpper.startsWith('OSOCC-') ||
         tipoDocUpper == 'OSOCC' ||
         tipoUpper.contains('OSOCC') ||
@@ -1284,12 +1300,23 @@ class _CapturaScreenState extends State<CapturaScreen>
     }
 
     final docData = _os.isNotEmpty ? _os : widget.osData;
-    final String folioUpper = (docData['folio'] ?? docData['folio_os'] ?? docData['folio_rma'] ?? '').toString().trim().toUpperCase();
+    final String rawFolioUpper = (docData['folio'] ?? docData['folio_os'] ?? docData['folio_rma'] ?? '').toString().trim().toUpperCase();
+    final String folioUpper = rawFolioUpper.startsWith('ENT-') ? rawFolioUpper.substring(4) : rawFolioUpper;
     final String tipoDocUpper = (docData['tipo_documento'] ?? '').toString().trim().toUpperCase();
     final String tipoUpper = (docData['tipo_servicio'] ?? '').toString().trim().toUpperCase();
 
-    // 0. PRIMERA CONDICIÓN EXPLÍCITA: OSOCC (Formato de Diagnóstico y Revisión de Celda de Carga)
-    if (folioUpper.startsWith('OSOCC-') ||
+    if (folioUpper.startsWith('OSOI-') ||
+        tipoDocUpper == 'OSOI' ||
+        tipoUpper.contains('OSOI') ||
+        ((tipoUpper.contains('REVISI') || tipoUpper.contains('OBSERVACION')) && tipoUpper.contains('INDICADOR'))) {
+      return OsoiFormScreen(orden: docData);
+    } else if (folioUpper.startsWith('OSOCS-') ||
+        tipoDocUpper == 'OSOCS' ||
+        tipoUpper.contains('OSOCS') ||
+        tipoUpper.contains('CAJA SUMADORA') ||
+        tipoUpper.contains('CAJAS SUMADORAS')) {
+      return OsocsFormScreen(orden: docData);
+    } else if (folioUpper.startsWith('OSOCC-') ||
         tipoDocUpper == 'OSOCC' ||
         tipoUpper.contains('OSOCC') ||
         tipoUpper.contains('OBSERVACIONES CELDA') ||

@@ -962,8 +962,12 @@ async def listar_bandeja_informes_ajuste(
           )
           AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOCC-%'
           AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOB-%'
+          AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOI-%'
+          AND UPPER(TRIM(os.folio_os)) NOT LIKE 'OSOCS-%'
           AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOCC-%'
           AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOB-%'
+          AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOI-%'
+          AND UPPER(TRIM(os.folio_os)) NOT LIKE 'ENT-OSOCS-%'
           AND LOWER(COALESCE(ts.nombre, os.tipo_servicio, '')) LIKE '%ajuste%'
           AND (
               UPPER(COALESCE(os.estado, '')) IN ('FIRMADA', 'CERRADA', 'CERRADO', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'FINALIZADA', 'ESCANEADA')

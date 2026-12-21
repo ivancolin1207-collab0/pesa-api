@@ -1506,7 +1506,19 @@ class LocalDbService {
                   folio.toUpperCase().startsWith('ENT-'))
               ? 1
               : 0,
-          'tipo_documento':    (raw['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.startsWith('RMA') ? 'RMA' : (folio.startsWith('RE') ? 'RE' : (folio.startsWith('LP') ? 'LP' : (folio.startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
+          'tipo_documento':    (raw['tipo_documento'] ?? () {
+            var fu = folio.toUpperCase();
+            if (fu.startsWith('ENT-')) fu = fu.substring(4);
+            if (fu.startsWith('OSOI')) return 'OSOI';
+            if (fu.startsWith('OSOCS')) return 'OSOCS';
+            if (fu.startsWith('OSOCC')) return 'OSOCC';
+            if (fu.startsWith('OSOB')) return 'OSOB';
+            if (fu.startsWith('RMA')) return 'RMA';
+            if (fu.startsWith('RE')) return 'RE';
+            if (fu.startsWith('LP')) return 'LP';
+            if (fu.startsWith('LV')) return 'LV';
+            return 'OS';
+          }()).toString(),
           if (raw['cantidad_celdas'] != null)
             'cantidad_celdas': int.tryParse('${raw['cantidad_celdas']}') ?? 1,
           if (raw['celdas_json'] != null || raw['celdas'] != null)
@@ -1986,7 +1998,19 @@ class LocalDbService {
       'unidad_medida':     data['unidad_medida']?.toString() ?? 'kg',
       'id_lote':           (data['id_lote'] ?? data['lote'])?.toString() ?? '',
       'rango_lote':        data['rango_lote']?.toString() ?? '',
-      'tipo_documento':    (data['tipo_documento'] ?? (folio.toUpperCase().startsWith('OSOCC') ? 'OSOCC' : (folio.toUpperCase().startsWith('OSOB') ? 'OSOB' : (folio.toUpperCase().startsWith('RMA') ? 'RMA' : (folio.toUpperCase().startsWith('RE') ? 'RE' : (folio.toUpperCase().startsWith('LP') ? 'LP' : (folio.toUpperCase().startsWith('LV') ? 'LV' : 'OS')))))))?.toString(),
+      'tipo_documento':    (data['tipo_documento'] ?? () {
+        var fu = folio.toUpperCase();
+        if (fu.startsWith('ENT-')) fu = fu.substring(4);
+        if (fu.startsWith('OSOI')) return 'OSOI';
+        if (fu.startsWith('OSOCS')) return 'OSOCS';
+        if (fu.startsWith('OSOCC')) return 'OSOCC';
+        if (fu.startsWith('OSOB')) return 'OSOB';
+        if (fu.startsWith('RMA')) return 'RMA';
+        if (fu.startsWith('RE')) return 'RE';
+        if (fu.startsWith('LP')) return 'LP';
+        if (fu.startsWith('LV')) return 'LV';
+        return 'OS';
+      }()).toString(),
       if (data['cantidad_celdas'] != null)
         'cantidad_celdas': int.tryParse('${data['cantidad_celdas']}') ?? 1,
       if (data['celdas_json'] != null || data['celdas'] != null)
@@ -6050,7 +6074,7 @@ class LocalDbService {
       debugPrint('[LocalDB] calcularSiguienteFolioLocal error: $e');
     }
     final nextNum = maxNum + 1;
-    final numStr = (entrenamiento || t == 'OSOB' || t == 'OSOCC')
+    final numStr = (entrenamiento || t == 'OSOB' || t == 'OSOCC' || t == 'OSOI' || t == 'OSOCS')
         ? nextNum.toString().padLeft(3, '0')
         : nextNum.toString();
     return {
@@ -6403,18 +6427,24 @@ class LocalDbService {
       idEquipo: idEq,
     );
 
+    var fuNorm = folio.toUpperCase();
+    if (fuNorm.startsWith('ENT-')) fuNorm = fuNorm.substring(4);
     final tipoDoc = (orden['tipo_documento'] ?? '').toString().trim().toUpperCase().isNotEmpty
         ? orden['tipo_documento'].toString().trim().toUpperCase()
-        : (folio.toUpperCase().startsWith('OSOCC-')
-            ? 'OSOCC'
-            : folio.toUpperCase().startsWith('OSOB-')
-                ? 'OSOB'
-                : folio.toUpperCase().startsWith('RE-')
-                    ? 'RE'
-                    : folio.toUpperCase().startsWith('RMA-')
-                        ? 'RMA'
-                        : 'OS');
-    final isRev = tipoDoc == 'RE' || tipoDoc == 'OSOB' || tipoDoc == 'OSOCC';
+        : (fuNorm.startsWith('OSOI-')
+            ? 'OSOI'
+            : fuNorm.startsWith('OSOCS-')
+                ? 'OSOCS'
+                : fuNorm.startsWith('OSOCC-')
+                    ? 'OSOCC'
+                    : fuNorm.startsWith('OSOB-')
+                        ? 'OSOB'
+                        : fuNorm.startsWith('RE-')
+                            ? 'RE'
+                            : fuNorm.startsWith('RMA-')
+                                ? 'RMA'
+                                : 'OS');
+    final isRev = tipoDoc == 'RE' || tipoDoc == 'OSOB' || tipoDoc == 'OSOCC' || tipoDoc == 'OSOI' || tipoDoc == 'OSOCS';
     final fechaStr = (orden['fecha'] ?? DateTime.now().toIso8601String()).toString().substring(0, 10);
     final tecNom = limpiarValorRealEquipo(orden['tecnico'] ?? orden['tecnico_nombre']);
     final capVal = limpiarValorRealEquipo(orden['instrumento_capacidad'] ?? orden['capacidad_max'] ?? orden['alcance_max']);

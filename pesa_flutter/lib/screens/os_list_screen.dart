@@ -36,6 +36,8 @@ import 'remision_captura_screen.dart';
 import 'revision_bascula_screen.dart';
 import 'observaciones_bascula_screen.dart';
 import 'observaciones_celda_screen.dart';
+import 'osoi_form_screen.dart';
+import 'osocs_form_screen.dart';
 import 'levantamiento_proyecto_screen.dart';
 import 'levantamiento_metrologico_screen.dart';
 
@@ -108,7 +110,8 @@ const _kCarmineRed = PesaColors.brand;
 /// LV   -> LevantamientoMetrologicoScreen
 /// Resto (OS-) -> CalibracionAjusteScreen (CapturaScreen)
 Future<void> navegarCapturaSegunTipo(BuildContext context, Map<String, dynamic> orden) async {
-  final String folioUpper = (orden['folio'] ?? orden['folio_os'] ?? orden['folio_rma'] ?? '').toString().trim().toUpperCase();
+  final String rawFolioUpper = (orden['folio'] ?? orden['folio_os'] ?? orden['folio_rma'] ?? '').toString().trim().toUpperCase();
+  final String folioUpper = rawFolioUpper.startsWith('ENT-') ? rawFolioUpper.substring(4) : rawFolioUpper;
   final String tipoDocUpper = (orden['tipo_documento'] ?? '').toString().trim().toUpperCase();
   final String tipoUpper = (orden['tipo_servicio'] ?? '').toString().trim().toUpperCase();
 
@@ -120,7 +123,18 @@ Future<void> navegarCapturaSegunTipo(BuildContext context, Map<String, dynamic> 
   }
 
   Widget targetScreen;
-  if (folioUpper.startsWith('OSOCC-') ||
+  if (folioUpper.startsWith('OSOI-') ||
+      tipoDocUpper == 'OSOI' ||
+      tipoUpper.contains('OSOI') ||
+      ((tipoUpper.contains('REVISI') || tipoUpper.contains('OBSERVACION')) && tipoUpper.contains('INDICADOR'))) {
+    targetScreen = OsoiFormScreen(orden: orden);
+  } else if (folioUpper.startsWith('OSOCS-') ||
+      tipoDocUpper == 'OSOCS' ||
+      tipoUpper.contains('OSOCS') ||
+      tipoUpper.contains('CAJA SUMADORA') ||
+      tipoUpper.contains('CAJAS SUMADORAS')) {
+    targetScreen = OsocsFormScreen(orden: orden);
+  } else if (folioUpper.startsWith('OSOCC-') ||
       tipoDocUpper == 'OSOCC' ||
       tipoUpper.contains('OSOCC') ||
       tipoUpper.contains('OBSERVACIONES CELDA') ||

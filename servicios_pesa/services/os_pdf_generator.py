@@ -632,9 +632,68 @@ class OsPdfGenerator:
             raise RuntimeError("ReportLab no instalado. Ejecutar: pip install reportlab")
 
         folio_check = str((os_data or {}).get("folio_os") or (os_data or {}).get("folio_re") or (os_data or {}).get("folio") or "").strip().upper()
+        folio_check_no_ent = folio_check[4:] if folio_check.startswith("ENT-") else folio_check
         tipo_doc_check = str((os_data or {}).get("tipo_documento") or "").strip().upper()
         preview_sin_firma = bool(modo_preview_sin_firma or (os_data or {}).get("modo_preview_sin_firma"))
-        if folio_check.startswith("OSOB-") or tipo_doc_check == "OSOB":
+        if folio_check_no_ent.startswith("OSOI-") or tipo_doc_check == "OSOI":
+            try:
+                from services.osoi_pdf_generator import osoi_pdf_generator as _osoi_gen
+                merged_osoi = dict(os_data or {})
+                if preview_sin_firma:
+                    merged_osoi["modo_preview_sin_firma"] = True
+                if tecnico_nombre and not merged_osoi.get("tecnico_nombre"):
+                    merged_osoi["tecnico_nombre"] = tecnico_nombre
+                if firma_tecnico_b64 and not merged_osoi.get("firma_tecnico"):
+                    merged_osoi["firma_tecnico"] = firma_tecnico_b64
+                return _osoi_gen.generate(
+                    os_data=merged_osoi,
+                    output_path=output_path,
+                    force=True if preview_sin_firma else force,
+                    digital=digital if digital else None,
+                    modo_preview_sin_firma=preview_sin_firma,
+                )
+            except Exception as exc_osoi:
+                logger.warning("Delegación a osoi_pdf_generator falló (%s); usando flujo estándar.", exc_osoi)
+
+        if folio_check_no_ent.startswith("OSOCS-") or tipo_doc_check == "OSOCS":
+            try:
+                from services.osocs_pdf_generator import osocs_pdf_generator as _osocs_gen
+                merged_osocs = dict(os_data or {})
+                if preview_sin_firma:
+                    merged_osocs["modo_preview_sin_firma"] = True
+                if tecnico_nombre and not merged_osocs.get("tecnico_nombre"):
+                    merged_osocs["tecnico_nombre"] = tecnico_nombre
+                if firma_tecnico_b64 and not merged_osocs.get("firma_tecnico"):
+                    merged_osocs["firma_tecnico"] = firma_tecnico_b64
+                return _osocs_gen.generate(
+                    os_data=merged_osocs,
+                    output_path=output_path,
+                    force=True if preview_sin_firma else force,
+                    digital=digital if digital else None,
+                    modo_preview_sin_firma=preview_sin_firma,
+                )
+            except Exception as exc_osocs:
+                logger.warning("Delegación a osocs_pdf_generator falló (%s); usando flujo estándar.", exc_osocs)
+
+        if folio_check_no_ent.startswith("OSOCC-") or tipo_doc_check == "OSOCC":
+            try:
+                merged_osocc = dict(os_data or {})
+                if preview_sin_firma:
+                    merged_osocc["modo_preview_sin_firma"] = True
+                if tecnico_nombre and not merged_osocc.get("tecnico_nombre"):
+                    merged_osocc["tecnico_nombre"] = tecnico_nombre
+                if firma_tecnico_b64 and not merged_osocc.get("firma_tecnico"):
+                    merged_osocc["firma_tecnico"] = firma_tecnico_b64
+                return osocc_pdf_generator.generate(
+                    os_data=merged_osocc,
+                    output_path=output_path,
+                    force=True if preview_sin_firma else force,
+                    modo_preview_sin_firma=preview_sin_firma,
+                )
+            except Exception as exc_osocc:
+                logger.warning("Delegación a osocc_pdf_generator falló (%s); usando flujo estándar.", exc_osocc)
+
+        if folio_check_no_ent.startswith("OSOB-") or tipo_doc_check == "OSOB":
             try:
                 merged_osob = dict(os_data or {})
                 if preview_sin_firma:
@@ -5530,3 +5589,9 @@ class OsoccPdfGenerator(OsobPdfGenerator):
 osob_pdf_generator = OsobPdfGenerator()
 osocc_pdf_generator = OsoccPdfGenerator()
 os_pdf_generator = OsPdfGenerator()
+
+try:
+    from services.osoi_pdf_generator import OsoiPdfGenerator, generar_pdf_osoi, osoi_pdf_generator  # noqa: F401
+    from services.osocs_pdf_generator import OsocsPdfGenerator, generar_pdf_osocs, osocs_pdf_generator  # noqa: F401
+except Exception as _obs_gen_err:
+    logger.debug("Re-export osoi/osocs omitido: %s", _obs_gen_err)

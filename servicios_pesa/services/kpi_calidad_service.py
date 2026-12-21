@@ -176,10 +176,12 @@ def validar_evaluacion_kpi(estatus_auditoria: Any, observaciones_falla: Any) -> 
 
 def normalizar_tipo_documento_kpi(folio: Any, tipo_raw: Any = "") -> str:
     fol = str(folio or "").strip().upper()
+    if fol.startswith("ENT-"):
+        fol = fol[4:]
     if fol.startswith("INF-") or "INFORME" in str(tipo_raw or "").strip().upper():
         return "INFORME_AJUSTE"
     tr = str(tipo_raw or "").strip().upper()
-    for pref in ("OSOCC", "OSOB", "RMA", "RE", "LP", "LV", "OS"):
+    for pref in ("OSOI", "OSOCS", "OSOCC", "OSOB", "RMA", "RE", "LP", "LV", "OS"):
         if tr == pref or fol.startswith(f"{pref}-"):
             return pref
     return tr or "OS"
@@ -444,6 +446,8 @@ def sql_universo_documentos_kpi_pg() -> str:
             UPPER(COALESCE(
                 NULLIF(TRIM(os.tipo_documento), ''),
                 CASE
+                    WHEN os.folio_os LIKE 'OSOI-%' OR os.folio_os LIKE 'ENT-OSOI-%' THEN 'OSOI'
+                    WHEN os.folio_os LIKE 'OSOCS-%' OR os.folio_os LIKE 'ENT-OSOCS-%' THEN 'OSOCS'
                     WHEN os.folio_os LIKE 'OSOCC-%' THEN 'OSOCC'
                     WHEN os.folio_os LIKE 'OSOB-%' THEN 'OSOB'
                     WHEN os.folio_os LIKE 'RMA-%' THEN 'RMA'

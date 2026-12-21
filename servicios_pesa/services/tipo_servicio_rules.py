@@ -197,7 +197,7 @@ def get_rules_by_nombre_o_id(
 ) -> ServiceRules:
     """Resuelve ServiceRules unificado por folio -> nombre -> id_tipo -> fail-closed."""
     fmt, cca, dve, _aju = _clasificar(nombre, id_tipo, folio)
-    if fmt in ("rma", "re", "osob", "osocc"):
+    if fmt in ("rma", "re", "osob", "osocc", "osoi", "osocs"):
         return ServiceRules(
             tipo_servicio_id=int(id_tipo or 0),
             nombre=str(nombre or fmt.upper()),
@@ -306,9 +306,15 @@ _ID_A_NOMBRE_BD = {
 
 def _clasificar(nombre: Optional[str], id_tipo: Optional[int] = None,
                 folio: Optional[str] = None) -> tuple[str, bool, bool, bool]:
-    """Retorna (formato, cca, dve, ajuste). formato: 'os' | 'osob' | 'osocc' | 'rma' | 're' | 'sin'."""
+    """Retorna (formato, cca, dve, ajuste). formato: 'os' | 'osob' | 'osocc' | 'osoi' | 'osocs' | 'rma' | 're' | 'sin'."""
     import re
     f = (folio or "").strip().upper()
+    if f.startswith("ENT-"):
+        f = f[4:]
+    if f.startswith("OSOI-"):
+        return "osoi", False, False, False
+    if f.startswith("OSOCS-"):
+        return "osocs", False, False, False
     if f.startswith("OSOCC-"):
         return "osocc", False, False, False
     if f.startswith("OSOB-"):
@@ -325,6 +331,10 @@ def _clasificar(nombre: Optional[str], id_tipo: Optional[int] = None,
             n = ""
     if not n:
         return "sin", False, False, False
+    if "osoi" in n or ("indicador" in n and ("observacion" in n or "diagnost" in n or "revis" in n)):
+        return "osoi", False, False, False
+    if "osocs" in n or ("caja" in n and "sumadora" in n):
+        return "osocs", False, False, False
     if "osocc" in n or ("observacion" in n and "celda" in n) or ("diagnostico" in n and "celda" in n):
         return "osocc", False, False, False
     if "osob" in n or "observacion" in n or ("inspeccion" in n and "revisi" in n and "bascula" in n):
@@ -342,8 +352,12 @@ def _clasificar(nombre: Optional[str], id_tipo: Optional[int] = None,
 def etiqueta_corta(nombre: Optional[str], id_tipo: Optional[int] = None,
                    folio: Optional[str] = None) -> str:
     """Calibración + Ajuste + Inspección · Ajuste + Inspección · Calibración + Ajuste · Ajuste
-    (CCA = Calibración, DVE = Inspección). También Observaciones · Observaciones Celda · Remisión · Revisión · Sin tipo."""
+    (CCA = Calibración, DVE = Inspección). También Observaciones · Observaciones Celda · Revisión Indicadores · Revisión Caja Sumadora · Remisión · Revisión · Sin tipo."""
     fmt, cca, dve, aju = _clasificar(nombre, id_tipo, folio)
+    if fmt == "osoi":
+        return "Revisión Indicadores"
+    if fmt == "osocs":
+        return "Revisión Caja Sumadora"
     if fmt == "osocc":
         return "Observaciones Celda"
     if fmt == "osob":
@@ -368,6 +382,10 @@ def etiqueta_larga(nombre: Optional[str], id_tipo: Optional[int] = None,
                    folio: Optional[str] = None) -> str:
     """Descripción para tooltips / banners (misma redacción que la tablet)."""
     fmt, cca, dve, aju = _clasificar(nombre, id_tipo, folio)
+    if fmt == "osoi":
+        return "Formato de Revisión de Indicador(es) (OSOI)"
+    if fmt == "osocs":
+        return "Formato de Revisión de Caja Sumadora(s) (OSOCS)"
     if fmt == "osocc":
         return "Formato de Diagnóstico y Revisión de Celda de Carga (OSOCC)"
     if fmt == "osob":

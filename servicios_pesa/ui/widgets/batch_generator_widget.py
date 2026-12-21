@@ -1457,7 +1457,10 @@ class SelectCard(QPushButton):
         self._top_lay.setSpacing(6)
 
         self._lbl_badge = QLabel(code)
+        self._lbl_badge.setObjectName("select_card_badge")
         self._lbl_badge.setProperty("role", "cardBadge")
+        self._lbl_badge.setWordWrap(False)
+        self._lbl_badge.setMinimumHeight(20)
         self._lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._lbl_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1967,32 +1970,39 @@ class BatchGeneratorWidget(QWidget):
         self._outer_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         inner = QWidget()
         self._inner_widget = inner
         inner.setProperty("canvas", True)
+        inner.setMinimumWidth(0)
         self._main_lay = QVBoxLayout(inner)
-        self._main_lay.setContentsMargins(28, 24, 28, 40)
-        self._main_lay.setSpacing(20)
+        self._main_lay.setContentsMargins(28, 22, 28, 40)
+        self._main_lay.setSpacing(18)
         scroll.setWidget(inner)
-        root.addWidget(scroll)
+        root.addWidget(scroll, 1)
 
         # ── Título de página + Switch Modo Entrenamiento (solo Admin) ─────────
         hdr_top_row = QHBoxLayout()
-        hdr_top_row.setContentsMargins(0, 0, 0, 0)
+        hdr_top_row.setContentsMargins(0, 4, 0, 2)
         hdr_top_row.setSpacing(12)
 
         hdr_title_col = QVBoxLayout()
         hdr_title_col.setContentsMargins(0, 0, 0, 0)
-        hdr_title_col.setSpacing(2)
+        hdr_title_col.setSpacing(4)
         self._lbl_title = QLabel("Asistente de Generación de Formatos")
         self._lbl_title.setProperty("role", "pageTitle")
+        self._lbl_title.setWordWrap(True)
+        self._lbl_title.setMinimumWidth(0)
+        self._lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         hdr_title_col.addWidget(self._lbl_title)
 
         self._lbl_sub = QLabel("Completa los pasos guiados para reservar folios y generar o asignar los documentos.")
         self._lbl_sub.setProperty("role", "muted")
+        self._lbl_sub.setWordWrap(True)
+        self._lbl_sub.setMinimumWidth(0)
+        self._lbl_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         hdr_title_col.addWidget(self._lbl_sub)
         hdr_top_row.addLayout(hdr_title_col, 1)
 
@@ -2062,6 +2072,11 @@ class BatchGeneratorWidget(QWidget):
         # ── Barra inferior de acciones ────────────────────────────────────────
         root.addWidget(self._build_action_bar())
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if hasattr(self, "_outer_scroll") and self._outer_scroll is not None:
+            QTimer.singleShot(0, lambda: self._outer_scroll.verticalScrollBar().setValue(0))
+
     # ── PASO 1 ────────────────────────────────────────────────────────────────
     def _build_step1(self) -> QFrame:
         card, lay = _section_card()
@@ -2109,7 +2124,11 @@ class BatchGeneratorWidget(QWidget):
     def _build_step2_content(self) -> QWidget:
         w = QWidget()
         w.setStyleSheet("background: transparent;")
-        grid = QGridLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(14)
+
+        grid = QGridLayout()
         grid.setSpacing(12)
         grid.setContentsMargins(0, 0, 0, 0)
 
@@ -2138,45 +2157,103 @@ class BatchGeneratorWidget(QWidget):
             "Pre-visita: básculas y logística de pesas patrón.",
             accent=_RED,
         )
-        self._card_osob = SelectCard(
-            "OSOB", "Observaciones",
-            "Formato de inspección y revisión de básculas.",
-            accent=_RED,
-        )
-        self._card_osocc = SelectCard(
-            "OSOCC", "Observaciones Celda",
-            "Diagnóstico de 1 a N celdas (Stock o Cliente).",
+        self._card_obs = SelectCard(
+            "OBS", "Observaciones",
+            "Inspección y diagnóstico técnico de básculas, celdas, indicadores y cajas sumadoras.",
             accent=_RED,
         )
 
         self._doc_group = QButtonGroup(self)
         self._doc_group.setExclusive(True)
-        self._doc_group.addButton(self._card_os,    1)
-        self._doc_group.addButton(self._card_rma,   2)
-        self._doc_group.addButton(self._card_re,    3)
-        self._doc_group.addButton(self._card_lp,    4)
-        self._doc_group.addButton(self._card_lv,    5)
-        self._doc_group.addButton(self._card_osob,  6)
-        self._doc_group.addButton(self._card_osocc, 7)
+        self._doc_group.addButton(self._card_os,  1)
+        self._doc_group.addButton(self._card_rma, 2)
+        self._doc_group.addButton(self._card_re,  3)
+        self._doc_group.addButton(self._card_lp,  4)
+        self._doc_group.addButton(self._card_lv,  5)
+        self._doc_group.addButton(self._card_obs, 6)
 
         self._card_os.toggled.connect(lambda chk: chk and self._on_tipo_doc("OS"))
         self._card_rma.toggled.connect(lambda chk: chk and self._on_tipo_doc("RMA"))
         self._card_re.toggled.connect(lambda chk: chk and self._on_tipo_doc("RE"))
         self._card_lp.toggled.connect(lambda chk: chk and self._on_tipo_doc("LP"))
         self._card_lv.toggled.connect(lambda chk: chk and self._on_tipo_doc("LV"))
+        self._card_obs.toggled.connect(lambda chk: chk and self._on_obs_parent_selected())
+
+        # Cuadrícula limpia 2 × 3 (OS, RMA, RE | LP, LV, Observaciones)
+        grid.addWidget(self._card_os,  0, 0)
+        grid.addWidget(self._card_rma, 0, 1)
+        grid.addWidget(self._card_re,  0, 2)
+        grid.addWidget(self._card_lp,  1, 0)
+        grid.addWidget(self._card_lv,  1, 1)
+        grid.addWidget(self._card_obs, 1, 2)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        outer.addLayout(grid)
+
+        # ── Subgrupo integrado de Observaciones (4 opciones) ─────────────────
+        self._frame_obs_subgrupo = QFrame()
+        self._frame_obs_subgrupo.setObjectName("frame_obs_subgrupo")
+        self._frame_obs_subgrupo.setProperty("subCard", True)
+        sub_lay = QVBoxLayout(self._frame_obs_subgrupo)
+        sub_lay.setContentsMargins(16, 12, 16, 14)
+        sub_lay.setSpacing(10)
+
+        sub_hdr = QHBoxLayout()
+        sub_hdr.setSpacing(10)
+        sub_hdr.addWidget(_field_label("Subgrupo de Observaciones", required=True))
+        lbl_obs_hint = QLabel("Elige el formato específico dentro de Observaciones.")
+        lbl_obs_hint.setProperty("role", "hint")
+        lbl_obs_hint.setWordWrap(True)
+        lbl_obs_hint.setMinimumWidth(0)
+        sub_hdr.addWidget(lbl_obs_hint, 1)
+        sub_lay.addLayout(sub_hdr)
+
+        self._card_osob = SelectCard(
+            "OSOB", "Revisión de Básculas",
+            "Formato de inspección y revisión de básculas.",
+            accent=_RED,
+        )
+        self._card_osocc = SelectCard(
+            "OSOCC", "Observaciones de Celda(s)",
+            "Diagnóstico de 1 a N celdas (Stock o Cliente).",
+            accent=_RED,
+        )
+        self._card_osoi = SelectCard(
+            "OSOI", "Revisión de Indicador(es)",
+            "Diagnóstico técnico de 1 a N indicadores (Cliente o Stock).",
+            accent=_RED,
+        )
+        self._card_osocs = SelectCard(
+            "OSOCS", "Revisión de Caja Sumadora(s)",
+            "Diagnóstico de 1 a N cajas sumadoras y canales (Cliente o Stock).",
+            accent=_RED,
+        )
+
+        self._obs_sub_group = QButtonGroup(self)
+        self._obs_sub_group.setExclusive(True)
+        self._obs_sub_group.addButton(self._card_osob,  1)
+        self._obs_sub_group.addButton(self._card_osocc, 2)
+        self._obs_sub_group.addButton(self._card_osoi,  3)
+        self._obs_sub_group.addButton(self._card_osocs, 4)
+
         self._card_osob.toggled.connect(lambda chk: chk and self._on_tipo_doc("OSOB"))
         self._card_osocc.toggled.connect(lambda chk: chk and self._on_tipo_doc("OSOCC"))
+        self._card_osoi.toggled.connect(lambda chk: chk and self._on_tipo_doc("OSOI"))
+        self._card_osocs.toggled.connect(lambda chk: chk and self._on_tipo_doc("OSOCS"))
 
-        # Cuadrícula uniforme en 2 filas (4 + 3) para lectura limpia sin apretar textos
-        grid.addWidget(self._card_os,    0, 0)
-        grid.addWidget(self._card_rma,   0, 1)
-        grid.addWidget(self._card_re,    0, 2)
-        grid.addWidget(self._card_lp,    0, 3)
-        grid.addWidget(self._card_lv,    1, 0)
-        grid.addWidget(self._card_osob,  1, 1)
-        grid.addWidget(self._card_osocc, 1, 2)
-        for col in range(4):
-            grid.setColumnStretch(col, 1)
+        sub_grid = QGridLayout()
+        sub_grid.setSpacing(10)
+        sub_grid.setContentsMargins(0, 0, 0, 0)
+        sub_grid.addWidget(self._card_osob,  0, 0)
+        sub_grid.addWidget(self._card_osocc, 0, 1)
+        sub_grid.addWidget(self._card_osoi,  1, 0)
+        sub_grid.addWidget(self._card_osocs, 1, 1)
+        sub_grid.setColumnStretch(0, 1)
+        sub_grid.setColumnStretch(1, 1)
+        sub_lay.addLayout(sub_grid)
+
+        self._frame_obs_subgrupo.setVisible(False)
+        outer.addWidget(self._frame_obs_subgrupo)
         return w
 
     # ── PASO 3 ────────────────────────────────────────────────────────────────
@@ -2245,6 +2322,8 @@ class BatchGeneratorWidget(QWidget):
         _correo_top.addWidget(_field_label("Correo del Cliente (se precargará en la tablet)"))
         _lbl_correo_sub = QLabel("Opcional en oficina · Obligatorio en tablet antes de firmar")
         _lbl_correo_sub.setProperty("role", "hint")
+        _lbl_correo_sub.setWordWrap(True)
+        _lbl_correo_sub.setMinimumWidth(0)
         _correo_top.addStretch()
         _correo_top.addWidget(_lbl_correo_sub)
         _correo_vlay.addLayout(_correo_top)
@@ -2358,6 +2437,77 @@ class BatchGeneratorWidget(QWidget):
 
         self._frame_osocc_destino.setVisible(False)
         grid.addWidget(self._frame_osocc_destino)
+
+        # ── Bloque condicional OSOI / OSOCS: Origen + Cantidad de Equipos + Base ──
+        self._frame_obs_equipo_destino = QFrame()
+        self._frame_obs_equipo_destino.setObjectName("frame_obs_equipo_destino")
+        self._frame_obs_equipo_destino.setProperty("subCard", True)
+        _obseq_vlay = QVBoxLayout(self._frame_obs_equipo_destino)
+        _obseq_vlay.setContentsMargins(14, 10, 14, 10)
+        _obseq_vlay.setSpacing(10)
+
+        _obseq_top = QHBoxLayout()
+        _obseq_top.setSpacing(16)
+        _col_oe_orig = QVBoxLayout()
+        _col_oe_orig.setSpacing(4)
+        self._lbl_obs_eq_orig = _field_label("Origen del Equipo", required=True)
+        _col_oe_orig.addWidget(self._lbl_obs_eq_orig)
+        self.cmb_obs_equipo_origen = QComboBox()
+        self.cmb_obs_equipo_origen.addItems(["Cliente", "Stock / Laboratorio"])
+        self.cmb_obs_equipo_origen.setFixedWidth(210)
+        self.cmb_obs_equipo_origen.currentIndexChanged.connect(self._on_obs_equipo_origen_changed)
+        _col_oe_orig.addWidget(self.cmb_obs_equipo_origen)
+        _obseq_top.addLayout(_col_oe_orig)
+
+        _col_oe_dest = QVBoxLayout()
+        _col_oe_dest.setSpacing(4)
+        _col_oe_dest.addWidget(_field_label("Cliente / Destino en PDF (Editable)"))
+        self.le_obs_equipo_cliente_destino = QLineEdit()
+        self.le_obs_equipo_cliente_destino.setPlaceholderText("Nombre del cliente o Stock / Laboratorio Interno")
+        self.le_obs_equipo_cliente_destino.textChanged.connect(self._on_params_changed)
+        _col_oe_dest.addWidget(self.le_obs_equipo_cliente_destino)
+        _obseq_top.addLayout(_col_oe_dest, stretch=1)
+
+        _col_oe_cant = QVBoxLayout()
+        _col_oe_cant.setSpacing(4)
+        self._lbl_obs_eq_cant = _field_label("Equipos en este Folio", required=True)
+        _col_oe_cant.addWidget(self._lbl_obs_eq_cant)
+        self.spn_obs_equipo_cantidad = QSpinBox()
+        self.spn_obs_equipo_cantidad.setRange(1, 50)
+        self.spn_obs_equipo_cantidad.setValue(1)
+        self.spn_obs_equipo_cantidad.setSuffix(" equipo(s)")
+        self.spn_obs_equipo_cantidad.setFixedWidth(165)
+        self.spn_obs_equipo_cantidad.valueChanged.connect(self._on_params_changed)
+        _col_oe_cant.addWidget(self.spn_obs_equipo_cantidad)
+        _obseq_top.addLayout(_col_oe_cant)
+        _obseq_vlay.addLayout(_obseq_top)
+
+        _obseq_base = QHBoxLayout()
+        _obseq_base.setSpacing(12)
+        _col_obm = QVBoxLayout(); _col_obm.setSpacing(3)
+        _col_obm.addWidget(_field_label("Marca Base (opcional)"))
+        self.le_obs_equipo_base_marca = QLineEdit()
+        self.le_obs_equipo_base_marca.setPlaceholderText("Ej. Rice Lake, Mettler Toledo")
+        _col_obm.addWidget(self.le_obs_equipo_base_marca)
+        _obseq_base.addLayout(_col_obm, stretch=1)
+
+        _col_obmod = QVBoxLayout(); _col_obmod.setSpacing(3)
+        _col_obmod.addWidget(_field_label("Modelo Base (opcional)"))
+        self.le_obs_equipo_base_modelo = QLineEdit()
+        self.le_obs_equipo_base_modelo.setPlaceholderText("Ej. 920i / JB4SS")
+        _col_obmod.addWidget(self.le_obs_equipo_base_modelo)
+        _obseq_base.addLayout(_col_obmod, stretch=1)
+
+        _col_obref = QVBoxLayout(); _col_obref.setSpacing(3)
+        _col_obref.addWidget(_field_label("Referencia / Orden (opcional)"))
+        self.le_obs_equipo_referencia = QLineEdit()
+        self.le_obs_equipo_referencia.setPlaceholderText("Ej. OS-26-XXX")
+        _col_obref.addWidget(self.le_obs_equipo_referencia)
+        _obseq_base.addLayout(_col_obref, stretch=1)
+        _obseq_vlay.addLayout(_obseq_base)
+
+        self._frame_obs_equipo_destino.setVisible(False)
+        grid.addWidget(self._frame_obs_equipo_destino)
 
         # Fila 1b: Tipo de Servicio y Tipo de Instrumento
         # Se oculta para documentos RE (no aplica)
@@ -2671,8 +2821,9 @@ class BatchGeneratorWidget(QWidget):
         equipo_header.addWidget(lbl_equipo_sec)
         lbl_equipo_hint = QLabel("(todos los campos son opcionales — el técnico puede completarlos en campo)")
         lbl_equipo_hint.setProperty("role", "hint")
-        equipo_header.addWidget(lbl_equipo_hint)
-        equipo_header.addStretch()
+        lbl_equipo_hint.setWordWrap(True)
+        lbl_equipo_hint.setMinimumWidth(0)
+        equipo_header.addWidget(lbl_equipo_hint, stretch=1)
         self._btn_seleccionar_basculas = QPushButton("Seleccionar básculas del cliente (0 registradas)")
         self._btn_seleccionar_basculas.setProperty("variant", "secondary")
         self._btn_seleccionar_basculas.setFixedHeight(32)
@@ -3172,6 +3323,58 @@ class BatchGeneratorWidget(QWidget):
             return "Stock" in self.cmb_osocc_destino.currentText()
         return True
 
+    def _es_obs_stock(self) -> bool:
+        """Retorna True si OSOCC/OSOI/OSOCS opera en modalidad Stock / Laboratorio (cliente opcional)."""
+        t = getattr(self, "_tipo_doc", "")
+        if t == "OSOCC":
+            return self._es_osocc_stock()
+        if t in ("OSOI", "OSOCS") and hasattr(self, "cmb_obs_equipo_origen"):
+            return "Stock" in self.cmb_obs_equipo_origen.currentText()
+        return False
+
+    def _on_obs_equipo_origen_changed(self, index: int = 0) -> None:
+        if not hasattr(self, "cmb_obs_equipo_origen") or not hasattr(self, "le_obs_equipo_cliente_destino"):
+            return
+        es_stock = "Stock" in self.cmb_obs_equipo_origen.currentText()
+        if es_stock:
+            if not self.le_obs_equipo_cliente_destino.text().strip() or self.cmb_cliente.currentData() is None:
+                self.le_obs_equipo_cliente_destino.setText("Stock / Laboratorio Interno Básculas PESA")
+        else:
+            cli_txt = self.cmb_cliente.currentText().strip() if hasattr(self, "cmb_cliente") else ""
+            if cli_txt and "Selecciona" not in cli_txt and not cli_txt.startswith("—"):
+                self.le_obs_equipo_cliente_destino.setText(cli_txt)
+        self._on_params_changed()
+
+    def _on_obs_parent_selected(self) -> None:
+        """Al pulsar la tarjeta padre Observaciones, despliega sus 4 subgrupos (OSOB, OSOCC, OSOI, OSOCS)."""
+        if hasattr(self, "_card_obs"):
+            self._card_obs.blockSignals(True)
+            self._card_obs.setChecked(True)
+            if hasattr(self._card_obs, "_apply_style"):
+                self._card_obs._apply_style(True)
+            self._card_obs.blockSignals(False)
+        if hasattr(self, "_frame_obs_subgrupo"):
+            self._frame_obs_subgrupo.setVisible(True)
+        if getattr(self, "_tipo_doc", "") not in ("OSOB", "OSOCC", "OSOI", "OSOCS"):
+            self._tipo_doc = ""
+            if hasattr(self, "_obs_sub_group"):
+                self._obs_sub_group.setExclusive(False)
+                for sub_btn in self._obs_sub_group.buttons():
+                    sub_btn.blockSignals(True)
+                    sub_btn.setChecked(False)
+                    if hasattr(sub_btn, "_apply_style"):
+                        sub_btn._apply_style(False)
+                    sub_btn.blockSignals(False)
+                self._obs_sub_group.setExclusive(True)
+            if hasattr(self, "_card_step3"):
+                self._card_step3.setEnabled(False)
+            if hasattr(self, "_card_step4"):
+                self._card_step4.setEnabled(False)
+            if hasattr(self, "_lbl_validation_hint"):
+                self._lbl_validation_hint.setText("Elige un subgrupo de Observaciones (OSOB, OSOCC, OSOI u OSOCS).")
+                self._lbl_validation_hint.setProperty("role", "muted")
+                repolish_widget(self._lbl_validation_hint)
+
     def _on_osocc_destino_changed(self, index: int = 0) -> None:
         """Sincroniza el campo editable Cliente / Destino cuando cambia el combo Destino de OSOCC."""
         if not hasattr(self, "cmb_osocc_destino") or not hasattr(self, "le_osocc_cliente_destino"):
@@ -3196,19 +3399,8 @@ class BatchGeneratorWidget(QWidget):
         except Exception:
             pass
 
-        if getattr(self, "_tipo_doc", "") == "OSOCC" and hasattr(self, "le_osocc_cliente_destino"):
-            cli_sel = self.cmb_cliente.currentText().strip() if hasattr(self, "cmb_cliente") else ""
-            if cli_sel and "Selecciona" not in cli_sel and not cli_sel.startswith("—"):
-                if hasattr(self, "cmb_osocc_destino") and self.cmb_osocc_destino.currentText() != "Cliente":
-                    self.cmb_osocc_destino.blockSignals(True)
-                    self.cmb_osocc_destino.setCurrentText("Cliente")
-                    self.cmb_osocc_destino.blockSignals(False)
-                self.le_osocc_cliente_destino.blockSignals(True)
-                self.le_osocc_cliente_destino.setText(cli_sel)
-                self.le_osocc_cliente_destino.blockSignals(False)
-
         faltantes: list[str] = []
-        if not self._es_osocc_stock():
+        if not self._es_obs_stock():
             if hasattr(self, 'cmb_cliente') and (self.cmb_cliente.currentText().strip() == "" or "Selecciona" in self.cmb_cliente.currentText()):
                 faltantes.append("Cliente")
         if hasattr(self, 'cmb_tecnico') and (self.cmb_tecnico.currentText().strip() == "" or "Selecciona" in self.cmb_tecnico.currentText()):
@@ -3279,6 +3471,24 @@ class BatchGeneratorWidget(QWidget):
 
         self.cmb_sucursal.setEnabled(True)
         self.cmb_sucursal.blockSignals(False)
+        cli_sel = self.cmb_cliente.currentText().strip()
+        if cli_sel and "Selecciona" not in cli_sel and not cli_sel.startswith("—"):
+            if getattr(self, "_tipo_doc", "") == "OSOCC" and hasattr(self, "le_osocc_cliente_destino"):
+                if hasattr(self, "cmb_osocc_destino") and self.cmb_osocc_destino.currentText() != "Cliente":
+                    self.cmb_osocc_destino.blockSignals(True)
+                    self.cmb_osocc_destino.setCurrentText("Cliente")
+                    self.cmb_osocc_destino.blockSignals(False)
+                self.le_osocc_cliente_destino.blockSignals(True)
+                self.le_osocc_cliente_destino.setText(cli_sel)
+                self.le_osocc_cliente_destino.blockSignals(False)
+            elif getattr(self, "_tipo_doc", "") in ("OSOI", "OSOCS") and hasattr(self, "le_obs_equipo_cliente_destino"):
+                if hasattr(self, "cmb_obs_equipo_origen") and self.cmb_obs_equipo_origen.currentText() != "Cliente":
+                    self.cmb_obs_equipo_origen.blockSignals(True)
+                    self.cmb_obs_equipo_origen.setCurrentText("Cliente")
+                    self.cmb_obs_equipo_origen.blockSignals(False)
+                self.le_obs_equipo_cliente_destino.blockSignals(True)
+                self.le_obs_equipo_cliente_destino.setText(cli_sel)
+                self.le_obs_equipo_cliente_destino.blockSignals(False)
         self._on_sucursal_changed()
 
     def _on_cliente_text_edited(self, text: str) -> None:
@@ -3608,7 +3818,7 @@ class BatchGeneratorWidget(QWidget):
                 # 3. Usar el mayor de las dos fuentes
                 ultimo = max(max_control, max_os)
                 siguiente = ultimo + 1
-                if tipo_clean in ("OSOB", "OSOCC"):
+                if tipo_clean in ("OSOB", "OSOCC", "OSOI", "OSOCS"):
                     folio_preview = f"{tipo_clean}-{anio2}-{siguiente:03d}"
                 else:
                     folio_preview = f"{tipo_clean}-{anio2}-{siguiente}"
@@ -3620,7 +3830,7 @@ class BatchGeneratorWidget(QWidget):
         except Exception:
             pass
         # Fallback genérico si no hay BD
-        if tipo_clean in ("OSOB", "OSOCC"):
+        if tipo_clean in ("OSOB", "OSOCC", "OSOI", "OSOCS"):
             return f"{tipo_clean}-{anio2}-001"
         return f"{tipo_clean}-{anio2}-1"
 
@@ -3640,6 +3850,12 @@ class BatchGeneratorWidget(QWidget):
         elif getattr(self, '_tipo_doc', '') == 'OSOCC' and hasattr(self, 'spn_osocc_cantidad_celdas'):
             _nc_osocc = self.spn_osocc_cantidad_celdas.value()
             html += f"<b>Celdas por formato:</b> {_nc_osocc} celda(s) en un solo folio/PDF<br>"
+        elif getattr(self, '_tipo_doc', '') == 'OSOI' and hasattr(self, 'spn_obs_equipo_cantidad'):
+            _n_ind = self.spn_obs_equipo_cantidad.value()
+            html += f"<b>Indicadores por formato:</b> {_n_ind} indicador(es) en un solo folio/PDF<br>"
+        elif getattr(self, '_tipo_doc', '') == 'OSOCS' and hasattr(self, 'spn_obs_equipo_cantidad'):
+            _n_caj = self.spn_obs_equipo_cantidad.value()
+            html += f"<b>Cajas sumadoras por formato:</b> {_n_caj} caja(s) en un solo folio/PDF<br>"
         html += f"<b>Cantidad de Formatos a generar:</b> {cant}"
 
         if hasattr(self, '_lbl_resumen'):
@@ -3670,7 +3886,7 @@ class BatchGeneratorWidget(QWidget):
                         )
                     else:
                         num_fin    = num_inicio + cant - 1
-                        folio_fin  = f"{prefix}-{num_fin:03d}" if prefix.upper().startswith(("OSOB", "OSOCC")) else f"{prefix}-{num_fin}"
+                        folio_fin  = f"{prefix}-{num_fin:03d}" if prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS")) else f"{prefix}-{num_fin}"
                         self.lbl_folio_rango.setText(
                             f"▶  Se generará el lote de <b>{cant} folios</b>: "
                             f"<b>{folio_base}</b> al <b>{folio_fin}</b>"
@@ -3726,11 +3942,25 @@ class BatchGeneratorWidget(QWidget):
             card.blockSignals(False)
 
         # Restablecer selección de documento
-        for btn in [self._card_os, self._card_rma, self._card_re, self._card_lp, self._card_lv, self._card_osob, self._card_osocc]:
+        self._doc_group.setExclusive(False)
+        for btn in [self._card_os, self._card_rma, self._card_re, self._card_lp, self._card_lv, self._card_obs]:
             btn.blockSignals(True)
             btn.setChecked(False)
             if hasattr(btn, '_apply_style'): btn._apply_style(False)
             btn.blockSignals(False)
+        self._doc_group.setExclusive(True)
+        if hasattr(self, "_obs_sub_group"):
+            self._obs_sub_group.setExclusive(False)
+            for sub_btn in self._obs_sub_group.buttons():
+                sub_btn.blockSignals(True)
+                sub_btn.setChecked(False)
+                if hasattr(sub_btn, '_apply_style'): sub_btn._apply_style(False)
+                sub_btn.blockSignals(False)
+            self._obs_sub_group.setExclusive(True)
+        if hasattr(self, "_frame_obs_subgrupo"):
+            self._frame_obs_subgrupo.setVisible(False)
+        if hasattr(self, "btn_llenar_digital"):
+            self.btn_llenar_digital.setVisible(modalidad in ("DIGITAL", "HIBRIDO") and bool(getattr(self, "_ultimo_folio_digital", "")))
 
         # Habilitar paso 2
         self._enable_card(self._card_step2)
@@ -3909,16 +4139,34 @@ class BatchGeneratorWidget(QWidget):
     def _on_tipo_doc(self, tipo: str) -> None:
         """Paso 2 completado → habilitar paso 3 y adaptar la UI segun el tipo de documento."""
         self._tipo_doc = tipo
-        
+        is_obs_sub = tipo in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+
         # Forzar visualmente el estado de selección de la tarjeta de documento
-        for c, t in [(self._card_os, "OS"), (self._card_rma, "RMA"), 
+        self._doc_group.setExclusive(False)
+        for c, t in [(self._card_os, "OS"), (self._card_rma, "RMA"),
                      (self._card_re, "RE"), (self._card_lp, "LP"),
-                     (self._card_lv, "LV"), (self._card_osob, "OSOB"),
-                     (self._card_osocc, "OSOCC")]:
+                     (self._card_lv, "LV"), (self._card_obs, "OBS")]:
+            sel = (t == "OBS") if is_obs_sub else (tipo == t)
             c.blockSignals(True)
-            c.setChecked(tipo == t)
-            if hasattr(c, '_apply_style'): c._apply_style(tipo == t)
+            c.setChecked(sel)
+            if hasattr(c, '_apply_style'):
+                c._apply_style(sel)
             c.blockSignals(False)
+        self._doc_group.setExclusive(True)
+
+        if hasattr(self, "_frame_obs_subgrupo"):
+            self._frame_obs_subgrupo.setVisible(is_obs_sub)
+        if hasattr(self, "_obs_sub_group"):
+            self._obs_sub_group.setExclusive(False)
+            for c, t in [(self._card_osob, "OSOB"), (self._card_osocc, "OSOCC"),
+                         (self._card_osoi, "OSOI"), (self._card_osocs, "OSOCS")]:
+                sel_sub = (tipo == t)
+                c.blockSignals(True)
+                c.setChecked(sel_sub)
+                if hasattr(c, '_apply_style'):
+                    c._apply_style(sel_sub)
+                c.blockSignals(False)
+            self._obs_sub_group.setExclusive(True)
 
         es_re    = (tipo == "RE")
         es_rma   = (tipo == "RMA")
@@ -3926,6 +4174,9 @@ class BatchGeneratorWidget(QWidget):
         es_lv    = (tipo == "LV")
         es_osob  = (tipo == "OSOB")
         es_osocc = (tipo == "OSOCC")
+        es_osoi  = (tipo == "OSOI")
+        es_osocs = (tipo == "OSOCS")
+        es_obs_eq = es_osoi or es_osocs
         # LV redirige al formulario dedicado al ejecutar — no necesita campos extra en paso 3
         # Los campos de OS / RE / RMA se ocultan para LP y LV
         es_os_fields = es_os  # solo OS muestra tipo servicio, excentricidad
@@ -3933,6 +4184,22 @@ class BatchGeneratorWidget(QWidget):
         # Bloque Destino OSOCC (Stock / Cliente)
         if hasattr(self, "_frame_osocc_destino"):
             self._frame_osocc_destino.setVisible(es_osocc)
+
+        # Bloque Destino y Cantidad OSOI / OSOCS
+        if hasattr(self, "_frame_obs_equipo_destino"):
+            self._frame_obs_equipo_destino.setVisible(es_obs_eq)
+            if es_obs_eq and hasattr(self, "spn_obs_equipo_cantidad"):
+                self.spn_obs_equipo_cantidad.setSuffix(" indicador(es)" if es_osoi else " caja(s)")
+                if hasattr(self, "_lbl_obs_eq_cant"):
+                    self._lbl_obs_eq_cant.setText(
+                        "Cantidad de Indicadores en este Folio  <span style='color:#F03E55'>*</span>"
+                        if es_osoi else
+                        "Cantidad de Cajas Sumadoras en este Folio  <span style='color:#F03E55'>*</span>"
+                    )
+                if hasattr(self, "_lbl_obs_eq_orig"):
+                    self._lbl_obs_eq_orig.setText(
+                        f"Origen del Equipo ({tipo})  <span style='color:#F03E55'>*</span>"
+                    )
 
         # Bloque estructura RE
         if hasattr(self, "_frame_re_estructura"):
@@ -3957,6 +4224,12 @@ class BatchGeneratorWidget(QWidget):
         # Datos del Instrumento por Equipo → visible para OS, OSOB y OSOCC (Sección 1)
         if hasattr(self, "_widget_equipos_section"):
             self._widget_equipos_section.setVisible(es_os or es_osob or es_osocc)
+
+        # Botón Llenar Formulario Digital habilitado junto con Asignar cuando modalidad es Digital/Híbrido
+        if hasattr(self, "btn_llenar_digital"):
+            show_dig = (self._modalidad in ("DIGITAL", "HIBRIDO")) and (tipo in ("OS", "RE", "RMA", "OSOB", "OSOCC", "OSOI", "OSOCS"))
+            self.btn_llenar_digital.setVisible(show_dig or bool(getattr(self, "_ultimo_folio_digital", "")))
+            self.btn_llenar_digital.setEnabled(True)
 
         # Adaptar tarjetas de instrumento según sea OS, OSOB u OSOCC
         if hasattr(self, "_equipo_cards"):
@@ -4063,7 +4336,7 @@ class BatchGeneratorWidget(QWidget):
                     conn.commit()
                 finally:
                     _db_pool.release_connection(conn)
-                fmt_num = f"{nuevo_consecutivo:03d}" if str(tipo).upper() in ("OSOB", "OSOCC") else f"{nuevo_consecutivo}"
+                fmt_num = f"{nuevo_consecutivo:03d}" if str(tipo).upper() in ("OSOB", "OSOCC", "OSOI", "OSOCS") else f"{nuevo_consecutivo}"
                 QMessageBox.information(self, "Éxito", f"El próximo folio será {tipo}-{str(anio)[2:]}-{fmt_num}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Error al actualizar consecutivo: {e}")
@@ -4082,10 +4355,10 @@ class BatchGeneratorWidget(QWidget):
         sin_clientes = self.cmb_cliente.count() <= 1   # solo el placeholder
         sin_tecnicos = self.cmb_tecnico.count() <= 1   # solo el placeholder
 
-        # Validar cliente seleccionado (opcional en OSOCC Stock / Taller Interno)
+        # Validar cliente seleccionado (opcional en OSOCC / OSOI / OSOCS Stock / Taller Interno)
         cliente_data = self.cmb_cliente.currentData()
-        es_osocc_sin_cli = (getattr(self, "_tipo_doc", "") == "OSOCC") and (
-            self._es_osocc_stock() or cliente_data is None
+        es_osocc_sin_cli = self._es_obs_stock() or (
+            getattr(self, "_tipo_doc", "") in ("OSOCC", "OSOI", "OSOCS") and cliente_data is None
         )
         sin_seleccion_cliente = (cliente_data is None) and not es_osocc_sin_cli
 
@@ -4127,8 +4400,12 @@ class BatchGeneratorWidget(QWidget):
         tecnico = self.cmb_tecnico.currentText().strip() if hasattr(self, 'cmb_tecnico') else ""
         servicio = self.cmb_tipo_servicio.currentText().strip() if hasattr(self, 'cmb_tipo_servicio') else ""
         tipo_doc = getattr(self, '_tipo_doc', 'OS') or 'OS'
-        es_osocc_libre = (tipo_doc == "OSOCC") and (
-            self._es_osocc_stock() or not cliente or "Selecciona" in cliente or "—" in cliente
+        es_osocc_libre = (
+            self._es_obs_stock()
+            or (
+                tipo_doc in ("OSOCC", "OSOI", "OSOCS")
+                and (not cliente or "Selecciona" in cliente or "—" in cliente)
+            )
         )
 
         faltan = []
@@ -4290,10 +4567,21 @@ class BatchGeneratorWidget(QWidget):
                 # Guardar el primer folio del lote para abrir el formulario digital
                 self._ultimo_folio_digital = registros[0]
                 self._ultimo_os_data_digital = {
+                    "tipo_documento":  datos.get("tipo_doc", ""),
+                    "tipo_servicio":   datos.get("tipo_servicio_mapped", ""),
                     "cliente":         datos.get("cliente", ""),
+                    "cliente_destino": datos.get("cliente_destino", datos.get("cliente", "")),
+                    "sucursal_nombre": datos.get("sucursal_nombre", ""),
+                    "origen":          datos.get("origen", ""),
+                    "referencia":      datos.get("referencia", ""),
+                    "indicadores":     datos.get("indicadores"),
+                    "cajas_sumadoras": datos.get("cajas_sumadoras"),
+                    "cantidad_indicadores": datos.get("cantidad_indicadores"),
+                    "cantidad_cajas":  datos.get("cantidad_cajas"),
                     "tecnico_nombre":  datos.get("tecnico_nombre", ""),
                     "fecha":           str(datos.get("fecha", "")),
                     "observaciones_tecnico": datos.get("observaciones_tecnico", ""),
+                    "observaciones_generales": datos.get("observaciones_generales", ""),
                     "id_cliente":      datos.get("id_cliente", 0),
                 }
                 # Mostrar botón de formulario digital
@@ -4312,19 +4600,30 @@ class BatchGeneratorWidget(QWidget):
             QMessageBox.critical(self, "Error", f"No se pudo asignar a tablet:\n\n{exc}")
 
     def _abrir_formulario_digital(self) -> None:
-        """Abre el Formulario Digital para el último folio asignado a tablet."""
+        """Abre el Formulario Digital para el último folio asignado o para el OSOI/OSOCS actual."""
         folio = self._ultimo_folio_digital
+        os_data = dict(self._ultimo_os_data_digital or {})
         if not folio:
-            QMessageBox.information(
-                self, "Sin folio asignado",
-                "Primero debes completar el paso 'Asignar y Sincronizar a Tablet' "
-                "para generar un folio y luego llenar el formulario digital."
-            )
-            return
+            tipo_cur = getattr(self, "_tipo_doc", "")
+            if tipo_cur in ("OSOI", "OSOCS", "OSOCC", "OSOB"):
+                datos = self._collect_datos()
+                folio = str(datos.get("folio_base") or datos.get("folio") or f"{tipo_cur}-26-001").strip()
+                os_data = {
+                    **datos,
+                    "folio_os": folio,
+                    "tipo_documento": tipo_cur,
+                    "tipo_servicio": datos.get("tipo_servicio_mapped", ""),
+                }
+            else:
+                QMessageBox.information(
+                    self, "Sin folio asignado",
+                    "Primero debes completar el paso 'Asignar y Sincronizar a Tablet' "
+                    "para generar un folio y luego llenar el formulario digital."
+                )
+                return
 
         try:
             from ui.dialogs.digital_service_dialog import open_digital_form
-            os_data    = self._ultimo_os_data_digital or {}
             id_cliente = os_data.get("id_cliente", 0)
             completado = open_digital_form(
                 folio_os   = folio,
@@ -4664,6 +4963,30 @@ class BatchGeneratorWidget(QWidget):
             tipo_servicio_mapped = "Entrega Refacciones"
         elif self._tipo_doc == "OSOB":
             tipo_servicio_mapped = "Observaciones"
+        elif self._tipo_doc == "OSOI":
+            tipo_servicio_mapped = "Revisión Indicadores"
+            if not id_cliente or self._es_obs_stock():
+                cliente_nom = (
+                    self.le_obs_equipo_cliente_destino.text().strip()
+                    if hasattr(self, "le_obs_equipo_cliente_destino")
+                    else ""
+                ) or "Stock / Laboratorio Interno Básculas PESA"
+                if self._es_obs_stock():
+                    id_cliente = None
+                    sucursal_id_sel = None
+                    sucursal_nom_sel = "Stock / Laboratorio Interno Básculas PESA"
+        elif self._tipo_doc == "OSOCS":
+            tipo_servicio_mapped = "Revisión Caja Sumadora"
+            if not id_cliente or self._es_obs_stock():
+                cliente_nom = (
+                    self.le_obs_equipo_cliente_destino.text().strip()
+                    if hasattr(self, "le_obs_equipo_cliente_destino")
+                    else ""
+                ) or "Stock / Laboratorio Interno Básculas PESA"
+                if self._es_obs_stock():
+                    id_cliente = None
+                    sucursal_id_sel = None
+                    sucursal_nom_sel = "Stock / Laboratorio Interno Básculas PESA"
         elif self._tipo_doc == "OSOCC":
             tipo_servicio_mapped = "Observaciones Celda"
             if not id_cliente or self._es_osocc_stock():
@@ -4817,6 +5140,67 @@ class BatchGeneratorWidget(QWidget):
                 "cliente_destino": _cli_dest,
             })
 
+        # ── Datos específicos OSOI / OSOCS ─────────────────────────────────
+        _obs_eq_extra: dict = {}
+        if self._tipo_doc in ("OSOI", "OSOCS"):
+            from services.observaciones_equipos_utils import (
+                clamp_cantidad_equipos,
+                normalizar_osocs_payload,
+                normalizar_osoi_payload,
+            )
+            _n_eq_obs = clamp_cantidad_equipos(
+                self.spn_obs_equipo_cantidad.value()
+                if hasattr(self, "spn_obs_equipo_cantidad")
+                else 1
+            )
+            _base_m_obs = (
+                self.le_obs_equipo_base_marca.text().strip()
+                if hasattr(self, "le_obs_equipo_base_marca")
+                else ""
+            )
+            _base_mod_obs = (
+                self.le_obs_equipo_base_modelo.text().strip()
+                if hasattr(self, "le_obs_equipo_base_modelo")
+                else ""
+            )
+            _ref_obs = (
+                self.le_obs_equipo_referencia.text().strip()
+                if hasattr(self, "le_obs_equipo_referencia")
+                else ""
+            )
+            _cli_dest_obs = (
+                self.le_obs_equipo_cliente_destino.text().strip()
+                if hasattr(self, "le_obs_equipo_cliente_destino")
+                else ""
+            ) or cliente_nom or "Stock / Laboratorio Interno Básculas PESA"
+            _orig_obs = "STOCK" if self._es_obs_stock() else "CLIENTE"
+            _obs_eq_extra.update({
+                "origen": _orig_obs,
+                "cliente_destino": _cli_dest_obs,
+                "referencia": _ref_obs,
+                "base_marca": _base_m_obs,
+                "base_modelo": _base_mod_obs,
+                "observaciones_generales": obs,
+            })
+            if self._tipo_doc == "OSOI":
+                _n_i, _inds = normalizar_osoi_payload(
+                    {"cantidad_indicadores": _n_eq_obs},
+                    cantidad_hint=_n_eq_obs,
+                    base_marca=_base_m_obs,
+                    base_modelo=_base_mod_obs,
+                )
+                _obs_eq_extra["cantidad_indicadores"] = _n_i
+                _obs_eq_extra["indicadores"] = _inds
+            else:
+                _n_c, _cajas = normalizar_osocs_payload(
+                    {"cantidad_cajas": _n_eq_obs},
+                    cantidad_hint=_n_eq_obs,
+                    base_marca=_base_m_obs,
+                    base_modelo=_base_mod_obs,
+                )
+                _obs_eq_extra["cantidad_cajas"] = _n_c
+                _obs_eq_extra["cajas_sumadoras"] = _cajas
+
         datos_formato = {
             "modalidad":             self._modalidad,
             "tipo_doc":              self._tipo_doc or "OS",
@@ -4878,6 +5262,7 @@ class BatchGeneratorWidget(QWidget):
                 if hasattr(self, "txt_lv_maniobra") and self._tipo_doc == "LV" else ""
             ),
             **_osocc_extra,
+            **_obs_eq_extra,
         }
 
         # Extraer y asignar el folio exacto escrito por el usuario
@@ -4996,6 +5381,21 @@ class BatchGeneratorWidget(QWidget):
                     "cliente_destino",
                 ):
                     if _ok in datos:
+                        payload_api[_ok] = datos.get(_ok)
+            elif str(tipo).upper() in ("OSOI", "OSOCS"):
+                for _ok in (
+                    "origen",
+                    "referencia",
+                    "observaciones_generales",
+                    "cliente_destino",
+                    "cantidad_indicadores",
+                    "indicadores",
+                    "cantidad_cajas",
+                    "cajas_sumadoras",
+                    "base_marca",
+                    "base_modelo",
+                ):
+                    if _ok in datos and datos.get(_ok) is not None:
                         payload_api[_ok] = datos.get(_ok)
             endpoint_crea = "/api/v1/ordenes/lote" if cant > 1 else "/api/v1/ordenes"
             resp = api_client.post(endpoint_crea, json_body=payload_api, timeout=(10.0, 45.0))
@@ -5130,8 +5530,8 @@ class BatchGeneratorWidget(QWidget):
                     # Calcular rango_lote una sola vez (antes del loop)
                     _is_osob_fmt = (
                         es_ent_res
-                        or (str(tipo).upper() in ("OSOB", "OSOCC"))
-                        or prefix.upper().startswith(("OSOB", "OSOCC", "ENT-"))
+                        or (str(tipo).upper() in ("OSOB", "OSOCC", "OSOI", "OSOCS"))
+                        or prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
                     )
                     if es_ent_res and not prefix.upper().startswith("ENT-"):
                         prefix = f"ENT-{prefix}"
@@ -5170,8 +5570,8 @@ class BatchGeneratorWidget(QWidget):
                         _ns              = str(serie).strip() or None
                         _id_eq           = str(id_indicador).strip() or None
                         _ubicacion       = str(ubicacion).strip() or (
-                            (datos.get("cliente") or "Básculas PESA - Laboratorio de Celdas")
-                            if str(tipo).upper() == "OSOCC" else None
+                            (datos.get("cliente_destino") or datos.get("cliente") or "Stock / Taller Básculas PESA")
+                            if str(tipo).upper() in ("OSOCC", "OSOI", "OSOCS") else None
                         )
                         _tipo_ins_nombre = str(tipo_instrumento).strip() or None
                         _id_tipo_inst    = datos_eq.get("id_tipo_instrumento")
@@ -5290,6 +5690,32 @@ class BatchGeneratorWidget(QWidget):
                             _dt_dict["celdas_json"] = _os_cels_json
                             if datos.get("cliente_destino"):
                                 _dt_dict["cliente_destino"] = datos.get("cliente_destino")
+                        elif str(tipo).upper() == "OSOI":
+                            from services.observaciones_equipos_utils import normalizar_osoi_payload
+                            _n_oi, _inds_oi = normalizar_osoi_payload(
+                                {**datos, **datos_eq},
+                                cantidad_hint=datos.get("cantidad_indicadores"),
+                                base_marca=str(datos.get("base_marca") or _marca or ""),
+                                base_modelo=str(datos.get("base_modelo") or _modelo or ""),
+                            )
+                            _dt_dict["cantidad_indicadores"] = _n_oi
+                            _dt_dict["indicadores"] = _inds_oi
+                            if _inds_oi:
+                                _marca = _marca or str(_inds_oi[0].get("marca") or "") or None
+                                _modelo = _modelo or str(_inds_oi[0].get("modelo") or "") or None
+                        elif str(tipo).upper() == "OSOCS":
+                            from services.observaciones_equipos_utils import normalizar_osocs_payload
+                            _n_oc, _cajs_oc = normalizar_osocs_payload(
+                                {**datos, **datos_eq},
+                                cantidad_hint=datos.get("cantidad_cajas"),
+                                base_marca=str(datos.get("base_marca") or _marca or ""),
+                                base_modelo=str(datos.get("base_modelo") or _modelo or ""),
+                            )
+                            _dt_dict["cantidad_cajas"] = _n_oc
+                            _dt_dict["cajas_sumadoras"] = _cajs_oc
+                            if _cajs_oc:
+                                _marca = _marca or str(_cajs_oc[0].get("marca") or "") or None
+                                _modelo = _modelo or str(_cajs_oc[0].get("modelo") or "") or None
                         _dt_json_str = json.dumps(_dt_dict, ensure_ascii=False, default=str)
 
                         # Bloquear colisión: JAMÁS sobrescribir una orden existente (puede tener firmas/lecturas)
@@ -5595,6 +6021,100 @@ class BatchGeneratorWidget(QWidget):
         direccion_cliente = self._get_direccion_cliente(datos.get("id_cliente"))
 
         tipo_doc = datos.get("tipo_doc", "OS")
+
+        # ── OSOI: Formato de Revisión de Indicador(es) ──────────────────────
+        if tipo_doc == "OSOI":
+            from services.osoi_pdf_generator import osoi_pdf_generator as _osoi_gen
+            import shutil as _shutil_osoi
+            suc_dir_osoi = self._get_direccion_sucursal(datos.get("sucursal_id")) or direccion_cliente
+            tmp_paths_osoi = []
+            is_calca_osoi = (self._modalidad == "FISICO")
+            for i, folio in enumerate(folios):
+                eq_d = copy.deepcopy(equipos[i]) if (equipos and i < len(equipos)) else {}
+                osoi_data = {
+                    **datos,
+                    "folio_os": folio,
+                    "folio": folio,
+                    "cliente": datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "cliente_destino": datos.get("cliente_destino") or datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "sucursal_nombre": datos.get("sucursal_nombre") or suc_dir_osoi,
+                    "ubicacion": datos.get("cliente_destino") or datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "tecnico_nombre": datos.get("tecnico_nombre", ""),
+                    "fecha": datos.get("fecha"),
+                    "observaciones_generales": datos.get("observaciones_generales") or datos.get("observaciones_tecnico") or "",
+                    "es_entrenamiento": bool(datos.get("es_entrenamiento")),
+                    **eq_d,
+                }
+                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                _osoi_gen.generate(osoi_data, output_path=tmp, calca=is_calca_osoi, digital=False if is_calca_osoi else None, force=True)
+                tmp_paths_osoi.append(tmp)
+            if len(tmp_paths_osoi) == 1:
+                _shutil_osoi.move(tmp_paths_osoi[0], pdf_path)
+            else:
+                try:
+                    from pypdf import PdfWriter, PdfReader
+                    writer = PdfWriter()
+                    for tmp in tmp_paths_osoi:
+                        for page in PdfReader(tmp).pages:
+                            writer.add_page(page)
+                    with open(pdf_path, "wb") as fh:
+                        writer.write(fh)
+                except ImportError:
+                    _shutil_osoi.copy(tmp_paths_osoi[0], pdf_path)
+                finally:
+                    import os as _os
+                    for tmp in tmp_paths_osoi:
+                        try: _os.remove(tmp)
+                        except Exception: pass
+            logger.info("PDF OSOI lote generado: %s (%d folios)", pdf_path, len(folios))
+            return pdf_path
+
+        # ── OSOCS: Formato de Revisión de Caja Sumadora(s) ───────────────────
+        if tipo_doc == "OSOCS":
+            from services.osocs_pdf_generator import osocs_pdf_generator as _osocs_gen
+            import shutil as _shutil_osocs
+            suc_dir_osocs = self._get_direccion_sucursal(datos.get("sucursal_id")) or direccion_cliente
+            tmp_paths_osocs = []
+            is_calca_osocs = (self._modalidad == "FISICO")
+            for i, folio in enumerate(folios):
+                eq_d = copy.deepcopy(equipos[i]) if (equipos and i < len(equipos)) else {}
+                osocs_data = {
+                    **datos,
+                    "folio_os": folio,
+                    "folio": folio,
+                    "cliente": datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "cliente_destino": datos.get("cliente_destino") or datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "sucursal_nombre": datos.get("sucursal_nombre") or suc_dir_osocs,
+                    "ubicacion": datos.get("cliente_destino") or datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA",
+                    "tecnico_nombre": datos.get("tecnico_nombre", ""),
+                    "fecha": datos.get("fecha"),
+                    "observaciones_generales": datos.get("observaciones_generales") or datos.get("observaciones_tecnico") or "",
+                    "es_entrenamiento": bool(datos.get("es_entrenamiento")),
+                    **eq_d,
+                }
+                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                _osocs_gen.generate(osocs_data, output_path=tmp, calca=is_calca_osocs, digital=False if is_calca_osocs else None, force=True)
+                tmp_paths_osocs.append(tmp)
+            if len(tmp_paths_osocs) == 1:
+                _shutil_osocs.move(tmp_paths_osocs[0], pdf_path)
+            else:
+                try:
+                    from pypdf import PdfWriter, PdfReader
+                    writer = PdfWriter()
+                    for tmp in tmp_paths_osocs:
+                        for page in PdfReader(tmp).pages:
+                            writer.add_page(page)
+                    with open(pdf_path, "wb") as fh:
+                        writer.write(fh)
+                except ImportError:
+                    _shutil_osocs.copy(tmp_paths_osocs[0], pdf_path)
+                finally:
+                    import os as _os
+                    for tmp in tmp_paths_osocs:
+                        try: _os.remove(tmp)
+                        except Exception: pass
+            logger.info("PDF OSOCS lote generado: %s (%d folios)", pdf_path, len(folios))
+            return pdf_path
 
         # ── OSOCC: Formato de Diagnóstico y Revisión de Celda de Carga ────────
         if tipo_doc == "OSOCC":
@@ -6101,6 +6621,24 @@ class BatchGeneratorWidget(QWidget):
             os_data['aplica_excentricidad']    = False
             os_data['tipo_no_aplica_exc']      = os_data.get('tipo_no_aplica_exc') or 'tanque'
 
+        # ── OSOI: Revisión de Indicador(es) (individual) ──────────────────────
+        if datos.get("tipo_doc") == "OSOI":
+            from services.osoi_pdf_generator import osoi_pdf_generator as _osoi_gen
+            is_calca = (self._modalidad == "FISICO")
+            os_data["cliente"] = datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA"
+            _osoi_gen.generate(os_data, output_path=pdf_path, calca=is_calca, digital=False if is_calca else None, force=True)
+            logger.info("PDF OSOI individual generado: %s", pdf_path)
+            return pdf_path
+
+        # ── OSOCS: Revisión de Caja Sumadora(s) (individual) ─────────────────
+        if datos.get("tipo_doc") == "OSOCS":
+            from services.osocs_pdf_generator import osocs_pdf_generator as _osocs_gen
+            is_calca = (self._modalidad == "FISICO")
+            os_data["cliente"] = datos.get("cliente") or "Stock / Laboratorio Interno Básculas PESA"
+            _osocs_gen.generate(os_data, output_path=pdf_path, calca=is_calca, digital=False if is_calca else None, force=True)
+            logger.info("PDF OSOCS individual generado: %s", pdf_path)
+            return pdf_path
+
         # ── OSOCC: Formato de Diagnóstico y Revisión de Celda de Carga (individual) ──
         if datos.get("tipo_doc") == "OSOCC":
             from services.os_pdf_generator import osocc_pdf_generator as _osocc_gen
@@ -6213,11 +6751,36 @@ class BatchGeneratorWidget(QWidget):
             if hasattr(self, "_card_lv"):
                 self._card_lv.setChecked(True)
         elif tipo == "OSOB":
+            if hasattr(self, "_card_obs"):
+                self._card_obs.setChecked(True)
+            if hasattr(self, "_frame_obs_subgrupo"):
+                self._frame_obs_subgrupo.setVisible(True)
             if hasattr(self, "_card_osob"):
                 self._card_osob.setChecked(True)
         elif tipo == "OSOCC":
+            if hasattr(self, "_card_obs"):
+                self._card_obs.setChecked(True)
+            if hasattr(self, "_frame_obs_subgrupo"):
+                self._frame_obs_subgrupo.setVisible(True)
             if hasattr(self, "_card_osocc"):
                 self._card_osocc.setChecked(True)
+        elif tipo == "OSOI":
+            if hasattr(self, "_card_obs"):
+                self._card_obs.setChecked(True)
+            if hasattr(self, "_frame_obs_subgrupo"):
+                self._frame_obs_subgrupo.setVisible(True)
+            if hasattr(self, "_card_osoi"):
+                self._card_osoi.setChecked(True)
+        elif tipo == "OSOCS":
+            if hasattr(self, "_card_obs"):
+                self._card_obs.setChecked(True)
+            if hasattr(self, "_frame_obs_subgrupo"):
+                self._frame_obs_subgrupo.setVisible(True)
+            if hasattr(self, "_card_osocs"):
+                self._card_osocs.setChecked(True)
+        elif tipo == "OBS":
+            if hasattr(self, "_card_obs"):
+                self._card_obs.setChecked(True)
 
     def _abrir_pdf_preview(self, pdf_path: str) -> None:
         """
@@ -6423,9 +6986,27 @@ class BatchGeneratorWidget(QWidget):
             self.le_osocc_cliente_destino.setText("Básculas PESA - Laboratorio de Celdas")
             self.le_osocc_cliente_destino.blockSignals(False)
 
+        if hasattr(self, "cmb_obs_equipo_origen"):
+            self.cmb_obs_equipo_origen.blockSignals(True)
+            self.cmb_obs_equipo_origen.setCurrentIndex(0)
+            self.cmb_obs_equipo_origen.blockSignals(False)
+        if hasattr(self, "le_obs_equipo_cliente_destino"):
+            self.le_obs_equipo_cliente_destino.blockSignals(True)
+            self.le_obs_equipo_cliente_destino.clear()
+            self.le_obs_equipo_cliente_destino.blockSignals(False)
+        if hasattr(self, "spn_obs_equipo_cantidad"):
+            self.spn_obs_equipo_cantidad.blockSignals(True)
+            self.spn_obs_equipo_cantidad.setValue(1)
+            self.spn_obs_equipo_cantidad.blockSignals(False)
+        for _o_attr in ("le_obs_equipo_base_marca", "le_obs_equipo_base_modelo", "le_obs_equipo_referencia"):
+            if hasattr(self, _o_attr):
+                getattr(self, _o_attr).clear()
+
         # 9. Recalcular y actualizar en pantalla el Folio Inicial (Consecutivo)
         self.actualizar_consecutivo()
         self.btn_ejecutar.setEnabled(True)
+        if hasattr(self, "_outer_scroll") and self._outer_scroll is not None:
+            QTimer.singleShot(0, lambda: self._outer_scroll.verticalScrollBar().setValue(0))
 
     def _reset(self) -> None:
         """Alias hacia reiniciar_formulario() para compatibilidad."""
@@ -6439,9 +7020,10 @@ class BatchGeneratorWidget(QWidget):
         tokens = get_density_tokens(profile)
         p = tokens["page_pad"]
         if hasattr(self, "_main_lay") and self._main_lay is not None:
-            self._main_lay.setContentsMargins(p, max(12, p), p, 24 if is_compact else 36)
-            self._main_lay.setSpacing(12 if is_compact else 20)
+            self._main_lay.setContentsMargins(p, max(18, p), p, 24 if is_compact else 36)
+            self._main_lay.setSpacing(12 if is_compact else 18)
         if hasattr(self, "_lbl_sub") and self._lbl_sub is not None:
-            self._lbl_sub.setVisible(not is_compact)
+            self._lbl_sub.setVisible(True)
+            self._lbl_sub.setWordWrap(True)
         if hasattr(self, "_inner_widget") and self._inner_widget is not None:
             self._inner_widget.setMaximumWidth(1240 if is_uw else 16777215)

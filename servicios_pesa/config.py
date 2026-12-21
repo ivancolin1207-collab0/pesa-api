@@ -268,6 +268,8 @@ FOLIO_TIPOS: dict[str, str] = {
     "RE":    "Revisión / Revisión Externa",
     "OSOB":  "Formato de Inspección y Revisión de Básculas (Observaciones)",
     "OSOCC": "Formato de Diagnóstico y Revisión de Celda de Carga (Observaciones Celda)",
+    "OSOI":  "Formato de Revisión de Indicador(es) (OSOI)",
+    "OSOCS": "Formato de Revisión de Caja Sumadora(s) (OSOCS)",
     "LP":    "Levantamiento de Proyecto",
     "LV":    "Levantamiento Metrológico y Logística de Pesas",
 }

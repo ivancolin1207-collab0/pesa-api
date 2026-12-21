@@ -256,16 +256,18 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
             return None
 
         folio_upper = folio.upper()
+        folio_base = folio_upper[4:] if folio_upper.startswith("ENT-") else folio_upper
+        tipo_doc_up = str(os_data.get("tipo_documento") or "").strip().upper()
 
         # LP -- Levantamiento de Proyecto
-        if folio_upper.startswith("LP-"):
+        if folio_base.startswith("LP-"):
             from services.lp_pdf_generator import LPPdfGenerator
             output_path = _get_output_path(folio, "PDF_OS")
             gen = LPPdfGenerator()
             return gen.generate(os_data=os_data, output_path=output_path, force=force)
 
         # RMA -- Remision
-        elif folio_upper.startswith("RMA-"):
+        elif folio_base.startswith("RMA-"):
             try:
                 from services.rma_pdf_generator import RmaPdfGenerator
                 output_path = _get_output_path(folio, "PDF_OS")
@@ -276,7 +278,7 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
                 return None
 
         # RE -- Revision / Estructuras
-        elif folio_upper.startswith("RE-"):
+        elif folio_base.startswith("RE-"):
             try:
                 from services.re_pdf_generator import RePdfGenerator
                 output_path = _get_output_path(folio, "PDF_OS")
@@ -287,7 +289,7 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
                 return None
 
         # LV -- Levantamiento Metrologico y Logistica de Pesas
-        elif folio_upper.startswith("LV-"):
+        elif folio_base.startswith("LV-"):
             try:
                 from services.lv_pdf_generator import LvPdfGenerator
                 output_path = _get_output_path(folio, "PDF_OS")
@@ -297,8 +299,34 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
                 logger.warning("LvPdfGenerator no disponible: %s", exc)
                 return None
 
+        # OSOI -- Revisión de Indicador(es)
+        elif folio_base.startswith("OSOI-") or tipo_doc_up == "OSOI":
+            try:
+                from services.osoi_pdf_generator import osoi_pdf_generator
+                output_path = _get_output_path(folio, "PDF_OS")
+                res_pdf = osoi_pdf_generator.generate(os_data=os_data, output_path=output_path, force=force)
+                if res_pdf and Path(res_pdf).exists():
+                    _actualizar_bd_pdf(os_id, res_pdf)
+                return res_pdf
+            except (ImportError, AttributeError) as exc:
+                logger.warning("osoi_pdf_generator no disponible: %s", exc)
+                return None
+
+        # OSOCS -- Revisión de Caja Sumadora(s)
+        elif folio_base.startswith("OSOCS-") or tipo_doc_up == "OSOCS":
+            try:
+                from services.osocs_pdf_generator import osocs_pdf_generator
+                output_path = _get_output_path(folio, "PDF_OS")
+                res_pdf = osocs_pdf_generator.generate(os_data=os_data, output_path=output_path, force=force)
+                if res_pdf and Path(res_pdf).exists():
+                    _actualizar_bd_pdf(os_id, res_pdf)
+                return res_pdf
+            except (ImportError, AttributeError) as exc:
+                logger.warning("osocs_pdf_generator no disponible: %s", exc)
+                return None
+
         # OSOCC -- Formato de Diagnóstico y Revisión de Celda de Carga (Observaciones Celda)
-        elif folio_upper.startswith("OSOCC-") or str(os_data.get("tipo_documento") or "").strip().upper() == "OSOCC":
+        elif folio_base.startswith("OSOCC-") or tipo_doc_up == "OSOCC":
             try:
                 from services.os_pdf_generator import osocc_pdf_generator
                 output_path = _get_output_path(folio, "PDF_OS")
@@ -311,7 +339,7 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
                 return None
 
         # OSOB -- Formato de Inspección y Revisión de Básculas (Observaciones)
-        elif folio_upper.startswith("OSOB-") or str(os_data.get("tipo_documento") or "").strip().upper() == "OSOB":
+        elif folio_base.startswith("OSOB-") or tipo_doc_up == "OSOB":
             try:
                 from services.os_pdf_generator import osob_pdf_generator
                 output_path = _get_output_path(folio, "PDF_OS")
