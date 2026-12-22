@@ -24,7 +24,17 @@ oauth2_scheme = OAuth2PasswordBearer(
     auto_error=True,
 )
 
-SQL_CURRENT_USER = "SELECT id, usuario AS username, nombre_completo, activo, id AS id_tecnico, rol AS role FROM cat_tecnicos WHERE id = $1"
+SQL_CURRENT_USER = """
+    SELECT id,
+           usuario AS username,
+           nombre_completo,
+           activo,
+           id AS id_tecnico,
+           rol AS role,
+           COALESCE((to_jsonb(cat_tecnicos)->>'acceso_dashboard_cca')::boolean, FALSE) AS acceso_dashboard_cca
+    FROM cat_tecnicos
+    WHERE id = $1
+"""
 
 # ── Resolución de la clave JWT ────────────────────────────────────────────────
 # Fuente única de verdad: settings.JWT_SECRET (que lee PESA_JWT_SECRET del entorno).
@@ -119,15 +129,17 @@ async def get_current_user(
     db_role = str(row["role"] or "").strip()
     effective_role = db_role if db_role else (str(role_from_token).strip() or "tecnico")
 
+    row_d = dict(row)
     return {
-        "id": row["id"],
-        "username": row["username"],
-        "nombre_completo": row["nombre_completo"],
+        "id": row_d["id"],
+        "username": row_d["username"],
+        "nombre_completo": row_d["nombre_completo"],
         # [FIX-SYNC] Alias 'nombre' para compatibilidad con sync_pull y otros routers
         # que acceden a current_user.get('nombre'). Ambas claves apuntan al mismo valor.
-        "nombre": row["nombre_completo"],
+        "nombre": row_d["nombre_completo"],
         "role": effective_role,
-        "id_tecnico": row["id_tecnico"],
+        "id_tecnico": row_d["id_tecnico"],
+        "acceso_dashboard_cca": bool(row_d.get("acceso_dashboard_cca", False)),
     }
 
 
@@ -299,6 +311,33 @@ def puede_revisar_informe(rol_o_user: Any) -> bool:
 def puede_acceder_kpi_global(rol_o_user: Any) -> bool:
     """Únicamente ADMIN, LOGISTICA y RECEPCION tienen acceso al módulo KPI Global."""
     return es_admin(rol_o_user) or es_logistica(rol_o_user) or es_recepcion(rol_o_user)
+
+
+def puede_acceder_dashboard_cca(current_user: Any) -> bool:
+    """Únicamente ADMIN o Alan Guevara (`acceso_dashboard_cca`) pueden acceder a Dashboard CCA."""
+    try:
+        from services.dashboard_cca_service import puede_acceder_dashboard_cca as _svc_cca
+        return _svc_cca(current_user)
+    except Exception:
+        if es_admin(current_user):
+            return True
+        if isinstance(current_user, dict):
+            if bool(current_user.get("acceso_dashboard_cca")) or bool(current_user.get("tiene_acceso_dashboard_cca")):
+                return True
+            nom = _normalizar_rol(str(current_user.get("nombre_completo") or current_user.get("nombre") or ""))
+            usr = _normalizar_rol(str(current_user.get("username") or current_user.get("usuario") or "")).replace("_", "")
+            return ("alan" in nom and "guevara" in nom) or usr in ("daikki19", "alan.guevara", "alanguevara")
+        return False
+
+
+async def require_dashboard_cca(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite únicamente ADMIN o Alan Guevara; HTTP 403 para el resto."""
+    if not puede_acceder_dashboard_cca(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Dashboard CCA es exclusivo para Administrador y Alan Guevara.",
+        )
+    return current_user
 
 
 async def require_kpi_global(current_user: dict = Depends(get_current_user)) -> dict:

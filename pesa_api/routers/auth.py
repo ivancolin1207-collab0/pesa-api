@@ -40,6 +40,7 @@ class TokenResponse(BaseModel):
     roles: Optional[list[str]] = None
     firma_digital: Optional[str] = None
     tiene_acceso_kpi_global: bool = False
+    tiene_acceso_dashboard_cca: bool = False
 
 
 def _parse_roles_list(rol_principal: str, roles_raw: Any) -> list[str]:
@@ -78,6 +79,7 @@ class UserProfile(BaseModel):
     renewed: bool = False
     expires_at: Optional[str] = None
     tiene_acceso_kpi_global: bool = False
+    tiene_acceso_dashboard_cca: bool = False
 
 
 async def _calcular_acceso_kpi_global_safe(user_dict: dict, db) -> bool:
@@ -88,6 +90,14 @@ async def _calcular_acceso_kpi_global_safe(user_dict: dict, db) -> bool:
         from pesa_api.routers.kpi_matriz_router import obtener_alcance_kpi_global
         alc = await obtener_alcance_kpi_global(user_dict, db)
         return bool(alc.get("tiene_acceso", False))
+    except Exception:
+        return False
+
+
+def _calcular_acceso_dashboard_cca_safe(user_dict: dict) -> bool:
+    try:
+        from pesa_api.core.security import puede_acceder_dashboard_cca
+        return bool(puede_acceder_dashboard_cca(user_dict))
     except Exception:
         return False
 
@@ -146,7 +156,8 @@ SQL_LOGIN = """
     SELECT t.id, t.usuario, t.nombre_completo, t.password_hash, t.activo, t.rol,
            to_jsonb(t)->>'roles'         AS roles_raw,
            to_jsonb(t)->>'password'      AS password_legacy,
-           to_jsonb(t)->>'firma_digital' AS firma_digital
+           to_jsonb(t)->>'firma_digital' AS firma_digital,
+           COALESCE((to_jsonb(t)->>'acceso_dashboard_cca')::boolean, FALSE) AS acceso_dashboard_cca
     FROM cat_tecnicos t
     WHERE LOWER(REGEXP_REPLACE(COALESCE(t.usuario, ''), '\\s', '', 'g')) = $1
        OR LOWER(TRIM(COALESCE(t.email, ''))) = $1
@@ -155,7 +166,12 @@ SQL_LOGIN = """
     LIMIT 1
 """
 
-SQL_REFRESH = "SELECT id, usuario, nombre_completo, activo, rol, to_jsonb(cat_tecnicos)->>'roles' AS roles_raw FROM cat_tecnicos WHERE id = $1"
+SQL_REFRESH = """
+    SELECT id, usuario, nombre_completo, activo, rol,
+           to_jsonb(cat_tecnicos)->>'roles' AS roles_raw,
+           COALESCE((to_jsonb(cat_tecnicos)->>'acceso_dashboard_cca')::boolean, FALSE) AS acceso_dashboard_cca
+    FROM cat_tecnicos WHERE id = $1
+"""
 
 _CRED_INVALIDAS = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -245,11 +261,17 @@ async def login(
     refresh = create_refresh_token(row["id"])
 
     firma = (row["firma_digital"] or "").strip() or None
-    acceso_kpi = await _calcular_acceso_kpi_global_safe(
-        {"id": row["id"], "role": user_role, "roles": roles_list, "username": usuario},
-        db,
-    )
-    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s, kpi=%s)", usuario, row["id"], user_role, roles_list, acceso_kpi)
+    user_acc_payload = {
+        "id": row["id"],
+        "role": user_role,
+        "roles": roles_list,
+        "username": usuario,
+        "nombre_completo": nombre,
+        "acceso_dashboard_cca": bool(dict(row).get("acceso_dashboard_cca", False)),
+    }
+    acceso_kpi = await _calcular_acceso_kpi_global_safe(user_acc_payload, db)
+    acceso_cca = _calcular_acceso_dashboard_cca_safe(user_acc_payload)
+    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s, kpi=%s, cca=%s)", usuario, row["id"], user_role, roles_list, acceso_kpi, acceso_cca)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -262,6 +284,7 @@ async def login(
         roles=roles_list,
         firma_digital=firma,
         tiene_acceso_kpi_global=acceso_kpi,
+        tiene_acceso_dashboard_cca=acceso_cca,
     )
 
 
@@ -305,10 +328,16 @@ async def refresh_token_endpoint(
     })
     refresh = create_refresh_token(row["id"])
 
-    acceso_kpi = await _calcular_acceso_kpi_global_safe(
-        {"id": row["id"], "role": user_role, "roles": roles_list, "username": usuario},
-        db,
-    )
+    user_acc_payload = {
+        "id": row["id"],
+        "role": user_role,
+        "roles": roles_list,
+        "username": usuario,
+        "nombre_completo": nombre,
+        "acceso_dashboard_cca": bool(dict(row).get("acceso_dashboard_cca", False)),
+    }
+    acceso_kpi = await _calcular_acceso_kpi_global_safe(user_acc_payload, db)
+    acceso_cca = _calcular_acceso_dashboard_cca_safe(user_acc_payload)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -320,6 +349,7 @@ async def refresh_token_endpoint(
         rol=user_role,
         roles=roles_list,
         tiene_acceso_kpi_global=acceso_kpi,
+        tiene_acceso_dashboard_cca=acceso_cca,
     )
 
 @router.get(
@@ -379,6 +409,7 @@ async def get_me(
     nombre_full = current_user.get("nombre_completo", "")
     role_val = current_user.get("role", "tecnico")
     acceso_kpi = await _calcular_acceso_kpi_global_safe(dict(current_user), db)
+    acceso_cca = _calcular_acceso_dashboard_cca_safe(dict(current_user))
     return UserProfile(
         id=uid,
         username=current_user.get("username", ""),
@@ -392,6 +423,7 @@ async def get_me(
         renewed=renewed,
         expires_at=expires_at_iso,
         tiene_acceso_kpi_global=acceso_kpi,
+        tiene_acceso_dashboard_cca=acceso_cca,
     )
 
 @router.post(

@@ -675,6 +675,8 @@ class LoginDialog(QDialog):
                 "id_tecnico": api_res.get("id_tecnico") or api_res.get("id"),
                 "jwt_token": api_res.get("access_token"),
                 "refresh_token": api_res.get("refresh_token"),
+                "tiene_acceso_kpi_global": bool(api_res.get("tiene_acceso_kpi_global", False)),
+                "tiene_acceso_dashboard_cca": bool(api_res.get("tiene_acceso_dashboard_cca", False)),
             }
 
         if _HAS_DB and db_pool is not None:
@@ -693,7 +695,8 @@ class LoginDialog(QDialog):
                                    id               AS id_tecnico,
                                    rol,
                                    password_hash,
-                                   COALESCE(firma_digital, '') AS firma_digital
+                                   COALESCE(firma_digital, '') AS firma_digital,
+                                   COALESCE((to_jsonb(cat_tecnicos)->>'acceso_dashboard_cca')::boolean, FALSE) AS acceso_dashboard_cca
                             FROM   cat_tecnicos
                             WHERE  LOWER(usuario) = LOWER(%s)
                               AND  activo = TRUE
@@ -776,6 +779,8 @@ class LoginDialog(QDialog):
                                 return None  # Login bloqueado
 
                         user_dict.pop("firma_digital", None)   # No exponer el blob
+                        from services.dashboard_cca_service import puede_acceder_dashboard_cca as _puede_cca
+                        user_dict["tiene_acceso_dashboard_cca"] = _puede_cca(user_dict)
                         # Obtener JWT de Render silenciosamente para sesión persistente 30+ días
                         try:
                             from services.api_client import api_client
@@ -784,6 +789,11 @@ class LoginDialog(QDialog):
                                 user_dict["jwt_token"] = tok_res.get("access_token")
                                 user_dict["refresh_token"] = tok_res.get("refresh_token")
                                 user_dict["tiene_acceso_kpi_global"] = bool(tok_res.get("tiene_acceso_kpi_global", False))
+                                if "tiene_acceso_dashboard_cca" in tok_res:
+                                    user_dict["tiene_acceso_dashboard_cca"] = bool(
+                                        tok_res.get("tiene_acceso_dashboard_cca", False)
+                                        or user_dict.get("tiene_acceso_dashboard_cca", False)
+                                    )
                         except Exception:
                             pass
                         return user_dict
@@ -812,6 +822,7 @@ class LoginDialog(QDialog):
                     "jwt_token": api_res.get("access_token"),
                     "refresh_token": api_res.get("refresh_token"),
                     "tiene_acceso_kpi_global": bool(api_res.get("tiene_acceso_kpi_global", False)),
+                    "tiene_acceso_dashboard_cca": bool(api_res.get("tiene_acceso_dashboard_cca", False)),
                 }
         except Exception as exc_api:
             logger.warning("Fallback login API error: %s", exc_api)
@@ -858,6 +869,7 @@ class LoginDialog(QDialog):
                     jwt_token       = jwt_tok,
                     refresh_token   = ref_tok,
                     tiene_acceso_kpi_global = bool(user_data.get("tiene_acceso_kpi_global", False)),
+                    tiene_acceso_dashboard_cca = bool(user_data.get("tiene_acceso_dashboard_cca", False)),
                 )
         except Exception as exc:
             logger.error("Error configurando sesión: %s", exc)
@@ -880,6 +892,7 @@ class LoginDialog(QDialog):
                         "roles": roles,
                         "id_tecnico": user_data.get("id_tecnico"),
                         "tiene_acceso_kpi_global": bool(user_data.get("tiene_acceso_kpi_global", False)),
+                        "tiene_acceso_dashboard_cca": bool(user_data.get("tiene_acceso_dashboard_cca", False)),
                     },
                 )
             else:

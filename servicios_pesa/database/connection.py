@@ -297,6 +297,11 @@ class DatabasePool:
             _MIGRATIONS.extend(DDL_INFORMES_PG_STATEMENTS)
         except Exception as _inf_ddl_err:
             logger.debug("_ensure_schema DDL_INFORMES omitido: %s", _inf_ddl_err)
+        try:
+            from services.dashboard_cca_service import DDL_DASHBOARD_CCA_PG
+            _MIGRATIONS.extend(DDL_DASHBOARD_CCA_PG)
+        except Exception as _cca_ddl_err:
+            logger.debug("_ensure_schema DDL_DASHBOARD_CCA omitido: %s", _cca_ddl_err)
 
         conn = None
         try:
@@ -310,6 +315,8 @@ class DatabasePool:
                             EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='celdas_json')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='orden_en_lote')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='es_entrenamiento')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='cca_revisado')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='cat_tecnicos' AND column_name='acceso_dashboard_cca')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
                             AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL
                             AND to_regclass('public.kpi_global_areas') IS NOT NULL

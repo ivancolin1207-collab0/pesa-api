@@ -423,17 +423,18 @@ def _run_self_test_imports() -> int:
 
     tabs_checks: list[tuple[str, str, str]] = [
         ("1. Dashboard (dashboard)", "ui.widgets.dashboard_widget", "DashboardWidget"),
-        ("2. Control de Recepción (control_recepcion)", "ui.widgets.control_recepcion_tab", "ControlRecepcionTab"),
-        ("3. KPI Revisión Formatos (kpi_calidad)", "ui.widgets.kpi_calidad_tab", "KpiCalidadTab"),
-        ("4. KPI Global (kpi_global)", "ui.widgets.kpi_global_tab", "KpiGlobalTab"),
-        ("5. Informes de Ajuste (informes_ajuste)", "ui.widgets.informes_ajuste_tab", "InformesAjusteTab"),
-        ("6. Básculas y Celdas (basculas_celdas)", "ui.widgets.basculas_celdas_tab", "BasculasCeldasTab"),
-        ("7. Mi Firma (mi_firma)", "ui.tabs.mi_firma_tab", "MiFirmaTab"),
-        ("8. Generar Formatos (lote)", "ui.widgets.batch_generator_widget", "BatchGeneratorWidget"),
-        ("9. Buscar / Historial (buscar_os)", "ui.widgets.dashboard_widget", "DashboardWidget"),
-        ("10. Adjuntar Escaneo (escaneos)", "ui.widgets.scanner_widget", "ScannerWidget"),
-        ("11. Catálogos (catalogos)", "ui.widgets.catalogos_widget", "CatalogosWidget"),
-        ("12. Configuración (configuracion)", "ui.widgets.configuracion_widget", "ConfiguracionWidget"),
+        ("2. Dashboard CCA (dashboard_cca)", "ui.tabs.dashboard_cca_tab", "DashboardCcaTab"),
+        ("3. Control de Recepción (control_recepcion)", "ui.widgets.control_recepcion_tab", "ControlRecepcionTab"),
+        ("4. KPI Revisión Formatos (kpi_calidad)", "ui.widgets.kpi_calidad_tab", "KpiCalidadTab"),
+        ("5. KPI Global (kpi_global)", "ui.widgets.kpi_global_tab", "KpiGlobalTab"),
+        ("6. Informes de Ajuste (informes_ajuste)", "ui.widgets.informes_ajuste_tab", "InformesAjusteTab"),
+        ("7. Básculas y Celdas (basculas_celdas)", "ui.widgets.basculas_celdas_tab", "BasculasCeldasTab"),
+        ("8. Mi Firma (mi_firma)", "ui.tabs.mi_firma_tab", "MiFirmaTab"),
+        ("9. Generar Formatos (lote)", "ui.widgets.batch_generator_widget", "BatchGeneratorWidget"),
+        ("10. Buscar / Historial (buscar_os)", "ui.widgets.dashboard_widget", "DashboardWidget"),
+        ("11. Adjuntar Escaneo (escaneos)", "ui.widgets.scanner_widget", "ScannerWidget"),
+        ("12. Catálogos (catalogos)", "ui.widgets.catalogos_widget", "CatalogosWidget"),
+        ("13. Configuración (configuracion)", "ui.widgets.configuracion_widget", "ConfiguracionWidget"),
     ]
 
     ok_tabs = 0
@@ -452,6 +453,7 @@ def _run_self_test_imports() -> int:
         ("ui.responsive", "responsive_manager"),
         ("ui.theme", "theme_manager"),
         ("ui.tabs.dashboard_tab", "DashboardTab"),
+        ("ui.tabs.dashboard_cca_tab", "DashboardCcaTab"),
         ("ui.tabs.informes_ajuste_tab", "InformesAjusteTab"),
         ("ui.widgets.kpi_charts", "KpiTrendChartWidget"),
         ("ui.widgets.organigrama_canvas", None),
@@ -464,6 +466,7 @@ def _run_self_test_imports() -> int:
         ("services.equipo_service", None),
         ("services.informe_ajuste_service", None),
         ("services.control_recepcion_service", None),
+        ("services.dashboard_cca_service", "puede_acceder_dashboard_cca"),
         ("services.kpi_calidad_service", None),
         ("services.kpi_global_service", None),
         ("services.kpi_matriz_engine", None),
@@ -521,7 +524,7 @@ def _run_self_test_imports() -> int:
         _emit(f"[FAIL] DATA kpi_matriz_seed.json -> {type(exc).__name__}: {exc}")
         _emit(traceback.format_exc())
 
-    summary = f"SELF_TEST_IMPORTS: {ok_tabs}/12 TABS OK | {ok_core}/{total_core} CORE OK | FROZEN={_frozen}"
+    summary = f"SELF_TEST_IMPORTS: {ok_tabs}/{len(tabs_checks)} TABS OK | {ok_core}/{total_core} CORE OK | FROZEN={_frozen}"
     _emit(summary)
 
     # Guardar reporte también en %LOCALAPPDATA%\Servicios_PESA\self_test_imports.log (y --self-test-output si aplica)
@@ -545,7 +548,7 @@ def _run_self_test_imports() -> int:
         except Exception:
             pass
 
-    return 0 if (ok_tabs == 12 and ok_core == total_core) else 1
+    return 0 if (ok_tabs == len(tabs_checks) and ok_core == total_core) else 1
 
 
 def main() -> int:
@@ -647,6 +650,7 @@ def main() -> int:
                 jwt_token       = str(saved.get("token") or "").strip() or None,
                 refresh_token   = str(saved.get("refresh_token") or "").strip() or None,
                 tiene_acceso_kpi_global = bool(usr.get("tiene_acceso_kpi_global", False)),
+                tiene_acceso_dashboard_cca = bool(usr.get("tiene_acceso_dashboard_cca", False)),
             )
             if _global_session.is_authenticated and _global_session.username:
                 restored_session = saved

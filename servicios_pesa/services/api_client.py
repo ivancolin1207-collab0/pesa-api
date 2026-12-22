@@ -822,5 +822,84 @@ class ApiClient:
             retries=0,
         )
 
+    # ── Dashboard CCA (exclusivo ADMIN y Alan Guevara) ─────────────────────────
+
+    def get_dashboard_cca(
+        self,
+        *,
+        periodo: str = "mes",
+        campo_fecha: str = "creacion",
+        tecnico: str = "",
+        servicio: str = "",
+        estatus_os: str = "",
+        estado_cca: str = "todos",
+        es_entrenamiento: bool = False,
+        q: str = "",
+        page: int = 1,
+        limit: int = 50,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {
+            "periodo": periodo,
+            "campo_fecha": campo_fecha,
+            "tecnico": tecnico,
+            "servicio": servicio,
+            "estatus_os": estatus_os,
+            "estado_cca": estado_cca,
+            "es_entrenamiento": "true" if es_entrenamiento else "false",
+            "q": q,
+            "page": int(page),
+            "limit": int(limit),
+        }
+        resp = self.get("/api/dashboard-cca", params=params, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/v1/dashboard-cca", params=params, timeout=timeout, retries=1)
+        return resp
+
+    def revisar_cca_folio(
+        self,
+        folio: str,
+        *,
+        revisado: bool,
+        nota: Optional[str] = None,
+        timeout: tuple[float, float] = (8.0, 20.0),
+    ):
+        clean = str(folio or "").strip()
+        body: dict[str, Any] = {"revisado": bool(revisado)}
+        if nota is not None:
+            body["nota"] = str(nota)
+        resp = self.put(f"/api/dashboard-cca/{clean}/revisar", json_body=body, timeout=timeout, retries=0)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.put(f"/api/v1/dashboard-cca/{clean}/revisar", json_body=body, timeout=timeout, retries=0)
+        return resp
+
+    def revisar_cca_lote(
+        self,
+        folios: list[str],
+        *,
+        revisado: bool,
+        nota: Optional[str] = None,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        body: dict[str, Any] = {"folios": [str(f).strip() for f in (folios or []) if str(f).strip()], "revisado": bool(revisado)}
+        if nota is not None:
+            body["nota"] = str(nota)
+        resp = self.put("/api/dashboard-cca/lote/revisar", json_body=body, timeout=timeout, retries=0)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.put("/api/v1/dashboard-cca/lote/revisar", json_body=body, timeout=timeout, retries=0)
+        return resp
+
+    def descargar_pdf_dashboard_cca(
+        self,
+        folio: str,
+        timeout: tuple[float, float] = (10.0, 35.0),
+    ):
+        clean = str(folio or "").strip()
+        hdrs = {"Accept": "application/pdf", "Cache-Control": "no-cache, no-store"}
+        resp = self.get(f"/api/dashboard-cca/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get(f"/api/v1/dashboard-cca/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
+        return resp
+
 
 api_client = ApiClient()
