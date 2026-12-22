@@ -30,6 +30,12 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from services.dashboard_vendedores_service import (  # noqa: E402
+    DDL_VENDEDORES_PG,
+    VENDEDOR_DEFAULT,
+    VENDEDORES_OFICIALES,
+    normalizar_vendedor_solicitante,
+)
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -167,6 +173,7 @@ class CrearOrdenBody(BaseModel):
     correo_cliente:          Optional[str] = None
     entrenamiento:           Optional[bool] = False
     es_entrenamiento:        Optional[bool] = False
+    vendedor_solicitante:    Optional[str] = None
     # OSOCC multi-celda (1..50 celdas en 1 solo folio/PDF)
     cantidad_celdas:         Optional[int] = 1
     celda_marca:             Optional[str] = None
@@ -245,6 +252,7 @@ class CrearLoteMixtoBody(BaseModel):
     cliente_destino:         Optional[str] = None
     referencia:              Optional[str] = None
     observaciones_generales: Optional[str] = None
+    vendedor_solicitante:    Optional[str] = None
     items:                   List[CrearLoteMixtoItem] = Field(default_factory=list)
 
 
@@ -1070,6 +1078,47 @@ async def obtener_catalogos_campo(
     }
 
 
+@router.get(
+    "/catalogos/vendedores",
+    summary="Listar vendedores solicitantes oficiales activos (uso interno)",
+    tags=["Catálogos"],
+)
+async def get_vendedores_catalogo(
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Devuelve los vendedores solicitantes activos ordenados (`César Colín`, `Iván Colín`, `Jessica Colín`, `Dulce Arias`)."""
+    vendedores_rows: list[dict[str, Any]] = []
+    try:
+        rows_v = await db.fetch(
+            "SELECT id, nombre, activo, orden FROM vendedores_solicitantes "
+            "WHERE COALESCE(activo, TRUE) = TRUE ORDER BY orden ASC, id ASC"
+        )
+        vendedores_rows = [dict(r) for r in (rows_v or [])]
+    except Exception:
+        try:
+            async with _db_tx(db):
+                for ddl_v in DDL_VENDEDORES_PG[:4]:
+                    await db.execute(ddl_v)
+            rows_v = await db.fetch(
+                "SELECT id, nombre, activo, orden FROM vendedores_solicitantes "
+                "WHERE COALESCE(activo, TRUE) = TRUE ORDER BY orden ASC, id ASC"
+            )
+            vendedores_rows = [dict(r) for r in (rows_v or [])]
+        except Exception:
+            vendedores_rows = []
+    if not vendedores_rows:
+        vendedores_rows = [
+            {"id": ord_i, "nombre": nom, "activo": True, "orden": ord_i}
+            for nom, ord_i in VENDEDORES_OFICIALES
+        ]
+    return {
+        "ok": True,
+        "vendedores": vendedores_rows,
+        "nombres": [str(r.get("nombre") or "").strip() for r in vendedores_rows if r.get("nombre")],
+    }
+
+
 # ── Listar Órdenes de Servicio ──────────────────────────────────────────────────
 
 @router.get(
@@ -1682,6 +1731,7 @@ async def crear_orden(
             cliente_destino=body.cliente_destino,
             referencia=body.referencia,
             observaciones_generales=body.observaciones_generales,
+            vendedor_solicitante=body.vendedor_solicitante,
             items=[CrearLoteMixtoItem(**it) for it in raw_items_lote if isinstance(it, dict)],
         )
         async with _db_tx(db):
@@ -2216,24 +2266,50 @@ async def _crear_lote_mixto_en_transaccion(
         )
 
         # Metadatos opcionales (savepoint para no abortar transacción si columna no existe aún)
+        vendedor_eff_mix = normalizar_vendedor_solicitante(
+            getattr(body, "vendedor_solicitante", None),
+            default=VENDEDOR_DEFAULT,
+        ) or VENDEDOR_DEFAULT
         try:
             async with _db_tx(db):
                 await db.execute(
                     """
                     UPDATE ordenes_servicio
-                    SET orden_en_lote      = $1,
-                        creado_formato_at  = COALESCE(creado_formato_at, $2),
-                        creado_por         = COALESCE(NULLIF(TRIM(creado_por), ''), $3),
-                        firmado_at         = NULL
+                    SET orden_en_lote        = $1,
+                        creado_formato_at    = COALESCE(creado_formato_at, $2),
+                        creado_por           = COALESCE(NULLIF(TRIM(creado_por), ''), $3),
+                        firmado_at           = NULL,
+                        vendedor_solicitante = $5
                     WHERE folio_os = $4
                     """,
                     orden_idx,
                     creado_now,
                     creado_por_nom or None,
                     folio,
+                    vendedor_eff_mix,
                 )
         except Exception:
-            pass
+            try:
+                async with _db_tx(db):
+                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS vendedor_solicitante TEXT")
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET orden_en_lote        = $1,
+                            creado_formato_at    = COALESCE(creado_formato_at, $2),
+                            creado_por           = COALESCE(NULLIF(TRIM(creado_por), ''), $3),
+                            firmado_at           = NULL,
+                            vendedor_solicitante = $5
+                        WHERE folio_os = $4
+                        """,
+                        orden_idx,
+                        creado_now,
+                        creado_por_nom or None,
+                        folio,
+                        vendedor_eff_mix,
+                    )
+            except Exception:
+                pass
 
         if pref == "OSOCC" and f_osocc_celdas_json:
             try:
@@ -3131,24 +3207,50 @@ async def _crear_orden_en_transaccion(
             except Exception:
                 pass
 
+        vendedor_eff_ord = normalizar_vendedor_solicitante(
+            getattr(body, "vendedor_solicitante", None),
+            default=VENDEDOR_DEFAULT,
+        ) or VENDEDOR_DEFAULT
         try:
             async with _db_tx(db):
                 await db.execute(
                     """
                     UPDATE ordenes_servicio
-                    SET creado_formato_at = COALESCE(creado_formato_at, $1),
-                        creado_por        = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
-                        firmado_at        = NULL,
-                        orden_en_lote     = COALESCE($4, orden_en_lote)
+                    SET creado_formato_at    = COALESCE(creado_formato_at, $1),
+                        creado_por           = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
+                        firmado_at           = NULL,
+                        orden_en_lote        = COALESCE($4, orden_en_lote),
+                        vendedor_solicitante = $5
                     WHERE folio_os = $3
                     """,
                     creado_now,
                     creado_por_nom or None,
                     folio,
                     (idx + 1 if cantidad > 1 else None),
+                    vendedor_eff_ord,
                 )
         except Exception:
-            pass
+            try:
+                async with _db_tx(db):
+                    await db.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS vendedor_solicitante TEXT")
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET creado_formato_at    = COALESCE(creado_formato_at, $1),
+                            creado_por           = COALESCE(NULLIF(TRIM(creado_por), ''), $2),
+                            firmado_at           = NULL,
+                            orden_en_lote        = COALESCE($4, orden_en_lote),
+                            vendedor_solicitante = $5
+                        WHERE folio_os = $3
+                        """,
+                        creado_now,
+                        creado_por_nom or None,
+                        folio,
+                        (idx + 1 if cantidad > 1 else None),
+                        vendedor_eff_ord,
+                    )
+            except Exception:
+                pass
 
         if f_tipo_inst_txt or f_exc_icono or f_exc_otro:
             try:

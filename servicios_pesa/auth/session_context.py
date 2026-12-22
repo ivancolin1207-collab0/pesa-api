@@ -122,6 +122,12 @@ def puede_acceder_dashboard_cca(rol_o_user) -> bool:
     return _svc_cca(rol_o_user)
 
 
+def puede_acceder_dashboard_vendedores(rol_o_user) -> bool:
+    """Acceso a Dashboard Vendedores para ADMIN, RECEPCION, LOGISTICA y vendedores oficiales."""
+    from services.dashboard_vendedores_service import puede_acceder_dashboard_vendedores as _svc_vend
+    return _svc_vend(rol_o_user)
+
+
 def puede_gestionar_patrones(rol_o_user) -> bool:
     """Únicamente ADMIN y LOGÍSTICA pueden editar el catálogo de pesas patrón."""
     if isinstance(rol_o_user, dict):
@@ -215,11 +221,11 @@ _ROLE_PERMISSIONS: dict[str, set[str]] = {
 # ─── Ítems de navegación por rol ─────────────────────────────────────────────
 _ROLE_NAV: dict[str, list[str]] = {
     "admin": [
-        "dashboard", "dashboard_cca", "control_recepcion", "kpi_calidad", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "dashboard_cca", "dashboard_vendedores", "control_recepcion", "kpi_calidad", "kpi_global", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos", "configuracion",
     ],
     "logistica": [
-        "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
+        "dashboard", "dashboard_vendedores", "informes_ajuste", "basculas_celdas", "mi_firma", "lote", "buscar_os",
         "escaneos", "catalogos",
     ],
     "servicio": [
@@ -234,7 +240,7 @@ _ROLE_NAV: dict[str, list[str]] = {
         "dashboard", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
     "recepcion": [
-        "dashboard", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
+        "dashboard", "dashboard_vendedores", "control_recepcion", "informes_ajuste", "basculas_celdas", "mi_firma", "buscar_os", "escaneos",
     ],
 }
 
@@ -276,6 +282,7 @@ class SessionContext:
         self._permissions:             set[str]           = set()
         self._tiene_acceso_kpi_global: bool               = False
         self._tiene_acceso_dashboard_cca: bool            = False
+        self._tiene_acceso_dashboard_vendedores: bool     = False
 
     # ── Setters / Auth ────────────────────────────────────────────────────────
 
@@ -291,6 +298,7 @@ class SessionContext:
         refresh_token:   Optional[str]               = None,
         tiene_acceso_kpi_global: Optional[bool]      = None,
         tiene_acceso_dashboard_cca: Optional[bool]   = None,
+        tiene_acceso_dashboard_vendedores: Optional[bool] = None,
     ) -> None:
         """
         Inicializa la sesión tras login exitoso.
@@ -351,6 +359,14 @@ class SessionContext:
             or (bool(tiene_acceso_dashboard_cca) if tiene_acceso_dashboard_cca is not None else False)
             or es_alan_guevara({"username": username, "nombre_completo": nombre_completo})
         )
+        self._tiene_acceso_dashboard_vendedores = bool(
+            puede_acceder_dashboard_vendedores({
+                "username": username,
+                "nombre_completo": nombre_completo,
+                "roles": self._roles,
+                "tiene_acceso_dashboard_vendedores": bool(tiene_acceso_dashboard_vendedores) if tiene_acceso_dashboard_vendedores is not None else False,
+            })
+        )
 
     def set_acceso_kpi_global(self, tiene_acceso: bool) -> None:
         self._tiene_acceso_kpi_global = bool(self.has_role("admin") or tiene_acceso)
@@ -374,6 +390,27 @@ class SessionContext:
             self.has_role("admin")
             or self._tiene_acceso_dashboard_cca
             or es_alan_guevara({"username": self._username, "nombre_completo": self._nombre_completo})
+        )
+
+    def set_acceso_dashboard_vendedores(self, tiene_acceso: bool) -> None:
+        self._tiene_acceso_dashboard_vendedores = bool(
+            puede_acceder_dashboard_vendedores({
+                "username": self._username,
+                "nombre_completo": self._nombre_completo,
+                "roles": self._roles,
+                "tiene_acceso_dashboard_vendedores": bool(tiene_acceso),
+            })
+        )
+
+    @property
+    def tiene_acceso_dashboard_vendedores(self) -> bool:
+        return bool(
+            puede_acceder_dashboard_vendedores({
+                "username": self._username,
+                "nombre_completo": self._nombre_completo,
+                "roles": self._roles,
+                "tiene_acceso_dashboard_vendedores": self._tiene_acceso_dashboard_vendedores,
+            })
         )
 
     def logout(self) -> None:
@@ -493,6 +530,15 @@ class SessionContext:
             else:
                 idx_cca = 0
             result.insert(idx_cca, "dashboard_cca")
+        if self.tiene_acceso_dashboard_vendedores and "dashboard_vendedores" not in seen:
+            seen.add("dashboard_vendedores")
+            if "dashboard_cca" in result:
+                idx_vend = result.index("dashboard_cca") + 1
+            elif "dashboard" in result:
+                idx_vend = result.index("dashboard") + 1
+            else:
+                idx_vend = 0
+            result.insert(idx_vend, "dashboard_vendedores")
         if self.tiene_acceso_kpi_global and "kpi_global" not in seen:
             seen.add("kpi_global")
             if "control_recepcion" in result:

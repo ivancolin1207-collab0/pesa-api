@@ -302,6 +302,11 @@ class DatabasePool:
             _MIGRATIONS.extend(DDL_DASHBOARD_CCA_PG)
         except Exception as _cca_ddl_err:
             logger.debug("_ensure_schema DDL_DASHBOARD_CCA omitido: %s", _cca_ddl_err)
+        try:
+            from services.dashboard_vendedores_service import DDL_VENDEDORES_PG
+            _MIGRATIONS.extend(DDL_VENDEDORES_PG)
+        except Exception as _vend_ddl_err:
+            logger.debug("_ensure_schema DDL_VENDEDORES omitido: %s", _vend_ddl_err)
 
         conn = None
         try:
@@ -316,10 +321,17 @@ class DatabasePool:
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='orden_en_lote')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='es_entrenamiento')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='cca_revisado')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='vendedor_solicitante')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='cat_tecnicos' AND column_name='acceso_dashboard_cca')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
                             AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL
                             AND to_regclass('public.kpi_global_areas') IS NOT NULL
+                            AND to_regclass('public.vendedores_solicitantes') IS NOT NULL
+                            AND NOT EXISTS (
+                                SELECT 1 FROM ordenes_servicio
+                                WHERE vendedor_solicitante IS NULL OR TRIM(vendedor_solicitante) = ''
+                                LIMIT 1
+                            )
                         """
                     )
                     row_fast = cur.fetchone()

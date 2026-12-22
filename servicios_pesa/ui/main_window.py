@@ -70,6 +70,7 @@ ConfiguracionWidget = None
 _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
     ("dashboard",         "dashboard",         "Dashboard",            "Tablero y resumen de actividad",                 ["admin", "logistica", "servicio", "recepcion"]),
     ("dashboard_cca",     "dashboard_cca",     "Dashboard CCA",        "Control y confirmación de calibraciones CCA",    ["admin"]),
+    ("dashboard_vendedores", "dashboard_vendedores", "Dashboard Vendedores", "Seguimiento interno de formatos por vendedor solicitante", ["admin", "recepcion", "logistica"]),
     ("control_recepcion", "control_recepcion", "Control de Recepción", "Control operativo de facturación, B&S y escaneo", ["admin", "recepcion"]),
     ("kpi_calidad",       "kpi_calidad",       "KPI Revisión Formatos", "Auditoría visual de PDFs y calidad por técnico", ["admin"]),
     ("kpi_global",        "kpi_global",        "KPI Global",           "Evaluación de desempeño global del personal",      ["admin", "logistica", "recepcion"]),
@@ -84,7 +85,7 @@ _NAV_ITEMS: list[tuple[str, str, str, str, list[str]]] = [
 ]
 
 _NAV_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("operacion",  "OPERACIÓN",         ("dashboard", "dashboard_cca", "control_recepcion", "lote", "escaneos", "buscar_os")),
+    ("operacion",  "OPERACIÓN",         ("dashboard", "dashboard_cca", "dashboard_vendedores", "control_recepcion", "lote", "escaneos", "buscar_os")),
     ("metrologia", "METROLOGÍA Y KPIs", ("informes_ajuste", "kpi_calidad", "kpi_global", "basculas_celdas")),
     ("sistema",    "SISTEMA",           ("mi_firma", "catalogos", "configuracion")),
 )
@@ -133,6 +134,12 @@ class VectorNavIcon(QWidget):
             p.drawRoundedRect(QRectF(2.8, 3.0, 14.4, 14.0), 2.4, 2.4)
             dl(p, 6.2, 10.2, 9.0, 13.0)
             dl(p, 9.0, 13.0, 14.2, 7.0)
+        elif k == "dashboard_vendedores":
+            # Maletín comercial minimalista (uso interno vendedores)
+            p.drawRoundedRect(QRectF(2.6, 5.8, 14.8, 11.2), 2.2, 2.2)
+            p.drawRoundedRect(QRectF(7.0, 3.0, 6.0, 2.8), 1.0, 1.0)
+            dl(p, 2.8, 10.5, 17.2, 10.5)
+            dl(p, 9.2, 10.5, 10.8, 10.5)
         elif k == "mi_firma":
             path = QPainterPath()
             path.moveTo(3.0, 16.5)
@@ -1722,7 +1729,7 @@ class MainWindow(QMainWindow):
         if allowed is None:
             allowed = self._get_allowed_nav_keys()
         pages_con_cta_propio = {
-            "dashboard", "dashboard_cca", "lote", "nueva_os", "nuevo_lp", "nuevo_lv",
+            "dashboard", "dashboard_cca", "dashboard_vendedores", "lote", "nueva_os", "nuevo_lp", "nuevo_lv",
             "kpi_global", "informes_ajuste",
         }
         visible = ("lote" in allowed) and (key not in pages_con_cta_propio)
@@ -1892,6 +1899,14 @@ class MainWindow(QMainWindow):
                     return None
                 from ui.tabs.dashboard_cca_tab import DashboardCcaTab
                 return DashboardCcaTab()
+
+            elif key == "dashboard_vendedores":
+                from auth.session_context import puede_acceder_dashboard_vendedores
+                if not (_HAS_SESSION and _session and puede_acceder_dashboard_vendedores(_session)):
+                    logger.warning("Intento no autorizado de abrir Dashboard Vendedores.")
+                    return None
+                from ui.tabs.dashboard_vendedores_tab import DashboardVendedoresTab
+                return DashboardVendedoresTab()
 
             elif key == "mi_firma":
                 from ui.tabs.mi_firma_tab import MiFirmaTab
@@ -2324,6 +2339,13 @@ class MainWindow(QMainWindow):
                     )
                     if hasattr(_session, "set_acceso_dashboard_cca"):
                         _session.set_acceso_dashboard_cca(acceso_cca)
+                    from services.dashboard_vendedores_service import puede_acceder_dashboard_vendedores as _puede_vend_mw
+                    acceso_vend = bool(
+                        payload.get("tiene_acceso_dashboard_vendedores", False)
+                        or _puede_vend_mw(_session)
+                    )
+                    if hasattr(_session, "set_acceso_dashboard_vendedores"):
+                        _session.set_acceso_dashboard_vendedores(acceso_vend)
                     if hasattr(self, "aplicar_permisos_rol"):
                         self.aplicar_permisos_rol()
                     save_session(
@@ -2340,6 +2362,7 @@ class MainWindow(QMainWindow):
                             "id_tecnico": payload.get("id_tecnico") or _session.id_tecnico,
                             "tiene_acceso_kpi_global": acceso_kpi,
                             "tiene_acceso_dashboard_cca": acceso_cca,
+                            "tiene_acceso_dashboard_vendedores": acceso_vend,
                         },
                     )
             except Exception as exc:

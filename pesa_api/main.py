@@ -24,7 +24,8 @@ from pesa_api.core.database import init_db_pool, close_db_pool
 from pesa_api.routers      import (
     auth, os_router, sync, equipos, entrega_semanal, catalogos,
     usuarios_router, errores_router, admin_router, admin_alertas_router, control_recepcion,
-    dashboard_cca_router, informes_ajuste_router, kpi_calidad_router, tecnico_calidad_router,
+    dashboard_cca_router, dashboard_vendedores_router, informes_ajuste_router,
+    kpi_calidad_router, tecnico_calidad_router,
     kpi_global_router, kpi_matriz_router, desktop_router,
 )
 
@@ -243,6 +244,13 @@ async def lifespan(app: FastAPI):
                     await conn.execute(ddl_cca)
             except Exception as exc_cca:
                 logger.warning("[STARTUP] No se pudo inicializar Dashboard CCA: %s", exc_cca)
+
+            try:
+                from services.dashboard_vendedores_service import DDL_VENDEDORES_PG
+                for ddl_vend in DDL_VENDEDORES_PG:
+                    await conn.execute(ddl_vend)
+            except Exception as exc_vend:
+                logger.warning("[STARTUP] No se pudo inicializar Vendedores Solicitantes: %s", exc_vend)
 
             try:
                 from pesa_api.core.data_safety import ensure_ordenes_respaldo_firmas
@@ -505,6 +513,9 @@ app.include_router(control_recepcion.router, prefix="/api/v1/recepcion",      ta
 # ── Dashboard CCA (exclusivo ADMIN y Alan Guevara) ─────────────────────
 app.include_router(dashboard_cca_router.router, prefix="/api/dashboard-cca",    tags=["Dashboard CCA"])
 app.include_router(dashboard_cca_router.router, prefix="/api/v1/dashboard-cca", tags=["Dashboard CCA V1"])
+# ── Dashboard Vendedores (ADMIN, Recepción, Logística y 4 Vendedores) ───
+app.include_router(dashboard_vendedores_router.router, prefix="/api/dashboard-vendedores",    tags=["Dashboard Vendedores"])
+app.include_router(dashboard_vendedores_router.router, prefix="/api/v1/dashboard-vendedores", tags=["Dashboard Vendedores V1"])
 # ── Informes de Ajuste NOM-010, Patrones y Mi Firma (v4.3.0) ───────────
 app.include_router(informes_ajuste_router.router, prefix="/api/v1",           tags=["Informes de Ajuste V1"])
 app.include_router(informes_ajuste_router.router, prefix="/api",              tags=["Informes de Ajuste Legacy"])

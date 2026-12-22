@@ -41,6 +41,7 @@ class TokenResponse(BaseModel):
     firma_digital: Optional[str] = None
     tiene_acceso_kpi_global: bool = False
     tiene_acceso_dashboard_cca: bool = False
+    tiene_acceso_dashboard_vendedores: bool = False
 
 
 def _parse_roles_list(rol_principal: str, roles_raw: Any) -> list[str]:
@@ -80,6 +81,7 @@ class UserProfile(BaseModel):
     expires_at: Optional[str] = None
     tiene_acceso_kpi_global: bool = False
     tiene_acceso_dashboard_cca: bool = False
+    tiene_acceso_dashboard_vendedores: bool = False
 
 
 async def _calcular_acceso_kpi_global_safe(user_dict: dict, db) -> bool:
@@ -98,6 +100,14 @@ def _calcular_acceso_dashboard_cca_safe(user_dict: dict) -> bool:
     try:
         from pesa_api.core.security import puede_acceder_dashboard_cca
         return bool(puede_acceder_dashboard_cca(user_dict))
+    except Exception:
+        return False
+
+
+def _calcular_acceso_dashboard_vendedores_safe(user_dict: dict) -> bool:
+    try:
+        from pesa_api.core.security import puede_acceder_dashboard_vendedores
+        return bool(puede_acceder_dashboard_vendedores(user_dict))
     except Exception:
         return False
 
@@ -271,7 +281,8 @@ async def login(
     }
     acceso_kpi = await _calcular_acceso_kpi_global_safe(user_acc_payload, db)
     acceso_cca = _calcular_acceso_dashboard_cca_safe(user_acc_payload)
-    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s, kpi=%s, cca=%s)", usuario, row["id"], user_role, roles_list, acceso_kpi, acceso_cca)
+    acceso_vend = _calcular_acceso_dashboard_vendedores_safe(user_acc_payload)
+    logger.info("[LOGIN] OK: %s (id=%s, rol=%s, roles=%s, kpi=%s, cca=%s, vend=%s)", usuario, row["id"], user_role, roles_list, acceso_kpi, acceso_cca, acceso_vend)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -285,6 +296,7 @@ async def login(
         firma_digital=firma,
         tiene_acceso_kpi_global=acceso_kpi,
         tiene_acceso_dashboard_cca=acceso_cca,
+        tiene_acceso_dashboard_vendedores=acceso_vend,
     )
 
 
@@ -338,6 +350,7 @@ async def refresh_token_endpoint(
     }
     acceso_kpi = await _calcular_acceso_kpi_global_safe(user_acc_payload, db)
     acceso_cca = _calcular_acceso_dashboard_cca_safe(user_acc_payload)
+    acceso_vend = _calcular_acceso_dashboard_vendedores_safe(user_acc_payload)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,
@@ -350,6 +363,7 @@ async def refresh_token_endpoint(
         roles=roles_list,
         tiene_acceso_kpi_global=acceso_kpi,
         tiene_acceso_dashboard_cca=acceso_cca,
+        tiene_acceso_dashboard_vendedores=acceso_vend,
     )
 
 @router.get(
@@ -410,6 +424,7 @@ async def get_me(
     role_val = current_user.get("role", "tecnico")
     acceso_kpi = await _calcular_acceso_kpi_global_safe(dict(current_user), db)
     acceso_cca = _calcular_acceso_dashboard_cca_safe(dict(current_user))
+    acceso_vend = _calcular_acceso_dashboard_vendedores_safe(dict(current_user))
     return UserProfile(
         id=uid,
         username=current_user.get("username", ""),
@@ -424,6 +439,7 @@ async def get_me(
         expires_at=expires_at_iso,
         tiene_acceso_kpi_global=acceso_kpi,
         tiene_acceso_dashboard_cca=acceso_cca,
+        tiene_acceso_dashboard_vendedores=acceso_vend,
     )
 
 @router.post(

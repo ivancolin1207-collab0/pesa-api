@@ -340,6 +340,25 @@ async def require_dashboard_cca(current_user: dict = Depends(get_current_user)) 
     return current_user
 
 
+def puede_acceder_dashboard_vendedores(current_user: Any) -> bool:
+    """Permite ADMIN, RECEPCION, LOGISTICA o vendedores solicitantes oficiales."""
+    try:
+        from services.dashboard_vendedores_service import puede_acceder_dashboard_vendedores as _svc_vend
+        return _svc_vend(current_user)
+    except Exception:
+        return es_admin(current_user) or es_recepcion(current_user) or es_logistica(current_user)
+
+
+async def require_dashboard_vendedores(current_user: dict = Depends(get_current_user)) -> dict:
+    """Dependencia FastAPI: permite ADMIN, RECEPCION, LOGISTICA o vendedores oficiales; HTTP 403 otros."""
+    if not puede_acceder_dashboard_vendedores(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Dashboard Vendedores es exclusivo para Administración, Ventas, Recepción y Logística.",
+        )
+    return current_user
+
+
 async def require_kpi_global(current_user: dict = Depends(get_current_user)) -> dict:
     """Dependencia FastAPI: permite únicamente ADMIN, LOGISTICA y RECEPCION; 403 para otros roles."""
     if not puede_acceder_kpi_global(current_user):

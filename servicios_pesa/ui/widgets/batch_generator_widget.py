@@ -1754,6 +1754,7 @@ class _CatalogLoader(QThread):
     tipos_inst_ready = pyqtSignal(list)   # [(id, nombre), ...]
     marcas_modelos_ready = pyqtSignal(list) # [(marca, modelo), ...]
     correos_ready    = pyqtSignal(dict)   # {key: [correo1, correo2, ...]}
+    vendedores_ready = pyqtSignal(list)   # [nombre1, nombre2, ...]
     error            = pyqtSignal(str)
 
     def run(self) -> None:
@@ -1820,6 +1821,26 @@ class _CatalogLoader(QThread):
                 correos_map = res.get("correos") or {}
                 if isinstance(correos_map, dict):
                     self.correos_ready.emit(correos_map)
+
+                try:
+                    from services.dashboard_vendedores_service import VENDEDORES_NOMBRES, normalizar_vendedor_solicitante
+                    vend_raw = res.get("vendedores") or []
+                    if not vend_raw:
+                        try:
+                            rv = api_client.get_vendedores_catalogo(timeout=(5.0, 10.0))
+                            if getattr(rv, "status_code", 0) == 200:
+                                vend_raw = (rv.json() or {}).get("vendedores") or []
+                        except Exception:
+                            vend_raw = []
+                    vend_noms: list[str] = []
+                    for item_v in vend_raw:
+                        nm_v = item_v.get("nombre") if isinstance(item_v, dict) else item_v
+                        norm_v = normalizar_vendedor_solicitante(nm_v, default=None)
+                        if norm_v and norm_v not in vend_noms:
+                            vend_noms.append(norm_v)
+                    self.vendedores_ready.emit(vend_noms or list(VENDEDORES_NOMBRES))
+                except Exception:
+                    pass
                 return
         except Exception as exc_api:
             try:
@@ -1849,6 +1870,11 @@ class _CatalogLoader(QThread):
                     self.tipos_srv_ready.emit(list(tipos_srv))
                     if tipos_inst:
                         self.tipos_inst_ready.emit([(int(iid), str(inom)) for iid, inom, *_ in tipos_inst])
+                    try:
+                        from services.dashboard_vendedores_service import VENDEDORES_NOMBRES
+                        self.vendedores_ready.emit(list(VENDEDORES_NOMBRES))
+                    except Exception:
+                        pass
                     return
         except Exception:
             pass
@@ -2004,6 +2030,18 @@ class _CatalogLoader(QThread):
                     self.correos_ready.emit(correos_map)
                 except Exception as exc_em:
                     logger.debug("Correos frecuentes precarga omitida: %s", exc_em)
+
+                try:
+                    from services.dashboard_vendedores_service import VENDEDORES_NOMBRES, listar_vendedores_pg
+                    v_rows = listar_vendedores_pg(conn)
+                    v_noms = [str(v.get("nombre") or "").strip() for v in v_rows if v.get("nombre")]
+                    self.vendedores_ready.emit(v_noms or list(VENDEDORES_NOMBRES))
+                except Exception:
+                    try:
+                        from services.dashboard_vendedores_service import VENDEDORES_NOMBRES
+                        self.vendedores_ready.emit(list(VENDEDORES_NOMBRES))
+                    except Exception:
+                        pass
 
                 conn.commit()
             finally:
@@ -2558,47 +2596,96 @@ class BatchGeneratorWidget(QWidget):
         grid.setSpacing(14)
         grid.setContentsMargins(0, 0, 0, 0)
 
-        # Fila 1: Cliente + Sucursal + Técnico
-        row1 = QHBoxLayout()
-        row1.setSpacing(16)
+        # Fila 1: Parámetros principales (1x4 en STANDARD/ULTRAWIDE, 2x2 en COMPACT)
+        self._step3_params_grid = QGridLayout()
+        self._step3_params_grid.setHorizontalSpacing(14)
+        self._step3_params_grid.setVerticalSpacing(12)
+        self._step3_params_grid.setContentsMargins(0, 0, 0, 0)
 
-        col_cliente = QVBoxLayout()
+        self._w_param_cliente = QWidget()
+        self._w_param_cliente.setStyleSheet("background: transparent;")
+        col_cliente = QVBoxLayout(self._w_param_cliente)
+        col_cliente.setContentsMargins(0, 0, 0, 0)
         col_cliente.setSpacing(6)
         col_cliente.addWidget(_field_label("Cliente / Razón Social", required=True))
         self.cmb_cliente = QComboBox()
         self.cmb_cliente.setView(QListView())
-        self.cmb_cliente.setMinimumWidth(240)
+        self.cmb_cliente.setMinimumWidth(0)
+        self.cmb_cliente.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cmb_cliente.setEditable(True)
         self.cmb_cliente.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.cmb_cliente.setPlaceholderText("— Selecciona un cliente —")
         self.cmb_cliente.currentIndexChanged.connect(self._on_cliente_changed)
         self.cmb_cliente.editTextChanged.connect(self._on_cliente_text_edited)
         col_cliente.addWidget(self.cmb_cliente)
-        row1.addLayout(col_cliente, stretch=2)
 
-        col_sucursal = QVBoxLayout()
+        self._w_param_sucursal = QWidget()
+        self._w_param_sucursal.setStyleSheet("background: transparent;")
+        col_sucursal = QVBoxLayout(self._w_param_sucursal)
+        col_sucursal.setContentsMargins(0, 0, 0, 0)
         col_sucursal.setSpacing(6)
         col_sucursal.addWidget(_field_label("Sucursal / Planta", required=True))
         self.cmb_sucursal = QComboBox()
         self.cmb_sucursal.setView(QListView())
-        self.cmb_sucursal.setMinimumWidth(240)
+        self.cmb_sucursal.setMinimumWidth(0)
+        self.cmb_sucursal.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cmb_sucursal.setEditable(False)
         self.cmb_sucursal.setEnabled(False)
         self.cmb_sucursal.currentIndexChanged.connect(self._on_sucursal_changed)
         col_sucursal.addWidget(self.cmb_sucursal)
-        row1.addLayout(col_sucursal, stretch=2)
 
-        col_tec = QVBoxLayout()
+        self._w_param_tecnico = QWidget()
+        self._w_param_tecnico.setStyleSheet("background: transparent;")
+        col_tec = QVBoxLayout(self._w_param_tecnico)
+        col_tec.setContentsMargins(0, 0, 0, 0)
         col_tec.setSpacing(6)
         col_tec.addWidget(_field_label("Técnico Asignado", required=True))
         self.cmb_tecnico = QComboBox()
         self.cmb_tecnico.setView(QListView())
-        self.cmb_tecnico.setMinimumWidth(200)
+        self.cmb_tecnico.setMinimumWidth(0)
+        self.cmb_tecnico.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cmb_tecnico.setPlaceholderText("— Selecciona técnico —")
         self.cmb_tecnico.currentIndexChanged.connect(self._on_params_changed)
         col_tec.addWidget(self.cmb_tecnico)
-        row1.addLayout(col_tec, stretch=2)
-        grid.addLayout(row1)
+
+        self._w_param_vendedor = QWidget()
+        self._w_param_vendedor.setStyleSheet("background: transparent;")
+        col_vend = QVBoxLayout(self._w_param_vendedor)
+        col_vend.setContentsMargins(0, 0, 0, 0)
+        col_vend.setSpacing(6)
+        _vend_hdr = QHBoxLayout()
+        _vend_hdr.setContentsMargins(0, 0, 0, 0)
+        _vend_hdr.setSpacing(6)
+        _vend_hdr.addWidget(_field_label("Vendedor Solicitante", required=True))
+        self._lbl_vendedor_hint = QLabel("Uso interno · No aparece en el PDF")
+        self._lbl_vendedor_hint.setProperty("role", "hint")
+        self._lbl_vendedor_hint.setStyleSheet("font-size: 10px;")
+        _vend_hdr.addStretch()
+        _vend_hdr.addWidget(self._lbl_vendedor_hint)
+        col_vend.addLayout(_vend_hdr)
+        self.cmb_vendedor = QComboBox()
+        self.cmb_vendedor.setView(QListView())
+        self.cmb_vendedor.setMinimumWidth(0)
+        self.cmb_vendedor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.cmb_vendedor.setToolTip("Uso interno · No aparece en el PDF")
+        try:
+            from services.dashboard_vendedores_service import VENDEDORES_NOMBRES
+            for _vn in VENDEDORES_NOMBRES:
+                self.cmb_vendedor.addItem(_vn, _vn)
+        except Exception:
+            for _vn in ("César Colín", "Iván Colín", "Jessica Colín", "Dulce Arias"):
+                self.cmb_vendedor.addItem(_vn, _vn)
+        self._preseleccionar_vendedor_default()
+        self.cmb_vendedor.currentIndexChanged.connect(self._on_params_changed)
+        col_vend.addWidget(self.cmb_vendedor)
+
+        try:
+            from ui.responsive import ResponsiveProfile, responsive_manager
+            _init_cmp = responsive_manager.current_profile == ResponsiveProfile.COMPACT
+        except Exception:
+            _init_cmp = False
+        self._reflow_step3_params_grid(_init_cmp)
+        grid.addLayout(self._step3_params_grid)
 
         # ── Fila Correo del Cliente (opcional en oficina — se precarga automáticamente en la tablet) ──
         self._frame_correo_cliente = QFrame()
@@ -3434,6 +3521,7 @@ class BatchGeneratorWidget(QWidget):
         loader.tipos_inst_ready.connect(self._on_tipos_inst_loaded)
         loader.marcas_modelos_ready.connect(self._on_marcas_modelos_loaded)
         loader.correos_ready.connect(self._on_correos_loaded)
+        loader.vendedores_ready.connect(self._on_vendedores_loaded)
         loader.error.connect(lambda msg: logger.warning("[Catalog] %s", msg))
         self._catalog_loader = loader
         loader.start()
@@ -3489,6 +3577,79 @@ class BatchGeneratorWidget(QWidget):
             if idx >= 0:
                 self.cmb_tecnico.setCurrentIndex(idx)
         self.cmb_tecnico.blockSignals(False)
+
+    def _reflow_step3_params_grid(self, is_compact: bool) -> None:
+        if not hasattr(self, "_step3_params_grid") or self._step3_params_grid is None:
+            return
+        widgets = (
+            getattr(self, "_w_param_cliente", None),
+            getattr(self, "_w_param_sucursal", None),
+            getattr(self, "_w_param_tecnico", None),
+            getattr(self, "_w_param_vendedor", None),
+        )
+        if any(w is None for w in widgets):
+            return
+        for w in widgets:
+            self._step3_params_grid.removeWidget(w)
+        w_cli, w_suc, w_tec, w_ven = widgets
+        if is_compact:
+            self._step3_params_grid.addWidget(w_cli, 0, 0)
+            self._step3_params_grid.addWidget(w_suc, 0, 1)
+            self._step3_params_grid.addWidget(w_tec, 1, 0)
+            self._step3_params_grid.addWidget(w_ven, 1, 1)
+            self._step3_params_grid.setColumnStretch(0, 1)
+            self._step3_params_grid.setColumnStretch(1, 1)
+            self._step3_params_grid.setColumnStretch(2, 0)
+            self._step3_params_grid.setColumnStretch(3, 0)
+        else:
+            self._step3_params_grid.addWidget(w_cli, 0, 0)
+            self._step3_params_grid.addWidget(w_suc, 0, 1)
+            self._step3_params_grid.addWidget(w_tec, 0, 2)
+            self._step3_params_grid.addWidget(w_ven, 0, 3)
+            for c_i in range(4):
+                self._step3_params_grid.setColumnStretch(c_i, 1)
+
+    def _preseleccionar_vendedor_default(self) -> None:
+        if not hasattr(self, "cmb_vendedor") or self.cmb_vendedor.count() <= 0:
+            return
+        target = "Iván Colín"
+        try:
+            from services.dashboard_vendedores_service import resolver_vendedor_para_usuario
+            if _HAS_SESSION and session is not None and getattr(session, "is_authenticated", False):
+                target = resolver_vendedor_para_usuario(session, default="Iván Colín")
+        except Exception:
+            target = "Iván Colín"
+        self.cmb_vendedor.blockSignals(True)
+        idx = self.cmb_vendedor.findData(target)
+        if idx < 0:
+            idx = self.cmb_vendedor.findText(target)
+        if idx < 0:
+            idx = self.cmb_vendedor.findText("Iván Colín")
+        if idx >= 0:
+            self.cmb_vendedor.setCurrentIndex(idx)
+        else:
+            self.cmb_vendedor.setCurrentIndex(0)
+        self.cmb_vendedor.blockSignals(False)
+
+    @pyqtSlot(list)
+    def _on_vendedores_loaded(self, vendedores: list) -> None:
+        if not hasattr(self, "cmb_vendedor"):
+            return
+        from services.dashboard_vendedores_service import VENDEDORES_NOMBRES, normalizar_vendedor_solicitante
+        cur_txt = self.cmb_vendedor.currentText().strip()
+        cur_norm = normalizar_vendedor_solicitante(cur_txt, default=None)
+        items = [str(v).strip() for v in (vendedores or VENDEDORES_NOMBRES) if str(v).strip()]
+        if not items:
+            items = list(VENDEDORES_NOMBRES)
+        self.cmb_vendedor.blockSignals(True)
+        self.cmb_vendedor.clear()
+        for vnom in items:
+            self.cmb_vendedor.addItem(vnom, vnom)
+        self.cmb_vendedor.blockSignals(False)
+        if cur_norm and self.cmb_vendedor.findData(cur_norm) >= 0:
+            self.cmb_vendedor.setCurrentIndex(self.cmb_vendedor.findData(cur_norm))
+        else:
+            self._preseleccionar_vendedor_default()
 
     @pyqtSlot(list)
     def _on_tipos_srv_loaded(self, tipos: list) -> None:
@@ -5033,6 +5194,9 @@ class BatchGeneratorWidget(QWidget):
             if not cliente or "Selecciona" in cliente or "—" in cliente: faltan.append("Cliente / Razón Social")
             if not sucursal or "Selecciona" in sucursal or "—" in sucursal: faltan.append("Sucursal / Planta")
         if not tecnico or "Selecciona" in tecnico or "—" in tecnico or not self.cmb_tecnico.currentData(): faltan.append("Técnico Asignado")
+        vendedor_sel = self.cmb_vendedor.currentText().strip() if hasattr(self, "cmb_vendedor") else ""
+        if not vendedor_sel or "Selecciona" in vendedor_sel or "—" in vendedor_sel:
+            faltan.append("Vendedor Solicitante")
         if req_srv and (not servicio or "Selecciona" in servicio or "—" in servicio): faltan.append("Tipo de Servicio")
         
         if faltan:
@@ -6055,9 +6219,16 @@ class BatchGeneratorWidget(QWidget):
                     })
                 lote_mixto_items.append(it_m)
 
+        from services.dashboard_vendedores_service import VENDEDOR_DEFAULT, normalizar_vendedor_solicitante
+        vendedor_sel = normalizar_vendedor_solicitante(
+            self.cmb_vendedor.currentText() if hasattr(self, "cmb_vendedor") else "",
+            default=VENDEDOR_DEFAULT,
+        ) or VENDEDOR_DEFAULT
+
         datos_formato = {
             "modalidad":             self._modalidad,
             "tipo_doc":              ("MIXTO" if es_mixed else (self._tipo_doc or "OS")),
+            "vendedor_solicitante":  vendedor_sel,
             "es_lote_mixto":         es_mixed,
             "lote_mixto_counts":     counts_mix,
             "lote_mixto_items":      lote_mixto_items,
@@ -6194,6 +6365,7 @@ class BatchGeneratorWidget(QWidget):
                     "partidas": datos.get("partidas") or datos.get("items") or [],
                     "refacciones": datos.get("refacciones") or datos.get("items") or [],
                     "items": datos.get("lote_mixto_items") or [],
+                    "vendedor_solicitante": datos.get("vendedor_solicitante") or "Iván Colín",
                 }
                 for _mk in ("destino_celda", "cliente_destino", "origen", "referencia", "observaciones_generales"):
                     if datos.get(_mk) is not None:
@@ -6287,6 +6459,7 @@ class BatchGeneratorWidget(QWidget):
                 "correo_cliente": correo_pre,
                 "entrenamiento": bool(es_ent_res),
                 "es_entrenamiento": bool(es_ent_res),
+                "vendedor_solicitante": datos.get("vendedor_solicitante") or "Iván Colín",
                 "equipos": None if es_rma_single else equipos_payload,
             }
             if es_rma_single:
@@ -6702,6 +6875,7 @@ class BatchGeneratorWidget(QWidget):
                         cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP")
                         cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT")
                         cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP")
+                        cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS vendedor_solicitante TEXT")
                     except Exception:
                         pass
                     # Verificar tipo de columna id_lote en ordenes_servicio (VARCHAR vs UUID)
@@ -7047,15 +7221,17 @@ class BatchGeneratorWidget(QWidget):
                                         or getattr(session, "username", "")
                                         or "Sistema"
                                     ).strip() or "Sistema"
+                                _vend_res = str(datos.get("vendedor_solicitante") or "Iván Colín").strip() or "Iván Colín"
                                 cur.execute(
                                     """
                                     UPDATE ordenes_servicio
-                                    SET creado_formato_at = COALESCE(creado_formato_at, %s),
-                                        creado_por = COALESCE(NULLIF(TRIM(creado_por), ''), %s),
-                                        firmado_at = NULL
+                                    SET creado_formato_at    = COALESCE(creado_formato_at, %s),
+                                        creado_por           = COALESCE(NULLIF(TRIM(creado_por), ''), %s),
+                                        firmado_at           = NULL,
+                                        vendedor_solicitante = %s
                                     WHERE folio_os = %s
                                     """,
-                                    (_creado_now, _creado_usr, folio),
+                                    (_creado_now, _creado_usr, _vend_res, folio),
                                 )
                             except Exception as _exc_traza:
                                 logger.debug("[RESERVAR] Trazabilidad fechas omitida: %s", _exc_traza)
@@ -7364,6 +7540,16 @@ class BatchGeneratorWidget(QWidget):
                             "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
                             (ult, p_u, anio),
                         )
+                if folios_out:
+                    try:
+                        _vend_mix_pg = str(datos.get("vendedor_solicitante") or "Iván Colín").strip() or "Iván Colín"
+                        cur.execute("ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS vendedor_solicitante TEXT")
+                        cur.execute(
+                            "UPDATE ordenes_servicio SET vendedor_solicitante = %s WHERE folio_os = ANY(%s)",
+                            (_vend_mix_pg, folios_out),
+                        )
+                    except Exception:
+                        pass
                 conn.commit()
             self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
             return folios_out
@@ -8374,6 +8560,10 @@ class BatchGeneratorWidget(QWidget):
                 self.cmb_tecnico.lineEdit().clear()
             self.cmb_tecnico.blockSignals(False)
 
+        # 4b. Restaurar Vendedor Solicitante predeterminado (según usuario o Iván Colín)
+        if hasattr(self, "_preseleccionar_vendedor_default"):
+            self._preseleccionar_vendedor_default()
+
         # 5. Regresar Cantidad de Formatos a 1 y Fecha a hoy
         if hasattr(self, "spn_cantidad"):
             self.spn_cantidad.blockSignals(True)
@@ -8510,3 +8700,5 @@ class BatchGeneratorWidget(QWidget):
             self._lbl_sub.setWordWrap(True)
         if hasattr(self, "_inner_widget") and self._inner_widget is not None:
             self._inner_widget.setMaximumWidth(1240 if is_uw else 16777215)
+        if hasattr(self, "_reflow_step3_params_grid"):
+            self._reflow_step3_params_grid(is_compact)

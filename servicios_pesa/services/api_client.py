@@ -901,5 +901,120 @@ class ApiClient:
             resp = self.get(f"/api/v1/dashboard-cca/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
         return resp
 
+    # ── Vendedor Solicitante & Dashboard Vendedores ─────────────────────────
+
+    def get_vendedores_catalogo(self, timeout: tuple[float, float] = (8.0, 20.0)):
+        resp = self.get("/api/catalogos/vendedores", timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/v1/catalogos/vendedores", timeout=timeout, retries=1)
+        return resp
+
+    def get_dashboard_vendedores(
+        self,
+        *,
+        vendedor: str = "",
+        periodo: str = "mes",
+        desde: str = "",
+        hasta: str = "",
+        campo_fecha: str = "creacion",
+        cliente: str = "",
+        planta: str = "",
+        tipo_documento: str = "",
+        servicio: str = "",
+        tecnico: str = "",
+        estatus: str = "",
+        facturacion: str = "todas",
+        es_entrenamiento: bool = False,
+        q: str = "",
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        params: dict[str, Any] = {
+            "vendedor": vendedor,
+            "periodo": periodo,
+            "desde": desde,
+            "hasta": hasta,
+            "campo_fecha": campo_fecha,
+            "cliente": cliente,
+            "planta": planta,
+            "tipo_documento": tipo_documento,
+            "servicio": servicio,
+            "tecnico": tecnico,
+            "estatus": estatus,
+            "facturacion": facturacion,
+            "es_entrenamiento": "true" if es_entrenamiento else "false",
+            "q": q,
+        }
+        resp = self.get("/api/dashboard-vendedores", params=params, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/v1/dashboard-vendedores", params=params, timeout=timeout, retries=1)
+        return resp
+
+    def reasignar_vendedor_ordenes(
+        self,
+        folios: list[str],
+        vendedor_solicitante: str,
+        timeout: tuple[float, float] = (8.0, 25.0),
+    ):
+        body = {
+            "folios": [str(f).strip() for f in (folios or []) if str(f).strip()],
+            "vendedor_solicitante": str(vendedor_solicitante or "").strip(),
+        }
+        resp = self.put("/api/dashboard-vendedores/reasignar", json_body=body, timeout=timeout, retries=0)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.put("/api/v1/dashboard-vendedores/reasignar", json_body=body, timeout=timeout, retries=0)
+        return resp
+
+    def exportar_excel_dashboard_vendedores(
+        self,
+        *,
+        vendedor: str = "",
+        periodo: str = "mes",
+        desde: str = "",
+        hasta: str = "",
+        campo_fecha: str = "creacion",
+        cliente: str = "",
+        planta: str = "",
+        tipo_documento: str = "",
+        servicio: str = "",
+        tecnico: str = "",
+        estatus: str = "",
+        facturacion: str = "todas",
+        es_entrenamiento: bool = False,
+        q: str = "",
+        timeout: tuple[float, float] = (10.0, 35.0),
+    ):
+        params: dict[str, Any] = {
+            "vendedor": vendedor,
+            "periodo": periodo,
+            "desde": desde,
+            "hasta": hasta,
+            "campo_fecha": campo_fecha,
+            "cliente": cliente,
+            "planta": planta,
+            "tipo_documento": tipo_documento,
+            "servicio": servicio,
+            "tecnico": tecnico,
+            "estatus": estatus,
+            "facturacion": facturacion,
+            "es_entrenamiento": "true" if es_entrenamiento else "false",
+            "q": q,
+        }
+        resp = self.get("/api/dashboard-vendedores/export/excel", params=params, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/v1/dashboard-vendedores/export/excel", params=params, timeout=timeout, retries=1)
+        return resp
+
+    def descargar_pdf_dashboard_vendedores(
+        self,
+        folio: str,
+        timeout: tuple[float, float] = (10.0, 35.0),
+    ):
+        clean = str(folio or "").strip()
+        hdrs = {"Accept": "application/pdf", "Cache-Control": "no-cache, no-store"}
+        resp = self.get(f"/api/dashboard-vendedores/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get(f"/api/v1/dashboard-vendedores/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
+        return resp
+
 
 api_client = ApiClient()

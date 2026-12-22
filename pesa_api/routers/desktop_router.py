@@ -879,6 +879,23 @@ async def get_catalogos_resumen_desktop(
     except Exception:
         max_consecutivos = {}
 
+    vendedores: list[dict[str, Any]] = []
+    try:
+        v_rows = await db.fetch(
+            "SELECT id, nombre, activo, orden FROM vendedores_solicitantes "
+            "WHERE COALESCE(activo, TRUE) = TRUE ORDER BY orden ASC, id ASC"
+        )
+        vendedores = [_row_to_dict(r) for r in v_rows]
+    except Exception:
+        vendedores = []
+    if not vendedores:
+        vendedores = [
+            {"id": 1, "nombre": "César Colín", "activo": True, "orden": 1},
+            {"id": 2, "nombre": "Iván Colín", "activo": True, "orden": 2},
+            {"id": 3, "nombre": "Jessica Colín", "activo": True, "orden": 3},
+            {"id": 4, "nombre": "Dulce Arias", "activo": True, "orden": 4},
+        ]
+
     return {
         "clientes": clientes,
         "sucursales": sucursales,
@@ -889,6 +906,7 @@ async def get_catalogos_resumen_desktop(
         "marcas_modelos": marcas_modelos,
         "correos": correos_map,
         "max_consecutivos": max_consecutivos,
+        "vendedores": vendedores,
     }
 
 

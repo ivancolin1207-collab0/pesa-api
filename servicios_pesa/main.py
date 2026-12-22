@@ -424,17 +424,18 @@ def _run_self_test_imports() -> int:
     tabs_checks: list[tuple[str, str, str]] = [
         ("1. Dashboard (dashboard)", "ui.widgets.dashboard_widget", "DashboardWidget"),
         ("2. Dashboard CCA (dashboard_cca)", "ui.tabs.dashboard_cca_tab", "DashboardCcaTab"),
-        ("3. Control de Recepción (control_recepcion)", "ui.widgets.control_recepcion_tab", "ControlRecepcionTab"),
-        ("4. KPI Revisión Formatos (kpi_calidad)", "ui.widgets.kpi_calidad_tab", "KpiCalidadTab"),
-        ("5. KPI Global (kpi_global)", "ui.widgets.kpi_global_tab", "KpiGlobalTab"),
-        ("6. Informes de Ajuste (informes_ajuste)", "ui.widgets.informes_ajuste_tab", "InformesAjusteTab"),
-        ("7. Básculas y Celdas (basculas_celdas)", "ui.widgets.basculas_celdas_tab", "BasculasCeldasTab"),
-        ("8. Mi Firma (mi_firma)", "ui.tabs.mi_firma_tab", "MiFirmaTab"),
-        ("9. Generar Formatos (lote)", "ui.widgets.batch_generator_widget", "BatchGeneratorWidget"),
-        ("10. Buscar / Historial (buscar_os)", "ui.widgets.dashboard_widget", "DashboardWidget"),
-        ("11. Adjuntar Escaneo (escaneos)", "ui.widgets.scanner_widget", "ScannerWidget"),
-        ("12. Catálogos (catalogos)", "ui.widgets.catalogos_widget", "CatalogosWidget"),
-        ("13. Configuración (configuracion)", "ui.widgets.configuracion_widget", "ConfiguracionWidget"),
+        ("3. Dashboard Vendedores (dashboard_vendedores)", "ui.tabs.dashboard_vendedores_tab", "DashboardVendedoresTab"),
+        ("4. Control de Recepción (control_recepcion)", "ui.widgets.control_recepcion_tab", "ControlRecepcionTab"),
+        ("5. KPI Revisión Formatos (kpi_calidad)", "ui.widgets.kpi_calidad_tab", "KpiCalidadTab"),
+        ("6. KPI Global (kpi_global)", "ui.widgets.kpi_global_tab", "KpiGlobalTab"),
+        ("7. Informes de Ajuste (informes_ajuste)", "ui.widgets.informes_ajuste_tab", "InformesAjusteTab"),
+        ("8. Básculas y Celdas (basculas_celdas)", "ui.widgets.basculas_celdas_tab", "BasculasCeldasTab"),
+        ("9. Mi Firma (mi_firma)", "ui.tabs.mi_firma_tab", "MiFirmaTab"),
+        ("10. Generar Formatos (lote)", "ui.widgets.batch_generator_widget", "BatchGeneratorWidget"),
+        ("11. Buscar / Historial (buscar_os)", "ui.widgets.dashboard_widget", "DashboardWidget"),
+        ("12. Adjuntar Escaneo (escaneos)", "ui.widgets.scanner_widget", "ScannerWidget"),
+        ("13. Catálogos (catalogos)", "ui.widgets.catalogos_widget", "CatalogosWidget"),
+        ("14. Configuración (configuracion)", "ui.widgets.configuracion_widget", "ConfiguracionWidget"),
     ]
 
     ok_tabs = 0
@@ -454,6 +455,7 @@ def _run_self_test_imports() -> int:
         ("ui.theme", "theme_manager"),
         ("ui.tabs.dashboard_tab", "DashboardTab"),
         ("ui.tabs.dashboard_cca_tab", "DashboardCcaTab"),
+        ("ui.tabs.dashboard_vendedores_tab", "DashboardVendedoresTab"),
         ("ui.tabs.informes_ajuste_tab", "InformesAjusteTab"),
         ("ui.widgets.kpi_charts", "KpiTrendChartWidget"),
         ("ui.widgets.organigrama_canvas", None),
@@ -467,6 +469,7 @@ def _run_self_test_imports() -> int:
         ("services.informe_ajuste_service", None),
         ("services.control_recepcion_service", None),
         ("services.dashboard_cca_service", "puede_acceder_dashboard_cca"),
+        ("services.dashboard_vendedores_service", "puede_acceder_dashboard_vendedores"),
         ("services.kpi_calidad_service", None),
         ("services.kpi_global_service", None),
         ("services.kpi_matriz_engine", None),
@@ -651,6 +654,7 @@ def main() -> int:
                 refresh_token   = str(saved.get("refresh_token") or "").strip() or None,
                 tiene_acceso_kpi_global = bool(usr.get("tiene_acceso_kpi_global", False)),
                 tiene_acceso_dashboard_cca = bool(usr.get("tiene_acceso_dashboard_cca", False)),
+                tiene_acceso_dashboard_vendedores = bool(usr.get("tiene_acceso_dashboard_vendedores", False)),
             )
             if _global_session.is_authenticated and _global_session.username:
                 restored_session = saved
