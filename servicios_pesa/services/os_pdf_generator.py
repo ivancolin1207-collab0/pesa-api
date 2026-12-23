@@ -1501,10 +1501,10 @@ class OsPdfGenerator:
 
             y_right -= 4
             # -- Croquis de posiciones (debajo de Exactitud, columna derecha)
-            geo = (os_data.get("geometria_plataforma") or "").lower()
+            geo = (os_data.get("geometria_excentricidad") or os_data.get("geometria_plataforma") or os_data.get("geometria_puntos") or "").lower()
             CROQUIS_H = 62   # altura fija compacta del croquis
             self._draw_eccentricity_diagram(
-                c, right_x, y_right, right_w, CROQUIS_H, geo, os_data
+                c, right_x, y_right, right_w, CROQUIS_H, geo, os_data, exc_rows=exc
             )
             y_right -= (CROQUIS_H + 4)
 
@@ -1548,8 +1548,41 @@ class OsPdfGenerator:
             return min(y_left, y_right) - 8
 
 
+    @staticmethod
+    def _resolver_secciones_camionera(os_data: Optional[dict], exc_rows: Optional[list] = None) -> int:
+        """Resuelve el número exacto de secciones para Camionera: explícito (>= 2) > len(exc_rows >= 2) > 4."""
+        d = os_data if isinstance(os_data, dict) else {}
+        dt_obj: dict = {}
+        raw_dt = d.get("datos_tecnicos_json")
+        if isinstance(raw_dt, dict):
+            dt_obj = raw_dt
+        elif isinstance(raw_dt, str) and raw_dt.strip().startswith("{"):
+            try:
+                import json as _json_sc
+                parsed_dt = _json_sc.loads(raw_dt)
+                if isinstance(parsed_dt, dict):
+                    dt_obj = parsed_dt
+            except Exception:
+                dt_obj = {}
+        for k in ("excentricidad_secciones", "num_secciones", "secciones_camionera"):
+            for src in (d, dt_obj):
+                try:
+                    val = int(src.get(k) or 0)
+                    if val >= 2:
+                        return min(val, 50)
+                except (TypeError, ValueError):
+                    pass
+        if exc_rows is None:
+            cand_rows = d.get("excentricidad") or d.get("exc_rows") or dt_obj.get("excentricidad") or dt_obj.get("exc_rows")
+            if isinstance(cand_rows, list) and len(cand_rows) >= 2:
+                return min(len(cand_rows), 50)
+        elif len(exc_rows) >= 2:
+            return min(len(exc_rows), 50)
+        return 4
+
     def _draw_eccentricity_diagram(self, c, x: float, y_top: float, w: float,
-                                    total_h: float, geo: str, os_data: dict) -> None:
+                                    total_h: float, geo: str, os_data: dict,
+                                    exc_rows: Optional[list] = None) -> None:
         """
         Bloque de 3 diagramas tecnicos de excentricidad (fiel a hoja de referencia).
         Sin titulo "CROQUIS". Cabecera minima con subtitulo de seccion.
@@ -1566,7 +1599,7 @@ class OsPdfGenerator:
         _CHK_ON  = HexColor("#C8102E")
         _CHK_OFF = HexColor("#AAAAAA")
 
-        geo_raw = str(geo or (os_data or {}).get("geometria_excentricidad") or (os_data or {}).get("geometria_plataforma") or "").strip().lower()
+        geo_raw = str(geo or (os_data or {}).get("geometria_excentricidad") or (os_data or {}).get("geometria_plataforma") or (os_data or {}).get("geometria_puntos") or "").strip().lower()
         _tipo_raw = str((os_data or {}).get("tipo_instrumento") or "").lower()
         if not geo_raw:
             if "camion" in _tipo_raw or "ferro" in _tipo_raw or "puente" in _tipo_raw:
@@ -1577,7 +1610,7 @@ class OsPdfGenerator:
                 geo_key = "cuadrada"
         else:
             geo_key = geo_raw
-        n_sec    = int((os_data or {}).get("num_secciones") or (os_data or {}).get("secciones_camionera") or 4)
+        n_sec = self._resolver_secciones_camionera(os_data, exc_rows=exc_rows)
 
         # ── Contenedor exterior ───────────────────────────────────────────────
         c.setFillColor(_BG)
@@ -1738,20 +1771,22 @@ class OsPdfGenerator:
         p3_cx = p3_x + panel_w / 2
 
         tbl_w  = panel_w * 0.90
-        n_show = min(n_sec, 5)   # mostrar max 5 columnas visibles
-        cell_w = tbl_w / (n_show + 0.8)  # ultima celda mas angosta (indicando "...")
+        has_overflow = n_sec > 6
+        n_show = 5 if has_overflow else max(2, min(n_sec, 6))
+        cell_w = tbl_w / (n_show + (0.6 if has_overflow else 0.0))
         cell_h = min(draw_h * 0.45, 20)  # Alto total de la celda para los 3 textos
         tbl_x  = p3_cx - tbl_w / 2
         tbl_y_top = draw_top - pad - (draw_h / 2) + cell_h / 2
 
-        col_labels_top = ["a", "c", "e", "h", "k"]
-        col_labels_bot = ["b", "d", "g", "i", "l"]
+        col_labels_top = ["a", "c", "e", "g", "i", "k"]
+        col_labels_bot = ["b", "d", "f", "h", "j", "l"]
 
         c.setStrokeColor(_DLINE)
         c.setLineWidth(0.5)
 
-        for col in range(n_show + 1):
-            cw_col = cell_w * (0.5 if col == n_show else 1)
+        total_cols = n_show + (1 if has_overflow else 0)
+        for col in range(total_cols):
+            cw_col = cell_w * (0.6 if (has_overflow and col == n_show) else 1.0)
             cx_col = tbl_x + col * cell_w
 
             # Dibujar rectángulo de la sección
@@ -1775,7 +1810,7 @@ class OsPdfGenerator:
                 # Número central (rojo): alineado verticalmente al centro
                 c.setFont("Helvetica-Bold", 5.5)
                 c.setFillColor(_DOT)
-                num_lbl = str(col + 1) if col < n_show - 1 else "N"
+                num_lbl = "N" if (has_overflow and col == n_show - 1) else str(col + 1)
                 c.drawCentredString(cx_center, y_bot_cell + cell_h / 2 - 2, num_lbl)
 
                 # Letra inferior (fuera, -6 pt debajo del piso)
@@ -2173,13 +2208,53 @@ class OsPdfGenerator:
         col_widths = [w * 0.26, w * 0.24, w * 0.25, w * 0.25]
         hdr_h = 14
 
-        # ── Número de filas: len(data) → puntos_excentricidad → 5 ──────────
-        _nf = len(data) or os_data.get("puntos_excentricidad") \
-              or os_data.get("filas_excentricidad") or 5
-        try:
-            n_rows = max(1, min(int(_nf), 10))
-        except (TypeError, ValueError):
-            n_rows = 5
+        # ── Geometría para etiquetas Camionera y conteo exacto ──────────────
+        os_dict = os_data if isinstance(os_data, dict) else {}
+        geo = str(
+            os_dict.get("geometria_excentricidad")
+            or os_dict.get("geometria_plataforma")
+            or os_dict.get("geometria_puntos")
+            or ""
+        ).lower()
+        tipo_ins_low = (
+            (os_dict.get("tipo_instrumento") or
+             os_dict.get("tipo_receptor")    or
+             os_dict.get("tipo_bascula")     or "")
+        ).lower()
+        # Detectar camionera por geometria O por tipo de instrumento
+        _es_camionera = ("camionera" in geo or "ferro" in geo or "puente" in geo or
+                          "camionera" in tipo_ins_low or "ferro" in tipo_ins_low or "puente" in tipo_ins_low)
+
+        data = list(data or [])
+        if _es_camionera:
+            _n_sec_explicit = None
+            for _sk_t in ("excentricidad_secciones", "num_secciones", "secciones_camionera"):
+                try:
+                    _sv_t = int(os_dict.get(_sk_t) or 0)
+                    if _sv_t >= 2:
+                        _n_sec_explicit = _sv_t
+                        break
+                except (TypeError, ValueError):
+                    pass
+            if _n_sec_explicit is None:
+                _n_sec_cand = self._resolver_secciones_camionera(os_dict, exc_rows=data)
+                if _n_sec_cand >= 2 and (len(data) >= 2 or any(os_dict.get(k) for k in ("excentricidad_secciones", "num_secciones", "secciones_camionera"))):
+                    _n_sec_explicit = _n_sec_cand
+            if _n_sec_explicit is not None:
+                n_rows = max(2, min(int(_n_sec_explicit), 10))
+                if len(data) > n_rows:
+                    data = data[:n_rows]
+            elif len(data) >= 2:
+                n_rows = min(len(data), 10)
+            else:
+                n_rows = 4
+        else:
+            _nf = len(data) or os_dict.get("puntos_excentricidad") \
+                  or os_dict.get("filas_excentricidad") or 5
+            try:
+                n_rows = max(1, min(int(_nf), 10))
+            except (TypeError, ValueError):
+                n_rows = 5
 
         # ── Carga de prueba global ──────────────────────────────────────────
         _sf = self._seguro_float
@@ -2244,22 +2319,10 @@ class OsPdfGenerator:
         y -= row_h
 
         # ── Geometría para etiquetas Camionera ───────────────────────────────
-        geo = (os_data.get("geometria_plataforma") or "").lower()
-        tipo_ins_low = (
-            (os_data.get("tipo_instrumento") or
-             os_data.get("tipo_receptor")    or
-             os_data.get("tipo_bascula")     or "")
-        ).lower()
-        # Detectar camionera por geometria O por tipo de instrumento
-        _es_camionera = ("camionera" in geo or "puente" in geo or
-                          "camionera" in tipo_ins_low or "puente" in tipo_ins_low)
         import re as _re
         # Etiquetas según tipo de instrumento
         if _es_camionera:
-            _n_sec = os_data.get("secciones_camionera") or os_data.get("num_secciones") or n_rows
-            try: _n_sec = max(1, int(_n_sec))
-            except Exception: _n_sec = n_rows
-            _POSICIONES_STD = [f"Sección {i+1}" for i in range(max(_n_sec, 10))]
+            _POSICIONES_STD = [f"Sección {i+1}" for i in range(max(n_rows, 10))]
         elif "circular" in geo:
             _POSICIONES_STD = ["Centro", "Norte", "Sur", "Este", "Oeste",
                                "Posición 6", "Posición 7", "Posición 8"]

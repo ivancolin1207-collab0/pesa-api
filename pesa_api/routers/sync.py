@@ -151,6 +151,8 @@ class OSCompleta(BaseModel):
     pts_exactitud:         Optional[int]   = 5
     geometria_puntos:      Optional[str]   = None
     geometria_plataforma:  Optional[str]   = None
+    geometria_excentricidad: Optional[str] = None
+    excentricidad_secciones: Optional[int] = None
     usa_sustitucion:       Optional[bool]  = False
     aplica_sustitucion:    Optional[bool]  = False
     aplica_cargas_sustitucion: Optional[bool] = False
@@ -284,6 +286,10 @@ class PushPayload(BaseModel):
     puntos_exactitud: Optional[int] = None
     geometria_puntos: Optional[str] = None
     geometria_plataforma: Optional[str] = None
+    geometria_excentricidad: Optional[str] = None
+    excentricidad_secciones: Optional[int] = None
+    num_secciones: Optional[int] = None
+    secciones_camionera: Optional[int] = None
     parcial_instrumento: Optional[bool] = False
 
     # Vinculación a catálogo de sucursales (v13)
@@ -1027,10 +1033,38 @@ async def sync_pull(
                                     d["pts_exactitud"] = int(_p_exa)
                                 except Exception:
                                     pass
-                            _geo_v = d.get("geometria_puntos") or dt_obj.get("geometria_puntos") or dt_obj.get("geometria_plataforma") or dt_obj.get("geometria_excentricidad")
+                            _geo_v = (
+                                dt_obj.get("geometria_excentricidad")
+                                or dt_obj.get("geometria_plataforma")
+                                or dt_obj.get("geometria_puntos")
+                                or d.get("geometria_excentricidad")
+                                or d.get("geometria_plataforma")
+                                or d.get("geometria_puntos")
+                            )
                             if _geo_v:
                                 d["geometria_puntos"] = str(_geo_v)
                                 d["geometria_plataforma"] = str(_geo_v)
+                                d["geometria_excentricidad"] = str(_geo_v)
+                            _n_sec_pull = None
+                            for _sk_p in (
+                                dt_obj.get("excentricidad_secciones"),
+                                dt_obj.get("num_secciones"),
+                                dt_obj.get("secciones_camionera"),
+                                d.get("excentricidad_secciones"),
+                                d.get("num_secciones"),
+                                d.get("secciones_camionera"),
+                            ):
+                                try:
+                                    _iv_s = int(_sk_p or 0)
+                                    if _iv_s >= 2:
+                                        _n_sec_pull = _iv_s
+                                        break
+                                except Exception:
+                                    pass
+                            if _n_sec_pull is not None:
+                                d["excentricidad_secciones"] = _n_sec_pull
+                                d["num_secciones"] = _n_sec_pull
+                                d["secciones_camionera"] = _n_sec_pull
                             _sust_dt = (
                                 dt_obj.get("aplica_cargas_sustitucion")
                                 if dt_obj.get("aplica_cargas_sustitucion") is not None
@@ -1680,6 +1714,62 @@ async def sync_push(
             if not _iv_norm_res["es_multi_intervalo"]:
                 _dt_incoming_push["es_multi_intervalo_clear"] = True
 
+        _dt_p = (
+            _dt_incoming_push
+            if isinstance(_dt_incoming_push, dict)
+            else (json.loads(_dt_incoming_push) if isinstance(_dt_incoming_push, str) and _dt_incoming_push.strip().startswith("{") else {})
+        )
+        _geo_push = clean_non_empty_str(
+            payload.geometria_excentricidad
+            or payload.geometria_plataforma
+            or payload.geometria_puntos
+            or (_dt_p.get("geometria_excentricidad") if isinstance(_dt_p, dict) else None)
+            or (_dt_p.get("geometria_plataforma") if isinstance(_dt_p, dict) else None)
+            or (_dt_p.get("geometria_puntos") if isinstance(_dt_p, dict) else None)
+        )
+        _n_sec_push = None
+        for _sk_cand in (
+            payload.excentricidad_secciones,
+            payload.num_secciones,
+            payload.secciones_camionera,
+            _dt_p.get("excentricidad_secciones") if isinstance(_dt_p, dict) else None,
+            _dt_p.get("num_secciones") if isinstance(_dt_p, dict) else None,
+            _dt_p.get("secciones_camionera") if isinstance(_dt_p, dict) else None,
+        ):
+            try:
+                _iv_sc = int(_sk_cand or 0)
+                if _iv_sc >= 2:
+                    _n_sec_push = _iv_sc
+                    break
+            except Exception:
+                pass
+        _is_cam_push = any(
+            k in str(_geo_push or payload.tipo_instrumento or row.get("tipo_instrumento") or "").lower()
+            for k in ("camion", "ferro", "puente")
+        )
+        if _n_sec_push is None and _is_cam_push and len(payload.excentricidad or []) >= 2:
+            _n_sec_push = len(payload.excentricidad)
+
+        if _geo_push or _n_sec_push is not None:
+            _dt_patch_exc = dict(_dt_p) if isinstance(_dt_p, dict) else {}
+            if _geo_push:
+                _dt_patch_exc["geometria_excentricidad"] = _geo_push
+                _dt_patch_exc["geometria_plataforma"] = _geo_push
+                _dt_patch_exc["geometria_puntos"] = _geo_push
+            if _n_sec_push is not None:
+                _dt_patch_exc["excentricidad_secciones"] = _n_sec_push
+                _dt_patch_exc["num_secciones"] = _n_sec_push
+                _dt_patch_exc["secciones_camionera"] = _n_sec_push
+                if _is_cam_push:
+                    if isinstance(_dt_patch_exc.get("excentricidad"), list) and len(_dt_patch_exc["excentricidad"]) > _n_sec_push:
+                        _dt_patch_exc["excentricidad"] = _dt_patch_exc["excentricidad"][:_n_sec_push]
+                    if isinstance(_dt_patch_exc.get("exc_rows"), list) and len(_dt_patch_exc["exc_rows"]) > _n_sec_push:
+                        _dt_patch_exc["exc_rows"] = _dt_patch_exc["exc_rows"][:_n_sec_push]
+            if isinstance(_dt_incoming_push, dict):
+                _dt_incoming_push = _dt_patch_exc
+            elif _dt_incoming_push is None or (isinstance(_dt_incoming_push, str) and (not _dt_incoming_push.strip() or _dt_incoming_push.strip().startswith("{"))):
+                _dt_incoming_push = json.dumps(_dt_patch_exc, ensure_ascii=False)
+
         dt_merged_str = merge_datos_json_never_wipe(
             row.get("datos_tecnicos_json"),
             _dt_incoming_push,
@@ -1692,6 +1782,21 @@ async def sync_push(
                 )
             except Exception as e_dtj:
                 logger.warning("[SYNC PUSH] Error guardando datos_tecnicos_json para %s: %s", payload.folio_os, e_dtj)
+
+        if _geo_push or _n_sec_push is not None:
+            try:
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio SET
+                        geometria_puntos    = COALESCE(NULLIF(TRIM($1), ''), geometria_puntos),
+                        num_secciones       = COALESCE($2, num_secciones),
+                        secciones_camionera = COALESCE($2, secciones_camionera)
+                    WHERE id = $3
+                    """,
+                    _geo_push, _n_sec_push, os_id,
+                )
+            except Exception as e_geo_c:
+                logger.debug("[SYNC PUSH] Columnas geometria/secciones omitidas para %s: %s", payload.folio_os, e_geo_c)
 
         try:
             _dt_p = (
@@ -2137,16 +2242,22 @@ async def _upsert_pruebas(db, os_id: int, payload: PushPayload) -> None:
             """,
             os_id, fila.posicion_id, fila.lectura_inicial, fila.lectura_final,
         )
-    for fila in payload.excentricidad:
+    if payload.excentricidad:
+        max_pid_exc = max(int(fila.posicion_id) for fila in payload.excentricidad)
+        for fila in payload.excentricidad:
+            await db.execute(
+                """
+                INSERT INTO det_excentricidad (id_os, posicion_id, lectura_inicial, lectura_final)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (id_os, posicion_id) DO UPDATE SET
+                    lectura_inicial = EXCLUDED.lectura_inicial,
+                    lectura_final   = EXCLUDED.lectura_final
+                """,
+                os_id, fila.posicion_id, fila.lectura_inicial, fila.lectura_final,
+            )
         await db.execute(
-            """
-            INSERT INTO det_excentricidad (id_os, posicion_id, lectura_inicial, lectura_final)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id_os, posicion_id) DO UPDATE SET
-                lectura_inicial = EXCLUDED.lectura_inicial,
-                lectura_final   = EXCLUDED.lectura_final
-            """,
-            os_id, fila.posicion_id, fila.lectura_inicial, fila.lectura_final,
+            "DELETE FROM det_excentricidad WHERE id_os = $1 AND posicion_id > $2",
+            os_id, max_pid_exc,
         )
     for fila in payload.exactitud:
         await db.execute(

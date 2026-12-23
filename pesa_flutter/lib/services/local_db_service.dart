@@ -67,6 +67,12 @@ class LocalDbService {
       'rep_json',
       'exc_json',
       'exac_json',
+      'excentricidad_secciones',
+      'num_secciones',
+      'secciones_camionera',
+      'geometria_excentricidad',
+      'geometria_plataforma',
+      'geometria_puntos',
       'partidas',
       'celdas_json',
     ]) {
@@ -138,6 +144,12 @@ class LocalDbService {
       'rep_json',
       'exc_json',
       'exac_json',
+      'excentricidad_secciones',
+      'num_secciones',
+      'secciones_camionera',
+      'geometria_excentricidad',
+      'geometria_plataforma',
+      'geometria_puntos',
       'partidas',
       'celdas_json',
       'datos_tecnicos_json',
@@ -376,6 +388,7 @@ class LocalDbService {
       instrumento_division   TEXT,
       secciones_camionera    INTEGER DEFAULT 0,
       num_secciones          INTEGER DEFAULT 0,
+      excentricidad_secciones INTEGER DEFAULT 0,
       firma_tecnico_descargada TEXT,
       pdf_b64_local          TEXT,
       firma_cliente_nombre   TEXT,
@@ -519,6 +532,7 @@ class LocalDbService {
     'instrumento_division': 'TEXT',
     'secciones_camionera': 'INTEGER DEFAULT 0',
     'num_secciones': 'INTEGER DEFAULT 0',
+    'excentricidad_secciones': 'INTEGER DEFAULT 0',
     'geometria_plataforma': 'TEXT',
     'geometria_excentricidad': 'TEXT',
     'unidad_medida': "TEXT DEFAULT 'kg'",
@@ -1509,6 +1523,7 @@ class LocalDbService {
           'puntos_exactitud': _toInt(raw['puntos_exactitud'] ?? raw['pts_exactitud'] ?? raw['filas_exactitud'], 5),
           'geometria_puntos': (raw['geometria_puntos'] ?? raw['geometria_plataforma'] ?? raw['geometria_excentricidad'])?.toString(),
           'geometria_plataforma': (raw['geometria_plataforma'] ?? raw['geometria_puntos'] ?? raw['geometria_excentricidad'])?.toString(),
+          'geometria_excentricidad': (raw['geometria_excentricidad'] ?? raw['geometria_plataforma'] ?? raw['geometria_puntos'])?.toString(),
           'aplica_cargas_sustitucion': (() {
             final prim = raw['aplica_cargas_sustitucion'] ?? raw['aplica_enlaces_sustitucion'];
             if (prim != null) return _toBoolInt(prim) > 0 ? 1 : 0;
@@ -1557,8 +1572,18 @@ class LocalDbService {
             if (!ivInfo.esMulti || ivInfo.intervalos.isEmpty) return null;
             return jsonEncode(ivInfo.intervalos);
           })(),
-          'secciones_camionera':   _toInt(raw['secciones_camionera'] ?? raw['num_celdas_camionera'], 0),
-          'num_secciones':         _toInt(raw['num_secciones'], 0),
+          'secciones_camionera':   (() {
+            final s = _toInt(raw['excentricidad_secciones'] ?? raw['num_secciones'] ?? raw['secciones_camionera'] ?? raw['num_celdas_camionera'], 0);
+            return s >= 2 ? s : _toInt(raw['secciones_camionera'] ?? raw['num_celdas_camionera'], 0);
+          })(),
+          'num_secciones':         (() {
+            final s = _toInt(raw['excentricidad_secciones'] ?? raw['num_secciones'] ?? raw['secciones_camionera'], 0);
+            return s >= 2 ? s : 0;
+          })(),
+          'excentricidad_secciones': (() {
+            final s = _toInt(raw['excentricidad_secciones'] ?? raw['num_secciones'] ?? raw['secciones_camionera'], 0);
+            return s >= 2 ? s : 0;
+          })(),
           'unidad_medida':     raw['unidad_medida']?.toString() ?? 'kg',
           'id_lote':           (raw['id_lote'] ?? raw['lote'])?.toString() ?? '',
           'rango_lote':        raw['rango_lote']?.toString() ?? '',
@@ -1705,10 +1730,17 @@ class LocalDbService {
               if (dtPuntosExac != null && dtPuntosExac > 0) {
                 mapped['puntos_exactitud'] = dtPuntosExac;
               }
-              final dtGeo = (dt['geometria_puntos'] ?? dt['geometria_plataforma'] ?? dt['geometria_excentricidad'])?.toString().trim();
+              final dtGeo = (dt['geometria_excentricidad'] ?? dt['geometria_plataforma'] ?? dt['geometria_puntos'])?.toString().trim();
               if (dtGeo != null && dtGeo.isNotEmpty) {
                 mapped['geometria_puntos'] = dtGeo;
                 mapped['geometria_plataforma'] = dtGeo;
+                mapped['geometria_excentricidad'] = dtGeo;
+              }
+              final dtSec = _toIntOrNull(dt['excentricidad_secciones'] ?? dt['num_secciones'] ?? dt['secciones_camionera']);
+              if (dtSec != null && dtSec >= 2) {
+                mapped['excentricidad_secciones'] = dtSec;
+                mapped['num_secciones'] = dtSec;
+                mapped['secciones_camionera'] = dtSec;
               }
               if (dt['aplica_enlaces_sustitucion'] != null || dt['aplica_sustitucion'] != null || dt['usa_sustitucion'] != null) {
                 final bSust = _toBoolInt(dt['aplica_enlaces_sustitucion'] ?? dt['aplica_sustitucion'] ?? dt['usa_sustitucion']);
@@ -2072,14 +2104,25 @@ class LocalDbService {
       // ── Campos precargados por logística ───────────────────────────────────
       'instrumento_capacidad': data['instrumento_capacidad']?.toString(),
       'instrumento_division':  data['instrumento_division']?.toString(),
-      'secciones_camionera':   _toInt(data['secciones_camionera'] ?? data['num_celdas_camionera'], 0),
-      'num_secciones':         _toInt(data['num_secciones'], 0),
+      'secciones_camionera':   (() {
+        final s = _toInt(data['excentricidad_secciones'] ?? data['num_secciones'] ?? data['secciones_camionera'] ?? data['num_celdas_camionera'], 0);
+        return s >= 2 ? s : _toInt(data['secciones_camionera'] ?? data['num_celdas_camionera'], 0);
+      })(),
+      'num_secciones':         (() {
+        final s = _toInt(data['excentricidad_secciones'] ?? data['num_secciones'] ?? data['secciones_camionera'], 0);
+        return s >= 2 ? s : 0;
+      })(),
+      'excentricidad_secciones': (() {
+        final s = _toInt(data['excentricidad_secciones'] ?? data['num_secciones'] ?? data['secciones_camionera'], 0);
+        return s >= 2 ? s : 0;
+      })(),
       'filas_excentricidad':   _toInt(data['filas_excentricidad'] ?? data['puntos_excentricidad'] ?? data['puntos_apoyo'], 5),
       'puntos_excentricidad':  _toInt(data['puntos_excentricidad'] ?? data['filas_excentricidad'] ?? data['puntos_apoyo'], 5),
       'puntos_exactitud':      _toInt(data['puntos_exactitud'] ?? data['pts_exactitud'] ?? data['filas_exactitud'], 5),
       if ((data['geometria_puntos'] ?? data['geometria_plataforma'] ?? data['geometria_excentricidad']) != null) ...{
         'geometria_puntos': (data['geometria_puntos'] ?? data['geometria_plataforma'] ?? data['geometria_excentricidad']).toString(),
         'geometria_plataforma': (data['geometria_plataforma'] ?? data['geometria_puntos'] ?? data['geometria_excentricidad']).toString(),
+        'geometria_excentricidad': (data['geometria_excentricidad'] ?? data['geometria_plataforma'] ?? data['geometria_puntos']).toString(),
       },
       if (data['aplica_cargas_sustitucion'] != null ||
           data['aplica_enlaces_sustitucion'] != null ||
@@ -3245,11 +3288,31 @@ class LocalDbService {
       if (instrumentData['aplica_excentricidad'] != null) {
         updateMap['aplica_excentricidad'] = _toBoolInt(instrumentData['aplica_excentricidad']);
       }
-      if (instrumentData['num_secciones'] != null) {
-        updateMap['num_secciones'] = _toIntOrNull(instrumentData['num_secciones']);
+      if (instrumentData['excentricidad_secciones'] != null ||
+          instrumentData['num_secciones'] != null ||
+          instrumentData['secciones_camionera'] != null) {
+        final nSecInst = _toIntOrNull(
+          instrumentData['excentricidad_secciones'] ??
+          instrumentData['num_secciones'] ??
+          instrumentData['secciones_camionera'],
+        );
+        if (nSecInst != null && nSecInst >= 2) {
+          updateMap['excentricidad_secciones'] = nSecInst;
+          updateMap['num_secciones'] = nSecInst;
+          updateMap['secciones_camionera'] = nSecInst;
+        }
       }
-      if (instrumentData['secciones_camionera'] != null) {
-        updateMap['secciones_camionera'] = _toIntOrNull(instrumentData['secciones_camionera']);
+      if ((instrumentData['geometria_excentricidad'] ?? instrumentData['geometria_plataforma'] ?? instrumentData['geometria_puntos']) != null) {
+        final gStr = (instrumentData['geometria_excentricidad'] ?? instrumentData['geometria_plataforma'] ?? instrumentData['geometria_puntos']).toString().trim();
+        if (gStr.isNotEmpty) {
+          updateMap['geometria_excentricidad'] = gStr;
+          updateMap['geometria_plataforma'] = gStr;
+          updateMap['geometria_puntos'] = gStr;
+        }
+      }
+      if (instrumentData['datos_tecnicos_json'] != null) {
+        final dtRaw = instrumentData['datos_tecnicos_json'];
+        updateMap['datos_tecnicos_json'] = dtRaw is String ? dtRaw : jsonEncode(dtRaw);
       }
     }
 

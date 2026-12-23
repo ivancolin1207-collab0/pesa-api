@@ -1254,6 +1254,72 @@ class SyncService extends ChangeNotifier {
     return serverOk;
   }
 
+  static Map<String, dynamic> _extractExcGeoMeta(
+    Map<String, dynamic> os,
+    List<dynamic> excList, {
+    String listKey = 'excentricidad',
+  }) {
+    dynamic dtObj = os['datos_tecnicos_json'];
+    if (dtObj is String && dtObj.trim().startsWith('{')) {
+      try {
+        dtObj = jsonDecode(dtObj);
+      } catch (_) {
+        dtObj = null;
+      }
+    }
+    final dtMap = dtObj is Map ? dtObj : const <String, dynamic>{};
+    final geo = (os['geometria_excentricidad'] ??
+            os['geometria_plataforma'] ??
+            os['geometria_puntos'] ??
+            dtMap['geometria_excentricidad'] ??
+            dtMap['geometria_plataforma'] ??
+            dtMap['geometria_puntos'] ??
+            '')
+        .toString()
+        .trim();
+    int? nSec;
+    for (final cand in [
+      os['excentricidad_secciones'],
+      os['num_secciones'],
+      os['secciones_camionera'],
+      dtMap['excentricidad_secciones'],
+      dtMap['num_secciones'],
+      dtMap['secciones_camionera'],
+    ]) {
+      final parsed = int.tryParse('${cand ?? ''}');
+      if (parsed != null && parsed >= 2) {
+        nSec = parsed;
+        break;
+      }
+    }
+    final tipoLow = (os['tipo_instrumento'] ?? dtMap['tipo_instrumento'] ?? '').toString().toLowerCase();
+    final isCam = geo.toLowerCase().contains('camion') ||
+        geo.toLowerCase().contains('ferro') ||
+        geo.toLowerCase().contains('puente') ||
+        tipoLow.contains('camion') ||
+        tipoLow.contains('ferro') ||
+        tipoLow.contains('puente');
+    if (nSec == null && isCam && excList.length >= 2) {
+      nSec = excList.length;
+    }
+    final trimmedExc = (isCam && nSec != null && nSec >= 2 && excList.length > nSec)
+        ? excList.sublist(0, nSec)
+        : excList;
+    return <String, dynamic>{
+      listKey: trimmedExc,
+      if (geo.isNotEmpty) ...{
+        'geometria_excentricidad': geo,
+        'geometria_plataforma': geo,
+        'geometria_puntos': geo,
+      },
+      if (nSec != null && nSec >= 2) ...{
+        'excentricidad_secciones': nSec,
+        'num_secciones': nSec,
+        'secciones_camionera': nSec,
+      },
+    };
+  }
+
   /// Sube UNA orden al servidor. Retorna true si fue confirmada por Render.
   Future<bool> _subirUnaOrden(Map<String, dynamic> os) async {
     final db    = LocalDbService.instance;
@@ -1347,7 +1413,7 @@ class SyncService extends ChangeNotifier {
         })(),
         'factor_sustitucion': os['factor_sustitucion']?.toString(),
         'repetibilidad':     _decodeJson(os['rep_json']),
-        'excentricidad':     _decodeJson(os['exc_json']),
+        ..._extractExcGeoMeta(os, _decodeJson(os['exc_json']), listKey: 'excentricidad'),
         'exactitud':         _decodeJson(os['exac_json']),
         if (_extractCargaPush(os, 'valor_repetibilidad', _decodeJson(os['rep_json']), const ['valor_kg', 'valor', 'carga']) != null)
           'valor_repetibilidad': _extractCargaPush(os, 'valor_repetibilidad', _decodeJson(os['rep_json']), const ['valor_kg', 'valor', 'carga']),
@@ -1895,8 +1961,10 @@ class SyncService extends ChangeNotifier {
         if (os == null) continue;
         final metaEquipo = extraerMetaCorreoOrden(os);
         final ivInfoAsg = extraerIntervalosDeMapa(Map<String, dynamic>.from(os));
+        final excGeoMetaAsg = _extractExcGeoMeta(os, _decodeJson(os['exc_json']), listKey: 'exc_rows');
         final uploadData = <String, dynamic>{
           ...metaEquipo,
+          ...excGeoMetaAsg,
           if (os['ns'] != null) 'ns': os['ns'],
           if (os['ubicacion'] != null) 'ubicacion': os['ubicacion'],
           'es_multi_intervalo': ivInfoAsg.esMulti,
@@ -2107,7 +2175,7 @@ class SyncService extends ChangeNotifier {
             'fecha_creacion_logistica': os['fecha_creacion_logistica'],
             'observaciones': os['observaciones'],
             'rep_rows': _decodeJson(os['rep_json']),
-            'exc_rows': _decodeJson(os['exc_json']),
+            ..._extractExcGeoMeta(os, _decodeJson(os['exc_json']), listKey: 'exc_rows'),
             'exac_rows': _decodeJson(os['exac_json']),
             'firma_tecnico': os['firma_tecnico'],
             'firma_cliente': os['firma_cliente'],

@@ -3099,8 +3099,10 @@ def construir_borrador_desde_os(
 
     forma_exc = _normalizar_forma_exc(
         os_row.get("forma_excentricidad")
+        or os_row.get("geometria_excentricidad")
         or os_row.get("geometria_puntos")
         or dt_json.get("forma_excentricidad")
+        or dt_json.get("geometria_excentricidad")
         or dt_json.get("geometria_plataforma")
         or pdf_meta.get("forma_excentricidad"),
         tipo_inst=tipo_inst_final,

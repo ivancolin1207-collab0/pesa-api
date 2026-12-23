@@ -1,6 +1,7 @@
 // lib/screens/captura_screen.dart — Captura metrológica digital interactiva
 // v4.0: Lógica condicional estricta NOM-010-SCFI-2020 (lookup dual ID+nombre)
 //       DVE dentro de sección Inspección · Precarga completa desde OS backend
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -278,6 +279,7 @@ class _CapturaScreenState extends State<CapturaScreen>
   double? _cargaExcAutoCalculada;
   String _dictamen = 'APTO';
   bool   _saving   = false;
+  Timer? _autoSaveDraftTimer;
   bool   _permitirSalida = false;
   bool   _dataLoaded = false;
   int    _dataVersion = 0;
@@ -692,16 +694,23 @@ class _CapturaScreenState extends State<CapturaScreen>
       _geometriaExcentricidad = getGeometriaPorDefecto(_tipoInstrumento);
     }
 
-    final nSec = _os['num_secciones'] ?? _os['secciones_camionera'];
-    if (nSec != null) {
-      _numSeccionesExc = (nSec is int) ? nSec : int.tryParse(nSec.toString()) ?? 4;
-    } else if (_geometriaExcentricidad == 'Camionera') {
-      _numSeccionesExc = 4;
+    final nSec = _resolverSeccionesDeMapa(
+      _os,
+      excRows: _geometriaExcentricidad == 'Camionera' ? _excRows : null,
+      fallback: 4,
+    );
+    if (_geometriaExcentricidad == 'Camionera') {
+      _numSeccionesExc = nSec;
+    } else if (_parseValidSecciones(_os['excentricidad_secciones'] ?? _os['num_secciones'] ?? _os['secciones_camionera']) != null) {
+      _numSeccionesExc = _parseValidSecciones(_os['excentricidad_secciones'] ?? _os['num_secciones'] ?? _os['secciones_camionera'])!;
     }
     _os['geometria_excentricidad'] = _geometriaExcentricidad;
     _os['geometria_plataforma']    = _geometriaExcentricidad;
+    _os['geometria_puntos']        = _geometriaExcentricidad;
+    _os['excentricidad_secciones'] = _numSeccionesExc;
     _os['num_secciones']           = _numSeccionesExc;
     _os['secciones_camionera']     = _numSeccionesExc;
+    _recortarExcRowsSiCamionera();
 
     // JIA — pueden venir como bool o int (SQLite)
     _jChecked = _asBool(_os['jia_j']);
@@ -841,6 +850,7 @@ class _CapturaScreenState extends State<CapturaScreen>
 
   @override
   void dispose() {
+    _autoSaveDraftTimer?.cancel();
     _tabCtrl.dispose();
     _firmaClienteFocusNode.dispose();
     _obsFocusNode.dispose();
@@ -1027,8 +1037,13 @@ class _CapturaScreenState extends State<CapturaScreen>
           if (draft['dictamen'] != null) {
             _dictamen = draft['dictamen'].toString();
           }
-          if (draft['geometria_excentricidad'] != null || draft['geometria_plataforma'] != null) {
-            final geo = (draft['geometria_excentricidad'] ?? draft['geometria_plataforma']).toString();
+          if (draft['exc_rows'] is List && (draft['exc_rows'] as List).isNotEmpty) {
+            _excRows = (draft['exc_rows'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+          } else if (draft['excentricidad'] is List && (draft['excentricidad'] as List).isNotEmpty) {
+            _excRows = (draft['excentricidad'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+          }
+          if (draft['geometria_excentricidad'] != null || draft['geometria_plataforma'] != null || draft['geometria_puntos'] != null) {
+            final geo = (draft['geometria_excentricidad'] ?? draft['geometria_plataforma'] ?? draft['geometria_puntos']).toString();
             if (geo.isNotEmpty) {
               final g = geo.toLowerCase();
               if (g.contains('camion') || g.contains('ferro') || g.contains('puente')) {
@@ -1040,19 +1055,21 @@ class _CapturaScreenState extends State<CapturaScreen>
               }
               _os['geometria_excentricidad'] = _geometriaExcentricidad;
               _os['geometria_plataforma'] = _geometriaExcentricidad;
+              _os['geometria_puntos'] = _geometriaExcentricidad;
             }
           }
-          if (draft['num_secciones'] != null || draft['secciones_camionera'] != null) {
-            _numSeccionesExc = int.tryParse((draft['num_secciones'] ?? draft['secciones_camionera']).toString()) ?? _numSeccionesExc;
-            _os['num_secciones'] = _numSeccionesExc;
-            _os['secciones_camionera'] = _numSeccionesExc;
-          }
+          _numSeccionesExc = _resolverSeccionesDeMapa(
+            draft,
+            excRows: _geometriaExcentricidad == 'Camionera' ? _excRows : null,
+            fallback: _parseValidSecciones(_numSeccionesExc) ?? 4,
+          );
+          _os['excentricidad_secciones'] = _numSeccionesExc;
+          _os['num_secciones'] = _numSeccionesExc;
+          _os['secciones_camionera'] = _numSeccionesExc;
+          _recortarExcRowsSiCamionera();
 
           if (draft['rep_rows'] is List && (draft['rep_rows'] as List).isNotEmpty) {
             _repRows = (draft['rep_rows'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          }
-          if (draft['exc_rows'] is List && (draft['exc_rows'] as List).isNotEmpty) {
-            _excRows = (draft['exc_rows'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
           }
           if (draft['exac_rows'] is List && (draft['exac_rows'] as List).isNotEmpty) {
             _exacRows = (draft['exac_rows'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -1073,6 +1090,8 @@ class _CapturaScreenState extends State<CapturaScreen>
           'tipo_instrumento', 'alcance_max', 'div_minima',
           'instrumento_capacidad', 'instrumento_division',
           'aplica_excentricidad', 'usa_sustitucion', 'datos_tecnicos_json',
+          'geometria_excentricidad', 'geometria_plataforma', 'geometria_puntos',
+          'excentricidad_secciones', 'num_secciones', 'secciones_camionera',
         };
         setState(() {
           for (final k in saved.keys) {
@@ -1080,6 +1099,27 @@ class _CapturaScreenState extends State<CapturaScreen>
               _os[k] = saved[k];
             }
           }
+          try {
+            final dtRawS = saved['datos_tecnicos_json'];
+            final dtMapS = dtRawS is Map
+                ? Map<String, dynamic>.from(dtRawS)
+                : (dtRawS is String && dtRawS.trim().startsWith('{')
+                    ? Map<String, dynamic>.from(jsonDecode(dtRawS) as Map)
+                    : const <String, dynamic>{});
+            for (final sk in const [
+              'geometria_excentricidad',
+              'geometria_plataforma',
+              'geometria_puntos',
+              'excentricidad_secciones',
+              'num_secciones',
+              'secciones_camionera',
+            ]) {
+              if ((_os[sk] == null || _os[sk].toString().trim().isEmpty || _os[sk] == 0) &&
+                  dtMapS[sk] != null && dtMapS[sk].toString().trim().isNotEmpty && dtMapS[sk] != 0) {
+                _os[sk] = dtMapS[sk];
+              }
+            }
+          } catch (_) {}
           if (saved['unidad_medida'] != null && saved['unidad_medida'].toString().isNotEmpty) {
             _unidadMedida = saved['unidad_medida'].toString();
             _os['unidad_medida'] = _unidadMedida;
@@ -1094,6 +1134,7 @@ class _CapturaScreenState extends State<CapturaScreen>
               _exacRows = (_jsonSafe(saved['exac_json']) as List).cast<Map<String, dynamic>>();
           } catch (_) {}
           _precargaCampos();
+          _recortarExcRowsSiCamionera();
         });
       }
     }
@@ -1281,9 +1322,12 @@ class _CapturaScreenState extends State<CapturaScreen>
     _cargaRepAutoCalculada = cargaRepNum;
 
     // 2. Excentricidad (>= 1/3 Cap. Máx): colocar en campo Carga de Prueba SOLO si no ha sido editada activamente
-    final nSecRaw = _os['num_secciones'] ?? _os['secciones'] ?? _os['num_secciones_camionera'];
-    final nSec = (nSecRaw is int) ? nSecRaw : int.tryParse(nSecRaw?.toString() ?? '') ?? 4;
-    final isCam = (_tipoInstrumento ?? '').toLowerCase().contains('camion') || (_tipoInstrumento ?? '').toLowerCase().contains('ferro');
+    final nSec = _parseValidSecciones(_numSeccionesExc) ??
+        _resolverSeccionesDeMapa(_os, excRows: _excRows, fallback: 4);
+    final isCam = _geometriaExcentricidad == 'Camionera' ||
+        (_tipoInstrumento ?? '').toLowerCase().contains('camion') ||
+        (_tipoInstrumento ?? '').toLowerCase().contains('ferro') ||
+        (_tipoInstrumento ?? '').toLowerCase().contains('puente');
     final numPos = isCam ? nSec.clamp(2, 50) : 5;
 
     final bool excYaEditada = _excRows.any((r) =>
@@ -1815,11 +1859,13 @@ class _CapturaScreenState extends State<CapturaScreen>
                 _geometriaExcentricidad = getGeometriaPorDefecto(v);
                 _os['geometria_excentricidad'] = _geometriaExcentricidad;
                 _os['geometria_plataforma']    = _geometriaExcentricidad;
+                _os['geometria_puntos']        = _geometriaExcentricidad;
                 if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc < 2) {
                   _numSeccionesExc = 4;
                 }
-                _os['num_secciones']       = _numSeccionesExc;
-                _os['secciones_camionera'] = _numSeccionesExc;
+                _os['excentricidad_secciones'] = _numSeccionesExc;
+                _os['num_secciones']           = _numSeccionesExc;
+                _os['secciones_camionera']     = _numSeccionesExc;
 
                 if (_aplExc) {
                   final numPos = _geometriaExcentricidad == 'Camionera' ? _numSeccionesExc.clamp(2, 50) : 5;
@@ -2511,11 +2557,13 @@ class _CapturaScreenState extends State<CapturaScreen>
                     _geometriaExcentricidad = getGeometriaPorDefecto(_tipoInstrumento);
                     _os['geometria_excentricidad'] = _geometriaExcentricidad;
                     _os['geometria_plataforma']    = _geometriaExcentricidad;
+                    _os['geometria_puntos']        = _geometriaExcentricidad;
                     if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc < 2) {
                       _numSeccionesExc = 4;
                     }
-                    _os['num_secciones']       = _numSeccionesExc;
-                    _os['secciones_camionera'] = _numSeccionesExc;
+                    _os['excentricidad_secciones'] = _numSeccionesExc;
+                    _os['num_secciones']           = _numSeccionesExc;
+                    _os['secciones_camionera']     = _numSeccionesExc;
                     final numPos = _geometriaExcentricidad == 'Camionera' ? _numSeccionesExc.clamp(2, 50) : 5;
                     if (_excRows.isEmpty) {
                       _excRows = List.generate(numPos, (i) => {
@@ -2564,6 +2612,7 @@ class _CapturaScreenState extends State<CapturaScreen>
                 _geometriaExcentricidad = geo;
                 _os['geometria_excentricidad'] = geo;
                 _os['geometria_plataforma']    = geo;
+                _os['geometria_puntos']        = geo;
                 final gLow = geo.toLowerCase();
                 if (gLow.contains('plataforma') || gLow.contains('camion')) {
                   _aplExcOverride = true;
@@ -2572,17 +2621,23 @@ class _CapturaScreenState extends State<CapturaScreen>
                   _os['tipo_no_aplica_exc'] = null;
                 }
               });
+              _programarAutoGuardadoBorrador();
             },
             onNumSeccionesChanged: (sec) {
               setState(() {
-                _numSeccionesExc = sec;
-                _os['num_secciones']       = sec;
-                _os['secciones_camionera'] = sec;
+                _numSeccionesExc = sec.clamp(2, 50);
+                _os['excentricidad_secciones'] = _numSeccionesExc;
+                _os['num_secciones']           = _numSeccionesExc;
+                _os['secciones_camionera']     = _numSeccionesExc;
+                _recortarExcRowsSiCamionera();
               });
+              _programarAutoGuardadoBorrador();
             },
             onChanged: (r) {
-              _excRows = r;
+              _excRows = List<Map<String, dynamic>>.from(r);
+              _recortarExcRowsSiCamionera();
               _sincronizarNotaMaxPrimaObservaciones();
+              _programarAutoGuardadoBorrador();
             },
           ),
           Padding(
@@ -2971,8 +3026,11 @@ class _CapturaScreenState extends State<CapturaScreen>
     _os['puntos_apoyo']          = _puntosApoyo;
     _os['geometria_excentricidad'] = _geometriaExcentricidad;
     _os['geometria_plataforma']    = _geometriaExcentricidad;
+    _os['geometria_puntos']        = _geometriaExcentricidad;
+    _os['excentricidad_secciones'] = _numSeccionesExc;
     _os['num_secciones']           = _numSeccionesExc;
     _os['secciones_camionera']     = _numSeccionesExc;
+    _recortarExcRowsSiCamionera();
     _os['unidad_medida']         = _unidadMedida;
     _os['capacidad_max']         = _capMaxCtrl.text.trim();
     _os['division_minima']       = divNorm;
@@ -3089,8 +3147,72 @@ class _CapturaScreenState extends State<CapturaScreen>
     );
   }
 
+  int? _parseValidSecciones(dynamic v) {
+    if (v == null) return null;
+    final parsed = v is int ? v : int.tryParse(v.toString().trim());
+    if (parsed == null || parsed < 2 || parsed > 50) return null;
+    return parsed;
+  }
+
+  int _resolverSeccionesDeMapa(
+    Map<String, dynamic> src, {
+    List<Map<String, dynamic>>? excRows,
+    int fallback = 4,
+  }) {
+    Map<String, dynamic> dtMap = const {};
+    final rawDt = src['datos_tecnicos_json'];
+    if (rawDt is Map) {
+      dtMap = Map<String, dynamic>.from(rawDt);
+    } else if (rawDt is String && rawDt.trim().startsWith('{')) {
+      try {
+        final dec = jsonDecode(rawDt);
+        if (dec is Map) dtMap = Map<String, dynamic>.from(dec);
+      } catch (_) {}
+    }
+    for (final m in [src, dtMap]) {
+      for (final k in const ['excentricidad_secciones', 'num_secciones', 'secciones_camionera']) {
+        final parsed = _parseValidSecciones(m[k]);
+        if (parsed != null) return parsed;
+      }
+    }
+    if (excRows != null && excRows.length >= 2) {
+      return excRows.length.clamp(2, 50);
+    }
+    final candList = src['exc_rows'] ?? src['excentricidad'] ?? dtMap['exc_rows'] ?? dtMap['excentricidad'];
+    if (candList is List && candList.length >= 2) {
+      return candList.length.clamp(2, 50);
+    }
+    return fallback.clamp(2, 50);
+  }
+
+  List<Map<String, dynamic>> _excRowsActivas() {
+    if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc >= 2) {
+      if (_excRows.length > _numSeccionesExc) {
+        return _excRows.sublist(0, _numSeccionesExc).map((e) => Map<String, dynamic>.from(e)).toList();
+      }
+    }
+    return _excRows.map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  void _recortarExcRowsSiCamionera() {
+    if (_geometriaExcentricidad == 'Camionera' && _numSeccionesExc >= 2 && _excRows.length > _numSeccionesExc) {
+      _excRows = _excRows.sublist(0, _numSeccionesExc);
+    }
+  }
+
+  void _programarAutoGuardadoBorrador() {
+    _autoSaveDraftTimer?.cancel();
+    _autoSaveDraftTimer = Timer(const Duration(milliseconds: 600), () {
+      if (!mounted || _saving) return;
+      _guardarBorrador(mostrarSnackbar: false);
+    });
+  }
+
   Future<void> _guardarBorrador({bool mostrarSnackbar = true}) async {
+    _autoSaveDraftTimer?.cancel();
     _guardarDatosInstrumento();
+    final excActivas = _excRowsActivas();
+    _excRows = excActivas;
     final rules = _rules;
     final folio = (_os['folio_os'] ?? widget.osData['folio_os'] ?? widget.osId.toString()).toString().trim();
     setState(() => _saving = true);
@@ -3124,6 +3246,8 @@ class _CapturaScreenState extends State<CapturaScreen>
         'puntos_apoyo':          _puntosApoyo,
         'geometria_excentricidad': _geometriaExcentricidad,
         'geometria_plataforma':    _geometriaExcentricidad,
+        'geometria_puntos':        _geometriaExcentricidad,
+        'excentricidad_secciones': _numSeccionesExc,
         'num_secciones':           _numSeccionesExc,
         'secciones_camionera':     _numSeccionesExc,
         'unidad_medida':         _unidadMedida,
@@ -3152,7 +3276,8 @@ class _CapturaScreenState extends State<CapturaScreen>
         'masa_patron':           _masaPatronCtrl.text.trim(),
         'factor_sustitucion':    _factorSustCtrl.text.trim(),
         'rep_rows':              _repRows,
-        'exc_rows':              _excRows,
+        'exc_rows':              excActivas,
+        'excentricidad':         excActivas,
         'exac_rows':             _exacRows,
         'es_multi_intervalo':    _esMultiIntervalo,
         'intervalos':            _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
@@ -3162,12 +3287,32 @@ class _CapturaScreenState extends State<CapturaScreen>
         'dictamen':              _dictamen,
       };
 
+      // Asegurar también persistencia en datos_tecnicos_json de ordenes_servicio
+      Map<String, dynamic> dtMergeBorrador = <String, dynamic>{};
+      final rawDtCur = _os['datos_tecnicos_json'];
+      if (rawDtCur is Map) {
+        dtMergeBorrador = Map<String, dynamic>.from(rawDtCur);
+      } else if (rawDtCur is String && rawDtCur.trim().startsWith('{')) {
+        try {
+          dtMergeBorrador = Map<String, dynamic>.from(jsonDecode(rawDtCur) as Map);
+        } catch (_) {}
+      }
+      dtMergeBorrador['geometria_excentricidad'] = _geometriaExcentricidad;
+      dtMergeBorrador['geometria_plataforma']    = _geometriaExcentricidad;
+      dtMergeBorrador['geometria_puntos']        = _geometriaExcentricidad;
+      dtMergeBorrador['excentricidad_secciones'] = _numSeccionesExc;
+      dtMergeBorrador['num_secciones']           = _numSeccionesExc;
+      dtMergeBorrador['secciones_camionera']     = _numSeccionesExc;
+      dtMergeBorrador['exc_rows']                = excActivas;
+      dtMergeBorrador['excentricidad']           = excActivas;
+      _os['datos_tecnicos_json'] = jsonEncode(dtMergeBorrador);
+
       await LocalDbService.instance.saveDraft(folio, draftMap);
 
       await LocalDbService.instance.saveLecturas(
         localId:              widget.osId,
         repRows:              _repRows,
-        excRows:              _excRows,
+        excRows:              excActivas,
         exacRows:             _exacRows,
         observaciones:        _obsCtrl.text.trim(),
         firmaClienteNombre:   _firmaClienteNombreCtrl.text.trim(),
@@ -3372,8 +3517,9 @@ class _CapturaScreenState extends State<CapturaScreen>
       }
       return null;
     }
+    final excActivasPreview = _excRowsActivas();
     final double? _cargaRepEff = _extractCargaPos(_repRows, const ['valor_kg', 'valor', 'carga']);
-    final double? _cargaExcEff = _aplExc ? _extractCargaPos(_excRows, const ['carga', 'carga_kg', 'carga_conocida']) : null;
+    final double? _cargaExcEff = _aplExc ? _extractCargaPos(excActivasPreview, const ['carga', 'carga_kg', 'carga_conocida']) : null;
 
     if (!mounted) return;
     final extraPayload = <String, dynamic>{
@@ -3389,7 +3535,8 @@ class _CapturaScreenState extends State<CapturaScreen>
       'fecha':                 fechaActual,
       'fecha_servicio':        fechaActual,
       'rep_rows':              _repRows,
-      'exc_rows':              _excRows,
+      'exc_rows':              excActivasPreview,
+      'excentricidad':         excActivasPreview,
       'exac_rows':             _exacRows,
       if (_cargaRepEff != null) 'valor_repetibilidad': _cargaRepEff,
       if (_cargaExcEff != null) ...{
@@ -3454,6 +3601,8 @@ class _CapturaScreenState extends State<CapturaScreen>
       'puntos_apoyo':          _puntosApoyo,
       'geometria_excentricidad': _geometriaExcentricidad,
       'geometria_plataforma':    _geometriaExcentricidad,
+      'geometria_puntos':        _geometriaExcentricidad,
+      'excentricidad_secciones': _numSeccionesExc,
       'num_secciones':           _numSeccionesExc,
       'secciones_camionera':     _numSeccionesExc,
       'aplica_excentricidad':  _aplExc,
@@ -3528,7 +3677,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       previewBytes = await PdfService.instance.buildPdfBytes(
         osData: Map<String, dynamic>.from(extraPayload),
         repRows: _repRows,
-        excRows: _excRows,
+        excRows: excActivasPreview,
         exacRows: _exacRows,
         firmaTecBase64: firmaTecPreview,
         firmaCliBase64: null,
@@ -3609,10 +3758,11 @@ class _CapturaScreenState extends State<CapturaScreen>
       firmaTec ??= (_os['firma_tecnico'] ?? _os['firma_tecnico_b64'] ?? '').toString().trim();
       if (firmaTec.length <= 50) firmaTec = null;
 
+      final excActivasPend = _excRowsActivas();
       await LocalDbService.instance.saveLecturas(
         localId: widget.osId,
         repRows: _repRows,
-        excRows: _excRows,
+        excRows: excActivasPend,
         exacRows: _exacRows,
         observaciones: _obsCtrl.text.trim(),
         dictamen: _dictamen,
@@ -3631,7 +3781,7 @@ class _CapturaScreenState extends State<CapturaScreen>
         return null;
       }
       final double? cargaRepEff = _extractCargaLista(_repRows, const ['valor_kg', 'valor', 'carga']);
-      final double? cargaExcEff = _aplExc ? _extractCargaLista(_excRows, const ['carga', 'carga_kg', 'carga_conocida']) : null;
+      final double? cargaExcEff = _aplExc ? _extractCargaLista(excActivasPend, const ['carga', 'carga_kg', 'carga_conocida']) : null;
 
       final datosTecnicos = <String, dynamic>{
         'marca': _marcaCtrl.text.trim(),
@@ -3642,6 +3792,12 @@ class _CapturaScreenState extends State<CapturaScreen>
         'tipo_instrumento': _tipoInstrumentoEfectivo,
         'funcionamiento': _funcionamiento,
         'puntos_apoyo': _puntosApoyo,
+        'geometria_excentricidad': _geometriaExcentricidad,
+        'geometria_plataforma': _geometriaExcentricidad,
+        'geometria_puntos': _geometriaExcentricidad,
+        'excentricidad_secciones': _numSeccionesExc,
+        'num_secciones': _numSeccionesExc,
+        'secciones_camionera': _numSeccionesExc,
         'unidad_medida': _unidadMedida,
         'capacidad_max': _capMaxCtrl.text.trim(),
         'division_minima': formatearDivisionMinima(_divMinCtrl.text.trim()),
@@ -3672,7 +3828,8 @@ class _CapturaScreenState extends State<CapturaScreen>
         'jia_i': _iEf,
         'jia_a': _aEf,
         'rep_rows': _repRows,
-        'exc_rows': _excRows,
+        'exc_rows': excActivasPend,
+        'excentricidad': excActivasPend,
         'exac_rows': _exacRows,
         'dictamen': _dictamen,
       };
@@ -3684,6 +3841,14 @@ class _CapturaScreenState extends State<CapturaScreen>
         'id_equipo': _idEquipoCtrl.text.trim(),
         'ubicacion': _ubicCtrl.text.trim(),
         'tipo_instrumento': _tipoInstrumentoEfectivo,
+        'funcionamiento': _funcionamiento,
+        'puntos_apoyo': _puntosApoyo,
+        'geometria_excentricidad': _geometriaExcentricidad,
+        'geometria_plataforma': _geometriaExcentricidad,
+        'geometria_puntos': _geometriaExcentricidad,
+        'excentricidad_secciones': _numSeccionesExc,
+        'num_secciones': _numSeccionesExc,
+        'secciones_camionera': _numSeccionesExc,
         'alcance_max': double.tryParse(_capMaxCtrl.text.replaceAll(',', '.')),
         'div_minima': double.tryParse(_divMinCtrl.text.replaceAll(',', '.')),
         'unidad_medida': _unidadMedida,
@@ -3703,10 +3868,10 @@ class _CapturaScreenState extends State<CapturaScreen>
         'numero_dve': _numeroDveEf,
         'observaciones': _obsCtrl.text.trim(),
         'repetibilidad': _repRows,
-        'excentricidad': _excRows,
+        'excentricidad': excActivasPend,
         'exactitud': _exacRows,
         'rep_json': jsonEncode(_repRows),
-        'exc_json': jsonEncode(_excRows),
+        'exc_json': jsonEncode(excActivasPend),
         'exac_json': jsonEncode(_exacRows),
         'datos_tecnicos_json': datosTecnicos,
         if (firmaTec != null) 'firma_tecnico': firmaTec,

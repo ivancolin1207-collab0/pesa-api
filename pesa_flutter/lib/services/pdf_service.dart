@@ -899,7 +899,7 @@ class PdfService {
             children: [
               _buildExactitudTable(exacRows, osData, divMin),
               pw.SizedBox(height: 5),
-              _buildDiagrama3Paneles(osData, geo, aplicaExcentricidad: aplExc),
+              _buildDiagrama3Paneles(osData, geo, aplicaExcentricidad: aplExc, excRows: excRows),
             ],
           ),
         ),
@@ -1090,6 +1090,30 @@ class PdfService {
     ]);
   }
 
+  int _resolverSeccionesCamioneraPdf(
+      Map<String, dynamic> os, List<Map<String, dynamic>> rows) {
+    Map<String, dynamic> dtMap = const {};
+    final rawDt = os['datos_tecnicos_json'];
+    if (rawDt is Map) {
+      dtMap = Map<String, dynamic>.from(rawDt);
+    } else if (rawDt is String && rawDt.trim().startsWith('{')) {
+      try {
+        final dec = jsonDecode(rawDt);
+        if (dec is Map) dtMap = Map<String, dynamic>.from(dec);
+      } catch (_) {}
+    }
+    for (final src in [os, dtMap]) {
+      for (final k in const ['excentricidad_secciones', 'num_secciones', 'secciones_camionera']) {
+        final parsed = int.tryParse('${src[k] ?? ''}');
+        if (parsed != null && parsed >= 2) {
+          return parsed.clamp(2, 50);
+        }
+      }
+    }
+    if (rows.length >= 2) return rows.length.clamp(2, 50);
+    return 4;
+  }
+
   // ══════════════════════════════════════════════════════════════════════════
   // EXCENTRICIDAD — 4 columnas: POSICION | L. INICIAL | L. FINAL | ERROR
   // ══════════════════════════════════════════════════════════════════════════
@@ -1097,7 +1121,9 @@ class PdfService {
       List<Map<String, dynamic>> rows, Map<String, dynamic> os, int dec) {
     final rawGeo = (_s(os, 'geometria_excentricidad', '').isNotEmpty)
         ? _s(os, 'geometria_excentricidad', '')
-        : _s(os, 'geometria_plataforma', '');
+        : (_s(os, 'geometria_plataforma', '').isNotEmpty
+            ? _s(os, 'geometria_plataforma', '')
+            : _s(os, 'geometria_puntos', ''));
     final tipo = _s(os, 'tipo_instrumento', '').toLowerCase();
     final effectiveGeo = rawGeo.isNotEmpty
         ? rawGeo.toLowerCase().trim()
@@ -1105,16 +1131,13 @@ class PdfService {
 
     final bool isCam = effectiveGeo.contains('camion') ||
         effectiveGeo.contains('ferro') ||
+        effectiveGeo.contains('puente') ||
         tipo.contains('camion') ||
         tipo.contains('puente') ||
         tipo.contains('ferro');
     final bool isCirc = !isCam && (effectiveGeo.contains('circ') || tipo.contains('circ'));
 
-    int nSec = int.tryParse(os['num_secciones']?.toString() ?? '') ??
-               int.tryParse(os['secciones_camionera']?.toString() ?? '') ??
-               int.tryParse(os['filas_excentricidad']?.toString() ?? '') ??
-               (rows.length >= 2 ? rows.length : 4);
-    if (nSec <= 0) nSec = 4;
+    final int nSec = _resolverSeccionesCamioneraPdf(os, rows);
 
     List<String> labels;
     if (isCam) {
@@ -1126,6 +1149,9 @@ class PdfService {
     }
 
     final display = List<Map<String, dynamic>>.from(rows);
+    if (display.length > labels.length) {
+      display.removeRange(labels.length, display.length);
+    }
     while (display.length < labels.length) display.add({});
     final u = (os['unidad_medida'] ?? 'kg').toString().trim().isNotEmpty
         ? (os['unidad_medida'] ?? 'kg').toString().trim() : 'kg';
@@ -1701,30 +1727,41 @@ class PdfService {
     return fallbackLen > 0 ? fallbackLen : 6;
   }
 
-  pw.Widget _buildDiagrama3Paneles(Map<String, dynamic> os, String geo, {bool? aplicaExcentricidad}) {
+  pw.Widget _buildDiagrama3Paneles(
+    Map<String, dynamic> os,
+    String geo, {
+    bool? aplicaExcentricidad,
+    List<Map<String, dynamic>> excRows = const [],
+  }) {
     final bool aplExc = aplicaExcentricidad ?? _parseBool(os['aplica_excentricidad']);
     final tipo = _s(os, 'tipo_instrumento', '').toLowerCase();
     final rawGeo = (_s(os, 'geometria_excentricidad', '').isNotEmpty)
         ? _s(os, 'geometria_excentricidad', '')
         : (_s(os, 'geometria_plataforma', '').isNotEmpty
             ? _s(os, 'geometria_plataforma', '')
-            : geo);
+            : (_s(os, 'geometria_puntos', '').isNotEmpty
+                ? _s(os, 'geometria_puntos', '')
+                : geo));
     final g = rawGeo.toLowerCase().trim();
 
     // Regla estricta: si aplicaExcentricidad == false, NUNCA marcar con X ninguna casilla
     final bool isCam = aplExc && (g.contains('camion') ||
         g.contains('ferro') ||
+        g.contains('puente') ||
         tipo.contains('camion') ||
         tipo.contains('puente') ||
         tipo.contains('ferro'));
     final bool isCirc = aplExc && !isCam && (g.contains('circ') || tipo.contains('circ'));
     final bool isPlat = aplExc && !isCam && !isCirc && !g.contains('libre');
 
-    int nSec = int.tryParse(os['num_secciones']?.toString() ?? '') ??
-               int.tryParse(os['secciones_camionera']?.toString() ?? '') ??
-               int.tryParse(os['filas_excentricidad']?.toString() ?? '') ??
-               (os['exc_rows'] is List && (os['exc_rows'] as List).isNotEmpty ? (os['exc_rows'] as List).length : 4);
-    if (nSec <= 0) nSec = 4;
+    final rowsCand = excRows.isNotEmpty
+        ? excRows
+        : ((os['exc_rows'] is List)
+            ? (os['exc_rows'] as List).whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+            : ((os['excentricidad'] is List)
+                ? (os['excentricidad'] as List).whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+                : const <Map<String, dynamic>>[]));
+    final int nSec = _resolverSeccionesCamioneraPdf(os, rowsCand);
 
     // Posiciones de puntos como fracciones de ancho/alto (para Stack overlay)
     // Panel Plataforma: 1 Centro, 2 Sup-Izq, 3 Sup-Der, 4 Inf-Der, 5 Inf-Izq

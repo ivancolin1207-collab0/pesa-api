@@ -629,6 +629,10 @@ def _build_os_data_for_regen(
             "peso_sustituto",
             "geometria_plataforma",
             "geometria_excentricidad",
+            "geometria_puntos",
+            "excentricidad_secciones",
+            "num_secciones",
+            "secciones_camionera",
             "clase_exactitud",
             "tipo_servicio",
             "tipo_servicio_nombre",
@@ -673,8 +677,11 @@ def _build_os_data_for_regen(
                 merged[key] = dtj[key]
         if isinstance(dtj.get("repetibilidad"), list):
             rep = list(dtj["repetibilidad"])
-        if isinstance(dtj.get("excentricidad"), list):
-            exc = list(dtj["excentricidad"])
+        for exc_k in ("excentricidad", "exc_rows"):
+            cand_exc = dtj.get(exc_k)
+            if isinstance(cand_exc, list) and cand_exc:
+                exc = list(cand_exc)
+                break
         for ex_k in (
             "exactitud_sustitucion",
             "cargas_sustitucion",
@@ -776,7 +783,24 @@ def regenerar_pdf_en_memoria_solo_lectura(
 
     merged, dt_rep, dt_exc, dt_exac = _build_os_data_for_regen(os_row, vault_backup=vault_backup)
     rep_use = list(rep) if rep else dt_rep
-    exc_use = list(exc) if exc else dt_exc
+    _geo_r = str(merged.get("geometria_excentricidad") or merged.get("geometria_plataforma") or merged.get("geometria_puntos") or "").lower()
+    _ti_r = str(merged.get("tipo_instrumento") or "").lower()
+    _is_cam_r = any(k in _geo_r or k in _ti_r for k in ("camion", "ferro", "puente"))
+    _n_sec_r = None
+    for _sk in ("excentricidad_secciones", "num_secciones", "secciones_camionera"):
+        try:
+            _sv = int(merged.get(_sk) or 0)
+            if _sv >= 2:
+                _n_sec_r = _sv
+                break
+        except (TypeError, ValueError):
+            pass
+    if dt_exc and _is_cam_r and _n_sec_r and len(dt_exc) == _n_sec_r:
+        exc_use = list(dt_exc)
+    else:
+        exc_use = list(exc) if exc else dt_exc
+    if _is_cam_r and _n_sec_r and len(exc_use) > _n_sec_r:
+        exc_use = exc_use[:_n_sec_r]
     try:
         from services.os_pdf_generator import _fila_tiene_sustitucion
     except Exception:

@@ -567,6 +567,7 @@ def _inferir_forma_excentricidad(datos: Dict[str, Any], exc_rows: List[Dict[str,
     """Devuelve `(forma_key, etiqueta)` en ('rectangular', 'circular', 'camionera')."""
     raw = " ".join([
         str(datos.get("forma_excentricidad") or ""),
+        str(datos.get("geometria_excentricidad") or ""),
         str(datos.get("geometria_plataforma") or ""),
         str(datos.get("geometria_puntos") or ""),
         str(datos.get("tipo_instrumento") or ""),
@@ -2330,6 +2331,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
         block_h = max(25 * mm, y - end_left_y)
         forma_key, forma_etiq = _inferir_forma_excentricidad(datos, exc_pts)
+        _num_pos_diag = len(exc_pts) or _int_opt(
+            datos.get("excentricidad_secciones") or datos.get("num_secciones") or datos.get("secciones_camionera")
+        ) or 5
         _draw_receptor_diagram(
             c,
             right_x,
@@ -2338,7 +2342,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             block_h,
             forma_key,
             forma_etiq,
-            num_pos=len(exc_pts) or 5,
+            num_pos=_num_pos_diag,
         )
         y = min(end_left_y, y - block_h) - 6.5
     else:

@@ -126,12 +126,20 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
         _excOtroCtrl.text.trim() != extOtro) {
       _excOtroCtrl.text = extOtro;
     }
-    // Si la geometría del padre cambió explícitamente y es distinta a la actual
-    if (widget.geometria != null && widget.geometria != oldWidget.geometria) {
-      final norm = _normalizarGeometria(widget.geometria, widget.tipoInstrumento);
-      if (norm != _geometriaActual) {
-        _geometriaActual = norm;
+    // Si el número de secciones o geometría del padre cambió explícitamente
+    final geoChanged = widget.geometria != null && widget.geometria != oldWidget.geometria;
+    final secChanged = widget.numSecciones != oldWidget.numSecciones &&
+        widget.numSecciones != null &&
+        widget.numSecciones! >= 2 &&
+        widget.numSecciones != _numPos;
+    if (geoChanged || secChanged) {
+      if (geoChanged) {
+        _geometriaActual = _normalizarGeometria(widget.geometria, widget.tipoInstrumento);
         _determinarPosiciones();
+        _ajustarControladores();
+      } else if (secChanged && _isCamioneraOrFerro) {
+        _numPos = widget.numSecciones!.clamp(2, 50);
+        _posLabels = List.generate(_numPos, (i) => 'Sección ${i + 1}');
         _ajustarControladores();
       }
     }
@@ -194,10 +202,12 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
 
   void _determinarPosiciones() {
     if (_isCamioneraOrFerro) {
-      int sec = widget.numSecciones ?? 0;
-      if (sec <= 0 && widget.rows.length >= 2) sec = widget.rows.length;
-      if (sec <= 0 && widget.numCeldas > 0) sec = widget.numCeldas ~/ 2;
-      if (sec < 4) sec = 4; // Por defecto exactamente 4 secciones
+      int sec = (widget.numSecciones != null && widget.numSecciones! >= 2)
+          ? widget.numSecciones!
+          : 0;
+      if (sec < 2 && widget.rows.length >= 2) sec = widget.rows.length;
+      if (sec < 2 && widget.numCeldas >= 4) sec = widget.numCeldas ~/ 2;
+      if (sec < 2) sec = 4; // Solo por defecto 4 si no existe ningún valor guardado
       _numPos = sec.clamp(2, 50);
       _posLabels = List.generate(_numPos, (i) => 'Sección ${i + 1}');
     } else if (_geometriaActual == 'Circular') {
@@ -280,6 +290,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
         'decimales':       dec,
         'geometria':       _geometriaActual,
         'num_secciones':   _numPos,
+        'excentricidad_secciones': _numPos,
         'valido_d':        isValidDivMin(carga, dEff) &&
                            (ini == null || isValidDivMin(ini, dEff)) &&
                            isValidDivMin(fin, dEff),
@@ -454,12 +465,14 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                       children: [
                         Icon(Icons.architecture_outlined, color: c.brandAccent, size: 20),
                         const SizedBox(width: 8),
-                        Text(
-                          'Geometría de Excentricidad',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: c.textPrimary,
+                        Flexible(
+                          child: Text(
+                            'Geometría de Excentricidad',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
                           ),
                         ),
                       ],
@@ -526,7 +539,8 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                       ),
                       for (final n in [3, 4, 5, 6])
                         ChoiceChip(
-                          label: Text('$n sec', style: TextStyle(
+                          key: ValueKey('exc_sec_chip_$n'),
+                          label: Text('$n sec.', style: TextStyle(
                             fontSize: 11,
                             fontWeight: _numPos == n ? FontWeight.bold : FontWeight.normal,
                             color: _numPos == n ? Colors.white : c.textPrimary,
@@ -818,7 +832,12 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Flexible(
+                  child: Text('ERROR MÁX. INICIAL:',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                ),
+                const SizedBox(width: 4),
                 Text(
                   maxIni != null ? formatMetrologicalValue(maxIni, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxIni ?? 0) > 0 ? c.brandAccent : c.dotGreen),
@@ -831,7 +850,12 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                Flexible(
+                  child: Text('ERROR MÁX. FINAL:',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
+                ),
+                const SizedBox(width: 4),
                 Text(
                   maxFin != null ? formatMetrologicalValue(maxFin, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxFin ?? 0) > 0 ? c.brandAccent : c.dotGreen),

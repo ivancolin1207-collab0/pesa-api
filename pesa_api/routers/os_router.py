@@ -610,6 +610,132 @@ async def auditar_orden_endpoint(
     return {"folio_os": clean_folio, "sync_check_status": "AUDITADA_ADMIN", "resultado": res}
 
 
+def _preparar_dt_geometria_secciones(
+    payload_map: dict,
+    dt_src: Any,
+    row: dict,
+    exc_list: list,
+) -> tuple[Any, Optional[str], Optional[int], list]:
+    """Inyecta geometria_excentricidad y secciones exactas en datos_tecnicos_json y recorta filas camionera."""
+    dt_dict: dict = {}
+    if isinstance(dt_src, dict):
+        dt_dict = dict(dt_src)
+    elif isinstance(dt_src, str) and dt_src.strip().startswith("{"):
+        try:
+            dec = json.loads(dt_src)
+            if isinstance(dec, dict):
+                dt_dict = dec
+        except Exception:
+            dt_dict = {}
+
+    geo_eff = ""
+    for g_cand in (
+        payload_map.get("geometria_excentricidad"),
+        payload_map.get("geometria_plataforma"),
+        payload_map.get("geometria_puntos"),
+        dt_dict.get("geometria_excentricidad"),
+        dt_dict.get("geometria_plataforma"),
+        dt_dict.get("geometria_puntos"),
+        row.get("geometria_puntos"),
+    ):
+        s_g = str(g_cand or "").strip()
+        if s_g:
+            geo_eff = s_g
+            break
+
+    n_sec_eff: Optional[int] = None
+    for s_cand in (
+        payload_map.get("excentricidad_secciones"),
+        payload_map.get("num_secciones"),
+        payload_map.get("secciones_camionera"),
+        dt_dict.get("excentricidad_secciones"),
+        dt_dict.get("num_secciones"),
+        dt_dict.get("secciones_camionera"),
+    ):
+        try:
+            iv = int(s_cand or 0)
+            if iv >= 2:
+                n_sec_eff = iv
+                break
+        except (TypeError, ValueError):
+            pass
+
+    tipo_low = str(
+        payload_map.get("tipo_instrumento")
+        or dt_dict.get("tipo_instrumento")
+        or row.get("tipo_instrumento")
+        or ""
+    ).lower()
+    is_cam = any(k in geo_eff.lower() or k in tipo_low for k in ("camion", "ferro", "puente"))
+    exc_eff = list(exc_list or [])
+    if n_sec_eff is None and is_cam and len(exc_eff) >= 2:
+        n_sec_eff = len(exc_eff)
+    if is_cam and n_sec_eff is not None and n_sec_eff >= 2 and len(exc_eff) > n_sec_eff:
+        exc_eff = exc_eff[:n_sec_eff]
+
+    if geo_eff or n_sec_eff is not None or (is_cam and exc_eff):
+        if geo_eff:
+            dt_dict["geometria_excentricidad"] = geo_eff
+            dt_dict["geometria_plataforma"] = geo_eff
+            dt_dict["geometria_puntos"] = geo_eff
+        if n_sec_eff is not None:
+            dt_dict["excentricidad_secciones"] = n_sec_eff
+            dt_dict["num_secciones"] = n_sec_eff
+            dt_dict["secciones_camionera"] = n_sec_eff
+            if is_cam:
+                for ek in ("excentricidad", "exc_rows"):
+                    if isinstance(dt_dict.get(ek), list) and len(dt_dict[ek]) > n_sec_eff:
+                        dt_dict[ek] = dt_dict[ek][:n_sec_eff]
+        dt_out: Any = dt_dict if (isinstance(dt_src, dict) or not isinstance(dt_src, str)) else json.dumps(dt_dict, ensure_ascii=False)
+        return dt_out, (geo_eff or None), n_sec_eff, exc_eff
+    return dt_src, (geo_eff or None), n_sec_eff, exc_eff
+
+
+async def _persistir_det_excentricidad_y_secciones(
+    db,
+    actual_id: int,
+    geo_eff: Optional[str],
+    n_sec_eff: Optional[int],
+    exc_rows: list,
+) -> None:
+    """Guarda geometría/secciones en columnas y poda filas sobrantes de det_excentricidad."""
+    if geo_eff or n_sec_eff is not None:
+        try:
+            await db.execute(
+                """
+                UPDATE ordenes_servicio SET
+                    geometria_puntos    = COALESCE(NULLIF(TRIM($1), ''), geometria_puntos),
+                    num_secciones       = COALESCE($2, num_secciones),
+                    secciones_camionera = COALESCE($2, secciones_camionera)
+                WHERE id = $3
+                """,
+                geo_eff, n_sec_eff, actual_id,
+            )
+        except Exception:
+            pass
+    if exc_rows:
+        pids = []
+        for idx, r in enumerate(exc_rows):
+            pid = int(r.get("posicion_id") or (idx + 1))
+            pids.append(pid)
+            await db.execute(
+                """
+                INSERT INTO det_excentricidad (id_os, posicion_id, lectura_inicial, lectura_final)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (id_os, posicion_id) DO UPDATE SET
+                    lectura_inicial = EXCLUDED.lectura_inicial,
+                    lectura_final   = EXCLUDED.lectura_final
+                """,
+                actual_id, pid,
+                float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
+                float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
+            )
+        await db.execute(
+            "DELETE FROM det_excentricidad WHERE id_os = $1 AND posicion_id > $2",
+            actual_id, max(pids),
+        )
+
+
 @router.post(
     "/{folio_os}/upload-pdf",
     summary="Subir PDF generado por la tablet a Render",
@@ -931,6 +1057,10 @@ async def upload_pdf_tablet_os(
                 marca_up, modelo_up, id_eq_up, ns_up, ubic_up, cca_up, dve_up,
                 recab_por_p,
             )
+            _exc_in_up = list(p.get("exc_rows") or p.get("excentricidad") or [])
+            dt_src_os, _geo_up_eff, _nsec_up_eff, _exc_up_trim = _preparar_dt_geometria_secciones(
+                p, dt_src_os, dict(row), _exc_in_up
+            )
             dt_merged_os = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_os)
             if dt_merged_os:
                 try:
@@ -1016,20 +1146,9 @@ async def upload_pdf_tablet_os(
                     float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
                     float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
                 )
-            for idx, r in enumerate(p.get("exc_rows", [])):
-                pid = r.get("posicion_id") or (idx + 1)
-                await db.execute(
-                    """
-                    INSERT INTO det_excentricidad (id_os, posicion_id, lectura_inicial, lectura_final)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (id_os, posicion_id) DO UPDATE SET
-                        lectura_inicial = EXCLUDED.lectura_inicial,
-                        lectura_final   = EXCLUDED.lectura_final
-                    """,
-                    actual_id, int(pid),
-                    float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
-                    float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
-                )
+            await _persistir_det_excentricidad_y_secciones(
+                db, actual_id, _geo_up_eff, _nsec_up_eff, _exc_up_trim
+            )
             for idx, r in enumerate(p.get("exac_rows", [])):
                 pid = r.get("punto_id") or r.get("posicion_id") or (idx + 1)
                 await db.execute(
@@ -1203,6 +1322,10 @@ async def sync_data_os(
         es_pend_firma_sd,
     )
 
+    _exc_in_sd = list(payload.get("excentricidad") or payload.get("exc_rows") or [])
+    dt_src_sd, _geo_sd_eff, _nsec_sd_eff, _exc_sd_trim = _preparar_dt_geometria_secciones(
+        payload, dt_src_sd, dict(row), _exc_in_sd
+    )
     dt_merged_sd = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_sd)
     if dt_merged_sd:
         try:
@@ -1335,20 +1458,9 @@ async def sync_data_os(
             float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
             float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
         )
-    for idx, r in enumerate(payload.get("excentricidad", []) or payload.get("exc_rows", [])):
-        pid = r.get("posicion_id") or (idx + 1)
-        await db.execute(
-            """
-            INSERT INTO det_excentricidad (id_os, posicion_id, lectura_inicial, lectura_final)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (id_os, posicion_id) DO UPDATE SET
-                lectura_inicial = EXCLUDED.lectura_inicial,
-                lectura_final   = EXCLUDED.lectura_final
-            """,
-            actual_id, int(pid),
-            float(r["lectura_inicial"]) if r.get("lectura_inicial") is not None else None,
-            float(r["lectura_final"]) if r.get("lectura_final") is not None else None,
-        )
+    await _persistir_det_excentricidad_y_secciones(
+        db, actual_id, _geo_sd_eff, _nsec_sd_eff, _exc_sd_trim
+    )
     for idx, r in enumerate(payload.get("exactitud", []) or payload.get("exac_rows", [])):
         pid = r.get("punto_id") or r.get("posicion_id") or (idx + 1)
         await db.execute(
