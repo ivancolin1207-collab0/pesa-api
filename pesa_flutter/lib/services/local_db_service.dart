@@ -139,6 +139,11 @@ class LocalDbService {
       'observaciones',
       'fecha',
       'fecha_servicio',
+      'fecha_conclusion',
+      'fecha_servicio_origen',
+      'fecha_servicio_ajustada_por',
+      'fecha_servicio_ajustada_at',
+      'fecha_servicio_motivo_ajuste',
       'fecha_cierre',
       'firmado_at',
       'rep_json',
@@ -166,7 +171,20 @@ class LocalDbService {
       'numero_cca',
       'numero_dve',
     ];
+    final bool localDirty = local['is_dirty'] == 1 || local['is_dirty'] == true || local['needs_push'] == 1 || local['needs_push'] == true;
+    final bool srvAjusteAdmin = !localDirty &&
+        (server['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase() == 'AJUSTE_ADMIN' &&
+        _isNonEmptyVal(server['fecha_servicio']);
     for (final k in preserveKeys) {
+      if (srvAjusteAdmin && const {
+        'fecha_servicio',
+        'fecha_servicio_origen',
+        'fecha_servicio_ajustada_por',
+        'fecha_servicio_ajustada_at',
+        'fecha_servicio_motivo_ajuste',
+      }.contains(k)) {
+        continue;
+      }
       if (_isNonEmptyVal(local[k])) {
         merged[k] = local[k];
       } else if (k == 'is_dirty' || k == 'needs_push' || k == 'is_synced' || k == 'pdf_subido' || k == 'has_pdf') {
@@ -415,6 +433,11 @@ class LocalDbService {
       celdas_json            TEXT,
       datos_tecnicos_json    TEXT,
       fecha_servicio         TEXT,
+      fecha_conclusion       TEXT,
+      fecha_servicio_origen  TEXT,
+      fecha_servicio_ajustada_por TEXT,
+      fecha_servicio_ajustada_at TEXT,
+      fecha_servicio_motivo_ajuste TEXT,
       fecha_cierre           TEXT,
       fecha_creacion_logistica TEXT,
       creado_formato_at      TEXT,
@@ -577,6 +600,11 @@ class LocalDbService {
     'celdas_json': 'TEXT',
     'datos_tecnicos_json': 'TEXT',
     'fecha_servicio': 'TEXT',
+    'fecha_conclusion': 'TEXT',
+    'fecha_servicio_origen': 'TEXT',
+    'fecha_servicio_ajustada_por': 'TEXT',
+    'fecha_servicio_ajustada_at': 'TEXT',
+    'fecha_servicio_motivo_ajuste': 'TEXT',
     'fecha_cierre': 'TEXT',
     'fecha_creacion_logistica': 'TEXT',
     'creado_formato_at': 'TEXT',
@@ -709,7 +737,7 @@ class LocalDbService {
     final dbPath = p.join(await getDatabasesPath(), 'pesa_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 14,   // v14: eliminar columnas duplicadas + migraciones idempotentes
+      version: 15,   // v15: doble fecha metrológica (fecha_conclusion + auditoría de ajuste admin)
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -737,8 +765,21 @@ class LocalDbService {
         BEGIN
           UPDATE ordenes_servicio
           SET 
-            fecha = COALESCE(NEW.fecha, ordenes_servicio.fecha),
-            fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
+            fecha = CASE
+              WHEN COALESCE(TRIM(ordenes_servicio.fecha_conclusion), '') <> ''
+                OR COALESCE(TRIM(ordenes_servicio.firmado_at), '') <> ''
+                OR UPPER(TRIM(COALESCE(ordenes_servicio.fecha_servicio_origen, ''))) = 'AJUSTE_ADMIN'
+              THEN COALESCE(NULLIF(TRIM(ordenes_servicio.fecha), ''), NULLIF(TRIM(ordenes_servicio.fecha_servicio), ''), NEW.fecha)
+              ELSE COALESCE(NEW.fecha, ordenes_servicio.fecha)
+            END,
+            fecha_servicio = CASE
+              WHEN COALESCE(TRIM(ordenes_servicio.fecha_conclusion), '') <> ''
+                OR COALESCE(TRIM(ordenes_servicio.firmado_at), '') <> ''
+                OR UPPER(TRIM(COALESCE(ordenes_servicio.fecha_servicio_origen, ''))) = 'AJUSTE_ADMIN'
+              THEN COALESCE(NULLIF(TRIM(ordenes_servicio.fecha_servicio), ''), NEW.fecha_servicio, NEW.fecha)
+              ELSE COALESCE(NEW.fecha_servicio, ordenes_servicio.fecha_servicio, NEW.fecha)
+            END,
+            fecha_conclusion = COALESCE(NULLIF(TRIM(NEW.fecha_conclusion), ''), NULLIF(TRIM(NEW.firmado_at), ''), ordenes_servicio.fecha_conclusion),
             fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
             fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
             firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
@@ -838,8 +879,8 @@ class LocalDbService {
       await _ensureColumn(db, 'ordenes_servicio', 'excentricidad_icono', 'TEXT');
       await _ensureColumn(db, 'ordenes_servicio', 'excentricidad_otro_especificacion', 'TEXT');
     }
-    // v14 (incluye v13): orden_en_lote, partidas RMA y columnas requeridas idempotentes
-    if (oldVersion < 14) {
+    // v15 (incluye v13/v14): doble fecha metrológica y columnas requeridas idempotentes
+    if (oldVersion < 15) {
       await _asegurarColumnasRequeridasOrdenes(db);
     }
   }
@@ -865,8 +906,21 @@ class LocalDbService {
               BEGIN
                 UPDATE ordenes_servicio
                 SET 
-                  fecha = COALESCE(NEW.fecha, ordenes_servicio.fecha),
-                  fecha_servicio = COALESCE(NEW.fecha_servicio, NEW.fecha, ordenes_servicio.fecha_servicio),
+                  fecha = CASE
+                    WHEN COALESCE(TRIM(ordenes_servicio.fecha_conclusion), '') <> ''
+                      OR COALESCE(TRIM(ordenes_servicio.firmado_at), '') <> ''
+                      OR UPPER(TRIM(COALESCE(ordenes_servicio.fecha_servicio_origen, ''))) = 'AJUSTE_ADMIN'
+                    THEN COALESCE(NULLIF(TRIM(ordenes_servicio.fecha), ''), NULLIF(TRIM(ordenes_servicio.fecha_servicio), ''), NEW.fecha)
+                    ELSE COALESCE(NEW.fecha, ordenes_servicio.fecha)
+                  END,
+                  fecha_servicio = CASE
+                    WHEN COALESCE(TRIM(ordenes_servicio.fecha_conclusion), '') <> ''
+                      OR COALESCE(TRIM(ordenes_servicio.firmado_at), '') <> ''
+                      OR UPPER(TRIM(COALESCE(ordenes_servicio.fecha_servicio_origen, ''))) = 'AJUSTE_ADMIN'
+                    THEN COALESCE(NULLIF(TRIM(ordenes_servicio.fecha_servicio), ''), NEW.fecha_servicio, NEW.fecha)
+                    ELSE COALESCE(NEW.fecha_servicio, ordenes_servicio.fecha_servicio, NEW.fecha)
+                  END,
+                  fecha_conclusion = COALESCE(NULLIF(TRIM(NEW.fecha_conclusion), ''), NULLIF(TRIM(NEW.firmado_at), ''), ordenes_servicio.fecha_conclusion),
                   fecha_cierre = COALESCE(NEW.fecha_cierre, ordenes_servicio.fecha_cierre),
                   fecha_creacion_logistica = COALESCE(NEW.fecha_creacion_logistica, ordenes_servicio.fecha_creacion_logistica),
                   firmado_at = COALESCE(NEW.firmado_at, ordenes_servicio.firmado_at),
@@ -1014,7 +1068,7 @@ class LocalDbService {
   }
 
   @visibleForTesting
-  Future<void> runOnCreateForTest(Database db, [int version = 14]) =>
+  Future<void> runOnCreateForTest(Database db, [int version = 15]) =>
       _handleOnCreate(db, version);
 
   @visibleForTesting
@@ -1489,6 +1543,20 @@ class LocalDbService {
           'has_pdf':           esCerrada ? 1 : 0,
           'modalidad':         modNorm,
           'fecha':             raw['fecha']?.toString(),
+          if ((raw['fecha_servicio'] ?? '').toString().trim().isNotEmpty)
+            'fecha_servicio':  raw['fecha_servicio'].toString().trim(),
+          if ((raw['fecha_conclusion'] ?? raw['firmado_at'] ?? '').toString().trim().isNotEmpty)
+            'fecha_conclusion': (raw['fecha_conclusion'] ?? raw['firmado_at']).toString().trim(),
+          if ((raw['firmado_at'] ?? '').toString().trim().isNotEmpty)
+            'firmado_at':      raw['firmado_at'].toString().trim(),
+          if ((raw['fecha_servicio_origen'] ?? '').toString().trim().isNotEmpty)
+            'fecha_servicio_origen': raw['fecha_servicio_origen'].toString().trim(),
+          if ((raw['fecha_servicio_ajustada_por'] ?? '').toString().trim().isNotEmpty)
+            'fecha_servicio_ajustada_por': raw['fecha_servicio_ajustada_por'].toString().trim(),
+          if ((raw['fecha_servicio_ajustada_at'] ?? '').toString().trim().isNotEmpty)
+            'fecha_servicio_ajustada_at': raw['fecha_servicio_ajustada_at'].toString().trim(),
+          if ((raw['fecha_servicio_motivo_ajuste'] ?? '').toString().trim().isNotEmpty)
+            'fecha_servicio_motivo_ajuste': raw['fecha_servicio_motivo_ajuste'].toString().trim(),
           'cliente':           cliente,
           'sucursal':          finalSucursal,
           'direccion':         finalDireccion,
@@ -2065,6 +2133,18 @@ class LocalDbService {
           : (srvEsPendienteFirma ? 'PENDIENTE_FIRMA' : (data['estatus']?.toString() ?? 'Asignada')),
       'modalidad':         modNorm,
       'fecha':             data['fecha']?.toString(),
+      if ((data['fecha_servicio'] ?? '').toString().trim().isNotEmpty)
+        'fecha_servicio':  data['fecha_servicio'].toString().trim(),
+      if ((data['fecha_conclusion'] ?? data['firmado_at'] ?? '').toString().trim().isNotEmpty)
+        'fecha_conclusion': (data['fecha_conclusion'] ?? data['firmado_at']).toString().trim(),
+      if ((data['fecha_servicio_origen'] ?? '').toString().trim().isNotEmpty)
+        'fecha_servicio_origen': data['fecha_servicio_origen'].toString().trim(),
+      if ((data['fecha_servicio_ajustada_por'] ?? '').toString().trim().isNotEmpty)
+        'fecha_servicio_ajustada_por': data['fecha_servicio_ajustada_por'].toString().trim(),
+      if ((data['fecha_servicio_ajustada_at'] ?? '').toString().trim().isNotEmpty)
+        'fecha_servicio_ajustada_at': data['fecha_servicio_ajustada_at'].toString().trim(),
+      if ((data['fecha_servicio_motivo_ajuste'] ?? '').toString().trim().isNotEmpty)
+        'fecha_servicio_motivo_ajuste': data['fecha_servicio_motivo_ajuste'].toString().trim(),
       'cliente':           cliente,
       'sucursal':          finalSucursal,
       'direccion':         finalDireccion,
@@ -2334,9 +2414,23 @@ class LocalDbService {
             if (idTecnicoFinal != null && idTecnicoFinal > 0) 'id_tecnico': idTecnicoFinal,
             'modalidad': modSafe,
 
-            // Mantener intactos: fecha de ejecución real, estatus 'Cerrado', estado local, mediciones, firmas y pdf_path_local
-            if (ex['fecha'] != null && ex['fecha'].toString().trim().isNotEmpty) 'fecha': ex['fecha'],
-            if (ex['fecha_servicio'] != null && ex['fecha_servicio'].toString().trim().isNotEmpty) 'fecha_servicio': ex['fecha_servicio'],
+            // Mantener intactos: fecha de ejecución real (salvo ajuste explícito Admin cuando no hay cambios pendientes locales), estatus 'Cerrado', estado local, mediciones, firmas y pdf_path_local
+            if ((row['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase() == 'AJUSTE_ADMIN' && !hasLocalChanges && _isNonEmptyVal(row['fecha_servicio'])) ...{
+              'fecha': row['fecha_servicio'],
+              'fecha_servicio': row['fecha_servicio'],
+              'fecha_servicio_origen': row['fecha_servicio_origen'],
+              if (row['fecha_servicio_ajustada_por'] != null) 'fecha_servicio_ajustada_por': row['fecha_servicio_ajustada_por'],
+              if (row['fecha_servicio_ajustada_at'] != null) 'fecha_servicio_ajustada_at': row['fecha_servicio_ajustada_at'],
+              if (row['fecha_servicio_motivo_ajuste'] != null) 'fecha_servicio_motivo_ajuste': row['fecha_servicio_motivo_ajuste'],
+            } else ...{
+              if (ex['fecha'] != null && ex['fecha'].toString().trim().isNotEmpty) 'fecha': ex['fecha'],
+              if (ex['fecha_servicio'] != null && ex['fecha_servicio'].toString().trim().isNotEmpty) 'fecha_servicio': ex['fecha_servicio'],
+              if (ex['fecha_servicio_origen'] != null && ex['fecha_servicio_origen'].toString().trim().isNotEmpty) 'fecha_servicio_origen': ex['fecha_servicio_origen'],
+              if (ex['fecha_servicio_ajustada_por'] != null) 'fecha_servicio_ajustada_por': ex['fecha_servicio_ajustada_por'],
+              if (ex['fecha_servicio_ajustada_at'] != null) 'fecha_servicio_ajustada_at': ex['fecha_servicio_ajustada_at'],
+              if (ex['fecha_servicio_motivo_ajuste'] != null) 'fecha_servicio_motivo_ajuste': ex['fecha_servicio_motivo_ajuste'],
+            },
+            if (ex['fecha_conclusion'] != null && ex['fecha_conclusion'].toString().trim().isNotEmpty) 'fecha_conclusion': ex['fecha_conclusion'],
             if (ex['fecha_cierre'] != null && ex['fecha_cierre'].toString().trim().isNotEmpty) 'fecha_cierre': ex['fecha_cierre'],
             if (ex['fecha_creacion_logistica'] != null && ex['fecha_creacion_logistica'].toString().trim().isNotEmpty) 'fecha_creacion_logistica': ex['fecha_creacion_logistica'],
             if (ex['creado_formato_at'] != null && ex['creado_formato_at'].toString().trim().isNotEmpty) 'creado_formato_at': ex['creado_formato_at'],
@@ -3263,12 +3357,31 @@ class LocalDbService {
         'marca', 'modelo', 'ns', 'id_equipo', 'ubicacion',
         'tipo_instrumento', 'numero_cca', 'cca', 'holograma_anterior', 'holograma_actualizado', 'holograma_nuevo',
         'div_verificacion', 'folio_dve', 'numero_dve', 'div_ver',
-        'funcionamiento', 'puntos_apoyo', 'cliente', 'sucursal', 'direccion', 'fecha', 'tecnico',
+        'funcionamiento', 'puntos_apoyo', 'cliente', 'sucursal', 'direccion', 'tecnico',
         'geometria_plataforma', 'geometria_excentricidad'
       ]) {
         if (instrumentData[field] != null) {
           updateMap[field] = instrumentData[field].toString();
         }
+      }
+      final String? fsInst = normalizarFechaIso(instrumentData['fecha_servicio'] ?? instrumentData['fecha']).isNotEmpty
+          ? normalizarFechaIso(instrumentData['fecha_servicio'] ?? instrumentData['fecha'])
+          : null;
+      final bool hayMedReal = tieneAlgunaLecturaReal(repRows) ||
+          tieneAlgunaLecturaReal(excRows) ||
+          tieneAlgunaLecturaReal(exacRows);
+      if (fsInst != null) {
+        updateMap['fecha_servicio'] = fsInst;
+        updateMap['fecha'] = fsInst;
+      } else if (hayMedReal) {
+        final hoyIso = normalizarFechaIso(DateTime.now().toIso8601String());
+        updateMap['fecha_servicio'] = hoyIso;
+        updateMap['fecha'] = hoyIso;
+      }
+      if ((instrumentData['fecha_servicio_origen'] ?? '').toString().trim().isNotEmpty) {
+        updateMap['fecha_servicio_origen'] = instrumentData['fecha_servicio_origen'].toString().trim();
+      } else if (hayMedReal) {
+        updateMap['fecha_servicio_origen'] = 'CAPTURA';
       }
       if (instrumentData['alcance_max'] != null) {
         updateMap['alcance_max'] = _toDouble(instrumentData['alcance_max']);
@@ -3347,8 +3460,8 @@ class LocalDbService {
     }
   }
 
-  /// Actualiza la fecha de ejecución real al finalizar un servicio/formato (OS, RMA, LP, LV, RE)
-  /// tanto en la vista/tabla `ordenes` como en `ordenes_servicio`.
+  /// Actualiza la fecha de conclusión al finalizar un servicio/formato (OS, RMA, LP, LV, RE)
+  /// PRESERVANDO siempre cualquier `fecha_servicio` ya capturada o fijada previamente.
   Future<void> actualizarFechaEjecucionAlFinalizar(
     String folio,
     String fechaEjecucionHoy, {
@@ -3369,11 +3482,30 @@ class LocalDbService {
       final info = await db.rawQuery('PRAGMA table_info(ordenes_servicio)');
       final existingCols = info.map((r) => (r['name'] as String).toLowerCase()).toSet();
 
+      Map<String, dynamic>? exRow;
+      if (folioKey.isNotEmpty) {
+        final q = await db.query(
+          'ordenes_servicio',
+          where: 'folio_os = ? OR folio = ?',
+          whereArgs: [folioKey, folioKey],
+          limit: 1,
+        );
+        if (q.isNotEmpty) exRow = q.first;
+      } else if (localId != null && localId > 0) {
+        final q = await db.query('ordenes_servicio', where: 'local_id = ?', whereArgs: [localId], limit: 1);
+        if (q.isNotEmpty) exRow = q.first;
+      }
+      final String fechaServicioFinal = resolverFechaServicioPreservada(
+        exRow,
+        fallback: fechaEjecucionHoy,
+      );
+
       final rawUpd = <String, dynamic>{
-        'fecha': fechaEjecucionHoy,
-        'fecha_servicio': fechaEjecucionHoy,
+        'fecha': fechaServicioFinal,
+        'fecha_servicio': fechaServicioFinal,
         'fecha_cierre': nowIso,
         'firmado_at': firmadoIso,
+        'fecha_conclusion': firmadoIso,
         if (fechaCreacionLogistica != null && fechaCreacionLogistica.trim().isNotEmpty)
           'fecha_creacion_logistica': fechaCreacionLogistica.trim(),
         'is_dirty': 1,
@@ -3432,9 +3564,13 @@ class LocalDbService {
     final pdfSubido = (isOnline && uploadOk) ? 1 : 0;
     final isDirty = (isOnline && uploadOk) ? 0 : 1;
 
-    final String hoy = (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty)
-        ? fechaEjecucion.trim()
-        : DateTime.now().toIso8601String().split('T').first;
+    final exForPdf = folioKey.isNotEmpty
+        ? await getOsByFolio(folioKey)
+        : (localId > 0 ? await getOs(localId) : null);
+    final String hoy = resolverFechaServicioPreservada(
+      exForPdf,
+      fallback: (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty) ? fechaEjecucion.trim() : null,
+    );
     final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
         ? firmadoAt.trim()
         : capturarFirmadoAtIsoLocal();
@@ -3447,6 +3583,7 @@ class LocalDbService {
       'fecha_servicio': hoy,
       'fecha_cierre': fechaCierre ?? DateTime.now().toIso8601String(),
       'firmado_at': firmadoIso,
+      'fecha_conclusion': firmadoIso,
       if (fechaCreacionLogistica != null && fechaCreacionLogistica.trim().isNotEmpty)
         'fecha_creacion_logistica': fechaCreacionLogistica.trim(),
       'estado': 'COMPLETADA_DIGITAL',
@@ -3630,6 +3767,8 @@ class LocalDbService {
         'pdf_b64_local': null,
         'pdf_url': null,
         'fecha_cierre': null,
+        'firmado_at': null,
+        'fecha_conclusion': null,
         'sync_check_status': 'BORRADOR_LOCAL',
         'sync_status': 'PENDIENTE_REHACER',
         'is_dirty': 1,
@@ -3861,9 +4000,13 @@ class LocalDbService {
     final db = await _ensureInit();
     final whereClause = (localId > 0) ? 'local_id = ?' : 'folio_os = ?';
     final whereArg = (localId > 0) ? localId : folio;
-    final String hoy = (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty)
-        ? fechaEjecucion.trim()
-        : DateTime.now().toIso8601String().split('T').first;
+    final exSigRow = folio.trim().isNotEmpty
+        ? await getOsByFolio(folio.trim())
+        : (localId > 0 ? await getOs(localId) : null);
+    final String hoy = resolverFechaServicioPreservada(
+      exSigRow,
+      fallback: (fechaEjecucion != null && fechaEjecucion.trim().isNotEmpty) ? fechaEjecucion.trim() : null,
+    );
     final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
         ? firmadoAt.trim()
         : capturarFirmadoAtIsoLocal();
@@ -3887,6 +4030,9 @@ class LocalDbService {
       }
       if (existingCols.contains('firmado_at')) {
         upd['firmado_at'] = firmadoIso;
+      }
+      if (existingCols.contains('fecha_conclusion')) {
+        upd['fecha_conclusion'] = firmadoIso;
       }
       if (existingCols.contains('needs_push')) {
         upd['needs_push'] = 1;
@@ -6134,10 +6280,18 @@ class LocalDbService {
     if (f.isEmpty) return;
     final nowIso = DateTime.now().toUtc().toIso8601String();
 
+    final exPfRow = await getOsByFolio(f);
+    final String fechaServPf = resolverFechaServicioPreservada(
+      exPfRow,
+      fallback: (payload['fecha_servicio'] ?? payload['fecha'])?.toString(),
+    );
     final updateMap = <String, dynamic>{
       'estado': 'PENDIENTE_FIRMA',
       'estatus': 'PENDIENTE_FIRMA',
       'pendiente_firma': 1,
+      'fecha': fechaServPf,
+      'fecha_servicio': fechaServPf,
+      'fecha_servicio_origen': (payload['fecha_servicio_origen'] ?? exPfRow?['fecha_servicio_origen'] ?? 'PENDIENTE_FIRMA').toString(),
       'sync_status': sincronizadoServidor ? 'SINCRONIZADO' : 'PENDIENTE_FIRMA',
       'is_dirty': sincronizadoServidor ? 0 : 1,
       'needs_push': sincronizadoServidor ? 0 : 1,

@@ -143,7 +143,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
 
-  Future<Database> openFreshInMemoryDb({int version = 14}) async {
+  Future<Database> openFreshInMemoryDb({int version = 15}) async {
     return databaseFactoryFfi.openDatabase(
       inMemoryDatabasePath,
       options: OpenDatabaseOptions(
@@ -212,7 +212,7 @@ void main() {
     });
 
     test('Ejecución real onCreate + onOpen + tablas auxiliares en SQLite FFI sin SQLITE_ERROR', () async {
-      final db = await openFreshInMemoryDb(version: 14);
+      final db = await openFreshInMemoryDb(version: 15);
       addTearDown(() async {
         LocalDbService.instance.attachTestDbForTesting(null);
         await db.close();
@@ -238,19 +238,25 @@ void main() {
         'email_status',
         'creado_formato_at',
         'firmado_at',
+        'fecha_servicio',
+        'fecha_conclusion',
+        'fecha_servicio_origen',
+        'fecha_servicio_ajustada_por',
+        'fecha_servicio_ajustada_at',
+        'fecha_servicio_motivo_ajuste',
       ]) {
         expect(colNames.contains(requiredCol), isTrue, reason: 'Falta columna $requiredCol en ordenes_servicio');
       }
     });
 
-    test('Migraciones onUpgrade (v10 -> v14), onOpen y ensureColumn son 100% idempotentes en doble ejecución', () async {
+    test('Migraciones onUpgrade (v10 -> v15), onOpen y ensureColumn son 100% idempotentes en doble ejecución', () async {
       final legacyDb = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
       addTearDown(() async {
         LocalDbService.instance.attachTestDbForTesting(null);
         await legacyDb.close();
       });
 
-      // Simular tabla v10 real sin columnas v11/v12/v13/v14
+      // Simular tabla v10 real sin columnas v11/v12/v13/v14/v15
       await legacyDb.execute('''
         CREATE TABLE IF NOT EXISTS ordenes_servicio (
           local_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,8 +274,8 @@ void main() {
       ''');
 
       // Ejecutar onUpgrade dos veces seguidas + ensureColumn dos veces + onOpen dos veces
-      await LocalDbService.instance.runOnUpgradeForTest(legacyDb, 10, 14);
-      await LocalDbService.instance.runOnUpgradeForTest(legacyDb, 10, 14);
+      await LocalDbService.instance.runOnUpgradeForTest(legacyDb, 10, 15);
+      await LocalDbService.instance.runOnUpgradeForTest(legacyDb, 10, 15);
       await LocalDbService.ensureColumn(legacyDb, 'ordenes_servicio', 'unidad_medida', "TEXT DEFAULT 'kg'");
       await LocalDbService.ensureColumn(legacyDb, 'ordenes_servicio', 'unidad_medida', "TEXT DEFAULT 'kg'");
       await LocalDbService.ensureColumn(legacyDb, 'ordenes_servicio', 'orden_en_lote', 'INTEGER');
@@ -287,10 +293,14 @@ void main() {
       expect(cols.contains('email_status'), isTrue);
       expect(cols.contains('creado_formato_at'), isTrue);
       expect(cols.contains('excentricidad_icono'), isTrue);
+      expect(cols.contains('fecha_servicio'), isTrue);
+      expect(cols.contains('fecha_conclusion'), isTrue);
+      expect(cols.contains('fecha_servicio_origen'), isTrue);
+      expect(cols.contains('fecha_servicio_ajustada_por'), isTrue);
     });
 
     test('CRUD real en SQLite para OS, RMA, OSOI y OSOCS vía LocalDbService.upsertOs / getOsByFolio', () async {
-      final db = await openFreshInMemoryDb(version: 14);
+      final db = await openFreshInMemoryDb(version: 15);
       LocalDbService.instance.attachTestDbForTesting(db);
       addTearDown(() async {
         LocalDbService.instance.attachTestDbForTesting(null);

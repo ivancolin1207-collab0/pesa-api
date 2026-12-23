@@ -540,9 +540,10 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
     }
 
     if (fechaEjecucionHoy != null) {
+      final fechaServPreservada = resolverFechaServicioPreservada(payload, fallback: fechaEjecucionHoy);
       payload['fecha_creacion_logistica'] ??= payload['fecha'];
-      payload['fecha'] = fechaEjecucionHoy;
-      payload['fecha_servicio'] = fechaEjecucionHoy;
+      payload['fecha'] = fechaServPreservada;
+      payload['fecha_servicio'] = fechaServPreservada;
       payload['fecha_cierre'] = DateTime.now().toIso8601String();
     }
     if (firmaTecB64 != null && firmaTecB64.isNotEmpty) {
@@ -623,10 +624,15 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         if (png != null && png.isNotEmpty) firmaTecB64 = base64Encode(png);
       }
       final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final fechaServPend = resolverFechaServicioPreservada({...widget.orden, ..._datosCombinados}, fallback: fechaHoy);
+      final origenPend = ((_datosCombinados['fecha_servicio_origen'] ?? widget.orden['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase() == 'AJUSTE_ADMIN')
+          ? 'AJUSTE_ADMIN'
+          : 'PENDIENTE_FIRMA';
       final payload = _construirPayloadRevision(
-        fechaEjecucionHoy: fechaHoy,
+        fechaEjecucionHoy: fechaServPend,
         firmaTecB64: firmaTecB64,
       );
+      payload['fecha_servicio_origen'] = origenPend;
       await _guardarBorradorSilencioso();
       try {
         await LocalDbService.instance.sincronizarEquipoLocalDesdeOrden({
@@ -634,7 +640,8 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
           ...payload,
           'folio_os': folio,
           'tipo_documento': 'RE',
-          'fecha': fechaHoy,
+          'fecha': fechaServPend,
+          'fecha_servicio': fechaServPend,
           'capacidad_max': _capMaxCtrl.text.trim(),
           'division_min': _divMinCtrl.text.trim(),
         });
@@ -806,27 +813,30 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       final String? firmaCliB64 = sigCliBytes != null ? base64Encode(sigCliBytes) : null;
       final String? firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;
 
-      // Fecha real de ejecución y cierre
+      // Fecha de servicio preservada y fecha de conclusión al firmar cliente
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final String fechaServFinal = resolverFechaServicioPreservada({...widget.orden, ..._datosCombinados}, fallback: fechaEjecucionHoy);
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final payload = _construirPayloadRevision(
-        fechaEjecucionHoy: fechaEjecucionHoy,
+        fechaEjecucionHoy: fechaServFinal,
         firmaTecB64: firmaTecB64,
         firmaCliB64: firmaCliB64,
       );
 
       widget.orden['fecha_creacion_logistica'] ??= widget.orden['fecha'];
-      widget.orden['fecha'] = fechaEjecucionHoy;
-      widget.orden['fecha_servicio'] = fechaEjecucionHoy;
+      widget.orden['fecha'] = fechaServFinal;
+      widget.orden['fecha_servicio'] = fechaServFinal;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['fecha_conclusion'] = firmadoAtIso;
       payload['firmado_at'] = firmadoAtIso;
+      payload['fecha_conclusion'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
@@ -884,7 +894,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         nombreIng: nombreReceptor,
         puestoIng: '',
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -907,7 +917,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
                  datos_tecnicos_json = ?
              WHERE folio_os = ? OR folio = ?''',
           [
-            fechaEjecucionHoy,
+            fechaServFinal,
             _marcaIndCtrl.text.trim(),
             _modeloIndCtrl.text.trim(),
             _serieIndCtrl.text.trim(),
@@ -932,10 +942,11 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
           data: {
             ...payload,
             'tipo_documento': 'RE',
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'datos_tecnicos_json': datosJsonStr,
           },
         );
@@ -948,7 +959,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
         pdfB64: pdfB64,
         isOnline: subio,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -957,10 +968,11 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'marca': _marcaIndCtrl.text.trim(),
             'modelo': _modeloIndCtrl.text.trim(),
             'ns': _serieIndCtrl.text.trim(),
@@ -982,7 +994,7 @@ class _RevisionBasculaScreenState extends State<RevisionBasculaScreen> {
           ...widget.orden,
           'folio_os': folio,
           'tipo_documento': 'RE',
-          'fecha': fechaEjecucionHoy,
+          'fecha': fechaServFinal,
           'marca': _marcaIndCtrl.text.trim(),
           'modelo': _modeloIndCtrl.text.trim(),
           'ns': _serieIndCtrl.text.trim(),

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/osoi_helper.dart';
 import '../utils/signature_png_exporter.dart';
 
@@ -131,18 +132,9 @@ Future<Uint8List> buildOsoiPdfBytes({
   final firmaTecImg = _decodeSig(rawTec);
   final firmaCliImg = modoPreviewSinFirma ? null : _decodeSig(rawCli);
 
-  final fechaRaw = _str(osData, 'fecha', _str(osData, 'fecha_servicio'));
-  var fechaFmt = '';
-  if (fechaRaw.length >= 10 && fechaRaw.contains('-')) {
-    final parts = fechaRaw.substring(0, 10).split('-');
-    if (parts.length == 3) {
-      fechaFmt = '${parts[2]} / ${parts[1]} / ${parts[0]}';
-    }
-  }
-  if (fechaFmt.isEmpty) {
-    final now = DateTime.now();
-    fechaFmt = '${now.day.toString().padLeft(2, '0')} / ${now.month.toString().padLeft(2, '0')} / ${now.year}';
-  }
+  final df = resolverDobleFechaPdf(osData, modoPreviewSinFirma: modoPreviewSinFirma);
+  final fechaFmt = df['servicioDmy']!;
+  final fechaConclusFmt = df['conclusionDmy']!;
 
   final origenRaw = _str(osData, 'origen', _str(osData, 'destino_celda', _str(osData, 'destino_tipo'))).toUpperCase();
   final cliDest = _str(osData, 'cliente_destino', _str(osData, 'cliente', _str(osData, 'razon_social')));
@@ -450,8 +442,9 @@ Future<Uint8List> buildOsoiPdfBytes({
                         crossAxisAlignment: pw.CrossAxisAlignment.start,
                         children: [
                           pw.Text('FOLIO: $folio', style: pw.TextStyle(fontSize: 8.2, fontWeight: pw.FontWeight.bold, color: _kRed)),
-                          pw.SizedBox(height: 2),
-                          pw.Text('Fecha: $fechaFmt', style: const pw.TextStyle(fontSize: 6.2, color: _kDark)),
+                          pw.SizedBox(height: 1.5),
+                          pw.Text('Servicio: $fechaFmt', style: const pw.TextStyle(fontSize: 6.1, color: _kDark)),
+                          pw.Text('Conclusión: $fechaConclusFmt', style: pw.TextStyle(fontSize: 6.0, color: df['signed'] == 'true' ? _kDark : _kGrayD)),
                           pw.Text(destLabel, maxLines: 2, style: const pw.TextStyle(fontSize: 6.1, color: _kDark)),
                           if (refOrden.isNotEmpty)
                             pw.Text('Ref. OS: $refOrden', style: const pw.TextStyle(fontSize: 6.0, color: _kGrayD)),
@@ -545,6 +538,12 @@ Future<Uint8List> buildOsoiPdfBytes({
                       [cliNombre, cliPuesto].where((e) => e.isNotEmpty).join(' - '),
                       textAlign: pw.TextAlign.center,
                       style: const pw.TextStyle(fontSize: 5.9, color: _kGrayD),
+                    ),
+                  if (!modoPreviewSinFirma && (df['conclusionStamp'] ?? '').isNotEmpty)
+                    pw.Text(
+                      df['conclusionStamp']!,
+                      textAlign: pw.TextAlign.center,
+                      style: const pw.TextStyle(fontSize: 5.4, color: _kGrayD),
                     ),
                 ],
               ),

@@ -4,9 +4,9 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
-import 'pdf_service.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/rma_helper.dart';
 import 'pdf_service.dart';
 
@@ -97,14 +97,16 @@ class RmaPdfService {
     }
 
     final folio = (rmaData['folio_os'] ?? rmaData['folio_rma'] ?? 'RMA-00-000').toString();
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(rmaData);
     rmaData['fecha_creacion_logistica'] ??= rmaData['fecha'];
-    rmaData['fecha'] = fechaEjecucionHoy;
-    rmaData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    rmaData['fecha'] = fechaServ;
+    rmaData['fecha_servicio'] = fechaServ;
+    final String estUpRma = (rmaData['estatus'] ?? rmaData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpRma.contains('PENDIENTE_FIRMA') && !estUpRma.contains('PENDIENTE FIRMA')) {
       rmaData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      rmaData['fecha_conclusion'] ??= rmaData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
-    final fecha = fechaEjecucionHoy;
+    final dfRma = resolverDobleFechaPdf(rmaData, modoPreviewSinFirma: modoPreviewSinFirma);
     final cliente = (rmaData['cliente'] ?? rmaData['cliente_nombre'] ?? rmaData['razon_social'] ?? '').toString();
     final direccion = (rmaData['direccion'] ?? rmaData['sucursal_direccion'] ?? rmaData['sucursal'] ?? '').toString();
     final tecnico = (rmaData['tecnico'] ?? rmaData['tecnico_nombre'] ?? '').toString();
@@ -196,11 +198,21 @@ class RmaPdfService {
               ),
               pw.SizedBox(height: 8),
 
-              // 3. Barra de Fecha y Datos del Cliente
+              // 3. Barra de Doble Fecha Metrológica y Datos del Cliente
               pw.Row(
                 children: [
-                  pw.Text('FECHA: ', style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold)),
-                  pw.Text(fecha, style: const pw.TextStyle(fontSize: 8)),
+                  pw.Text('FECHA DE SERVICIO: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
+                  pw.Text(dfRma['servicioIso']!, style: const pw.TextStyle(fontSize: 7.5)),
+                  pw.SizedBox(width: 14),
+                  pw.Text('FECHA DE CONCLUSIÓN: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
+                  pw.Text(
+                    dfRma['conclusionIso']!,
+                    style: pw.TextStyle(
+                      fontSize: 7.5,
+                      color: dfRma['signed'] == 'true' ? PdfColors.black : _grayDark,
+                      fontStyle: dfRma['signed'] == 'true' ? pw.FontStyle.normal : pw.FontStyle.italic,
+                    ),
+                  ),
                 ],
               ),
               pw.SizedBox(height: 4),
@@ -311,6 +323,12 @@ class RmaPdfService {
                           style: const pw.TextStyle(fontSize: 7),
                           textAlign: pw.TextAlign.center,
                         ),
+                        if (!modoPreviewSinFirma && (dfRma['conclusionStamp'] ?? '').isNotEmpty)
+                          pw.Text(
+                            dfRma['conclusionStamp']!,
+                            style: const pw.TextStyle(fontSize: 6, color: _grayDark),
+                            textAlign: pw.TextAlign.center,
+                          ),
                       ],
                     ),
                   ),

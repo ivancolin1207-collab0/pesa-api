@@ -108,6 +108,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
       } catch (_) {}
     }
 
+    final df = resolverDobleFechaPdf(ordenMutable, modoPreviewSinFirma: modoPreviewSinFirma);
     final pdf = pw.Document(title: 'Levantamiento Metrológico - $folio');
     pdf.addPage(
       pw.Page(
@@ -124,14 +125,22 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
                   crossAxisAlignment: pw.CrossAxisAlignment.end,
                   children: [
                     pw.Text('FOLIO: $folio', style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
-                    pw.Text('FECHA: $fechaEjecucionHoy', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+                    pw.Text('FECHA DE SERVICIO: ${df['servicioIso']}', style: pw.TextStyle(fontSize: 8.5, fontWeight: pw.FontWeight.bold)),
+                    pw.Text(
+                      'FECHA DE CONCLUSIÓN: ${df['conclusionIso']}',
+                      style: pw.TextStyle(
+                        fontSize: 8,
+                        fontWeight: pw.FontWeight.bold,
+                        color: df['signed'] == 'true' ? PdfColors.black : PdfColors.grey700,
+                      ),
+                    ),
                   ],
                 ),
               ],
             ),
             pw.Divider(color: PdfColors.grey),
             pw.Text('Cliente: ${ordenMutable['cliente'] ?? ''}', style: const pw.TextStyle(fontSize: 10)),
-            pw.Text('Fecha de Ejecución: $fechaEjecucionHoy', style: const pw.TextStyle(fontSize: 10)),
+            pw.Text('Fecha de Servicio: ${df['servicioIso']}  |  Fecha de Conclusión: ${df['conclusionIso']}', style: const pw.TextStyle(fontSize: 9.5)),
             pw.SizedBox(height: 10),
             pw.Text('LOGÍSTICA DE PESAS PATRÓN:', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
             pw.Text('Masa Total Requerida: ${_pesoTotalCtrl.text} | Clase: ${_clasePesasCtrl.text}', style: const pw.TextStyle(fontSize: 9)),
@@ -204,6 +213,11 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
                     modoPreviewSinFirma ? 'Conforme (Cliente)' : 'Conforme: $nombre',
                     style: const pw.TextStyle(fontSize: 8),
                   ),
+                  if (!modoPreviewSinFirma && (df['conclusionStamp'] ?? '').isNotEmpty)
+                    pw.Text(
+                      df['conclusionStamp']!,
+                      style: const pw.TextStyle(fontSize: 6.5, color: PdfColors.grey700),
+                    ),
                 ]),
               ],
             ),
@@ -219,13 +233,17 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
     try {
       final folio = (widget.orden['folio_os'] ?? 'LV-00-000').toString();
       final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final fechaServ = resolverFechaServicioPreservada(widget.orden, fallback: fechaHoy);
       final username = (widget.orden['tecnico_username'] ?? widget.orden['tecnico'] ?? '').toString();
       final fTecB64 = await FirmaTecnicoService.instance.getFirma(username);
+      final ordenPreview = Map<String, dynamic>.from(widget.orden);
+      ordenPreview['fecha'] = fechaServ;
+      ordenPreview['fecha_servicio'] = fechaServ;
 
       final previewBytes = await _construirPdfLVBytes(
         folio: folio,
-        fechaEjecucionHoy: fechaHoy,
-        ordenMutable: Map<String, dynamic>.from(widget.orden),
+        fechaEjecucionHoy: fechaServ,
+        ordenMutable: ordenPreview,
         nombre: _nombreClienteCtrl.text.trim(),
         firmaTecB64: fTecB64,
         firmaCliB64: null,
@@ -281,24 +299,27 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
       final folio = (widget.orden['folio_os'] ?? 'LV-00-000').toString();
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final String fechaServFinal = resolverFechaServicioPreservada(widget.orden, fallback: fechaEjecucionHoy);
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final ordenMutable = Map<String, dynamic>.from(widget.orden);
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
-      ordenMutable['fecha'] = fechaEjecucionHoy;
-      ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
+      ordenMutable['fecha'] = fechaServFinal;
+      ordenMutable['fecha_servicio'] = fechaServFinal;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
       ordenMutable['firmado_at'] = firmadoAtIso;
+      ordenMutable['fecha_conclusion'] = firmadoAtIso;
 
-      widget.orden['fecha'] = fechaEjecucionHoy;
-      widget.orden['fecha_servicio'] = fechaEjecucionHoy;
+      widget.orden['fecha'] = fechaServFinal;
+      widget.orden['fecha_servicio'] = fechaServFinal;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['fecha_conclusion'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
@@ -318,7 +339,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
 
       final pdfBytes = await _construirPdfLVBytes(
         folio: folio,
-        fechaEjecucionHoy: fechaEjecucionHoy,
+        fechaEjecucionHoy: fechaServFinal,
         ordenMutable: ordenMutable,
         nombre: nombre,
         firmaTecB64: fTecB64,
@@ -350,7 +371,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
         firmaCliBase64: fCliB64 ?? '',
         nombreIng: nombre,
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -364,10 +385,11 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
           osId: localId,
           data: {
             'tipo_documento': 'LV',
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'observaciones': _observacionesCtrl.text,
             'nombre_ing': nombre,
             'firma_cliente_nombre': nombre,
@@ -384,7 +406,7 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
         pdfB64: base64Encode(pdfBytes),
         isOnline: subio,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -393,10 +415,11 @@ class _LevantamientoMetrologicoScreenState extends State<LevantamientoMetrologic
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'pdf_path_local': pdfPath,
             'estado': 'COMPLETADA_DIGITAL',
             'estatus': 'Cerrado',

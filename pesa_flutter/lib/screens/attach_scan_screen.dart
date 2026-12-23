@@ -186,16 +186,21 @@ class _AttachScanScreenState extends State<AttachScanScreen> {
         : auth.displayName;
     final fechaOriginal = _campo(['fecha_creacion_logistica', 'fecha', 'fecha_servicio']);
     final fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final fechaServPreservada = resolverFechaServicioPreservada(
+      _osSel ?? const <String, dynamic>{},
+      fallback: fechaEjecucionHoy,
+    );
     final firmadoAtIso = capturarFirmadoAtIsoLocal();
     return {
       'folio_os':      _folioOs,
       'cliente':       _campo(['cliente', 'cliente_nombre', 'razon_social']),
       'sucursal':      _campo(['sucursal', 'sucursal_nombre', 'direccion', 'direccion_cliente']),
       'tecnico':       tecnico,
-      'fecha':         fechaEjecucionHoy,
-      'fecha_servicio': fechaEjecucionHoy,
+      'fecha':         fechaServPreservada,
+      'fecha_servicio': fechaServPreservada,
       'fecha_cierre':  DateTime.now().toIso8601String(),
       'firmado_at':    firmadoAtIso,
+      'fecha_conclusion': firmadoAtIso,
       if (fechaOriginal.isNotEmpty) 'fecha_creacion_logistica': fechaOriginal.split(' ').first,
       'modalidad':     'FISICO',
       'estatus':       'Cerrado',

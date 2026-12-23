@@ -4892,8 +4892,10 @@ class _MobileOsCard extends StatelessWidget {
               Builder(
                 builder: (_) {
                   final creRaw = (os['creado_formato_at'] ?? os['fecha'] ?? fechaStr).toString();
-                  final firRaw = (os['firmado_at'] ?? '').toString().trim();
+                  final servRaw = (os['fecha_servicio'] ?? '').toString().trim();
+                  final firRaw = resolverFechaConclusionRaw(os);
                   final creCorto = formatearFechaCortaEs(creRaw);
+                  final servCorto = servRaw.isNotEmpty ? formatearFechaCortaEs(servRaw) : '';
                   final firCorto = firRaw.isNotEmpty ? formatearFechaHoraCortaEs(firRaw) : '';
                   return Wrap(
                     spacing: 6,
@@ -4907,13 +4909,31 @@ class _MobileOsCard extends StatelessWidget {
                           color: c.textSecondary,
                         ),
                       ),
+                      if (servCorto.isNotEmpty)
+                        Text(
+                          '· Servicio: $servCorto',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.textPrimary,
+                          ),
+                        ),
                       if (firCorto.isNotEmpty)
                         Text(
-                          '· Firmado: $firCorto',
+                          '· Conclusión: $firCorto',
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w600,
                             color: c.dotGreen,
+                          ),
+                        )
+                      else if (isPendFirma)
+                        Text(
+                          '· Pend. firma',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.dotAmber,
                           ),
                         ),
                     ],
@@ -6513,10 +6533,16 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
                         formatearFechaHoraCortaEs((os['creado_formato_at'] ?? os['fecha'] ?? fechaStr).toString()),
                       ),
                       metaField(
-                        'Realizado / Firmado',
-                        (os['firmado_at'] ?? '').toString().trim().isNotEmpty
-                            ? formatearFechaHoraCortaEs(os['firmado_at']?.toString())
-                            : 'Pendiente',
+                        'Fecha de Servicio',
+                        normalizarFechaIso(os['fecha_servicio']).isNotEmpty
+                            ? normalizarFechaIso(os['fecha_servicio'])
+                            : formatearFechaCortaEs((os['fecha'] ?? fechaStr).toString()),
+                      ),
+                      metaField(
+                        'Conclusión / Firma',
+                        resolverFechaConclusionRaw(os).isNotEmpty
+                            ? formatearFechaHoraCortaEs(resolverFechaConclusionRaw(os))
+                            : 'Pendiente de firma',
                       ),
                       metaField('Tipo de servicio', (os['tipo_servicio'] ?? 'Servicio').toString().trim()),
                       metaField('Modalidad', isFisico ? 'Físico' : 'Digital'),

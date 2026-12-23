@@ -748,9 +748,10 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
     }
 
     if (fechaEjecucionHoy != null) {
+      final fechaServPreservada = resolverFechaServicioPreservada(payload, fallback: fechaEjecucionHoy);
       payload['fecha_creacion_logistica'] ??= payload['fecha'];
-      payload['fecha'] = fechaEjecucionHoy;
-      payload['fecha_servicio'] = fechaEjecucionHoy;
+      payload['fecha'] = fechaServPreservada;
+      payload['fecha_servicio'] = fechaServPreservada;
       payload['fecha_cierre'] = DateTime.now().toIso8601String();
     }
     if (firmaTecB64 != null && firmaTecB64.isNotEmpty) {
@@ -788,7 +789,12 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         final png = await exportSignatureToCleanPng(_sigTecnicoCtrl);
         if (png != null && png.isNotEmpty) firmaTecB64 = base64Encode(png);
       }
-      final payload = _construirPayload(firmaTecB64: firmaTecB64);
+      final fechaServPend = resolverFechaServicioPreservada({...widget.orden, ..._datosCombinados});
+      final origenPend = ((_datosCombinados['fecha_servicio_origen'] ?? widget.orden['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase() == 'AJUSTE_ADMIN')
+          ? 'AJUSTE_ADMIN'
+          : 'PENDIENTE_FIRMA';
+      final payload = _construirPayload(fechaEjecucionHoy: fechaServPend, firmaTecB64: firmaTecB64);
+      payload['fecha_servicio_origen'] = origenPend;
       final synced = await context.read<SyncService>().guardarPendienteFirmaYSincronizar(
             folio: folio,
             payload: {
@@ -1084,23 +1090,26 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
+      final fechaServFinal = resolverFechaServicioPreservada({...widget.orden, ..._datosCombinados}, fallback: fechaEjecucionHoy);
       final payload = _construirPayload(
-        fechaEjecucionHoy: fechaEjecucionHoy,
+        fechaEjecucionHoy: fechaServFinal,
         firmaTecB64: firmaTecB64,
         firmaCliB64: firmaCliB64,
         correoCliente: correoCapturado,
       );
 
       widget.orden['fecha_creacion_logistica'] ??= widget.orden['fecha'];
-      widget.orden['fecha'] = fechaEjecucionHoy;
-      widget.orden['fecha_servicio'] = fechaEjecucionHoy;
+      widget.orden['fecha'] = fechaServFinal;
+      widget.orden['fecha_servicio'] = fechaServFinal;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['fecha_conclusion'] = firmadoAtIso;
       payload['firmado_at'] = firmadoAtIso;
+      payload['fecha_conclusion'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
@@ -1146,7 +1155,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         nombreIng: nombreReceptor,
         puestoIng: _cliPuestoCtrl.text.trim(),
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -1174,7 +1183,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
                  datos_tecnicos_json = ?
              WHERE folio_os = ? OR folio = ?''',
           [
-            fechaEjecucionHoy,
+            fechaServFinal,
             _clienteDestinoCtrl.text.trim(),
             (payload['marca'] ?? '').toString(),
             (payload['modelo'] ?? '').toString(),
@@ -1207,10 +1216,11 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
             data: {
               ...payload,
               'tipo_documento': 'OSOCC',
-              'fecha': fechaEjecucionHoy,
-              'fecha_servicio': fechaEjecucionHoy,
+              'fecha': fechaServFinal,
+              'fecha_servicio': fechaServFinal,
               'fecha_cierre': fechaCierreIso,
               'firmado_at': firmadoAtIso,
+              'fecha_conclusion': firmadoAtIso,
               'correo_cliente': correoCapturado,
               'correo_destino': correoCapturado,
               'sin_correo_cliente': _correoCtrl.sinCorreoCliente,
@@ -1228,7 +1238,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
         pdfB64: pdfB64,
         isOnline: isOnline,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -1245,10 +1255,11 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'cliente': _clienteDestinoCtrl.text.trim(),
             'marca': (payload['marca'] ?? '').toString(),
             'modelo': (payload['modelo'] ?? '').toString(),
@@ -1278,7 +1289,7 @@ class _ObservacionesCeldaScreenState extends State<ObservacionesCeldaScreen> {
           ...widget.orden,
           'folio_os': folio,
           'tipo_documento': 'OSOCC',
-          'fecha': fechaEjecucionHoy,
+          'fecha': fechaServFinal,
           'cliente': _clienteDestinoCtrl.text.trim(),
           'celda_marca': (payload['marca'] ?? '').toString(),
           'celda_modelo': (payload['modelo'] ?? '').toString(),

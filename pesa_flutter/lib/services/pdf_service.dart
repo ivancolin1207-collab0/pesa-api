@@ -13,6 +13,7 @@ import 'package:printing/printing.dart';
 import 'package:path_provider/path_provider.dart';
 import 'metrology_helper.dart';
 import 'tipo_servicio_rules.dart' as tsr;
+import '../utils/fechas_trazabilidad.dart';
 import '../utils/osocc_helper.dart';
 import '../utils/signature_png_exporter.dart';
 import 'osoi_pdf_builder.dart' as osoi_pdf;
@@ -241,12 +242,14 @@ class PdfService {
       );
     }
 
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(osData);
     osData['fecha_creacion_logistica'] ??= osData['fecha'];
-    osData['fecha'] = fechaEjecucionHoy;
-    osData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    osData['fecha'] = fechaServ;
+    osData['fecha_servicio'] = fechaServ;
+    final String estUp = (osData['estatus'] ?? osData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUp.contains('PENDIENTE_FIRMA') && !estUp.contains('PENDIENTE FIRMA')) {
       osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      osData['fecha_conclusion'] ??= osData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
 
     final bytes = await buildPdfBytes(
@@ -457,8 +460,8 @@ class PdfService {
         // 2. Título grande centrado + folio
         _buildTituloFolio(osData),
         pw.SizedBox(height: 4),
-        // 3. FECHA
-        _buildFecha(osData),
+        // 3. DOBLE FECHA METROLÓGICA
+        _buildFecha(osData, modoPreviewSinFirma: modoPreviewSinFirma),
         pw.SizedBox(height: 2),
         // 4. Cliente + Dirección
         _buildClienteDir(osData),
@@ -547,18 +550,24 @@ class PdfService {
   }
 
   // ══════════════════════════════════════════════════════════════════════════
-  // 3. FECHA
+  // 3. FECHA (Doble Fecha Metrológica: Fecha de Servicio + Fecha de Conclusión)
   // ══════════════════════════════════════════════════════════════════════════
-  pw.Widget _buildFecha(Map<String, dynamic> os) {
-    String fecha = _s(os, 'fecha', _s(os, 'fecha_servicio', ''));
-    if (fecha.isEmpty || fecha == 'null') {
-      fecha = DateTime.now().toIso8601String().substring(0, 10);
-    } else if (fecha.length > 10) {
-      fecha = fecha.substring(0, 10);
-    }
+  pw.Widget _buildFecha(Map<String, dynamic> os, {bool modoPreviewSinFirma = false}) {
+    final df = resolverDobleFechaPdf(os, modoPreviewSinFirma: modoPreviewSinFirma);
+    final bool signed = df['signed'] == 'true';
     return pw.Row(children: [
-      pw.Text('FECHA: ', style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: _redBright)),
-      pw.Text(fecha, style: const pw.TextStyle(fontSize: 8)),
+      pw.Text('FECHA DE SERVICIO: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: _redBright)),
+      pw.Text(df['servicioIso']!, style: const pw.TextStyle(fontSize: 7.5)),
+      pw.SizedBox(width: 14),
+      pw.Text('FECHA DE CONCLUSIÓN: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: _redBright)),
+      pw.Text(
+        df['conclusionIso']!,
+        style: pw.TextStyle(
+          fontSize: 7.5,
+          color: signed ? _black : _gray,
+          fontStyle: signed ? pw.FontStyle.normal : pw.FontStyle.italic,
+        ),
+      ),
     ]);
   }
 
@@ -1976,6 +1985,7 @@ class PdfService {
   pw.Widget _buildFirmas(Map<String, dynamic> os,
       pw.ImageProvider? firmaTec, pw.ImageProvider? firmaCli,
       {bool modoPreviewSinFirma = false}) {
+    final df = resolverDobleFechaPdf(os, modoPreviewSinFirma: modoPreviewSinFirma);
     final tecnico = _s(os, 'tecnico_nombre', _s(os, 'tecnico', 'Alan Guevara'));
     final cliente = modoPreviewSinFirma
         ? ''
@@ -1996,6 +2006,7 @@ class PdfService {
             modoPreviewSinFirma ? null : firmaCli,
             subtitle: subCli,
             pendienteCliente: modoPreviewSinFirma,
+            conclusionStamp: df['conclusionStamp'],
           ),
         ),
       ],
@@ -2003,7 +2014,7 @@ class PdfService {
   }
 
   pw.Widget _firmaBox(String titulo, String nombre, pw.ImageProvider? img,
-      {String? subtitle, bool pendienteCliente = false}) =>
+      {String? subtitle, bool pendienteCliente = false, String? conclusionStamp}) =>
       pw.Container(
         padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 4),
         child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
@@ -2039,6 +2050,9 @@ class PdfService {
           if (subtitle != null)
             pw.Text(subtitle, textAlign: pw.TextAlign.center,
                 style: pw.TextStyle(fontSize: 6.5, color: _gray)),
+          if (!pendienteCliente && (conclusionStamp ?? '').isNotEmpty)
+            pw.Text(conclusionStamp!, textAlign: pw.TextAlign.center,
+                style: pw.TextStyle(fontSize: 5.5, color: _gray)),
         ]),
       );
 
@@ -2278,12 +2292,14 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(rvData);
     rvData['fecha_creacion_logistica'] ??= rvData['fecha'];
-    rvData['fecha'] = fechaEjecucionHoy;
-    rvData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    rvData['fecha'] = fechaServ;
+    rvData['fecha_servicio'] = fechaServ;
+    final String estUpRe = (rvData['estatus'] ?? rvData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpRe.contains('PENDIENTE_FIRMA') && !estUpRe.contains('PENDIENTE FIRMA')) {
       rvData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      rvData['fecha_conclusion'] ??= rvData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
 
     final bytes = await buildPdfRevisionCeldasBytes(
@@ -2485,7 +2501,8 @@ class PdfService {
     final celdaBCap = pick(['celda_b_capacidad']);
     final celdaBCant = pick(['celda_b_cantidad']);
 
-    final fechaStr = pick(['fecha', 'fecha_servicio'], DateTime.now().toIso8601String().substring(0, 10));
+    final dfRe = resolverDobleFechaPdf(rvData, modoPreviewSinFirma: modoPreviewSinFirma);
+    final fechaStr = dfRe['servicioIso']!;
     final obsTxt = pick(['observaciones', 'observaciones_tecnico']);
     final tecnicoRaw = pick(['tecnico_nombre', 'tecnico']);
     final tecnicoTxt = ['sin asignar', 'none', 'null'].contains(tecnicoRaw.toLowerCase()) ? '' : tecnicoRaw;
@@ -2606,14 +2623,31 @@ class PdfService {
               pw.SizedBox(height: 3),
               pw.Row(
                 children: [
-                  pw.Text('FECHA: ', style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold, color: _black)),
+                  pw.Text('FECHA DE SERVICIO: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: _black)),
                   pw.Container(
-                    width: 150,
+                    width: 90,
                     padding: const pw.EdgeInsets.only(bottom: 1),
                     decoration: const pw.BoxDecoration(
                       border: pw.Border(bottom: pw.BorderSide(color: _black, width: 0.6)),
                     ),
-                    child: pw.Text(fechaStr, style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold)),
+                    child: pw.Text(fechaStr, style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
+                  ),
+                  pw.SizedBox(width: 14),
+                  pw.Text('FECHA DE CONCLUSIÓN: ', style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold, color: _black)),
+                  pw.Container(
+                    width: 105,
+                    padding: const pw.EdgeInsets.only(bottom: 1),
+                    decoration: const pw.BoxDecoration(
+                      border: pw.Border(bottom: pw.BorderSide(color: _black, width: 0.6)),
+                    ),
+                    child: pw.Text(
+                      dfRe['conclusionIso']!,
+                      style: pw.TextStyle(
+                        fontSize: 7.5,
+                        fontWeight: pw.FontWeight.bold,
+                        color: dfRe['signed'] == 'true' ? _black : _gray,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -3161,6 +3195,7 @@ class PdfService {
                       modoPreviewSinFirma ? '' : recTxt,
                       modoPreviewSinFirma ? null : firmaCliImg,
                       pendienteCliente: modoPreviewSinFirma,
+                      conclusionStamp: dfRe['conclusionStamp'],
                     ),
                   ),
                 ],
@@ -3184,12 +3219,14 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(osData);
     osData['fecha_creacion_logistica'] ??= osData['fecha'];
-    osData['fecha'] = fechaEjecucionHoy;
-    osData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    osData['fecha'] = fechaServ;
+    osData['fecha_servicio'] = fechaServ;
+    final String estUpOsob = (osData['estatus'] ?? osData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpOsob.contains('PENDIENTE_FIRMA') && !estUpOsob.contains('PENDIENTE FIRMA')) {
       osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      osData['fecha_conclusion'] ??= osData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
 
     final bytes = await buildPdfObservacionesBasculaBytes(
@@ -3271,19 +3308,10 @@ class PdfService {
       } catch (_) {}
     }
 
-    // Fecha de finalización en formato DD / MM / 2026
-    String fechaRaw = _s(osData, 'fecha', _s(osData, 'fecha_servicio', ''));
-    String fechaFmt = '';
-    if (fechaRaw.length >= 10 && fechaRaw.contains('-')) {
-      final parts = fechaRaw.substring(0, 10).split('-');
-      if (parts.length == 3) {
-        fechaFmt = '${parts[2]} / ${parts[1]} / ${parts[0]}';
-      }
-    }
-    if (fechaFmt.isEmpty) {
-      final now = DateTime.now();
-      fechaFmt = '${now.day.toString().padLeft(2, '0')} / ${now.month.toString().padLeft(2, '0')} / ${now.year}';
-    }
+    // Doble Fecha Metrológica (Servicio + Conclusión)
+    final dfOsob = resolverDobleFechaPdf(osData, modoPreviewSinFirma: modoPreviewSinFirma);
+    final fechaFmt = dfOsob['servicioDmy']!;
+    final fechaConclusFmt = dfOsob['conclusionDmy']!;
 
     final ordenServicioRef = _s(osData, 'orden_servicio_ref', _s(osData, 'orden_servicio', '_______________'));
 
@@ -3558,9 +3586,9 @@ class PdfService {
                     ),
                     pw.SizedBox(height: 2),
                     pw.Text(
-                      'Folio: $folio | Fecha: $fechaFmt | Orden de Servicio: ${ordenServicioRef.isEmpty ? "_______________" : ordenServicioRef}',
+                      'Folio: $folio | Servicio: $fechaFmt | Conclusión: $fechaConclusFmt | OS: ${ordenServicioRef.isEmpty ? "___" : ordenServicioRef}',
                       textAlign: pw.TextAlign.center,
-                      style: pw.TextStyle(fontSize: 7.2, fontWeight: pw.FontWeight.bold, color: _dark),
+                      style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold, color: _dark),
                     ),
                   ],
                 ),
@@ -3743,6 +3771,8 @@ class PdfService {
                       ),
                       pw.Divider(height: 1, thickness: 0.5, color: PdfColors.grey600),
                       pw.Center(child: pw.Text('Firma', style: const pw.TextStyle(fontSize: 5.8, color: _grayD))),
+                      if (!modoPreviewSinFirma && (dfOsob['conclusionStamp'] ?? '').isNotEmpty)
+                        pw.Center(child: pw.Text(dfOsob['conclusionStamp']!, style: const pw.TextStyle(fontSize: 5.3, color: _grayD))),
                     ],
                   ),
                 ),
@@ -3779,12 +3809,14 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(osData);
     osData['fecha_creacion_logistica'] ??= osData['fecha'];
-    osData['fecha'] = fechaEjecucionHoy;
-    osData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    osData['fecha'] = fechaServ;
+    osData['fecha_servicio'] = fechaServ;
+    final String estUpOsocc = (osData['estatus'] ?? osData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpOsocc.contains('PENDIENTE_FIRMA') && !estUpOsocc.contains('PENDIENTE FIRMA')) {
       osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      osData['fecha_conclusion'] ??= osData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
 
     final bytes = await buildPdfObservacionesCeldaBytes(
@@ -3866,18 +3898,9 @@ class PdfService {
       } catch (_) {}
     }
 
-    String fechaRaw = _s(osData, 'fecha', _s(osData, 'fecha_servicio', ''));
-    String fechaFmt = '';
-    if (fechaRaw.length >= 10 && fechaRaw.contains('-')) {
-      final parts = fechaRaw.substring(0, 10).split('-');
-      if (parts.length == 3) {
-        fechaFmt = '${parts[2]} / ${parts[1]} / ${parts[0]}';
-      }
-    }
-    if (fechaFmt.isEmpty) {
-      final now = DateTime.now();
-      fechaFmt = '${now.day.toString().padLeft(2, '0')} / ${now.month.toString().padLeft(2, '0')} / ${now.year}';
-    }
+    final dfOsocc = resolverDobleFechaPdf(osData, modoPreviewSinFirma: modoPreviewSinFirma);
+    final fechaFmt = dfOsocc['servicioDmy']!;
+    final fechaConclusFmt = dfOsocc['conclusionDmy']!;
 
     final refOrden = _s(osData, 'orden_servicio_ref', _s(osData, 'ref_orden', _s(osData, 'orden_servicio', '_______________')));
     final destinoRaw = _s(osData, 'destino_celda', _s(osData, 'destino_tipo', '')).toLowerCase();
@@ -4143,11 +4166,12 @@ class PdfService {
                             crossAxisAlignment: pw.CrossAxisAlignment.start,
                             children: [
                               pw.Text('FOLIO: $folio', style: pw.TextStyle(fontSize: 8.2, fontWeight: pw.FontWeight.bold, color: _red)),
-                              pw.SizedBox(height: 2),
-                              pw.Text('Fecha: $fechaFmt', style: const pw.TextStyle(fontSize: 6.3, color: _dark)),
-                              pw.Text(destLabel, maxLines: 1, style: const pw.TextStyle(fontSize: 6.3, color: _dark)),
+                              pw.SizedBox(height: 1.5),
+                              pw.Text('Servicio: $fechaFmt', style: const pw.TextStyle(fontSize: 6.1, color: _dark)),
+                              pw.Text('Conclusión: $fechaConclusFmt', style: pw.TextStyle(fontSize: 6.0, color: dfOsocc['signed'] == 'true' ? _dark : _grayD)),
+                              pw.Text(destLabel, maxLines: 1, style: const pw.TextStyle(fontSize: 6.1, color: _dark)),
                               pw.SizedBox(height: 1),
-                              pw.Text('Total de celdas evaluadas: $totalCeldas', style: pw.TextStyle(fontSize: 6.7, fontWeight: pw.FontWeight.bold, color: _black)),
+                              pw.Text('Total de celdas evaluadas: $totalCeldas', style: pw.TextStyle(fontSize: 6.5, fontWeight: pw.FontWeight.bold, color: _black)),
                             ],
                           ),
                         ),
@@ -4252,6 +4276,8 @@ class PdfService {
                           [cliNombre, cliPuesto].where((e) => e.isNotEmpty).join(' - '),
                           style: const pw.TextStyle(fontSize: 6.0, color: _grayD),
                         ),
+                      if (!modoPreviewSinFirma && (dfOsocc['conclusionStamp'] ?? '').isNotEmpty)
+                        pw.Text(dfOsocc['conclusionStamp']!, style: const pw.TextStyle(fontSize: 5.5, color: _grayD)),
                     ],
                   ),
                 ),
@@ -4460,9 +4486,9 @@ class PdfService {
                     ),
                     pw.SizedBox(height: 2),
                     pw.Text(
-                      'Folio: $folio | Fecha: $fechaFmt | Ref. / Orden: ${refOrden.isEmpty ? "_______________" : refOrden} | Destino: ${markBox(isCliente)} Cliente   ${markBox(isStock)} Stock / Laboratorio Interno',
+                      'Folio: $folio | Servicio: $fechaFmt | Conclusión: $fechaConclusFmt | Destino: ${markBox(isCliente)} Cliente ${markBox(isStock)} Stock',
                       textAlign: pw.TextAlign.center,
-                      style: pw.TextStyle(fontSize: 6.8, fontWeight: pw.FontWeight.bold, color: _dark),
+                      style: pw.TextStyle(fontSize: 6.4, fontWeight: pw.FontWeight.bold, color: _dark),
                     ),
                   ],
                 ),
@@ -4631,6 +4657,8 @@ class PdfService {
                       ),
                       pw.Divider(height: 1, thickness: 0.5, color: PdfColors.grey600),
                       pw.Center(child: pw.Text('Firma', style: const pw.TextStyle(fontSize: 5.8, color: _grayD))),
+                      if (!modoPreviewSinFirma && (dfOsocc['conclusionStamp'] ?? '').isNotEmpty)
+                        pw.Center(child: pw.Text(dfOsocc['conclusionStamp']!, style: const pw.TextStyle(fontSize: 5.3, color: _grayD))),
                     ],
                   ),
                 ),
@@ -4673,12 +4701,14 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(osData);
     osData['fecha_creacion_logistica'] ??= osData['fecha'];
-    osData['fecha'] = fechaEjecucionHoy;
-    osData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    osData['fecha'] = fechaServ;
+    osData['fecha_servicio'] = fechaServ;
+    final String estUpOsoi = (osData['estatus'] ?? osData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpOsoi.contains('PENDIENTE_FIRMA') && !estUpOsoi.contains('PENDIENTE FIRMA')) {
       osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      osData['fecha_conclusion'] ??= osData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
     final bytes = await buildPdfOsoiBytes(
       osData: osData,
@@ -4710,12 +4740,14 @@ class PdfService {
     String? firmaCliBase64,
     bool modoPreviewSinFirma = false,
   }) async {
-    final String fechaEjecucionHoy = DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaServ = resolverFechaServicioPreservada(osData);
     osData['fecha_creacion_logistica'] ??= osData['fecha'];
-    osData['fecha'] = fechaEjecucionHoy;
-    osData['fecha_servicio'] = fechaEjecucionHoy;
-    if (!modoPreviewSinFirma) {
+    osData['fecha'] = fechaServ;
+    osData['fecha_servicio'] = fechaServ;
+    final String estUpOsocs = (osData['estatus'] ?? osData['estado'] ?? '').toString().trim().toUpperCase();
+    if (!modoPreviewSinFirma && !estUpOsocs.contains('PENDIENTE_FIRMA') && !estUpOsocs.contains('PENDIENTE FIRMA')) {
       osData['fecha_cierre'] ??= DateTime.now().toIso8601String();
+      osData['fecha_conclusion'] ??= osData['firmado_at'] ?? capturarFirmadoAtIsoLocal();
     }
     final bytes = await buildPdfOsocsBytes(
       osData: osData,

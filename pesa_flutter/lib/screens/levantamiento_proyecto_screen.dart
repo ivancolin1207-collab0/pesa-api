@@ -114,6 +114,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
       } catch (_) {}
     }
 
+    final df = resolverDobleFechaPdf(ordenMutable, modoPreviewSinFirma: modoPreviewSinFirma);
     final pdf = pw.Document(title: 'Levantamiento de Proyecto - $folio');
     pdf.addPage(
       pw.Page(
@@ -130,14 +131,22 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
                   crossAxisAlignment: pw.CrossAxisAlignment.end,
                   children: [
                     pw.Text('FOLIO: $folio', style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
-                    pw.Text('FECHA: $fechaEjecucionHoy', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+                    pw.Text('FECHA DE SERVICIO: ${df['servicioIso']}', style: pw.TextStyle(fontSize: 8.5, fontWeight: pw.FontWeight.bold)),
+                    pw.Text(
+                      'FECHA DE CONCLUSIÓN: ${df['conclusionIso']}',
+                      style: pw.TextStyle(
+                        fontSize: 8,
+                        fontWeight: pw.FontWeight.bold,
+                        color: df['signed'] == 'true' ? PdfColors.black : PdfColors.grey700,
+                      ),
+                    ),
                   ],
                 ),
               ],
             ),
             pw.Divider(color: PdfColors.grey),
             pw.Text('Cliente: ${ordenMutable['cliente'] ?? ''}', style: const pw.TextStyle(fontSize: 10)),
-            pw.Text('Fecha de Ejecución: $fechaEjecucionHoy', style: const pw.TextStyle(fontSize: 10)),
+            pw.Text('Fecha de Servicio: ${df['servicioIso']}  |  Fecha de Conclusión: ${df['conclusionIso']}', style: const pw.TextStyle(fontSize: 9.5)),
             pw.Text('Tipo de Proyecto: ${_tipoProyectoCtrl.text}', style: const pw.TextStyle(fontSize: 10)),
             pw.SizedBox(height: 10),
             pw.Text('CONDICIONES DEL SITIO:', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
@@ -208,6 +217,11 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
                     modoPreviewSinFirma ? 'Recibido de Conformidad (Cliente)' : 'Recibido por: $nombre',
                     style: const pw.TextStyle(fontSize: 8),
                   ),
+                  if (!modoPreviewSinFirma && (df['conclusionStamp'] ?? '').isNotEmpty)
+                    pw.Text(
+                      df['conclusionStamp']!,
+                      style: const pw.TextStyle(fontSize: 6.5, color: PdfColors.grey700),
+                    ),
                 ]),
               ],
             ),
@@ -223,6 +237,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
     try {
       final folio = (widget.orden['folio_os'] ?? 'LP-00-000').toString();
       final fechaHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final fechaServ = resolverFechaServicioPreservada(widget.orden, fallback: fechaHoy);
       String? fTecB64;
       if (_ctrlFirmaTec.isNotEmpty) {
         final b = await exportSignatureToCleanPng(_ctrlFirmaTec);
@@ -232,11 +247,14 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
         final saved = await FirmaTecnicoService.instance.getFirma(username);
         if (saved != null && saved.isNotEmpty) fTecB64 = saved;
       }
+      final ordenPreview = Map<String, dynamic>.from(widget.orden);
+      ordenPreview['fecha'] = fechaServ;
+      ordenPreview['fecha_servicio'] = fechaServ;
 
       final previewBytes = await _construirPdfLPBytes(
         folio: folio,
-        fechaEjecucionHoy: fechaHoy,
-        ordenMutable: Map<String, dynamic>.from(widget.orden),
+        fechaEjecucionHoy: fechaServ,
+        ordenMutable: ordenPreview,
         nombre: _nombreClienteCtrl.text.trim(),
         firmaTecB64: fTecB64,
         firmaCliB64: null,
@@ -292,24 +310,27 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
       final folio = (widget.orden['folio_os'] ?? 'LP-00-000').toString();
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final String fechaServFinal = resolverFechaServicioPreservada(widget.orden, fallback: fechaEjecucionHoy);
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final ordenMutable = Map<String, dynamic>.from(widget.orden);
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
-      ordenMutable['fecha'] = fechaEjecucionHoy;
-      ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
+      ordenMutable['fecha'] = fechaServFinal;
+      ordenMutable['fecha_servicio'] = fechaServFinal;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
       ordenMutable['firmado_at'] = firmadoAtIso;
+      ordenMutable['fecha_conclusion'] = firmadoAtIso;
 
-      widget.orden['fecha'] = fechaEjecucionHoy;
-      widget.orden['fecha_servicio'] = fechaEjecucionHoy;
+      widget.orden['fecha'] = fechaServFinal;
+      widget.orden['fecha_servicio'] = fechaServFinal;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['fecha_conclusion'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
@@ -338,7 +359,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
 
       final pdfBytes = await _construirPdfLPBytes(
         folio: folio,
-        fechaEjecucionHoy: fechaEjecucionHoy,
+        fechaEjecucionHoy: fechaServFinal,
         ordenMutable: ordenMutable,
         nombre: nombre,
         firmaTecB64: fTecB64,
@@ -370,7 +391,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
         firmaCliBase64: fCliB64 ?? '',
         nombreIng: nombre,
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -384,10 +405,11 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
           osId: localId,
           data: {
             'tipo_documento': 'LP',
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'observaciones': _observacionesCtrl.text,
             'nombre_ing': nombre,
             'firma_cliente_nombre': nombre,
@@ -404,7 +426,7 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
         pdfB64: base64Encode(pdfBytes),
         isOnline: subio,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -413,10 +435,11 @@ class _LevantamientoProyectoScreenState extends State<LevantamientoProyectoScree
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'pdf_path_local': pdfPath,
             'estado': 'COMPLETADA_DIGITAL',
             'estatus': 'Cerrado',

@@ -1360,7 +1360,17 @@ class SyncService extends ChangeNotifier {
       final cerradaLocal = {'CERRADO','CERRADA','COMPLETADA','COMPLETADA_DIGITAL','COMPLETADA_FISICA','FIRMADA'}.contains(estLocal)
                         || {'CERRADO','CERRADA','COMPLETADA'}.contains(estatusLocal);
 
-      final fechaStr = (os['fecha'] ?? os['fecha_servicio'])?.toString().trim();
+      final fechaStr = resolverFechaServicioPreservada(os);
+      final String? firmadoVal = ((os['firmado_at'] as String?)?.isNotEmpty == true)
+          ? os['firmado_at']?.toString()
+          : (cerradaLocal
+              ? ((os['fecha_cierre'] as String?)?.isNotEmpty == true
+                  ? os['fecha_cierre']?.toString()
+                  : capturarFirmadoAtIsoLocal())
+              : null);
+      final String? conclusionVal = ((os['fecha_conclusion'] as String?)?.isNotEmpty == true)
+          ? os['fecha_conclusion']?.toString()
+          : firmadoVal;
 
       final payload = <String, dynamic>{
         'folio_os':          folio,
@@ -1370,15 +1380,13 @@ class SyncService extends ChangeNotifier {
         'estatus':           cerradaLocal ? 'Cerrado' : 'En Proceso',
         if (!cerradaLocal) 'parcial_instrumento': true,
         if ((os['modalidad'] as String?)?.isNotEmpty == true) 'modalidad': os['modalidad'],
-        if (fechaStr != null && fechaStr.isNotEmpty) 'fecha': fechaStr,
-        if (fechaStr != null && fechaStr.isNotEmpty) 'fecha_servicio': fechaStr,
+        if (fechaStr.isNotEmpty) 'fecha': fechaStr,
+        if (fechaStr.isNotEmpty) 'fecha_servicio': fechaStr,
+        if ((os['fecha_servicio_origen'] as String?)?.isNotEmpty == true)
+          'fecha_servicio_origen': os['fecha_servicio_origen'],
         if ((os['fecha_cierre'] as String?)?.isNotEmpty == true) 'fecha_cierre': os['fecha_cierre'],
-        if ((os['firmado_at'] as String?)?.isNotEmpty == true)
-          'firmado_at': os['firmado_at']
-        else if (cerradaLocal)
-          'firmado_at': (os['fecha_cierre'] as String?)?.isNotEmpty == true
-              ? os['fecha_cierre']
-              : capturarFirmadoAtIsoLocal(),
+        if (firmadoVal != null && firmadoVal.isNotEmpty) 'firmado_at': firmadoVal,
+        if (conclusionVal != null && conclusionVal.isNotEmpty) 'fecha_conclusion': conclusionVal,
         if ((os['fecha_creacion_logistica'] as String?)?.isNotEmpty == true)
           'fecha_creacion_logistica': os['fecha_creacion_logistica'],
         if (RmaHelper.resolverObservacionesRma(os).isNotEmpty)
@@ -1614,8 +1622,8 @@ class SyncService extends ChangeNotifier {
     return !soyResponsableOriginal;
   }
 
-  /// Guarda una orden terminada en estado PENDIENTE_FIRMA (cliente ausente) con
-  /// todos los datos técnicos y la firma del técnico responsable original, y sube a Render.
+  /// Guarda una orden terminada en estado PENDIENTE_FIRMA (cliente ausente) primero en SQLite
+  /// (`cola_pendiente_firma` con `fecha_servicio` congelada) y dispara push inmediato no bloqueante a Render.
   Future<bool> guardarPendienteFirmaYSincronizar({
     required String folio,
     required Map<String, dynamic> payload,
@@ -1623,40 +1631,82 @@ class SyncService extends ChangeNotifier {
     final f = folio.trim();
     if (f.isEmpty) return false;
     final db = LocalDbService.instance;
-    bool synced = false;
-    try {
-      await ApiService.instance.guardarPendienteFirma(f, payload);
-      synced = true;
-    } catch (e) {
-      debugPrint('[Sync PENDIENTE_FIRMA] Sin red o error temporal para $f, encolando offline: $e');
-    }
+    final exRow = await db.getOsByFolio(f);
+    final String fechaServCongelada = resolverFechaServicioPreservada(
+      {...?exRow, ...payload},
+    );
+    final String origPf = (exRow?['fecha_servicio_origen'] ?? payload['fecha_servicio_origen'] ?? 'PENDIENTE_FIRMA').toString();
+    final Map<String, dynamic> cleanPayload = Map<String, dynamic>.from(payload)
+      ..['fecha_servicio'] = fechaServCongelada
+      ..['fecha'] = fechaServCongelada
+      ..['fecha_servicio_origen'] = origPf;
 
-    await db.guardarPendienteFirmaLocal(f, payload, sincronizadoServidor: synced);
-    final ivInfoPf = extraerIntervalosDeMapa(payload);
+    // 1) Persistir SIEMPRE primero en SQLite local + cola_pendiente_firma (durabilidad offline instantánea)
+    await db.guardarPendienteFirmaLocal(f, cleanPayload, sincronizadoServidor: false);
+    final ivInfoPf = extraerIntervalosDeMapa(cleanPayload);
     updateLocalOrder(f, {
       'estado': 'PENDIENTE_FIRMA',
       'estatus': 'PENDIENTE_FIRMA',
       'pendiente_firma': 1,
-      'sync_status': synced ? 'SINCRONIZADO' : 'PENDIENTE_FIRMA',
-      if (payload.containsKey('es_multi_intervalo'))
+      'fecha': fechaServCongelada,
+      'fecha_servicio': fechaServCongelada,
+      'fecha_servicio_origen': origPf,
+      'sync_status': 'PENDIENTE_FIRMA',
+      'is_dirty': 1,
+      'needs_push': 1,
+      if (cleanPayload.containsKey('es_multi_intervalo'))
         'es_multi_intervalo': ivInfoPf.esMulti ? 1 : 0,
-      if (payload.containsKey('intervalos_json') || payload.containsKey('intervalos'))
+      if (cleanPayload.containsKey('intervalos_json') || cleanPayload.containsKey('intervalos'))
         'intervalos_json': (ivInfoPf.esMulti && ivInfoPf.intervalos.isNotEmpty)
             ? jsonEncode(ivInfoPf.intervalos)
             : null,
-      if (payload['firma_tecnico'] != null && payload['firma_tecnico'].toString().trim().isNotEmpty)
-        'firma_tecnico': payload['firma_tecnico'].toString().trim(),
-      if (payload['correo_cliente'] != null && payload['correo_cliente'].toString().trim().isNotEmpty) ...{
-        'correo_cliente': payload['correo_cliente'].toString().trim(),
-        'correo_destino': payload['correo_cliente'].toString().trim(),
+      if (cleanPayload['firma_tecnico'] != null && cleanPayload['firma_tecnico'].toString().trim().isNotEmpty)
+        'firma_tecnico': cleanPayload['firma_tecnico'].toString().trim(),
+      if (cleanPayload['correo_cliente'] != null && cleanPayload['correo_cliente'].toString().trim().isNotEmpty) ...{
+        'correo_cliente': cleanPayload['correo_cliente'].toString().trim(),
+        'correo_destino': cleanPayload['correo_cliente'].toString().trim(),
       },
-      if (payload['observaciones'] != null) 'observaciones': payload['observaciones'],
-      if (payload['datos_tecnicos_json'] != null)
-        'datos_tecnicos_json': payload['datos_tecnicos_json'] is String
-            ? payload['datos_tecnicos_json']
-            : jsonEncode(payload['datos_tecnicos_json']),
+      if (cleanPayload['observaciones'] != null) 'observaciones': cleanPayload['observaciones'],
+      if (cleanPayload['datos_tecnicos_json'] != null)
+        'datos_tecnicos_json': cleanPayload['datos_tecnicos_json'] is String
+            ? cleanPayload['datos_tecnicos_json']
+            : jsonEncode(cleanPayload['datos_tecnicos_json']),
     });
-    return synced;
+
+    // 2) Disparar push inmediato no bloqueante a Render en segundo plano
+    bool syncedNow = false;
+    try {
+      final connRes = await Connectivity().checkConnectivity().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => const <ConnectivityResult>[ConnectivityResult.none],
+      );
+      if (connRes.any((r) => r != ConnectivityResult.none)) {
+        unawaited(_empujarPendienteFirmaInmediato(f, cleanPayload));
+        syncedNow = true;
+      }
+    } catch (_) {
+      unawaited(_empujarPendienteFirmaInmediato(f, cleanPayload));
+    }
+    return syncedNow;
+  }
+
+  Future<void> _empujarPendienteFirmaInmediato(String folio, Map<String, dynamic> payload) async {
+    final db = LocalDbService.instance;
+    try {
+      await ApiService.instance.guardarPendienteFirma(folio, payload);
+      await db.eliminarDeColaPendienteFirma(folio);
+      await db.guardarPendienteFirmaLocal(folio, payload, sincronizadoServidor: true);
+      updateLocalOrder(folio, {
+        'estado': 'PENDIENTE_FIRMA',
+        'estatus': 'PENDIENTE_FIRMA',
+        'pendiente_firma': 1,
+        'sync_status': 'SINCRONIZADO',
+        'is_dirty': 0,
+        'needs_push': 0,
+      });
+    } catch (e) {
+      debugPrint('[Sync PENDIENTE_FIRMA] Push inmediato falló para $folio (en cola offline): $e');
+    }
   }
 
   Future<int> _pushPendienteFirmaPendientes() async {
@@ -2164,14 +2214,21 @@ class SyncService extends ChangeNotifier {
             'ns': os['ns'] ?? os['serie'],
             'ubicacion': os['ubicacion'],
             'datos_tecnicos_json': os['datos_tecnicos_json'],
-            'fecha': os['fecha'],
-            'fecha_servicio': os['fecha_servicio'] ?? os['fecha'],
+            'fecha': resolverFechaServicioPreservada(os),
+            'fecha_servicio': resolverFechaServicioPreservada(os),
             'fecha_cierre': os['fecha_cierre'],
             'firmado_at': (os['firmado_at'] as String?)?.isNotEmpty == true
                 ? os['firmado_at']
                 : ((os['fecha_cierre'] as String?)?.isNotEmpty == true
                     ? os['fecha_cierre']
                     : capturarFirmadoAtIsoLocal()),
+            'fecha_conclusion': (os['fecha_conclusion'] as String?)?.isNotEmpty == true
+                ? os['fecha_conclusion']
+                : ((os['firmado_at'] as String?)?.isNotEmpty == true
+                    ? os['firmado_at']
+                    : ((os['fecha_cierre'] as String?)?.isNotEmpty == true
+                        ? os['fecha_cierre']
+                        : capturarFirmadoAtIsoLocal())),
             'fecha_creacion_logistica': os['fecha_creacion_logistica'],
             'observaciones': os['observaciones'],
             'rep_rows': _decodeJson(os['rep_json']),

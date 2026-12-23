@@ -1029,7 +1029,7 @@ class _FirmaScreenState extends State<FirmaScreen>
       final excRows  = _castList(widget.capturaData['exc_rows']);
       final exacRows = _castList(widget.capturaData['exac_rows']);
 
-      // 2.1 Actualizar fecha real de ejecución al finalizar servicio (OS)
+      // 2.1 Conservar Fecha de Servicio real y registrar Fecha de Conclusión (firma)
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
@@ -1037,6 +1037,11 @@ class _FirmaScreenState extends State<FirmaScreen>
       final osData = (widget.osId > 0 ? await LocalDbService.instance.getOs(widget.osId) : null)
           ?? (folio.isNotEmpty ? await LocalDbService.instance.getOsByFolio(folio) : null)
           ?? {};
+
+      final String fechaServicioFinal = resolverFechaServicioPreservada(
+        {...osData, ...widget.capturaData},
+        fallback: fechaEjecucionHoy,
+      );
 
       final String tecnicoOriginalPreservado =
           (osData['tecnico'] ?? widget.capturaData['tecnico'] ?? widget.capturaData['tecnico_nombre'] ?? '').toString().trim();
@@ -1064,10 +1069,11 @@ class _FirmaScreenState extends State<FirmaScreen>
         'email_enviado': 0,
       };
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
-      ordenMutable['fecha'] = fechaEjecucionHoy;
-      ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
+      ordenMutable['fecha'] = fechaServicioFinal;
+      ordenMutable['fecha_servicio'] = fechaServicioFinal;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
       ordenMutable['firmado_at'] = firmadoAtIso;
+      ordenMutable['fecha_conclusion'] = firmadoAtIso;
       if (excRows.isNotEmpty) {
         for (final er in excRows) {
           final cVal = double.tryParse('${er['carga'] ?? er['carga_kg'] ?? ''}'.replaceAll(',', '.').trim());
@@ -1083,14 +1089,14 @@ class _FirmaScreenState extends State<FirmaScreen>
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServicioFinal,
         localId: widget.osId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
       );
 
-      // 3. Guardar ambas firmas + nombre/puesto del ingeniero + correo_cliente + fecha de ejecución
+      // 3. Guardar ambas firmas + nombre/puesto del ingeniero + correo_cliente + fecha de servicio
       await LocalDbService.instance.saveFirmas(
         localId:        widget.osId,
         folio:          folio,
@@ -1099,7 +1105,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         nombreIng:      nombreIng,
         puestoIng:      puestoIng,
         correoCliente:  correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServicioFinal,
         fechaCierre:    fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt:      firmadoAtIso,
@@ -1162,7 +1168,7 @@ class _FirmaScreenState extends State<FirmaScreen>
         pdfB64: pdfB64,
         isOnline: isOnline,
         uploadOk: false,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServicioFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -1187,10 +1193,11 @@ class _FirmaScreenState extends State<FirmaScreen>
       // 5.2 Actualizar estado en memoria reactivo en SyncService
       if (mounted) {
         context.read<SyncService>().updateLocalOrder(folio, {
-          'fecha': fechaEjecucionHoy,
-          'fecha_servicio': fechaEjecucionHoy,
+          'fecha': fechaServicioFinal,
+          'fecha_servicio': fechaServicioFinal,
           'fecha_cierre': fechaCierreIso,
           'firmado_at': firmadoAtIso,
+          'fecha_conclusion': firmadoAtIso,
           'pdf_path_local': pdfPath,
           'estado': 'COMPLETADA_DIGITAL',
           'estatus': 'Cerrado',
@@ -1208,10 +1215,11 @@ class _FirmaScreenState extends State<FirmaScreen>
         final uploadPayload = <String, dynamic>{
           ...enrichedOs,
           ...extraerMetaCorreoOrden(enrichedOs),
-          'fecha': fechaEjecucionHoy,
-          'fecha_servicio': fechaEjecucionHoy,
+          'fecha': fechaServicioFinal,
+          'fecha_servicio': fechaServicioFinal,
           'fecha_cierre': fechaCierreIso,
           'firmado_at': firmadoAtIso,
+          'fecha_conclusion': firmadoAtIso,
           'rep_rows': repRows,
           'exc_rows': excRows,
           'exac_rows': exacRows,
@@ -1238,7 +1246,7 @@ class _FirmaScreenState extends State<FirmaScreen>
                 pdfB64: pdfB64,
                 isOnline: true,
                 uploadOk: true,
-                fechaEjecucion: fechaEjecucionHoy,
+                fechaEjecucion: fechaServicioFinal,
                 fechaCierre: fechaCierreIso,
                 fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
                 firmadoAt: firmadoAtIso,
@@ -1264,10 +1272,11 @@ class _FirmaScreenState extends State<FirmaScreen>
               }
               if (mounted) {
                 context.read<SyncService>().updateLocalOrder(folio, {
-                  'fecha': fechaEjecucionHoy,
-                  'fecha_servicio': fechaEjecucionHoy,
+                  'fecha': fechaServicioFinal,
+                  'fecha_servicio': fechaServicioFinal,
                   'fecha_cierre': fechaCierreIso,
                   'firmado_at': firmadoAtIso,
+                  'fecha_conclusion': firmadoAtIso,
                   'pdf_path_local': pdfPath,
                   'estado': 'COMPLETADA_DIGITAL',
                   'estatus': 'Cerrado',

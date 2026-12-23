@@ -827,10 +827,17 @@ class ApiService {
       String nombreIng = '',
       String puestoIng = '',
       String? firmadoAt,
+      String? fechaServicio,
+      String? fechaConclusion,
+      String? fechaServicioOrigen,
   }) async {
     final String firmadoIso = (firmadoAt != null && firmadoAt.trim().isNotEmpty)
         ? firmadoAt.trim()
         : capturarFirmadoAtIsoLocal();
+    final String concIso = (fechaConclusion != null && fechaConclusion.trim().isNotEmpty)
+        ? fechaConclusion.trim()
+        : firmadoIso;
+    final String servIso = normalizarFechaIso(fechaServicio);
     final resp = await _postWithRetry(
       Uri.parse('$_baseUrl/api/v1/sync/firmas/$folio'),
       jsonEncode({
@@ -841,6 +848,10 @@ class ApiService {
         'nombre_ing':        nombreIng.trim(),
         'puesto_ing':        puestoIng.trim(),
         'firmado_at':        firmadoIso,
+        'fecha_conclusion':  concIso,
+        if (servIso.isNotEmpty) 'fecha_servicio': servIso,
+        if (fechaServicioOrigen != null && fechaServicioOrigen.trim().isNotEmpty)
+          'fecha_servicio_origen': fechaServicioOrigen.trim(),
       }),
       timeout: _syncTimeout,
     );
@@ -1021,6 +1032,12 @@ class ApiService {
           if ((osLocal['firmado_at'] ?? '').toString().trim().isNotEmpty &&
               (effectiveData['firmado_at'] ?? '').toString().trim().isEmpty)
             'firmado_at': osLocal['firmado_at'],
+          if (normalizarFechaIso(osLocal['fecha_servicio']).isNotEmpty &&
+              normalizarFechaIso(effectiveData['fecha_servicio']).isEmpty)
+            'fecha_servicio': normalizarFechaIso(osLocal['fecha_servicio']),
+          if ((osLocal['fecha_servicio_origen'] ?? '').toString().trim().isNotEmpty &&
+              (effectiveData['fecha_servicio_origen'] ?? '').toString().trim().isEmpty)
+            'fecha_servicio_origen': osLocal['fecha_servicio_origen'].toString().trim(),
           ...effectiveData,
         };
       } else if (data != null) {
@@ -1033,6 +1050,15 @@ class ApiService {
         effectiveData['firmado_at'] = (effectiveData['fecha_cierre'] ?? '').toString().trim().isNotEmpty
             ? effectiveData['fecha_cierre'].toString().trim()
             : capturarFirmadoAtIsoLocal();
+      }
+      if ((effectiveData['fecha_conclusion'] ?? '').toString().trim().isEmpty) {
+        effectiveData['fecha_conclusion'] = effectiveData['firmado_at'];
+      }
+      if (normalizarFechaIso(effectiveData['fecha_servicio']).isEmpty) {
+        final fallbackServ = normalizarFechaIso(effectiveData['fecha']);
+        if (fallbackServ.isNotEmpty) {
+          effectiveData['fecha_servicio'] = fallbackServ;
+        }
       }
     } catch (e) {
       debugPrint('[API] uploadPdf meta enrich fallback ($folio): $e');
@@ -1051,6 +1077,12 @@ class ApiService {
       }
       if ((effectiveData['firmado_at'] ?? '').toString().trim().isNotEmpty) {
         request.fields['firmado_at'] = effectiveData['firmado_at'].toString().trim();
+      }
+      if ((effectiveData['fecha_conclusion'] ?? '').toString().trim().isNotEmpty) {
+        request.fields['fecha_conclusion'] = effectiveData['fecha_conclusion'].toString().trim();
+      }
+      if (normalizarFechaIso(effectiveData['fecha_servicio']).isNotEmpty) {
+        request.fields['fecha_servicio'] = normalizarFechaIso(effectiveData['fecha_servicio']);
       }
       if (effectiveData.isNotEmpty) {
         request.fields['data'] = jsonEncode(effectiveData);

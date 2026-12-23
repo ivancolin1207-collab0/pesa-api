@@ -527,15 +527,17 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       final folio = (widget.orden['folio_os'] ?? widget.orden['folio_rma'] ?? 'RMA').toString();
 
       final String fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final String fechaServFinal = resolverFechaServicioPreservada(widget.orden, fallback: fechaEjecucionHoy);
       final String fechaCierreIso = DateTime.now().toIso8601String();
       final String firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final ordenMutable = Map<String, dynamic>.from(widget.orden);
       ordenMutable['fecha_creacion_logistica'] = ordenMutable['fecha_creacion_logistica'] ?? ordenMutable['fecha'];
-      ordenMutable['fecha'] = fechaEjecucionHoy;
-      ordenMutable['fecha_servicio'] = fechaEjecucionHoy;
+      ordenMutable['fecha'] = fechaServFinal;
+      ordenMutable['fecha_servicio'] = fechaServFinal;
       ordenMutable['fecha_cierre'] = fechaCierreIso;
       ordenMutable['firmado_at'] = firmadoAtIso;
+      ordenMutable['fecha_conclusion'] = firmadoAtIso;
       ordenMutable['firma_cliente_nombre'] = nombreReceptor;
       ordenMutable['puesto_ing'] = _puestoReceptorCtrl.text.trim();
       final String obsFinal = _observacionesCtrl.text.trim();
@@ -564,18 +566,19 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       }
       final rmaData = ordenMutable;
 
-      widget.orden['fecha'] = fechaEjecucionHoy;
-      widget.orden['fecha_servicio'] = fechaEjecucionHoy;
+      widget.orden['fecha'] = fechaServFinal;
+      widget.orden['fecha_servicio'] = fechaServFinal;
       widget.orden['fecha_cierre'] = fechaCierreIso;
       widget.orden['firmado_at'] = firmadoAtIso;
+      widget.orden['fecha_conclusion'] = firmadoAtIso;
       widget.orden['observaciones'] = obsFinal;
       widget.orden['partidas'] = itemsValidos;
       widget.orden['datos_tecnicos_json'] = dtMergedStr;
 
-      // Actualizar fecha real en SQLite antes de generar el PDF
+      // Preservar fecha_servicio real y registrar fecha_conclusion al firmar
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
@@ -614,7 +617,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         nombreIng: nombreReceptor,
         puestoIng: _puestoReceptorCtrl.text.trim(),
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -629,10 +632,11 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
           osId: localId,
           data: {
             'tipo_documento': 'RMA',
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'items': itemsValidos,
             'partidas': itemsValidos,
             'refacciones': itemsValidos,
@@ -654,7 +658,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         final db = await LocalDbService.instance.database;
         await db.rawUpdate(
           'UPDATE ordenes_servicio SET partidas = ?, observaciones = ?, datos_tecnicos_json = ?, tipo_documento = ?, fecha = ? WHERE folio_os = ? OR folio = ?',
-          [jsonEncode(itemsValidos), obsFinal, dtMergedStr, 'RMA', fechaEjecucionHoy, folio, folio],
+          [jsonEncode(itemsValidos), obsFinal, dtMergedStr, 'RMA', fechaServFinal, folio, folio],
         );
       } catch (_) {}
 
@@ -665,7 +669,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
         pdfB64: pdfB64,
         isOnline: subio,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: ordenMutable['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -674,10 +678,11 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'pdf_path_local': pdfPath,
             'estado': 'COMPLETADA_DIGITAL',
             'estatus': 'Cerrado',

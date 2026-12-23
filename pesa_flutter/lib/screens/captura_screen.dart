@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import '../utils/fechas_trazabilidad.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/firma_tecnico_service.dart';
@@ -206,6 +207,84 @@ class _CapturaScreenState extends State<CapturaScreen>
   String? _intervalosError;
   bool?   _aplExcOverride;  // null = auto-determinar por instrumento
   String  _motivoNoExcentricidad = 'Tolva'; // Grúa | Patín | Tanque | Tolva | Silo | Otro
+  String  _fechaServicioIso = '';
+
+  bool get _fechaServicioBloqueada {
+    final orig = (_os['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase();
+    if (orig == 'AJUSTE_ADMIN') return true;
+    if (resolverFechaConclusionRaw(_os).isNotEmpty) return true;
+    final est = (_os['estatus'] ?? _os['estado'] ?? '').toString().trim().toUpperCase();
+    if (est.contains('CERRAD') || est.contains('COMPLETAD') || est.contains('FIRMAD')) {
+      return true;
+    }
+    return false;
+  }
+
+  void _sincronizarFechaServicioInicial() {
+    final fs = normalizarFechaIso(_os['fecha_servicio']);
+    if (fs.isNotEmpty) {
+      _fechaServicioIso = fs;
+      return;
+    }
+    final orig = (_os['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase();
+    final f = normalizarFechaIso(_os['fecha']);
+    if (f.isNotEmpty &&
+        (orig == 'AJUSTE_ADMIN' || orig == 'CAPTURA' || orig == 'PENDIENTE_FIRMA' || resolverFechaConclusionRaw(_os).isNotEmpty)) {
+      _fechaServicioIso = f;
+      _os['fecha_servicio'] = f;
+      return;
+    }
+    _fechaServicioIso = '';
+  }
+
+  void _autoCongelarFechaServicioSiHayLecturas() {
+    if (_fechaServicioIso.isNotEmpty || _fechaServicioBloqueada) return;
+    if (!tieneAlgunaLecturaReal(_repRows) &&
+        !tieneAlgunaLecturaReal(_excRows) &&
+        !tieneAlgunaLecturaReal(_exacRows)) {
+      return;
+    }
+    final hoy = normalizarFechaIso(DateTime.now().toIso8601String());
+    if (hoy.isEmpty) return;
+    if (!mounted) return;
+    setState(() {
+      _fechaServicioIso = hoy;
+      _os['fecha_servicio'] = hoy;
+      _os['fecha'] = hoy;
+      final orig = (_os['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase();
+      if (orig != 'AJUSTE_ADMIN') {
+        _os['fecha_servicio_origen'] = 'CAPTURA';
+      }
+    });
+  }
+
+  Future<void> _seleccionarFechaServicio() async {
+    if (_fechaServicioBloqueada) return;
+    final now = DateTime.now();
+    DateTime initial = now;
+    if (_fechaServicioIso.length >= 10) {
+      final parsed = DateTime.tryParse(_fechaServicioIso);
+      if (parsed != null && !parsed.isAfter(now)) initial = parsed;
+    }
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(2020),
+      lastDate: now,
+      helpText: 'Fecha real de ejecución del servicio en planta',
+    );
+    if (picked == null || !mounted) return;
+    final iso = '${picked.year.toString().padLeft(4, '0')}-'
+        '${picked.month.toString().padLeft(2, '0')}-'
+        '${picked.day.toString().padLeft(2, '0')}';
+    setState(() {
+      _fechaServicioIso = iso;
+      _os['fecha_servicio'] = iso;
+      _os['fecha'] = iso;
+      _os['fecha_servicio_origen'] = 'CAPTURA';
+    });
+    _programarAutoGuardadoBorrador();
+  }
 
   bool get _esTipoInstOtro => (_tipoInstrumento ?? '').trim().toLowerCase() == 'otro';
 
@@ -620,6 +699,7 @@ class _CapturaScreenState extends State<CapturaScreen>
     _esMultiIntervalo = ivInit.esMulti;
     _intervalos = List<Map<String, double>>.from(ivInit.intervalos);
     _aplicarParametrosPostTipoInstrumento();
+    _sincronizarFechaServicioInicial();
   }
 
   String? _normalizarNombreTipoInstrumento(String? tiRaw) {
@@ -949,6 +1029,15 @@ class _CapturaScreenState extends State<CapturaScreen>
             _firmaClienteNombreCtrl.text = draft['firma_cliente_nombre'].toString();
             _os['firma_cliente_nombre'] = _firmaClienteNombreCtrl.text;
           }
+          final draftFs = normalizarFechaIso(draft['fecha_servicio']);
+          if (draftFs.isNotEmpty) {
+            _os['fecha_servicio'] = draftFs;
+            _os['fecha'] = draftFs;
+            _fechaServicioIso = draftFs;
+          }
+          if (draft['fecha_servicio_origen'] != null && draft['fecha_servicio_origen'].toString().trim().isNotEmpty) {
+            _os['fecha_servicio_origen'] = draft['fecha_servicio_origen'].toString().trim();
+          }
           if (draft['masa_patron'] != null && draft['masa_patron'].toString().isNotEmpty) {
             _masaPatronCtrl.text = draft['masa_patron'].toString();
           }
@@ -1092,6 +1181,9 @@ class _CapturaScreenState extends State<CapturaScreen>
           'aplica_excentricidad', 'usa_sustitucion', 'datos_tecnicos_json',
           'geometria_excentricidad', 'geometria_plataforma', 'geometria_puntos',
           'excentricidad_secciones', 'num_secciones', 'secciones_camionera',
+          'fecha_servicio', 'fecha_conclusion', 'firmado_at',
+          'fecha_servicio_origen', 'fecha_servicio_ajustada_por',
+          'fecha_servicio_ajustada_at', 'fecha_servicio_motivo_ajuste',
         };
         setState(() {
           for (final k in saved.keys) {
@@ -1652,6 +1744,104 @@ class _CapturaScreenState extends State<CapturaScreen>
 
         // ── Banner: tipo de servicio + badges condicionales ────────────────
         _ServicioBanner(rules: rules, tipoServicioNombre: _os['tipo_servicio'] as String?),
+        const SizedBox(height: 12),
+
+        // ── Doble Fecha Metrológica (Fecha de Servicio + Fecha Conclusión) ──
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: c.border),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: InkWell(
+                  key: const Key('captura_fecha_servicio_picker'),
+                  onTap: _fechaServicioBloqueada ? null : _seleccionarFechaServicio,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            _fechaServicioBloqueada ? Icons.lock_outline : Icons.event_available_outlined,
+                            size: 14,
+                            color: _fechaServicioBloqueada ? c.textSecondary : c.brandAccent,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            'Fecha de Servicio',
+                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: c.textSecondary),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        _fechaServicioIso.isNotEmpty
+                            ? _fechaServicioIso
+                            : 'Se fijará al capturar lecturas (hoy)',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: _fechaServicioIso.isNotEmpty ? c.textPrimary : c.textSecondary,
+                        ),
+                      ),
+                      if (_fechaServicioBloqueada)
+                        Text(
+                          (_os['fecha_servicio_origen'] ?? '').toString().toUpperCase() == 'AJUSTE_ADMIN'
+                              ? 'Ajustada por Admin'
+                              : 'Bloqueada tras firma · Solo Admin',
+                          style: TextStyle(fontSize: 10, color: c.textSecondary),
+                        )
+                      else
+                        Text(
+                          'Toca para elegir fecha real en planta',
+                          style: TextStyle(fontSize: 10, color: c.textSecondary),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              Container(width: 1, height: 34, color: c.divider, margin: const EdgeInsets.symmetric(horizontal: 10)),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.verified_outlined, size: 14, color: resolverFechaConclusionRaw(_os).isNotEmpty ? c.dotGreen : c.textSecondary),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Fecha de Conclusión',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: c.textSecondary),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Builder(builder: (_) {
+                      final concRaw = resolverFechaConclusionRaw(_os);
+                      return Text(
+                        concRaw.isNotEmpty ? formatearFechaHoraCortaEs(concRaw) : 'Pendiente de firma',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: concRaw.isNotEmpty ? c.dotGreen : c.dotAmber,
+                        ),
+                      );
+                    }),
+                    Text(
+                      'Automática al firmar cliente',
+                      style: TextStyle(fontSize: 10, color: c.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 16),
 
         // ── Identificación del instrumento (con autocompletado + expediente) ─
@@ -2480,6 +2670,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       cargaSugeridaHint: _cargaSugeridaRepHint,
       onChanged: (r) {
         _repRows = r;
+        _autoCongelarFechaServicioSiHayLecturas();
         _sincronizarNotaMaxPrimaObservaciones();
       },
       footer: SizedBox(
@@ -2636,6 +2827,7 @@ class _CapturaScreenState extends State<CapturaScreen>
             onChanged: (r) {
               _excRows = List<Map<String, dynamic>>.from(r);
               _recortarExcRowsSiCamionera();
+              _autoCongelarFechaServicioSiHayLecturas();
               _sincronizarNotaMaxPrimaObservaciones();
               _programarAutoGuardadoBorrador();
             },
@@ -2682,6 +2874,7 @@ class _CapturaScreenState extends State<CapturaScreen>
         cargaSugeridaHint: _cargaSugeridaLinHint,
         onChanged: (r) {
           _exacRows = r;
+          _autoCongelarFechaServicioSiHayLecturas();
           _sincronizarNotaMaxPrimaObservaciones();
         },
         onSustitutosChanged: (s) => _sustitutosRows = s,
@@ -2697,6 +2890,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       cargaSugeridaHint: _cargaSugeridaLinHint,
       onChanged: (r) {
         _exacRows = r;
+        _autoCongelarFechaServicioSiHayLecturas();
         _sincronizarNotaMaxPrimaObservaciones();
       },
       footer: _buildExactitudFooter(folio),
@@ -3037,6 +3231,12 @@ class _CapturaScreenState extends State<CapturaScreen>
     _os['es_multi_intervalo']    = _esMultiIntervalo;
     _os['intervalos']            = _esMultiIntervalo ? _intervalos : const <Map<String, double>>[];
     _os['intervalos_json']       = (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null;
+    if (_fechaServicioIso.isNotEmpty) {
+      _os['fecha_servicio'] = _fechaServicioIso;
+      _os['fecha'] = _fechaServicioIso;
+      final orig = (_os['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase();
+      if (orig.isEmpty) _os['fecha_servicio_origen'] = 'CAPTURA';
+    }
 
     // Números regulatorios condicionales estrictos (CCA solo Calibración; DVE + Hologramas solo Inspección)
     final ccaClean = rules.tieneCalibracion ? _ccaEf : '';
@@ -3285,6 +3485,11 @@ class _CapturaScreenState extends State<CapturaScreen>
         'observaciones':         _obsCtrl.text.trim(),
         'firma_cliente_nombre':  _firmaClienteNombreCtrl.text.trim(),
         'dictamen':              _dictamen,
+        if (_fechaServicioIso.isNotEmpty) ...{
+          'fecha_servicio': _fechaServicioIso,
+          'fecha': _fechaServicioIso,
+          'fecha_servicio_origen': (_os['fecha_servicio_origen'] ?? 'CAPTURA').toString(),
+        },
       };
 
       // Asegurar también persistencia en datos_tecnicos_json de ordenes_servicio
@@ -3496,9 +3701,17 @@ class _CapturaScreenState extends State<CapturaScreen>
       LocalDbService.instance.saveContactoPlanta(cliente: cli, planta: pla, nombreContacto: nomCli);
     }
 
-    final String fechaActual = (_os['fecha'] != null && _os['fecha'].toString().isNotEmpty && _os['fecha'].toString() != 'null')
-        ? _os['fecha'].toString().split(' ')[0]
-        : DateTime.now().toIso8601String().substring(0, 10);
+    final String fechaActual = resolverFechaServicioPreservada({
+      ..._os,
+      if (_fechaServicioIso.isNotEmpty) 'fecha_servicio': _fechaServicioIso,
+    });
+    _fechaServicioIso = fechaActual;
+    _os['fecha_servicio'] = fechaActual;
+    _os['fecha'] = fechaActual;
+    final String fechaServOrigenEff = (_os['fecha_servicio_origen'] ?? '').toString().trim().isNotEmpty
+        ? _os['fecha_servicio_origen'].toString().trim()
+        : 'CAPTURA';
+    _os['fecha_servicio_origen'] = fechaServOrigenEff;
     final String clienteFinal = (_os['cliente'] ?? _os['cliente_nombre'] ?? _os['razon_social'] ?? '').toString();
     String direccionFinal = (_os['direccion'] ?? _os['direccion_cliente'] ?? _os['sucursal'] ?? _os['planta'] ?? _os['sucursal_nombre'] ?? '').toString().trim();
     if (direccionFinal.isEmpty || direccionFinal == '-') {
@@ -3534,6 +3747,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       'sucursal':              _os['sucursal'] ?? direccionFinal,
       'fecha':                 fechaActual,
       'fecha_servicio':        fechaActual,
+      'fecha_servicio_origen': fechaServOrigenEff,
       'rep_rows':              _repRows,
       'exc_rows':              excActivasPreview,
       'excentricidad':         excActivasPreview,
@@ -3783,7 +3997,23 @@ class _CapturaScreenState extends State<CapturaScreen>
       final double? cargaRepEff = _extractCargaLista(_repRows, const ['valor_kg', 'valor', 'carga']);
       final double? cargaExcEff = _aplExc ? _extractCargaLista(excActivasPend, const ['carga', 'carga_kg', 'carga_conocida']) : null;
 
+      final String fechaServPend = resolverFechaServicioPreservada({
+        ..._os,
+        if (_fechaServicioIso.isNotEmpty) 'fecha_servicio': _fechaServicioIso,
+      });
+      _fechaServicioIso = fechaServPend;
+      _os['fecha_servicio'] = fechaServPend;
+      _os['fecha'] = fechaServPend;
+      final String origenActual = (_os['fecha_servicio_origen'] ?? '').toString().trim().toUpperCase();
+      final String origenPend = (origenActual == 'AJUSTE_ADMIN' || origenActual == 'CAPTURA')
+          ? origenActual
+          : 'PENDIENTE_FIRMA';
+      _os['fecha_servicio_origen'] = origenPend;
+
       final datosTecnicos = <String, dynamic>{
+        'fecha': fechaServPend,
+        'fecha_servicio': fechaServPend,
+        'fecha_servicio_origen': origenPend,
         'marca': _marcaCtrl.text.trim(),
         'modelo': _modeloCtrl.text.trim(),
         'ns': _nsCtrl.text.trim(),
@@ -3835,6 +4065,9 @@ class _CapturaScreenState extends State<CapturaScreen>
       };
 
       final payload = <String, dynamic>{
+        'fecha': fechaServPend,
+        'fecha_servicio': fechaServPend,
+        'fecha_servicio_origen': origenPend,
         'marca': _marcaCtrl.text.trim(),
         'modelo': _modeloCtrl.text.trim(),
         'ns': _nsCtrl.text.trim(),
@@ -3900,7 +4133,7 @@ class _CapturaScreenState extends State<CapturaScreen>
           backgroundColor: synced ? const Color(0xFF1A7F64) : const Color(0xFFB45309),
           content: Text(
             synced
-                ? 'Orden guardada en nube pendiente de firma del cliente'
+                ? 'Orden guardada pendiente de firma (Fecha de Servicio: $fechaServPend) — sincronizando con servidor...'
                 : 'Orden guardada localmente pendiente de firma (se subirá al reconectar)',
           ),
         ),

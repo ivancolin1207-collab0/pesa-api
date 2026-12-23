@@ -434,9 +434,10 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
       payload['correo_destino'] = correoCliente;
     }
     if (fechaEjecucionHoy != null) {
+      final fechaServPreservada = resolverFechaServicioPreservada(payload, fallback: fechaEjecucionHoy);
       payload['fecha_creacion_logistica'] ??= payload['fecha'];
-      payload['fecha'] = fechaEjecucionHoy;
-      payload['fecha_servicio'] = fechaEjecucionHoy;
+      payload['fecha'] = fechaServPreservada;
+      payload['fecha_servicio'] = fechaServPreservada;
       payload['fecha_cierre'] = DateTime.now().toIso8601String();
     }
     if (firmaTecB64 != null && firmaTecB64.isNotEmpty) {
@@ -686,20 +687,22 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
       final firmaCliB64 = sigCliBytes != null ? base64Encode(sigCliBytes) : null;
       final firmaTecB64 = sigTecBytes != null ? base64Encode(sigTecBytes) : null;
       final fechaEjecucionHoy = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final fechaServFinal = resolverFechaServicioPreservada({...widget.orden, ..._datosCombinados}, fallback: fechaEjecucionHoy);
       final fechaCierreIso = DateTime.now().toIso8601String();
       final firmadoAtIso = capturarFirmadoAtIsoLocal();
 
       final payload = _construirPayload(
-        fechaEjecucionHoy: fechaEjecucionHoy,
+        fechaEjecucionHoy: fechaServFinal,
         firmaTecB64: firmaTecB64,
         firmaCliB64: firmaCliB64,
         correoCliente: correoCapturado,
       );
       payload['firmado_at'] = firmadoAtIso;
+      payload['fecha_conclusion'] = firmadoAtIso;
 
       await LocalDbService.instance.actualizarFechaEjecucionAlFinalizar(
         folio,
-        fechaEjecucionHoy,
+        fechaServFinal,
         localId: localId,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
@@ -733,7 +736,7 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
         nombreIng: nombreReceptor,
         puestoIng: _cliPuestoCtrl.text.trim(),
         correoCliente: correoCapturado.isNotEmpty ? correoCapturado : null,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -748,7 +751,7 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
                  tipo_servicio = 'Revisión Indicadores', correo_cliente = ?, datos_tecnicos_json = ?
              WHERE folio_os = ? OR folio = ?''',
           [
-            fechaEjecucionHoy,
+            fechaServFinal,
             cliente,
             (payload['marca'] ?? '').toString(),
             (payload['modelo'] ?? '').toString(),
@@ -777,10 +780,11 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
             data: {
               ...payload,
               'tipo_documento': 'OSOI',
-              'fecha': fechaEjecucionHoy,
-              'fecha_servicio': fechaEjecucionHoy,
+              'fecha': fechaServFinal,
+              'fecha_servicio': fechaServFinal,
               'fecha_cierre': fechaCierreIso,
               'firmado_at': firmadoAtIso,
+              'fecha_conclusion': firmadoAtIso,
               'correo_cliente': correoCapturado,
               'correo_destino': correoCapturado,
               'sin_correo_cliente': _correoCtrl.sinCorreoCliente,
@@ -798,7 +802,7 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
         pdfB64: pdfB64,
         isOnline: isOnline,
         uploadOk: subio,
-        fechaEjecucion: fechaEjecucionHoy,
+        fechaEjecucion: fechaServFinal,
         fechaCierre: fechaCierreIso,
         fechaCreacionLogistica: payload['fecha_creacion_logistica']?.toString(),
         firmadoAt: firmadoAtIso,
@@ -809,10 +813,11 @@ class _OsoiFormScreenState extends State<OsoiFormScreen> {
       if (mounted) {
         try {
           context.read<SyncService>().updateLocalOrder(folio, {
-            'fecha': fechaEjecucionHoy,
-            'fecha_servicio': fechaEjecucionHoy,
+            'fecha': fechaServFinal,
+            'fecha_servicio': fechaServFinal,
             'fecha_cierre': fechaCierreIso,
             'firmado_at': firmadoAtIso,
+            'fecha_conclusion': firmadoAtIso,
             'cliente': cliente,
             'marca': (payload['marca'] ?? '').toString(),
             'modelo': (payload['modelo'] ?? '').toString(),
