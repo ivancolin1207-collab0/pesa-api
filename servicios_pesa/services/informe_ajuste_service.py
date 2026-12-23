@@ -44,6 +44,8 @@ from nom010_engine import (
     evaluar_mediciones_nom010,
     generar_leyenda_max_prima,
     normalizar_clase_exactitud,
+    normalizar_intervalos,
+    parse_intervalos_lista,
 )
 from informe_ajuste_pdf import generar_pdf_informe_ajuste
 
@@ -1005,6 +1007,8 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
         excentricidad_otro_especificacion TEXT,
         forma_excentricidad TEXT,
         aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE,
+        es_multi_intervalo BOOLEAN DEFAULT FALSE,
+        intervalos_json TEXT,
         nota_correccion TEXT,
         pdf_base64 TEXT,
         created_by TEXT,
@@ -1022,6 +1026,8 @@ DDL_INFORMES_PG_STATEMENTS: List[str] = [
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS excentricidad_otro_especificacion TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS forma_excentricidad TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS aplica_cargas_sustitucion BOOLEAN DEFAULT FALSE;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN DEFAULT FALSE;",
+    "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS nota_correccion TEXT;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS folio_bloqueado BOOLEAN DEFAULT FALSE;",
     "ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS tecnico_puesto TEXT;",
@@ -1148,6 +1154,8 @@ CREATE TABLE IF NOT EXISTS informes_servicio (
     excentricidad_otro_especificacion TEXT,
     forma_excentricidad TEXT,
     aplica_cargas_sustitucion INTEGER DEFAULT 0,
+    es_multi_intervalo INTEGER DEFAULT 0,
+    intervalos_json TEXT,
     nota_correccion TEXT,
     pdf_base64 TEXT,
     created_by TEXT,
@@ -1284,6 +1292,8 @@ def asegurar_tablas_informes_sqlite(conn: sqlite3.Connection) -> None:
                 ("ultimo_lote_envio_id", "INTEGER"),
                 ("excentricidad_icono", "TEXT"),
                 ("excentricidad_otro_especificacion", "TEXT"),
+                ("es_multi_intervalo", "INTEGER DEFAULT 0"),
+                ("intervalos_json", "TEXT"),
             ):
                 if col_name not in cols_info:
                     conn.execute(f"ALTER TABLE informes_servicio ADD COLUMN {col_name} {col_type}")
@@ -2729,6 +2739,9 @@ def _evaluar_subpruebas_nom010(
     division_e: Any,
     unidad: str,
     carga_default: Optional[float] = None,
+    *,
+    es_multi_intervalo: bool = False,
+    intervalos: Any = None,
 ) -> List[Dict[str, Any]]:
     """Normaliza filas de Repetibilidad / Excentricidad y calcula error inicial, final y EMT 2×."""
     if not rows:
@@ -2769,6 +2782,8 @@ def _evaluar_subpruebas_nom010(
         puntos=prepared,
         unidad_carga=unidad,
         unidad_division=unidad,
+        es_multi_intervalo=es_multi_intervalo,
+        intervalos=intervalos,
     )
     out: List[Dict[str, Any]] = []
     for orig, calc in zip(prepared, ev["puntos"]):
@@ -2859,12 +2874,49 @@ def construir_borrador_desde_os(
         or dt_json.get("clase_exactitud")
         or pdf_meta.get("clase_exactitud")
     )
+    raw_intervalos_os = (
+        os_row.get("intervalos")
+        or os_row.get("intervalos_json")
+        or dt_json.get("intervalos")
+        or dt_json.get("intervalos_json")
+        or pdf_meta.get("intervalos")
+        or eq_fb.get("intervalos_json")
+        or eq_fb.get("intervalos")
+    )
+    parsed_iv_os = parse_intervalos_lista(raw_intervalos_os)
+    es_multi_os = bool(
+        os_row.get("es_multi_intervalo")
+        or dt_json.get("es_multi_intervalo")
+        or eq_fb.get("es_multi_intervalo")
+        or len(parsed_iv_os) >= 2
+    )
+    iv_norm_ok = False
+    iv_norm_list: List[Dict[str, Any]] = []
+    if es_multi_os and len(parsed_iv_os) >= 2:
+        try:
+            _iv_res = normalizar_intervalos(
+                True,
+                parsed_iv_os,
+                capacidad_max=cap_num if cap_num > 0 else cap_raw,
+                division_min=div_e_num if div_e_num > 0 else div_raw,
+            )
+            iv_norm_ok = bool(_iv_res.get("es_multi_intervalo"))
+            iv_norm_list = list(_iv_res.get("intervalos") or [])
+            if iv_norm_ok and iv_norm_list:
+                cap_num = float(_iv_res["capacidad_max"])
+                div_e_num = float(_iv_res["division_min"])
+        except Exception:
+            iv_norm_ok = False
+            iv_norm_list = []
+
     nom = clasificar_instrumento_nom010(
         capacidad_maxima=cap_num if cap_num > 0 else cap_raw,
         division_e=div_e_num if div_e_num > 0 else div_raw,
         unidad_capacidad=unidad,
         unidad_division=unidad,
         clase_forzada=clase_forzada,
+        es_multi_intervalo=iv_norm_ok,
+        intervalos=iv_norm_list,
     )
 
     puntos: List[Dict[str, Any]] = []
@@ -2956,6 +3008,8 @@ def construir_borrador_desde_os(
         puntos=puntos,
         unidad_carga=unidad,
         unidad_division=unidad,
+        es_multi_intervalo=iv_norm_ok,
+        intervalos=iv_norm_list,
     )
 
     # Repetibilidad y Excentricidad
@@ -2967,7 +3021,10 @@ def construir_borrador_desde_os(
     carga_rep_def = _to_float_opt(
         os_row.get("valor_repetibilidad") or dt_json.get("valor_repetibilidad") or dt_json.get("carga_repetibilidad")
     )
-    rep_eval = _evaluar_subpruebas_nom010(raw_rep, nom["clase"], nom["division_e"], unidad, carga_default=carga_rep_def)
+    rep_eval = _evaluar_subpruebas_nom010(
+        raw_rep, nom["clase"], nom["division_e"], unidad, carga_default=carga_rep_def,
+        es_multi_intervalo=iv_norm_ok, intervalos=iv_norm_list,
+    )
 
     raw_exc = list(det_excentricidad or [])
     if not raw_exc and isinstance(dt_json.get("excentricidad"), list):
@@ -3058,7 +3115,10 @@ def construir_borrador_desde_os(
         division_e=nom["division_e"],
         capacidad_maxima=nom["capacidad_maxima"],
     )
-    exc_eval = _evaluar_subpruebas_nom010(raw_exc, nom["clase"], nom["division_e"], unidad, carga_default=carga_exc_def) if aplica_exc else []
+    exc_eval = _evaluar_subpruebas_nom010(
+        raw_exc, nom["clase"], nom["division_e"], unidad, carga_default=carga_exc_def,
+        es_multi_intervalo=iv_norm_ok, intervalos=iv_norm_list,
+    ) if aplica_exc else []
 
     correo_cliente = str(os_row.get("correo_destino") or os_row.get("correo_cliente") or "").strip()
     direccion = str(os_row.get("cliente_direccion") or os_row.get("sucursal_nombre") or os_row.get("direccion") or "").strip()
@@ -3109,6 +3169,9 @@ def construir_borrador_desde_os(
         "unidad_medida": nom["unidad_capacidad"],
         "clase_exactitud": nom["clase"],
         "tramos_emt": nom["tramos"],
+        "es_multi_intervalo": iv_norm_ok,
+        "intervalos": iv_norm_list,
+        "intervalos_json": _json_dumps_safe(iv_norm_list) if iv_norm_ok else "[]",
         "patrones_utilizados": patrones_default or [],
         "metodo_ajuste": DEFAULT_METODO_AJUSTE,
         "norma_aplicable": DEFAULT_NORMA_APLICABLE,
@@ -3146,12 +3209,26 @@ def construir_borrador_desde_os(
 def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     data = dict(payload)
     unidad = str(data.get("unidad_medida") or "kg").strip() or "kg"
+    raw_intervalos = data.get("intervalos") if data.get("intervalos") is not None else data.get("intervalos_json")
+    es_multi = bool(data.get("es_multi_intervalo"))
+    iv_norm = normalizar_intervalos(
+        es_multi,
+        raw_intervalos,
+        capacidad_max=data.get("capacidad_maxima") or 0,
+        division_min=data.get("division_e") or data.get("division_minima") or 1,
+    )
+    es_multi_eff = bool(iv_norm.get("es_multi_intervalo"))
+    intervalos_eff = list(iv_norm.get("intervalos") or [])
+    cap_in = iv_norm["capacidad_max"] if es_multi_eff else (data.get("capacidad_maxima") or 0)
+    div_in = iv_norm["division_min"] if es_multi_eff else (data.get("division_e") or data.get("division_minima") or 1)
     nom = clasificar_instrumento_nom010(
-        capacidad_maxima=data.get("capacidad_maxima") or 0,
-        division_e=data.get("division_e") or data.get("division_minima") or 1,
+        capacidad_maxima=cap_in,
+        division_e=div_in,
         unidad_capacidad=unidad,
         unidad_division=unidad,
         clase_forzada=data.get("clase_exactitud"),
+        es_multi_intervalo=es_multi_eff,
+        intervalos=intervalos_eff,
     )
     meds = data.get("mediciones")
     if isinstance(meds, str):
@@ -3162,6 +3239,8 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         puntos=meds or [],
         unidad_carga=unidad,
         unidad_division=unidad,
+        es_multi_intervalo=es_multi_eff,
+        intervalos=intervalos_eff,
     )
     rep = data.get("repetibilidad")
     if isinstance(rep, str):
@@ -3185,12 +3264,21 @@ def _recalcular_y_normalizar_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     data["unidad_medida"] = nom["unidad_capacidad"]
     data["clase_exactitud"] = nom["clase"]
     data["tramos_emt"] = nom["tramos"]
+    data["es_multi_intervalo"] = es_multi_eff
+    data["intervalos"] = intervalos_eff
+    data["intervalos_json"] = _json_dumps_safe(intervalos_eff) if es_multi_eff else "[]"
     data["patrones_utilizados"] = pats or []
     if pat_ids is not None:
         data["patrones_ids"] = [pid for pid in pat_ids if pid is not None]
     data["mediciones"] = eval_res["puntos"]
-    data["repetibilidad"] = _evaluar_subpruebas_nom010(rep or [], nom["clase"], nom["division_e"], unidad)
-    data["excentricidad"] = _evaluar_subpruebas_nom010(exc or [], nom["clase"], nom["division_e"], unidad)
+    data["repetibilidad"] = _evaluar_subpruebas_nom010(
+        rep or [], nom["clase"], nom["division_e"], unidad,
+        es_multi_intervalo=es_multi_eff, intervalos=intervalos_eff,
+    )
+    data["excentricidad"] = _evaluar_subpruebas_nom010(
+        exc or [], nom["clase"], nom["division_e"], unidad,
+        es_multi_intervalo=es_multi_eff, intervalos=intervalos_eff,
+    )
     data["tipo_instrumento"] = _resolver_tipo_instrumento_str(
         data.get("tipo_instrumento"),
         otro_spec=data.get("tipo_instrumento_otro") or data.get("excentricidad_otro_especificacion"),
@@ -3268,6 +3356,11 @@ def validar_patrones_para_estado(payload: Dict[str, Any], estado_dest: str) -> N
 def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(row)
     out["tramos_emt"] = _json_loads_safe(out.get("tramos_emt_json"), [])
+    iv_parsed = parse_intervalos_lista(out.get("intervalos") if out.get("intervalos") is not None else out.get("intervalos_json"))
+    es_mi_row = bool(out.get("es_multi_intervalo")) and len(iv_parsed) >= 2
+    out["es_multi_intervalo"] = es_mi_row
+    out["intervalos"] = iv_parsed if es_mi_row else []
+    out["intervalos_json"] = _json_dumps_safe(iv_parsed) if es_mi_row else "[]"
     out["patrones_utilizados"] = _json_loads_safe(out.get("patrones_json"), [])
     out["mediciones"] = _json_loads_safe(out.get("mediciones_json"), [])
     out["repetibilidad"] = _json_loads_safe(out.get("repetibilidad_json"), [])
@@ -3308,6 +3401,8 @@ def _hidrata_row_informe(row: Dict[str, Any]) -> Dict[str, Any]:
             out.get("division_e") or 1,
             unidad_capacidad=out.get("unidad_medida") or "kg",
             clase_forzada=out.get("clase_exactitud"),
+            es_multi_intervalo=bool(out.get("es_multi_intervalo")),
+            intervalos=out.get("intervalos") or [],
         )
         out["tramos_emt"] = nom["tramos"]
     for k in ("fecha_servicio", "fecha_emision", "fecha_proximo_servicio", "reviso_fecha", "fecha_envio_correo", "enviado_correo_at", "created_at", "updated_at"):
@@ -3979,7 +4074,9 @@ class InformeAjusteDesktopRepo:
                            COALESCE(os.geometria_puntos, ''),
                            os.valor_repetibilidad,
                            os.valor_excentricidad,
-                           os.datos_tecnicos_json
+                           os.datos_tecnicos_json,
+                           COALESCE(os.es_multi_intervalo, FALSE),
+                           COALESCE(os.intervalos_json, '')
                     FROM ordenes_servicio os
                     LEFT JOIN cat_clientes c ON c.id = os.id_cliente
                     LEFT JOIN cliente_sucursales cs ON cs.id = os.sucursal_id
@@ -4003,7 +4100,7 @@ class InformeAjusteDesktopRepo:
                     "usa_sustitucion", "aplica_cargas_sustitucion", "aplica_enlaces_sustitucion",
                     "es_entrenamiento", "aplica_excentricidad", "motivo_no_excentricidad",
                     "geometria_puntos", "valor_repetibilidad", "valor_excentricidad",
-                    "datos_tecnicos_json",
+                    "datos_tecnicos_json", "es_multi_intervalo", "intervalos_json",
                 ]
                 os_dict = dict(zip(cols, row))
                 det_rows: List[Dict[str, Any]] = []
@@ -4099,7 +4196,8 @@ class InformeAjusteDesktopRepo:
                     try:
                         cur.execute(
                             """
-                            SELECT id, marca, modelo, numero_serie, id_equipo, ubicacion, capacidad_max, division_min
+                            SELECT id, marca, modelo, numero_serie, id_equipo, ubicacion, capacidad_max, division_min,
+                                   COALESCE(es_multi_intervalo, FALSE), COALESCE(intervalos_json, '')
                             FROM equipos_cliente
                             WHERE id_cliente = %s
                               AND (
@@ -4120,6 +4218,7 @@ class InformeAjusteDesktopRepo:
                             eq_fb = {
                                 "id": er[0], "marca": er[1], "modelo": er[2], "numero_serie": er[3],
                                 "id_equipo": er[4], "ubicacion": er[5], "capacidad_max": er[6], "division_min": er[7],
+                                "es_multi_intervalo": bool(er[8]), "intervalos_json": er[9] or "",
                             }
                     except Exception:
                         try:
@@ -4178,6 +4277,8 @@ class InformeAjusteDesktopRepo:
                            COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                            COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                            COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+                           COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+                           COALESCE(intervalos_json, '') AS intervalos_json,
                            observaciones, dictamen, max_error_inicial, max_error_final,
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
@@ -4333,6 +4434,8 @@ class InformeAjusteDesktopRepo:
                            COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                            COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                            COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+                           COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+                           COALESCE(intervalos_json, '') AS intervalos_json,
                            observaciones, dictamen, max_error_inicial, max_error_final,
                            tecnico_id, tecnico_nombre, firma_tecnico_b64,
                            reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_firma_b64, reviso_fecha,
@@ -4505,7 +4608,8 @@ class InformeAjusteDesktopRepo:
                             tecnico_id, tecnico_nombre, firma_tecnico_b64,
                             estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by,
                             motivo_no_excentricidad, excentricidad_icono, excentricidad_otro_especificacion,
-                            forma_excentricidad, aplica_cargas_sustitucion
+                            forma_excentricidad, aplica_cargas_sustitucion,
+                            es_multi_intervalo, intervalos_json
                         )
                         VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s,
@@ -4517,7 +4621,8 @@ class InformeAjusteDesktopRepo:
                             %s, %s, %s, %s,
                             %s, %s, %s,
                             %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s,
+                            %s, %s
                         )
                         RETURNING id
                         """,
@@ -4549,6 +4654,8 @@ class InformeAjusteDesktopRepo:
                             norm.get("excentricidad_otro_especificacion") or "",
                             norm.get("forma_excentricidad") or "rectangular",
                             bool(norm.get("aplica_cargas_sustitucion", False)),
+                            bool(norm.get("es_multi_intervalo", False)),
+                            norm.get("intervalos_json") or "[]",
                         ),
                     )
                     new_id = cur.fetchone()[0]
@@ -4582,6 +4689,7 @@ class InformeAjusteDesktopRepo:
                         mediciones_json = %s, repetibilidad_json = %s, excentricidad_json = %s, aplica_excentricidad = %s,
                         motivo_no_excentricidad = %s, excentricidad_icono = %s, excentricidad_otro_especificacion = %s,
                         forma_excentricidad = %s, aplica_cargas_sustitucion = %s,
+                        es_multi_intervalo = %s, intervalos_json = %s,
                         observaciones = %s, dictamen = %s,
                         max_error_inicial = %s, max_error_final = %s,
                         tecnico_nombre = %s, firma_tecnico_b64 = %s, correo_destino = %s,
@@ -4609,6 +4717,8 @@ class InformeAjusteDesktopRepo:
                         merged.get("excentricidad_otro_especificacion") or "",
                         merged.get("forma_excentricidad") or "rectangular",
                         bool(merged.get("aplica_cargas_sustitucion", False)),
+                        bool(merged.get("es_multi_intervalo", False)),
+                        merged.get("intervalos_json") or "[]",
                         merged.get("observaciones") or "",
                         merged.get("dictamen") or "", merged["max_error_inicial"], merged["max_error_final"],
                         merged.get("tecnico_nombre") or "", merged.get("firma_tecnico_b64") or "",

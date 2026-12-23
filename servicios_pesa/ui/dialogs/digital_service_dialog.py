@@ -56,6 +56,13 @@ except ImportError:
     _HAS_PRUEBAS = False
     PruebasMetrologicasWidget = None
 
+try:
+    from ui.widgets.intervalos_widget import IntervalosBasculaWidget
+    _HAS_INTERVALOS_W = True
+except ImportError:
+    _HAS_INTERVALOS_W = False
+    IntervalosBasculaWidget = None
+
 logger = logging.getLogger(__name__)
 
 # ─── Dependencias opcionales (BD + PDF) ──────────────────────────────────────
@@ -723,7 +730,60 @@ class DigitalServiceDialog(QDialog):
             setattr(self, attr, inp)
             lay.addWidget(inp, row_base + 1, grid_c)
 
+        if _HAS_INTERVALOS_W and IntervalosBasculaWidget is not None:
+            self._w_intervalos = IntervalosBasculaWidget(compact=True)
+            self._w_intervalos.changed.connect(self._on_intervalos_changed)
+            self._inp_eq_alcance.textChanged.connect(self._on_base_specs_edited)
+            self._inp_eq_division.textChanged.connect(self._on_base_specs_edited)
+            lay.addWidget(self._w_intervalos, 6, 0, 1, 3)
+        else:
+            self._w_intervalos = None
+
         return card
+
+    def _on_base_specs_edited(self, _text: str = "") -> None:
+        if getattr(self, "_syncing_iv", False) or getattr(self, "_w_intervalos", None) is None:
+            return
+        self._w_intervalos.set_base_specs(
+            self._inp_eq_alcance.text().strip(),
+            self._inp_eq_division.text().strip(),
+        )
+
+    def _sync_intervalos_to_pruebas(self) -> None:
+        if getattr(self, "_w_intervalos", None) is None:
+            return
+        iv_data = self._w_intervalos.get_data()
+        es_m = bool(iv_data.get("es_multi_intervalo"))
+        ivs = list(iv_data.get("intervalos") or []) if es_m else []
+        if getattr(self, "_uses_tab_mode", False):
+            for attr in ("_w_repetibilidad", "_w_excentricidad", "_w_exactitud"):
+                w = getattr(self, attr, None)
+                if w is not None and hasattr(w, "set_intervalos"):
+                    w.set_intervalos(es_m, ivs)
+        elif getattr(self, "_pruebas_widget", None) is not None and hasattr(self._pruebas_widget, "set_intervalos"):
+            self._pruebas_widget.set_intervalos(es_m, ivs)
+
+    def _on_intervalos_changed(self) -> None:
+        if getattr(self, "_w_intervalos", None) is None:
+            return
+        iv_data = self._w_intervalos.get_data()
+        if iv_data.get("es_multi_intervalo") and iv_data.get("es_valido"):
+            self._syncing_iv = True
+            try:
+                cap = iv_data.get("capacidad_max")
+                div = iv_data.get("division_min")
+                if cap is not None:
+                    cap_txt = f"{cap:g} kg"
+                    if not self._inp_eq_alcance.text().strip() or self._inp_eq_alcance.text().strip() != cap_txt:
+                        self._inp_eq_alcance.setText(cap_txt)
+                if div is not None:
+                    from services.metrology import formatear_division_minima
+                    div_txt = formatear_division_minima(div)
+                    if div_txt:
+                        self._inp_eq_division.setText(div_txt)
+            finally:
+                self._syncing_iv = False
+        self._sync_intervalos_to_pruebas()
 
     # ── BLOQUE 2: Pruebas Metrológicas ────────────────────────────────────────
 
@@ -1182,6 +1242,29 @@ class DigitalServiceDialog(QDialog):
         if sig_b64 and len(sig_b64) >= 32 and hasattr(self, "_canvas_tecnico"):
             self._canvas_tecnico.set_base64_image(sig_b64)
 
+        # Hidratar intervalos múltiples desde os_data o datos_tecnicos_json
+        if getattr(self, "_w_intervalos", None) is not None:
+            dt_raw = d.get("datos_tecnicos_json") or d.get("datos_json") or d.get("datos_captura") or {}
+            if isinstance(dt_raw, str):
+                try:
+                    dt_raw = json.loads(dt_raw) if dt_raw.strip().startswith("{") else {}
+                except Exception:
+                    dt_raw = {}
+            if not isinstance(dt_raw, dict):
+                dt_raw = {}
+            es_m_init = bool(d.get("es_multi_intervalo") or dt_raw.get("es_multi_intervalo"))
+            ivs_init = (
+                d.get("intervalos")
+                or d.get("intervalos_json")
+                or dt_raw.get("intervalos")
+                or dt_raw.get("intervalos_json")
+            )
+            self._w_intervalos.set_base_specs(
+                self._inp_eq_alcance.text().strip(),
+                self._inp_eq_division.text().strip(),
+            )
+            self._w_intervalos.set_data(es_m_init, ivs_init)
+
         # ── Aplicar reglas metrológicas condicionales (Regla 6 / Tablet) ──────
         # Se ejecutan después de poblar el encabezado para que los widgets
         # de pruebas ya estén construidos y disponibles.
@@ -1293,6 +1376,7 @@ class DigitalServiceDialog(QDialog):
                 self._geo_libre_pendiente = False
         except Exception as e_r3:
             logger.warning("[TABLET R3] Error aplicando reglas de excentricidad: %s", e_r3)
+        self._sync_intervalos_to_pruebas()
 
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -1393,6 +1477,16 @@ class DigitalServiceDialog(QDialog):
         self._inp_eq_division.setText(formatear_division_minima(_v(["div_minima", "division"])))
         self._inp_eq_ns.setText(_v(["ns"]))
         self._inp_eq_ubicacion.setText(_v(["ubicacion"]))
+        if getattr(self, "_w_intervalos", None) is not None:
+            self._w_intervalos.set_base_specs(
+                self._inp_eq_alcance.text().strip(),
+                self._inp_eq_division.text().strip(),
+            )
+            self._w_intervalos.set_data(
+                bool(eq.get("es_multi_intervalo")),
+                eq.get("intervalos") or eq.get("intervalos_json"),
+            )
+            self._sync_intervalos_to_pruebas()
 
         # Feedback visual breve
         self._inp_eq_marca.setStyleSheet(
@@ -1409,6 +1503,16 @@ class DigitalServiceDialog(QDialog):
 
     def _on_guardar(self) -> None:
         """Valida, guarda en BD (o local), genera PDF y emite señal."""
+        if getattr(self, "_w_intervalos", None) is not None:
+            ok_iv, err_iv, _ = self._w_intervalos.validate()
+            if not ok_iv:
+                QMessageBox.warning(
+                    self,
+                    "Intervalos Múltiples",
+                    err_iv or "Revisa la configuración de intervalos múltiples.",
+                )
+                return
+
         # ── Validaciones mínimas ──────────────────────────────────────────────
         warnings = []
 
@@ -1550,6 +1654,12 @@ class DigitalServiceDialog(QDialog):
                        "tipo_instrumento": None, "id_clase_exactitud": None,
                        "indicadores_jia": {"J": False, "I": False, "A": False}}
 
+        iv_data = (
+            self._w_intervalos.get_data()
+            if getattr(self, "_w_intervalos", None) is not None
+            else {"es_multi_intervalo": False, "intervalos": [], "intervalos_json": None}
+        )
+
         return {
             # Encabezado
             "folio_os":          self._folio_os,
@@ -1566,6 +1676,9 @@ class DigitalServiceDialog(QDialog):
             "equipo_division":   formatear_division_minima(self._inp_eq_division.text().strip()),
             "equipo_ns":         self._inp_eq_ns.text().strip(),
             "equipo_ubicacion":  self._inp_eq_ubicacion.text().strip(),
+            "es_multi_intervalo": bool(iv_data.get("es_multi_intervalo")),
+            "intervalos":         list(iv_data.get("intervalos") or []),
+            "intervalos_json":    iv_data.get("intervalos_json"),
             # Pruebas metrológicas
             "tipo_instrumento":     pruebas.get("tipo_instrumento"),
             "aplica_excentricidad": pruebas.get("aplica_excentricidad"),
@@ -1645,6 +1758,27 @@ class DigitalServiceDialog(QDialog):
                     data["firma_cliente"],
                     self._os_id,
                 ))
+                try:
+                    cur.execute("SAVEPOINT sp_multi_iv")
+                    cur.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET es_multi_intervalo = %s,
+                            intervalos_json    = %s
+                        WHERE id = %s
+                        """,
+                        (
+                            bool(data.get("es_multi_intervalo")),
+                            data.get("intervalos_json"),
+                            self._os_id,
+                        ),
+                    )
+                    cur.execute("RELEASE SAVEPOINT sp_multi_iv")
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_multi_iv")
+                    except Exception:
+                        pass
             conn.commit()
             try:
                 from services.equipo_service import EquipoDesktopRepo
@@ -1672,7 +1806,7 @@ class DigitalServiceDialog(QDialog):
             QMessageBox.warning(self, "Vista Previa", "Generador de PDF no disponible.")
             return
         try:
-            data = self._collect_data()
+            data = self._collect_form_data()
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             firma_tec_path = str(tmp_dir / f"{self._folio_os}_preview_firma_tec.png")
@@ -1694,6 +1828,9 @@ class DigitalServiceDialog(QDialog):
                 "equipo_alcance":         data["equipo_alcance"],
                 "equipo_division":        data["equipo_division"],
                 "equipo_ubicacion":       data["equipo_ubicacion"],
+                "es_multi_intervalo":     bool(data.get("es_multi_intervalo")),
+                "intervalos":             list(data.get("intervalos") or []),
+                "intervalos_json":        data.get("intervalos_json"),
                 "tipo_instrumento":       data["tipo_instrumento"],
                 "repetibilidad":          data["repetibilidad"],
                 "excentricidad":          data["excentricidad"],
@@ -1766,6 +1903,9 @@ class DigitalServiceDialog(QDialog):
                 "equipo_alcance":         data["equipo_alcance"],
                 "equipo_division":        data["equipo_division"],
                 "equipo_ubicacion":       data["equipo_ubicacion"],
+                "es_multi_intervalo":     bool(data.get("es_multi_intervalo")),
+                "intervalos":             list(data.get("intervalos") or []),
+                "intervalos_json":        data.get("intervalos_json"),
                 # Pruebas
                 "tipo_instrumento":       data["tipo_instrumento"],
                 "repetibilidad":          data["repetibilidad"],

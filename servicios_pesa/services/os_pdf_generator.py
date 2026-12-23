@@ -26,6 +26,17 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 try:
+    from nom010_engine import (
+        formatear_resumen_intervalos as _fmt_res_iv_nom,
+        obtener_d_para_carga as _obtener_d_carga_nom,
+        parse_intervalos_lista as _parse_iv_nom,
+    )
+except ImportError:  # pragma: no cover
+    def _parse_iv_nom(raw): return []
+    def _obtener_d_carga_nom(carga, intervalos, d_default=1.0): return d_default
+    def _fmt_res_iv_nom(intervalos, unidad="kg", *, compacto=False): return ""
+
+try:
     from services.metrology import (
         decimals_from_d, fmt, fmt_patron, calc_emt,
         parse_d, clase_desde_os, clase_label, formato_miles_espacio,
@@ -1234,10 +1245,54 @@ class OsPdfGenerator:
                 return s_val   # ya trae la unidad
             return f"{s_val} {unidad}"
 
-        if tiene_inspeccion:
+        _es_mi_hdr, _iv_list_hdr = self._extraer_intervalos_os(os_data)
+        _unidad_pdf = str(os_data.get("unidad_medida") or "kg").strip() or "kg"
+        if _es_mi_hdr and len(_iv_list_hdr) >= 2:
+            _cap_base_hdr = _cap_val or _iv_list_hdr[-1].get("hasta")
+            _cap_fmt_hdr = _fmt_unidad(_cap_base_hdr, _unidad_pdf)
+            _cap_str_mi = f"{_cap_fmt_hdr} (Multi-intervalo)" if _cap_fmt_hdr else "Multi-intervalo"
+            _d_min_iv = _iv_list_hdr[0].get("d")
+            _div_str_mi = f"{_fmt_unidad(_d_min_iv, _unidad_pdf)} ({len(_iv_list_hdr)} int.)"
+            _mi_res_txt = _fmt_res_iv_nom(_iv_list_hdr, unidad=_unidad_pdf, compacto=False)
+            if tiene_inspeccion:
+                _f3_gap = 3 * GAP
+                _f3_net = cw - _f3_gap
+                field_row([
+                    ("CAPACIDAD MÁXIMA", _cap_str_mi,    _f3_net * 0.34),
+                    ("DIVISIÓN MÍNIMA",  _div_str_mi,    _f3_net * 0.24),
+                    ("DVE",              _dve_val,       _f3_net * 0.18),
+                    ("PUNTOS DE APOYO",  _puntos_apoyo,  _f3_net * 0.24),
+                ], y)
+                y -= fila_h
+                field_row([("UBICACIÓN", _ubic, cw)], y)
+                y -= fila_h
+            else:
+                _f3_gap = 3 * GAP
+                _f3_net = cw - _f3_gap
+                field_row([
+                    ("CAPACIDAD MÁXIMA", _cap_str_mi,    _f3_net * 0.34),
+                    ("DIVISIÓN MÍNIMA",  _div_str_mi,    _f3_net * 0.24),
+                    ("PUNTOS DE APOYO",  _puntos_apoyo,  _f3_net * 0.16),
+                    ("UBICACIÓN",        _ubic,          _f3_net * 0.26),
+                ], y)
+                y -= fila_h
+            # Fila limpia con resumen de intervalos encadenados (con wrapping)
+            if _mi_res_txt:
+                _lbl_iv = "INTERVALOS:"
+                c.setFillColor(_GRAY_DARK)
+                c.setFont("Helvetica-Bold", 6.8)
+                c.drawString(self.ML + 2, y + 6, _lbl_iv)
+                _lbl_iv_w = c.stringWidth(_lbl_iv, "Helvetica-Bold", 6.8) + 5
+                c.setFillColor(_BLACK)
+                c.setFont("Helvetica", 7.2)
+                _y_after_iv = self._wrap_text(
+                    c, _mi_res_txt, self.ML + 2 + _lbl_iv_w, y + 6,
+                    max(60.0, cw - _lbl_iv_w - 4), 7.2, 9.5,
+                )
+                y = min(y - 12, _y_after_iv - 2)
+        elif tiene_inspeccion:
             _f3_gap = 3 * GAP
             _f3_net = cw - _f3_gap
-            _unidad_pdf = str(os_data.get("unidad_medida") or "kg").strip() or "kg"
             _cap_str  = _fmt_unidad(_cap_val, _unidad_pdf)
             _div_str  = _fmt_unidad(_div_val, _unidad_pdf)
             field_row([
@@ -1252,7 +1307,6 @@ class OsPdfGenerator:
         else:
             _f3_gap = 3 * GAP
             _f3_net = cw - _f3_gap
-            _unidad_pdf = str(os_data.get("unidad_medida") or "kg").strip() or "kg"
             _cap_str2 = _fmt_unidad(_cap_val, _unidad_pdf)
             _div_str2 = _fmt_unidad(_div_val, _unidad_pdf)
             field_row([
@@ -1746,9 +1800,12 @@ class OsPdfGenerator:
         Celdas sin datos se cancela con diagonal '/'.
         ERR.MÁX.TOL. se calcula automáticamente según OIML R 76 si no viene guardado.
         """
-        # Obtener d de los datos de la OS
+        # Obtener d de los datos de la OS (soportando multi-intervalo)
         d_raw = (os_data or {}).get('div_minima', '') if os_data else ''
-        d = parse_d(str(d_raw)) if d_raw else None
+        d_base = parse_d(str(d_raw)) if d_raw else None
+        _es_mi_rep, _iv_rep = self._extraer_intervalos_os(os_data)
+        if _es_mi_rep and _iv_rep and d_base is None:
+            d_base = _iv_rep[0]["d"]
 
         col_widths = [w * 0.22, w * 0.26, w * 0.26, w * 0.26]   # 4 columnas
         row_h = 16
@@ -1794,6 +1851,7 @@ class OsPdfGenerator:
             carga = row.get("valor_kg")
             ini   = row.get("lectura_inicial")
             fin   = row.get("lectura_final")
+            d_row_rep = _obtener_d_carga_nom(carga, _iv_rep, d_base or 1.0) if (_es_mi_rep and _iv_rep) else d_base
             error_val = None
             _sf = self._seguro_float
             if fin is not None and carga is not None:
@@ -1805,9 +1863,9 @@ class OsPdfGenerator:
             cell_vals = [
                 (str(i + 1) if i < len(data) and carga is not None else None),
                 (formato_miles_espacio(fmt_patron(carga)) if carga is not None else None),
-                (formato_miles_espacio(fmt(ini, d)) if ini is not None else None),
-                (formato_miles_espacio(fmt(fin, d)) if fin is not None else None),
-                (formato_miles_espacio(fmt(error_val, d)) if error_val is not None else (formato_miles_espacio(fmt(0, d)) if fin is not None else None)),
+                (formato_miles_espacio(fmt(ini, d_row_rep)) if ini is not None else None),
+                (formato_miles_espacio(fmt(fin, d_row_rep)) if fin is not None else None),
+                (formato_miles_espacio(fmt(error_val, d_row_rep)) if error_val is not None else (formato_miles_espacio(fmt(0, d_row_rep)) if fin is not None else None)),
             ]
 
             c.setFillColor(_BLACK)
@@ -1843,6 +1901,9 @@ class OsPdfGenerator:
         errors_ini_rep: list[float] = []
         errors_fin_rep: list[float] = []
         carga_def_rep = os_data.get("valor_repetibilidad") if os_data else None
+        if _es_mi_rep and _iv_rep:
+            _c_rep_ref = carga_def_rep or ((data[0] if data else {}).get("valor_kg"))
+            d_dec_rep = self._get_decimals(_obtener_d_carga_nom(_c_rep_ref, _iv_rep, d_base or 1.0))
         for r in (data or []):
             cargo = r.get("valor_kg") if r.get("valor_kg") is not None else (r.get("valor") if r.get("valor") is not None else (r.get("carga") if r.get("carga") is not None else carga_def_rep))
             d_c = _to_dec_num(cargo)
@@ -2139,7 +2200,11 @@ class OsPdfGenerator:
                     _carga_global = _v_cg
                     break
 
-        d_dec = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
+        _es_mi_exc, _iv_exc = self._extraer_intervalos_os(os_data)
+        if _es_mi_exc and _iv_exc and _carga_global is not None:
+            d_dec = self._get_decimals(_obtener_d_carga_nom(_carga_global, _iv_exc, 1.0))
+        else:
+            d_dec = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
 
         # ── Altura de fila dinámica ─────────────────────────────────────────
         row_h = 12.5 if n_rows <= 5 else (11.5 if n_rows == 6 else 10.0)
@@ -2202,7 +2267,11 @@ class OsPdfGenerator:
             _POSICIONES_STD = ["Centro", "Esquina 1", "Esquina 2", "Esquina 3",
                                "Esquina 4", "Posición 5", "Posición 6"]
 
-        d_dec = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
+        d_dec_base_exc = self._get_decimals((os_data or {}).get('div_minima') or (os_data or {}).get('division_minima'))
+        if _es_mi_exc and _iv_exc and _carga_global is not None:
+            d_dec = self._get_decimals(_obtener_d_carga_nom(_carga_global, _iv_exc, 1.0))
+        else:
+            d_dec = d_dec_base_exc
         errors_ini_all: list[float] = []
         errors_all: list[float] = []
         centro_ini_dec = _to_dec_num((data[0] if data else {}).get("lectura_inicial"))
@@ -2261,9 +2330,14 @@ class OsPdfGenerator:
                     self._draw_cancel_slash(c, cx, y - row_h, col_widths[1], row_h)
                 # else: celda en blanco para llenado manual
             else:
+                _d_dec_row_e = (
+                    self._get_decimals(_obtener_d_carga_nom(carga_row, _iv_exc, 1.0))
+                    if (_es_mi_exc and _iv_exc and carga_row is not None)
+                    else d_dec
+                )
                 c.drawCentredString(cx + col_widths[1] / 2,
                                     y - row_h + max(2.5, row_h * 0.28),
-                                    self._fmt(ini_val, d_dec))
+                                    self._fmt(ini_val, _d_dec_row_e))
             cx += col_widths[1]
 
             # Col 2: L. FINAL (diagonal SOLO en digital con datos; físico = blanco)
@@ -2272,17 +2346,27 @@ class OsPdfGenerator:
                     self._draw_cancel_slash(c, cx, y - row_h, col_widths[2], row_h)
                 # else: celda en blanco para llenado manual
             else:
+                _d_dec_row_e = (
+                    self._get_decimals(_obtener_d_carga_nom(carga_row, _iv_exc, 1.0))
+                    if (_es_mi_exc and _iv_exc and carga_row is not None)
+                    else d_dec
+                )
                 c.drawCentredString(cx + col_widths[2] / 2,
                                     y - row_h + max(2.5, row_h * 0.28),
-                                    self._fmt(fin_val, d_dec))
+                                    self._fmt(fin_val, _d_dec_row_e))
             cx += col_widths[2]
 
             if error_val is not None:
+                _d_dec_row_e = (
+                    self._get_decimals(_obtener_d_carga_nom(carga_row, _iv_exc, 1.0))
+                    if (_es_mi_exc and _iv_exc and carga_row is not None)
+                    else d_dec
+                )
                 c.setFillColor(_RED if abs(error_val) > 0 else _BLACK)
                 c.setFont("Helvetica-Bold", data_font_size)
                 c.drawCentredString(cx + col_widths[3] / 2,
                                     y - row_h + max(2.5, row_h * 0.28),
-                                    self._fmt(error_val, d_dec))
+                                    self._fmt(error_val, _d_dec_row_e))
                 c.setFillColor(_BLACK)
                 c.setFont("Helvetica", data_font_size)
             else:
@@ -2328,9 +2412,11 @@ class OsPdfGenerator:
         clase = clase_desde_os(_od)
         lbl_clase = clase_label(clase)  # ej. 'Clase III (OIML R 76)'
 
-        # Obtener d para formatear lecturas
-        d_raw = _od.get('div_minima', '')
+        # Obtener d para formatear lecturas (soportando multi-intervalo)
+        d_raw = _od.get('div_minima', '') or _od.get('division_minima', '')
         d = parse_d(str(d_raw)) if d_raw else None
+        _es_mi_exa, _iv_exa = self._extraer_intervalos_os(_od)
+        d_base_exa = d if d is not None else (_iv_exa[0]["d"] if (_es_mi_exa and _iv_exa) else None)
 
         col_widths = [w * 0.08, w * 0.22, w * 0.245, w * 0.245, w * 0.21]
         row_h = 17
@@ -2377,10 +2463,14 @@ class OsPdfGenerator:
             c.setFillColor(bg)
             c.rect(x, y - row_h, w, row_h, fill=1, stroke=0)
             row = data[i] if i < len(data) else {}
-            d_dec = self._get_decimals(os_data.get('div_minima') if os_data else None)
+            d_dec_base_ex = self._get_decimals((_od.get('div_minima') or _od.get('division_minima')) if _od else None)
             ini_val = _validar_num(row.get("lectura_inicial"))
             fin_val = _validar_num(row.get("lectura_final"))
             nom_val = _validar_num(row.get("valor_nominal"))
+            if _es_mi_exa and _iv_exa and nom_val is not None:
+                d_dec = self._get_decimals(_obtener_d_carga_nom(nom_val, _iv_exa, d_base_exa or 1.0))
+            else:
+                d_dec = d_dec_base_ex
             # Calcular error = L.Final - Valor Nominal (solo si ambos son numéricos)
             error_ex = None
             if fin_val is not None and nom_val is not None:
@@ -2431,15 +2521,31 @@ class OsPdfGenerator:
 
         errors_ini_ex: list[float] = []
         errors_ex: list[float] = []
+        _max_ini_carga = None
+        _max_ini_val = -1.0
+        _max_fin_carga = None
+        _max_fin_val = -1.0
         for r in (data or []):
             d_li = _to_dec_num(r.get("lectura_inicial"))
             d_lf = _to_dec_num(r.get("lectura_final"))
             d_vn = _to_dec_num(r.get("valor_nominal"))
             if d_li is not None and d_vn is not None:
-                errors_ini_ex.append(float(abs(d_li - d_vn)))
+                ev_i = float(abs(d_li - d_vn))
+                errors_ini_ex.append(ev_i)
+                if ev_i >= _max_ini_val:
+                    _max_ini_val = ev_i
+                    _max_ini_carga = float(d_vn)
             if d_lf is not None and d_vn is not None:
-                errors_ex.append(float(abs(d_lf - d_vn)))
-        d_dec_ex = self._get_decimals(_od.get('div_minima') or _od.get('division_minima'))
+                ev_f = float(abs(d_lf - d_vn))
+                errors_ex.append(ev_f)
+                if ev_f >= _max_fin_val:
+                    _max_fin_val = ev_f
+                    _max_fin_carga = float(d_vn)
+        _ref_c_ex = _max_fin_carga if _max_fin_carga is not None else _max_ini_carga
+        if _es_mi_exa and _iv_exa and _ref_c_ex is not None:
+            d_dec_ex = self._get_decimals(_obtener_d_carga_nom(_ref_c_ex, _iv_exa, d_base_exa or 1.0))
+        else:
+            d_dec_ex = self._get_decimals(_od.get('div_minima') or _od.get('division_minima'))
         _is_fisico_emax = not self._es_digital(_od)
         self._draw_dual_error_footer(
             c, x, y, w, row_h,
@@ -3375,6 +3481,35 @@ class OsPdfGenerator:
         c.drawRightString(self.W - self.MR, 8, "Queretaro, Mexico")
 
     # --- Utilidades ----------------------------------------------------------
+
+    @staticmethod
+    def _extraer_intervalos_os(os_data: Optional[dict]) -> tuple[bool, list]:
+        d = os_data or {}
+        dt_raw = d.get("datos_tecnicos_json")
+        dt_map = {}
+        if isinstance(dt_raw, dict):
+            dt_map = dt_raw
+        elif isinstance(dt_raw, str) and dt_raw.strip().startswith("{"):
+            try:
+                import json as _json_iv
+                dt_map = _json_iv.loads(dt_raw) or {}
+            except Exception:
+                dt_map = {}
+        raw_iv = (
+            d.get("intervalos")
+            if d.get("intervalos") is not None
+            else (
+                d.get("intervalos_json")
+                or dt_map.get("intervalos")
+                or dt_map.get("intervalos_json")
+            )
+        )
+        iv_list = _parse_iv_nom(raw_iv)
+        flag = d.get("es_multi_intervalo")
+        if flag is None:
+            flag = dt_map.get("es_multi_intervalo")
+        es_mi = (bool(flag) or (flag is None and len(iv_list) >= 2)) and len(iv_list) >= 2
+        return (es_mi, iv_list if es_mi else [])
 
     @staticmethod
     def _get_decimals(div_minima) -> int:

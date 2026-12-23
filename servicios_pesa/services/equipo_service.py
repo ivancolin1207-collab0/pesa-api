@@ -24,6 +24,8 @@ import threading
 import unicodedata
 from typing import Any, Optional
 
+from nom010_engine import normalizar_intervalos, parse_intervalos_lista
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +56,8 @@ DDL_EQUIPOS_PG_STATEMENTS: list[str] = [
         aplica_excentricidad      BOOLEAN,
         motivo_no_excentricidad   TEXT,
         aplica_cargas_sustitucion BOOLEAN,
+        es_multi_intervalo        BOOLEAN NOT NULL DEFAULT FALSE,
+        intervalos_json           TEXT,
         indicador_marca           TEXT,
         indicador_modelo          TEXT,
         indicador_sn              TEXT,
@@ -107,6 +111,8 @@ DDL_EQUIPOS_PG_STATEMENTS: list[str] = [
     )
     """,
     "ALTER TABLE equipos_historial ADD COLUMN IF NOT EXISTS detalle_celdas_json TEXT",
+    "ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS intervalos_json TEXT",
     "CREATE INDEX IF NOT EXISTS idx_eq_hist_equipo_fecha ON equipos_historial (equipo_id, fecha DESC, id DESC)",
 ]
 
@@ -133,6 +139,8 @@ CREATE TABLE IF NOT EXISTS equipos_cliente (
     aplica_excentricidad      INTEGER,
     motivo_no_excentricidad   TEXT,
     aplica_cargas_sustitucion INTEGER,
+    es_multi_intervalo        INTEGER NOT NULL DEFAULT 0,
+    intervalos_json           TEXT,
     indicador_marca           TEXT,
     indicador_modelo          TEXT,
     indicador_sn              TEXT,
@@ -755,6 +763,21 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
     if aplica_sust is None:
         aplica_sust = _to_bool(dt.get("aplica_cargas_sustitucion") or dt.get("aplica_enlaces_sustitucion"))
 
+    raw_iv_ord = (
+        orden.get("intervalos")
+        if orden.get("intervalos") is not None
+        else (orden.get("intervalos_json") or dt.get("intervalos") or dt.get("intervalos_json") or eq0.get("intervalos") or eq0.get("intervalos_json"))
+    )
+    iv_ord_list = parse_intervalos_lista(raw_iv_ord)
+    es_multi_ord = _to_bool(orden.get("es_multi_intervalo"))
+    if es_multi_ord is None:
+        es_multi_ord = _to_bool(dt.get("es_multi_intervalo"))
+    if es_multi_ord is None:
+        es_multi_ord = _to_bool(eq0.get("es_multi_intervalo"))
+    if len(iv_ord_list) >= 2 and es_multi_ord is not False:
+        es_multi_ord = True
+    iv_ord_json = json.dumps(iv_ord_list, ensure_ascii=False) if (es_multi_ord and len(iv_ord_list) >= 2) else None
+
     # Indicador
     ind_marca = _pick_first(orden.get("indicador_marca"), dt.get("indicador_marca"))
     ind_modelo = _pick_first(orden.get("indicador_modelo"), dt.get("indicador_modelo"))
@@ -944,6 +967,8 @@ def extraer_datos_equipo_de_orden(orden: dict[str, Any]) -> Optional[dict[str, A
         "aplica_excentricidad": aplica_exc,
         "motivo_no_excentricidad": motivo_no_exc,
         "aplica_cargas_sustitucion": aplica_sust,
+        "es_multi_intervalo": es_multi_ord,
+        "intervalos_json": iv_ord_json,
         "indicador_marca": ind_marca,
         "indicador_modelo": ind_modelo,
         "indicador_sn": ind_sn,
@@ -1082,6 +1107,25 @@ def merge_campos_no_destructivo(existing: dict[str, Any], incoming: dict[str, An
         else:
             merged[k] = old_b
 
+    # Fusión NEVER-WIPE de multi-intervalo
+    old_iv = parse_intervalos_lista(existing.get("intervalos_json") or existing.get("intervalos"))
+    new_iv = parse_intervalos_lista(incoming.get("intervalos_json") or incoming.get("intervalos"))
+    old_mi = bool(_to_bool(existing.get("es_multi_intervalo"))) and len(old_iv) >= 2
+    new_mi_raw = _to_bool(incoming.get("es_multi_intervalo"))
+    if len(new_iv) >= 2 and new_mi_raw is not False:
+        if curado and old_mi:
+            merged["es_multi_intervalo"] = True
+            merged["intervalos_json"] = json.dumps(old_iv, ensure_ascii=False)
+        else:
+            merged["es_multi_intervalo"] = True
+            merged["intervalos_json"] = json.dumps(new_iv, ensure_ascii=False)
+    elif old_mi:
+        merged["es_multi_intervalo"] = True
+        merged["intervalos_json"] = json.dumps(old_iv, ensure_ascii=False)
+    else:
+        merged["es_multi_intervalo"] = bool(_to_bool(existing.get("es_multi_intervalo"))) and len(old_iv) >= 2
+        merged["intervalos_json"] = json.dumps(old_iv, ensure_ascii=False) if old_iv else None
+
     # Último servicio cronológico
     old_f = _to_date_obj(existing.get("ultima_fecha_servicio"))
     new_f = _to_date_obj(incoming.get("fecha"))
@@ -1134,6 +1178,7 @@ _ORDEN_ENRIQUECIDA_SQL_ASYNC = """
         os.capacidad_maxima, os.division_minima, os.unidad_medida,
         os.aplica_excentricidad, os.motivo_no_excentricidad, os.puntos_excentricidad,
         os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion,
+        os.es_multi_intervalo, os.intervalos_json,
         os.indicador_marca, os.indicador_modelo, os.indicador_sn, os.indicador_id, os.indicador_serie,
         os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad, os.celda_a_cantidad,
         os.celdas_marca_1, os.celdas_modelo_1, os.celdas_capacidad_1, os.celdas_cantidad_1,
@@ -1202,6 +1247,7 @@ async def sincronizar_equipo_desde_orden_async(
                 marca, modelo, ubicacion, tipo_instrumento,
                 capacidad_max, division_min, unidad, funcionamiento,
                 puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                es_multi_intervalo, intervalos_json,
                 indicador_marca, indicador_modelo, indicador_sn,
                 celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
                 caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
@@ -1215,6 +1261,7 @@ async def sincronizar_equipo_desde_orden_async(
                 $9, $10, $11, $12,
                 $13, $14, $15, $16,
                 $17, $18, $19, $20,
+                $41, $42,
                 $21, $22, $23,
                 $24, $25, $26, $27, $28,
                 $29, $30, $31,
@@ -1238,6 +1285,8 @@ async def sincronizar_equipo_desde_orden_async(
             inc.get("folio") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
             inc.get("fecha") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
             inc.get("tecnico_nombre") if inc.get("tipo_doc") in _REVISION_TIPOS else None,
+            bool(inc.get("es_multi_intervalo")) if inc.get("intervalos_json") else False,
+            inc.get("intervalos_json"),
         )
         equipo_id = int(row_id)
     else:
@@ -1251,6 +1300,7 @@ async def sincronizar_equipo_desde_orden_async(
                 marca = $9, modelo = $10, ubicacion = $11, tipo_instrumento = $12,
                 capacidad_max = $13, division_min = $14, unidad = $15, funcionamiento = $16,
                 puntos_apoyo = $17, aplica_excentricidad = $18, motivo_no_excentricidad = $19, aplica_cargas_sustitucion = $20,
+                es_multi_intervalo = $42, intervalos_json = $43,
                 indicador_marca = $21, indicador_modelo = $22, indicador_sn = $23,
                 celda_marca = $24, celda_modelo = $25, celda_capacidad = $26, celda_cantidad = $27, celda_tipo = $28,
                 caja_sumas_marca = $29, caja_sumas_modelo = $30, caja_sumas_canales = $31,
@@ -1274,6 +1324,8 @@ async def sincronizar_equipo_desde_orden_async(
             merged.get("ultimo_tecnico_id"), merged.get("ultimo_tecnico_nombre"),
             merged.get("ultima_revision_folio"), _to_date_obj(merged.get("ultima_revision_fecha")), merged.get("ultima_revision_tecnico"),
             equipo_id,
+            bool(merged.get("es_multi_intervalo")),
+            merged.get("intervalos_json"),
         )
 
     await conn.execute(
@@ -1443,6 +1495,11 @@ def asegurar_tablas_equipos_sqlite(conn) -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(equipos_historial)").fetchall()}
         if "detalle_celdas_json" not in cols:
             conn.execute("ALTER TABLE equipos_historial ADD COLUMN detalle_celdas_json TEXT")
+        cols_ec = {r[1] for r in conn.execute("PRAGMA table_info(equipos_cliente)").fetchall()}
+        if "es_multi_intervalo" not in cols_ec:
+            conn.execute("ALTER TABLE equipos_cliente ADD COLUMN es_multi_intervalo INTEGER NOT NULL DEFAULT 0")
+        if "intervalos_json" not in cols_ec:
+            conn.execute("ALTER TABLE equipos_cliente ADD COLUMN intervalos_json TEXT")
     except Exception:
         pass
 
@@ -1480,6 +1537,7 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
                 marca, modelo, ubicacion, tipo_instrumento,
                 capacidad_max, division_min, unidad, funcionamiento,
                 puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                es_multi_intervalo, intervalos_json,
                 indicador_marca, indicador_modelo, indicador_sn,
                 celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
                 caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
@@ -1489,7 +1547,7 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
                 total_servicios, activo, curado_manual
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0
             )
             """,
@@ -1502,6 +1560,8 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
                 None if inc.get("aplica_excentricidad") is None else int(bool(inc.get("aplica_excentricidad"))),
                 inc.get("motivo_no_excentricidad"),
                 None if inc.get("aplica_cargas_sustitucion") is None else int(bool(inc.get("aplica_cargas_sustitucion"))),
+                1 if (inc.get("es_multi_intervalo") and inc.get("intervalos_json")) else 0,
+                inc.get("intervalos_json"),
                 inc.get("indicador_marca"), inc.get("indicador_modelo"), inc.get("indicador_sn"),
                 inc.get("celda_marca"), inc.get("celda_modelo"), inc.get("celda_capacidad"), inc.get("celda_cantidad"), inc.get("celda_tipo"),
                 inc.get("caja_sumas_marca"), inc.get("caja_sumas_modelo"), inc.get("caja_sumas_canales"),
@@ -1524,6 +1584,7 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
                 marca = ?, modelo = ?, ubicacion = ?, tipo_instrumento = ?,
                 capacidad_max = ?, division_min = ?, unidad = ?, funcionamiento = ?,
                 puntos_apoyo = ?, aplica_excentricidad = ?, motivo_no_excentricidad = ?, aplica_cargas_sustitucion = ?,
+                es_multi_intervalo = ?, intervalos_json = ?,
                 indicador_marca = ?, indicador_modelo = ?, indicador_sn = ?,
                 celda_marca = ?, celda_modelo = ?, celda_capacidad = ?, celda_cantidad = ?, celda_tipo = ?,
                 caja_sumas_marca = ?, caja_sumas_modelo = ?, caja_sumas_canales = ?,
@@ -1543,6 +1604,8 @@ def sincronizar_equipo_desde_orden_sqlite(conn, orden: dict[str, Any]) -> Option
                 None if merged.get("aplica_excentricidad") is None else int(bool(merged.get("aplica_excentricidad"))),
                 merged.get("motivo_no_excentricidad"),
                 None if merged.get("aplica_cargas_sustitucion") is None else int(bool(merged.get("aplica_cargas_sustitucion"))),
+                1 if merged.get("es_multi_intervalo") else 0,
+                merged.get("intervalos_json"),
                 merged.get("indicador_marca"), merged.get("indicador_modelo"), merged.get("indicador_sn"),
                 merged.get("celda_marca"), merged.get("celda_modelo"), merged.get("celda_capacidad"), merged.get("celda_cantidad"), merged.get("celda_tipo"),
                 merged.get("caja_sumas_marca"), merged.get("caja_sumas_modelo"), merged.get("caja_sumas_canales"),
@@ -1710,6 +1773,7 @@ class EquipoDesktopRepo:
                         marca, modelo, ubicacion, tipo_instrumento,
                         capacidad_max, division_min, unidad, funcionamiento,
                         puntos_apoyo, aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+                        es_multi_intervalo, intervalos_json,
                         indicador_marca, indicador_modelo, indicador_sn,
                         celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
                         caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
@@ -1720,7 +1784,7 @@ class EquipoDesktopRepo:
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s, %s, %s, %s,
                         1, TRUE, FALSE, NOW(), NOW()
                     )
@@ -1732,6 +1796,7 @@ class EquipoDesktopRepo:
                         inc.get("marca"), inc.get("modelo"), inc.get("ubicacion"), inc.get("tipo_instrumento"),
                         inc.get("capacidad_max"), inc.get("division_min"), inc.get("unidad"), inc.get("funcionamiento"),
                         inc.get("puntos_apoyo"), inc.get("aplica_excentricidad"), inc.get("motivo_no_excentricidad"), inc.get("aplica_cargas_sustitucion"),
+                        bool(inc.get("es_multi_intervalo")) if inc.get("intervalos_json") else False, inc.get("intervalos_json"),
                         inc.get("indicador_marca"), inc.get("indicador_modelo"), inc.get("indicador_sn"),
                         inc.get("celda_marca"), inc.get("celda_modelo"), inc.get("celda_capacidad"), inc.get("celda_cantidad"), inc.get("celda_tipo"),
                         inc.get("caja_sumas_marca"), inc.get("caja_sumas_modelo"), inc.get("caja_sumas_canales"),
@@ -1754,6 +1819,7 @@ class EquipoDesktopRepo:
                         marca = %s, modelo = %s, ubicacion = %s, tipo_instrumento = %s,
                         capacidad_max = %s, division_min = %s, unidad = %s, funcionamiento = %s,
                         puntos_apoyo = %s, aplica_excentricidad = %s, motivo_no_excentricidad = %s, aplica_cargas_sustitucion = %s,
+                        es_multi_intervalo = %s, intervalos_json = %s,
                         indicador_marca = %s, indicador_modelo = %s, indicador_sn = %s,
                         celda_marca = %s, celda_modelo = %s, celda_capacidad = %s, celda_cantidad = %s, celda_tipo = %s,
                         caja_sumas_marca = %s, caja_sumas_modelo = %s, caja_sumas_canales = %s,
@@ -1770,6 +1836,7 @@ class EquipoDesktopRepo:
                         merged.get("marca"), merged.get("modelo"), merged.get("ubicacion"), merged.get("tipo_instrumento"),
                         merged.get("capacidad_max"), merged.get("division_min"), merged.get("unidad"), merged.get("funcionamiento"),
                         merged.get("puntos_apoyo"), merged.get("aplica_excentricidad"), merged.get("motivo_no_excentricidad"), merged.get("aplica_cargas_sustitucion"),
+                        bool(merged.get("es_multi_intervalo")), merged.get("intervalos_json"),
                         merged.get("indicador_marca"), merged.get("indicador_modelo"), merged.get("indicador_sn"),
                         merged.get("celda_marca"), merged.get("celda_modelo"), merged.get("celda_capacidad"), merged.get("celda_cantidad"), merged.get("celda_tipo"),
                         merged.get("caja_sumas_marca"), merged.get("caja_sumas_modelo"), merged.get("caja_sumas_canales"),
@@ -2152,6 +2219,11 @@ class EquipoDesktopRepo:
                 eq["cliente_nombre"] = eq.pop("cliente_nombre_resuelto", None) or eq.get("cliente_nombre") or ""
                 eq["sucursal_nombre"] = eq.pop("sucursal_nombre_resuelto", None) or eq.get("sucursal_nombre") or ""
                 eq["resumen_celdas"] = formatear_resumen_celdas(eq)
+                _iv_det = parse_intervalos_lista(eq.get("intervalos_json") or eq.get("intervalos"))
+                _mi_det = bool(eq.get("es_multi_intervalo")) and len(_iv_det) >= 2
+                eq["es_multi_intervalo"] = _mi_det
+                eq["intervalos"] = _iv_det if _mi_det else []
+                eq["intervalos_json"] = json.dumps(_iv_det, ensure_ascii=False) if _mi_det else "[]"
 
                 cur.execute(
                     """
@@ -2259,6 +2331,18 @@ class EquipoDesktopRepo:
             cls.asegurar_tablas_conn(conn)
             id_eq = limpiar_valor_real(data.get("id_equipo"))
             ns = limpiar_valor_real(data.get("numero_serie"))
+            iv_raw_man = data.get("intervalos") if data.get("intervalos") is not None else data.get("intervalos_json")
+            iv_norm_man = normalizar_intervalos(
+                bool(data.get("es_multi_intervalo")),
+                iv_raw_man,
+                capacidad_max=data.get("capacidad_max"),
+                division_min=data.get("division_min"),
+            )
+            es_mi_man = bool(iv_norm_man.get("es_multi_intervalo"))
+            ivs_man = list(iv_norm_man.get("intervalos") or [])
+            iv_json_man = json.dumps(ivs_man, ensure_ascii=False) if es_mi_man else "[]"
+            cap_man_txt = str(iv_norm_man["capacidad_max"]) if es_mi_man else limpiar_valor_real(data.get("capacidad_max"))
+            div_man_txt = str(iv_norm_man["division_min"]) if es_mi_man else limpiar_valor_real(data.get("division_min"))
             with conn.cursor() as cur:
                 if equipo_id:
                     cur.execute(
@@ -2269,6 +2353,7 @@ class EquipoDesktopRepo:
                             marca = %s, modelo = %s, ubicacion = %s, tipo_instrumento = %s,
                             capacidad_max = %s, division_min = %s, unidad = %s, funcionamiento = %s,
                             puntos_apoyo = %s,
+                            es_multi_intervalo = %s, intervalos_json = %s,
                             indicador_marca = %s, indicador_modelo = %s, indicador_sn = %s,
                             celda_marca = %s, celda_modelo = %s, celda_capacidad = %s, celda_cantidad = %s, celda_tipo = %s,
                             caja_sumas_marca = %s, caja_sumas_modelo = %s, caja_sumas_canales = %s,
@@ -2282,9 +2367,10 @@ class EquipoDesktopRepo:
                             ns, normalizar_identificador(ns),
                             limpiar_valor_real(data.get("marca")), limpiar_valor_real(data.get("modelo")),
                             limpiar_valor_real(data.get("ubicacion")), limpiar_valor_real(data.get("tipo_instrumento")),
-                            limpiar_valor_real(data.get("capacidad_max")), limpiar_valor_real(data.get("division_min")),
+                            cap_man_txt, div_man_txt,
                             limpiar_valor_real(data.get("unidad")) or "kg", limpiar_valor_real(data.get("funcionamiento")),
                             _to_int(data.get("puntos_apoyo")),
+                            es_mi_man, iv_json_man,
                             limpiar_valor_real(data.get("indicador_marca")), limpiar_valor_real(data.get("indicador_modelo")), limpiar_valor_real(data.get("indicador_sn")),
                             limpiar_valor_real(data.get("celda_marca")), limpiar_valor_real(data.get("celda_modelo")),
                             limpiar_valor_real(data.get("celda_capacidad")), _to_int(data.get("celda_cantidad")), limpiar_valor_real(data.get("celda_tipo")),
@@ -2302,13 +2388,14 @@ class EquipoDesktopRepo:
                             id_equipo, id_equipo_norm, numero_serie, numero_serie_norm,
                             marca, modelo, ubicacion, tipo_instrumento,
                             capacidad_max, division_min, unidad, funcionamiento, puntos_apoyo,
+                            es_multi_intervalo, intervalos_json,
                             indicador_marca, indicador_modelo, indicador_sn,
                             celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
                             caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
                             observaciones_tecnicas, curado_manual, activo, created_at, updated_at
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, TRUE, TRUE, NOW(), NOW()
                         ) RETURNING id
                         """,
@@ -2319,9 +2406,10 @@ class EquipoDesktopRepo:
                             ns, normalizar_identificador(ns),
                             limpiar_valor_real(data.get("marca")), limpiar_valor_real(data.get("modelo")),
                             limpiar_valor_real(data.get("ubicacion")), limpiar_valor_real(data.get("tipo_instrumento")),
-                            limpiar_valor_real(data.get("capacidad_max")), limpiar_valor_real(data.get("division_min")),
+                            cap_man_txt, div_man_txt,
                             limpiar_valor_real(data.get("unidad")) or "kg", limpiar_valor_real(data.get("funcionamiento")),
                             _to_int(data.get("puntos_apoyo")),
+                            es_mi_man, iv_json_man,
                             limpiar_valor_real(data.get("indicador_marca")), limpiar_valor_real(data.get("indicador_modelo")), limpiar_valor_real(data.get("indicador_sn")),
                             limpiar_valor_real(data.get("celda_marca")), limpiar_valor_real(data.get("celda_modelo")),
                             limpiar_valor_real(data.get("celda_capacidad")), _to_int(data.get("celda_cantidad")), limpiar_valor_real(data.get("celda_tipo")),

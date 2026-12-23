@@ -54,6 +54,8 @@ from PyQt6.QtWidgets import (
 )
 
 from services.equipo_service import EquipoDesktopRepo, formatear_resumen_celdas
+from nom010_engine import formatear_resumen_intervalos, parse_intervalos_lista
+from ui.widgets.intervalos_widget import IntervalosBasculaWidget
 from ui.theme import PALETTE, repolish_widget, show_toast, theme_manager
 
 logger = logging.getLogger(__name__)
@@ -253,6 +255,16 @@ class EditarBasculaDialog(QDialog):
         self.ed_modelo = QLineEdit(str(self._eq.get("modelo") or ""))
         self.ed_cap = QLineEdit(str(self._eq.get("capacidad_max") or ""))
         self.ed_div = QLineEdit(str(self._eq.get("division_min") or ""))
+        self.w_intervalos = IntervalosBasculaWidget(compact=True)
+        self.w_intervalos.set_unit(str(self._eq.get("unidad") or "kg"))
+        self.w_intervalos.set_base_specs(self.ed_cap.text(), self.ed_div.text())
+        self.w_intervalos.set_data(
+            bool(self._eq.get("es_multi_intervalo")),
+            self._eq.get("intervalos") or self._eq.get("intervalos_json"),
+        )
+        self.w_intervalos.changed.connect(self._on_intervalos_edit_changed)
+        self.ed_cap.textChanged.connect(lambda: self.w_intervalos.set_base_specs(self.ed_cap.text(), self.ed_div.text()))
+        self.ed_div.textChanged.connect(lambda: self.w_intervalos.set_base_specs(self.ed_cap.text(), self.ed_div.text()))
         self.ed_ind_m = QLineEdit(str(self._eq.get("indicador_marca") or ""))
         self.ed_ind_mod = QLineEdit(str(self._eq.get("indicador_modelo") or ""))
         self.ed_c_m = QLineEdit(str(self._eq.get("celda_marca") or ""))
@@ -273,6 +285,7 @@ class EditarBasculaDialog(QDialog):
         form.addRow("Modelo Báscula:", self.ed_modelo)
         form.addRow("Capacidad Máx.:", self.ed_cap)
         form.addRow("División Mín.:", self.ed_div)
+        form.addRow("Intervalos Múltiples:", self.w_intervalos)
         form.addRow("Indicador (Marca):", self.ed_ind_m)
         form.addRow("Indicador (Modelo):", self.ed_ind_mod)
         form.addRow("Celda Marca:", self.ed_c_m)
@@ -295,6 +308,19 @@ class EditarBasculaDialog(QDialog):
         btns.addWidget(b_save)
         root.addLayout(btns)
 
+    def _on_intervalos_edit_changed(self) -> None:
+        if self.w_intervalos.is_multi_intervalo():
+            ok, _err, norm = self.w_intervalos.validate()
+            if ok and norm.get("intervalos"):
+                self.ed_cap.blockSignals(True)
+                self.ed_div.blockSignals(True)
+                try:
+                    self.ed_cap.setText(str(norm["capacidad_max"]))
+                    self.ed_div.setText(str(norm["division_min"]))
+                finally:
+                    self.ed_cap.blockSignals(False)
+                    self.ed_div.blockSignals(False)
+
     def _apply_theme(self) -> None:
         self.setStyleSheet(
             f"QDialog {{ background: {PALETTE['canvas']}; color: {PALETTE['text_primary']}; }}"
@@ -302,6 +328,11 @@ class EditarBasculaDialog(QDialog):
         repolish_widget(self)
 
     def _guardar(self) -> None:
+        ok_iv, err_iv, _norm_iv = self.w_intervalos.validate()
+        if not ok_iv:
+            QMessageBox.warning(self, "Intervalos múltiples inválidos", err_iv)
+            return
+        iv_data = self.w_intervalos.get_data()
         payload = dict(self._eq)
         payload.update({
             "id_equipo": self.ed_id.text().strip(),
@@ -311,6 +342,9 @@ class EditarBasculaDialog(QDialog):
             "modelo": self.ed_modelo.text().strip(),
             "capacidad_max": self.ed_cap.text().strip(),
             "division_min": self.ed_div.text().strip(),
+            "es_multi_intervalo": iv_data["es_multi_intervalo"],
+            "intervalos": iv_data["intervalos"],
+            "intervalos_json": iv_data["intervalos_json"],
             "indicador_marca": self.ed_ind_m.text().strip(),
             "indicador_modelo": self.ed_ind_mod.text().strip(),
             "celda_marca": self.ed_c_m.text().strip(),
@@ -381,9 +415,17 @@ class ExpedienteBasculaDialog(QDialog):
         hw_grid.setContentsMargins(14, 12, 14, 12)
         hw_grid.setSpacing(10)
 
+        _iv_eq = parse_intervalos_lista(eq.get("intervalos") or eq.get("intervalos_json"))
+        _mi_eq = bool(eq.get("es_multi_intervalo")) and len(_iv_eq) >= 2
+        _u_eq = str(eq.get("unidad") or "kg").strip() or "kg"
+        _cap_div_txt = (
+            f"{eq.get('capacidad_max') or '—'} (Multi-intervalo)  |  {formatear_resumen_intervalos(_iv_eq, unidad=_u_eq, compacto=False)}"
+            if _mi_eq
+            else f"{eq.get('capacidad_max') or '—'}  |  d = {eq.get('division_min') or '—'}"
+        )
         pares = [
             ("Báscula / Plataforma:", f"{eq.get('marca') or '—'} {eq.get('modelo') or ''} ({eq.get('tipo_instrumento') or 'Instrumento'})".strip()),
-            ("Capacidad / División:", f"{eq.get('capacidad_max') or '—'}  |  d = {eq.get('division_min') or '—'}"),
+            ("Capacidad / División:", _cap_div_txt),
             ("Indicador:", f"{eq.get('indicador_marca') or eq.get('marca') or '—'} {eq.get('indicador_modelo') or eq.get('modelo') or ''} · S/N {eq.get('indicador_sn') or eq.get('numero_serie') or '—'}".strip()),
             ("Celdas de Carga:", formatear_resumen_celdas(eq)),
             ("Caja de Sumas:", f"{eq.get('caja_sumas_marca') or ''} {eq.get('caja_sumas_modelo') or '—'}".strip() + (f" ({eq.get('caja_sumas_canales')} ch)" if eq.get("caja_sumas_canales") else "")),
@@ -765,7 +807,9 @@ class BasculasCeldasTab(QWidget):
 
                 mk_mod = " ".join(p for p in (r.get("marca"), r.get("modelo")) if p) or "—"
                 cap = str(r.get("capacidad_max") or "—")
-                col2 = f"{mk_mod}\nCap: {cap}"
+                _iv_row = parse_intervalos_lista(r.get("intervalos") or r.get("intervalos_json"))
+                _mi_row = bool(r.get("es_multi_intervalo")) and len(_iv_row) >= 2
+                col2 = f"{mk_mod}\nCap: {cap}" + (f" · Multi-int ({len(_iv_row)})" if _mi_row else "")
 
                 col3 = formatear_resumen_celdas(r)
                 if r.get("caja_sumas_modelo"):

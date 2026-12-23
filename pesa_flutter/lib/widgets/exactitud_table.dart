@@ -1,5 +1,6 @@
 // lib/widgets/exactitud_table.dart — Tabla táctil de Exactitud
 // v3.0: Validación estricta de división mínima (d / e) en Nominal, Inicial y Final
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/metrology_helper.dart';
@@ -11,6 +12,8 @@ class ExactitudTable extends StatefulWidget {
   final ValueChanged<List<Map<String, dynamic>>> onChanged;
   /// División mínima en kg — controla decimales y validación de múltiplos
   final double? divMin;
+  /// Intervalos encadenados cuando es báscula multi-intervalo
+  final List<Map<String, double>>? intervalos;
   /// Carga objetivo sugerida según NOM-010 (ej. 'Alcance objetivo (100% Máx): 1 000 kg')
   final String? cargaSugeridaHint;
   /// Widget opcional al final de la tabla (ej. observaciones + dictamen + botón a firmas)
@@ -22,6 +25,7 @@ class ExactitudTable extends StatefulWidget {
     required this.rows,
     required this.onChanged,
     this.divMin,
+    this.intervalos,
     this.cargaSugeridaHint,
     this.footer,
   });
@@ -37,28 +41,43 @@ class _ExactitudTableState extends State<ExactitudTable>
   @override
   bool get wantKeepAlive => true; // Evita destrucción al cambiar de pestaña
 
+  double? _dForNom(double? nom) =>
+      obtenerDParaCarga(nom, widget.intervalos, dDefault: widget.divMin);
+
   @override
   void initState() {
     super.initState();
     final n = widget.numPuntos.clamp(1, 20);
-    _nomCtrls = List.generate(
-        n,
-        (i) => TextEditingController(
-            text: i < widget.rows.length
-                ? formatMetrologicalString(widget.rows[i]['valor_nominal'], widget.divMin)
-                : ''));
-    _initCtrls = List.generate(
-        n,
-        (i) => TextEditingController(
-            text: i < widget.rows.length
-                ? formatMetrologicalString(widget.rows[i]['lectura_inicial'], widget.divMin)
-                : ''));
-    _finalCtrls = List.generate(
-        n,
-        (i) => TextEditingController(
-            text: i < widget.rows.length
-                ? formatMetrologicalString(widget.rows[i]['lectura_final'], widget.divMin)
-                : ''));
+    _nomCtrls = List.generate(n, (i) {
+      final nomV = i < widget.rows.length
+          ? double.tryParse('${widget.rows[i]['valor_nominal'] ?? ''}'.replaceAll(',', '.'))
+          : null;
+      final dRow = _dForNom(nomV);
+      return TextEditingController(
+          text: i < widget.rows.length
+              ? formatMetrologicalString(widget.rows[i]['valor_nominal'], dRow)
+              : '');
+    });
+    _initCtrls = List.generate(n, (i) {
+      final nomV = i < widget.rows.length
+          ? double.tryParse('${widget.rows[i]['valor_nominal'] ?? ''}'.replaceAll(',', '.'))
+          : null;
+      final dRow = _dForNom(nomV);
+      return TextEditingController(
+          text: i < widget.rows.length
+              ? formatMetrologicalString(widget.rows[i]['lectura_inicial'], dRow)
+              : '');
+    });
+    _finalCtrls = List.generate(n, (i) {
+      final nomV = i < widget.rows.length
+          ? double.tryParse('${widget.rows[i]['valor_nominal'] ?? ''}'.replaceAll(',', '.'))
+          : null;
+      final dRow = _dForNom(nomV);
+      return TextEditingController(
+          text: i < widget.rows.length
+              ? formatMetrologicalString(widget.rows[i]['lectura_final'], dRow)
+              : '');
+    });
     for (final c in [..._nomCtrls, ..._initCtrls, ..._finalCtrls]) {
       c.addListener(_notify);
     }
@@ -67,15 +86,20 @@ class _ExactitudTableState extends State<ExactitudTable>
   @override
   void didUpdateWidget(ExactitudTable oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.divMin != widget.divMin) {
+    if (oldWidget.divMin != widget.divMin ||
+        jsonEncode(oldWidget.intervalos) != jsonEncode(widget.intervalos)) {
       _reformatAllControllers();
     }
   }
 
   void _reformatAllControllers() {
-    for (final c in [..._nomCtrls, ..._initCtrls, ..._finalCtrls]) {
-      if (c.text.trim().isNotEmpty) {
-        c.text = formatMetrologicalString(c.text, widget.divMin);
+    for (int i = 0; i < _nomCtrls.length; i++) {
+      final nom = double.tryParse(_nomCtrls[i].text.trim().replaceAll(',', '.'));
+      final dRow = _dForNom(nom);
+      for (final c in [_nomCtrls[i], _initCtrls[i], _finalCtrls[i]]) {
+        if (c.text.trim().isNotEmpty) {
+          c.text = formatMetrologicalString(c.text, dRow);
+        }
       }
     }
     if (mounted) setState(() {});
@@ -92,11 +116,12 @@ class _ExactitudTableState extends State<ExactitudTable>
   void _notify() => widget.onChanged(_serialize());
 
   List<Map<String, dynamic>> _serialize() {
-    final dec = getDecimalsFromD(widget.divMin);
     return List.generate(widget.numPuntos.clamp(1, 20), (i) {
       final nom = double.tryParse(_nomCtrls[i].text.trim().replaceAll(',', '.'));
       final ini = double.tryParse(_initCtrls[i].text.trim().replaceAll(',', '.'));
       final fin = double.tryParse(_finalCtrls[i].text.trim().replaceAll(',', '.'));
+      final dRow = _dForNom(nom);
+      final dec = getDecimalsFromD(dRow);
       // ERROR = L.Final - Valor Nominal (exactitud)
       double? error;
       if (fin != null && nom != null) {
@@ -110,9 +135,9 @@ class _ExactitudTableState extends State<ExactitudTable>
         'lectura_final':  fin,
         'error':          error,
         'decimales':      dec,
-        'valido_d':       isValidDivMin(nom, widget.divMin) &&
-                          isValidDivMin(ini, widget.divMin) &&
-                          isValidDivMin(fin, widget.divMin),
+        'valido_d':       isValidDivMin(nom, dRow) &&
+                          isValidDivMin(ini, dRow) &&
+                          isValidDivMin(fin, dRow),
       };
     });
   }
@@ -124,16 +149,21 @@ class _ExactitudTableState extends State<ExactitudTable>
     final dec = getDecimalsFromD(widget.divMin);
     final Color errorFill = c.isDark ? const Color(0xFF34181D) : const Color(0xFFFFEBEE);
 
-    // Revisar si hay campos inválidos
+    // Revisar si hay campos inválidos (por fila / intervalo según valor_nominal)
     bool hayCamposInvalidos = false;
+    double? primerDivInvalido = widget.divMin;
     final n = widget.numPuntos.clamp(1, 20);
     for (int i = 0; i < n; i++) {
       final nom = double.tryParse(_nomCtrls[i].text.trim().replaceAll(',', '.'));
       final ini = double.tryParse(_initCtrls[i].text.trim().replaceAll(',', '.'));
       final fin = double.tryParse(_finalCtrls[i].text.trim().replaceAll(',', '.'));
-      if (nom != null && !isValidDivMin(nom, widget.divMin)) hayCamposInvalidos = true;
-      if (ini != null && !isValidDivMin(ini, widget.divMin)) hayCamposInvalidos = true;
-      if (fin != null && !isValidDivMin(fin, widget.divMin)) hayCamposInvalidos = true;
+      final dRow = _dForNom(nom);
+      if ((nom != null && !isValidDivMin(nom, dRow)) ||
+          (ini != null && !isValidDivMin(ini, dRow)) ||
+          (fin != null && !isValidDivMin(fin, dRow))) {
+        hayCamposInvalidos = true;
+        primerDivInvalido = dRow;
+      }
     }
 
     return SingleChildScrollView(
@@ -157,7 +187,7 @@ class _ExactitudTableState extends State<ExactitudTable>
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      divMinErrorMsg(widget.divMin),
+                      divMinErrorMsg(primerDivInvalido),
                       style: TextStyle(color: c.dotRed, fontSize: 12, fontWeight: FontWeight.w600),
                     ),
                   ),
@@ -188,7 +218,9 @@ class _ExactitudTableState extends State<ExactitudTable>
                       ),
                       const Spacer(),
                       Text(
-                        'd = ${widget.divMin != null ? formatMetrologicalValue(widget.divMin, widget.divMin) : '?'}\n($dec decimales)',
+                        (widget.intervalos != null && widget.intervalos!.isNotEmpty)
+                            ? 'Multi-intervalo\n(${widget.intervalos!.length} rangos)'
+                            : 'd = ${widget.divMin != null ? formatMetrologicalValue(widget.divMin, widget.divMin) : '?'}\n($dec decimales)',
                         style: TextStyle(fontSize: 10, color: c.textSecondary),
                         textAlign: TextAlign.right,
                       ),
@@ -315,6 +347,8 @@ class _ExactitudTableState extends State<ExactitudTable>
   TableRow _row(int i, int dec, PesaPalette c) {
     final fin = double.tryParse(_finalCtrls[i].text.trim().replaceAll(',', '.'));
     final nom = double.tryParse(_nomCtrls[i].text.trim().replaceAll(',', '.'));
+    final dRow = _dForNom(nom);
+    final decRow = getDecimalsFromD(dRow);
     double? err;
     if (fin != null && nom != null) {
       err = fin - nom;
@@ -334,19 +368,19 @@ class _ExactitudTableState extends State<ExactitudTable>
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: c.textPrimary),
           ),
         ),
-        _inp(_nomCtrls[i], dec, c, hint: 'Nominal'),
-        _inp(_initCtrls[i], dec, c, hint: 'Inicial'),
-        _inp(_finalCtrls[i], dec, c, hint: 'Final'),
+        _inp(_nomCtrls[i], decRow, c, dEff: dRow, hint: 'Nominal'),
+        _inp(_initCtrls[i], decRow, c, dEff: dRow, hint: 'Inicial'),
+        _inp(_finalCtrls[i], decRow, c, dEff: dRow, hint: 'Final'),
         Padding(
           padding: const EdgeInsets.all(4),
           child: err == null
               ? Center(
                   child: Text('—', style: TextStyle(color: c.textSecondary, fontSize: 13)))
               : Text(
-                  formatMetrologicalValue(err, widget.divMin),
+                  formatMetrologicalValue(err, dRow),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    color: err.abs() > (widget.divMin ?? 0.001)
+                    color: err.abs() > (dRow ?? 0.001)
                         ? c.brandAccent
                         : c.dotGreen,
                     fontWeight: FontWeight.w700,
@@ -358,9 +392,10 @@ class _ExactitudTableState extends State<ExactitudTable>
     );
   }
 
-  Widget _inp(TextEditingController ctrl, int dec, PesaPalette c, {String? hint}) {
+  Widget _inp(TextEditingController ctrl, int dec, PesaPalette c, {double? dEff, String? hint}) {
+    final dTarget = dEff ?? widget.divMin;
     final val = double.tryParse(ctrl.text.trim().replaceAll(',', '.'));
-    final invalido = val != null && !isValidDivMin(val, widget.divMin);
+    final invalido = val != null && !isValidDivMin(val, dTarget);
     final Color errorFill = c.isDark ? const Color(0xFF34181D) : const Color(0xFFFFEBEE);
 
     return Padding(
@@ -369,7 +404,7 @@ class _ExactitudTableState extends State<ExactitudTable>
         onFocusChange: (hasFocus) {
           if (!hasFocus && ctrl.text.trim().isNotEmpty) {
             double? n = double.tryParse(ctrl.text.replaceAll(',', '.'));
-            if (n != null) ctrl.text = formatMetrologicalValue(n, widget.divMin);
+            if (n != null) ctrl.text = formatMetrologicalValue(n, dTarget);
             setState(() {});
           }
         },

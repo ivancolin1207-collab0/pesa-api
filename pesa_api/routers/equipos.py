@@ -37,6 +37,7 @@ from services.equipo_service import (  # noqa: E402
     sincronizar_equipo_por_folio_async,
     validar_campos_obligatorios_re,
 )
+from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 
 
 def parse_opt_float_re(val: Any) -> Optional[float]:
@@ -106,6 +107,9 @@ class EquipoCuradoBody(BaseModel):
     aplica_excentricidad: Optional[bool] = None
     motivo_no_excentricidad: Optional[str] = None
     aplica_cargas_sustitucion: Optional[bool] = None
+    es_multi_intervalo: Optional[bool] = None
+    intervalos: Optional[list[dict[str, Any]]] = None
+    intervalos_json: Optional[str] = None
     indicador_marca: Optional[str] = None
     indicador_modelo: Optional[str] = None
     indicador_sn: Optional[str] = None
@@ -134,6 +138,12 @@ def _serializar_equipo_row(row: dict[str, Any]) -> dict[str, Any]:
         out["sucursal_nombre"] = suc_res
     out["id_indicador"] = out.get("id_equipo") or ""
     out["resumen_celdas"] = formatear_resumen_celdas(out)
+    _iv_ser = parse_intervalos_lista(out.get("intervalos_json") or out.get("intervalos"))
+    _mi_ser = bool(out.get("es_multi_intervalo")) and len(_iv_ser) >= 2
+    out["es_multi_intervalo"] = _mi_ser
+    out["intervalos"] = _iv_ser if _mi_ser else []
+    import json as _json_eq_ser
+    out["intervalos_json"] = _json_eq_ser.dumps(_iv_ser, ensure_ascii=False) if _mi_ser else "[]"
     out["ultima_fecha_revision"] = out.get("ultima_revision_fecha")
     out["ultimo_tecnico_revision"] = out.get("ultima_revision_tecnico")
     out["ultimo_folio_revision"] = out.get("ultima_revision_folio")
@@ -324,6 +334,21 @@ async def crear_equipo_manual(
     await asegurar_tablas_equipos_async(db)
     id_eq = limpiar_valor_real(body.id_equipo)
     ns = limpiar_valor_real(body.numero_serie)
+    iv_raw_in = body.intervalos if body.intervalos is not None else body.intervalos_json
+    try:
+        iv_norm = normalizar_intervalos(
+            bool(body.es_multi_intervalo),
+            iv_raw_in,
+            capacidad_max=body.capacidad_max,
+            division_min=body.division_min,
+        )
+    except ValueError as e_iv:
+        raise HTTPException(status_code=400, detail=str(e_iv))
+    es_mi_val = bool(iv_norm.get("es_multi_intervalo"))
+    import json as _json_eq_cr
+    iv_json_val = _json_eq_cr.dumps(iv_norm["intervalos"], ensure_ascii=False) if es_mi_val else "[]"
+    cap_val_cr = str(iv_norm["capacidad_max"]) if es_mi_val else limpiar_valor_real(body.capacidad_max)
+    div_val_cr = str(iv_norm["division_min"]) if es_mi_val else limpiar_valor_real(body.division_min)
     new_id = await db.fetchval(
         """
         INSERT INTO equipos_cliente (
@@ -332,13 +357,14 @@ async def crear_equipo_manual(
             marca, modelo, ubicacion, tipo_instrumento,
             capacidad_max, division_min, unidad, funcionamiento, puntos_apoyo,
             aplica_excentricidad, motivo_no_excentricidad, aplica_cargas_sustitucion,
+            es_multi_intervalo, intervalos_json,
             indicador_marca, indicador_modelo, indicador_sn,
             celda_marca, celda_modelo, celda_capacidad, celda_cantidad, celda_tipo,
             caja_sumas_marca, caja_sumas_modelo, caja_sumas_canales,
             observaciones_tecnicas, curado_manual, activo, created_at, updated_at
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+            $13, $14, $15, $16, $17, $18, $19, $20, $33, $34, $21, $22, $23,
             $24, $25, $26, $27, $28, $29, $30, $31, $32, TRUE, TRUE, NOW(), NOW()
         ) RETURNING id
         """,
@@ -346,7 +372,7 @@ async def crear_equipo_manual(
         id_eq, normalizar_identificador(id_eq), ns, normalizar_identificador(ns),
         limpiar_valor_real(body.marca), limpiar_valor_real(body.modelo),
         limpiar_valor_real(body.ubicacion), limpiar_valor_real(body.tipo_instrumento),
-        limpiar_valor_real(body.capacidad_max), limpiar_valor_real(body.division_min),
+        cap_val_cr, div_val_cr,
         limpiar_valor_real(body.unidad) or "kg", limpiar_valor_real(body.funcionamiento),
         body.puntos_apoyo, body.aplica_excentricidad, limpiar_valor_real(body.motivo_no_excentricidad),
         body.aplica_cargas_sustitucion,
@@ -355,6 +381,7 @@ async def crear_equipo_manual(
         limpiar_valor_real(body.celda_capacidad), body.celda_cantidad, limpiar_valor_real(body.celda_tipo),
         limpiar_valor_real(body.caja_sumas_marca), limpiar_valor_real(body.caja_sumas_modelo), body.caja_sumas_canales,
         limpiar_valor_real(body.observaciones_tecnicas),
+        es_mi_val, iv_json_val,
     )
     return await get_equipo_detalle(str(new_id), db=db, current_user=current_user)
 
@@ -373,6 +400,29 @@ async def actualizar_equipo_manual(
 
     id_eq = limpiar_valor_real(body.id_equipo)
     ns = limpiar_valor_real(body.numero_serie)
+    iv_raw_in = body.intervalos if body.intervalos is not None else body.intervalos_json
+    if body.es_multi_intervalo is None and iv_raw_in is None:
+        es_mi_val = bool(existing.get("es_multi_intervalo"))
+        iv_json_val = existing.get("intervalos_json") or "[]"
+        cap_val_upd = limpiar_valor_real(body.capacidad_max)
+        div_val_upd = limpiar_valor_real(body.division_min)
+    else:
+        es_mi_req = bool(body.es_multi_intervalo) if body.es_multi_intervalo is not None else bool(existing.get("es_multi_intervalo"))
+        try:
+            iv_norm = normalizar_intervalos(
+                es_mi_req,
+                iv_raw_in if iv_raw_in is not None else existing.get("intervalos_json"),
+                capacidad_max=body.capacidad_max or existing.get("capacidad_max"),
+                division_min=body.division_min or existing.get("division_min"),
+            )
+        except ValueError as e_iv:
+            raise HTTPException(status_code=400, detail=str(e_iv))
+        es_mi_val = bool(iv_norm.get("es_multi_intervalo"))
+        import json as _json_eq_upd
+        iv_json_val = _json_eq_upd.dumps(iv_norm["intervalos"], ensure_ascii=False) if es_mi_val else "[]"
+        cap_val_upd = str(iv_norm["capacidad_max"]) if es_mi_val else limpiar_valor_real(body.capacidad_max)
+        div_val_upd = str(iv_norm["division_min"]) if es_mi_val else limpiar_valor_real(body.division_min)
+
     await db.execute(
         """
         UPDATE equipos_cliente SET
@@ -384,6 +434,7 @@ async def actualizar_equipo_manual(
             capacidad_max = $9, division_min = $10, unidad = $11, funcionamiento = $12,
             puntos_apoyo = $13, aplica_excentricidad = $14, motivo_no_excentricidad = $15,
             aplica_cargas_sustitucion = $16,
+            es_multi_intervalo = $30, intervalos_json = $31,
             indicador_marca = $17, indicador_modelo = $18, indicador_sn = $19,
             celda_marca = $20, celda_modelo = $21, celda_capacidad = $22, celda_cantidad = $23, celda_tipo = $24,
             caja_sumas_marca = $25, caja_sumas_modelo = $26, caja_sumas_canales = $27,
@@ -395,7 +446,7 @@ async def actualizar_equipo_manual(
         ns, normalizar_identificador(ns if ns is not None else existing["numero_serie"]),
         limpiar_valor_real(body.marca), limpiar_valor_real(body.modelo),
         limpiar_valor_real(body.ubicacion), limpiar_valor_real(body.tipo_instrumento),
-        limpiar_valor_real(body.capacidad_max), limpiar_valor_real(body.division_min),
+        cap_val_upd, div_val_upd,
         limpiar_valor_real(body.unidad) or existing["unidad"] or "kg",
         limpiar_valor_real(body.funcionamiento),
         body.puntos_apoyo, body.aplica_excentricidad, limpiar_valor_real(body.motivo_no_excentricidad),
@@ -406,6 +457,7 @@ async def actualizar_equipo_manual(
         limpiar_valor_real(body.caja_sumas_marca), limpiar_valor_real(body.caja_sumas_modelo), body.caja_sumas_canales,
         limpiar_valor_real(body.observaciones_tecnicas),
         equipo_id,
+        es_mi_val, iv_json_val,
     )
     return await get_equipo_detalle(str(equipo_id), db=db, current_user=current_user)
 

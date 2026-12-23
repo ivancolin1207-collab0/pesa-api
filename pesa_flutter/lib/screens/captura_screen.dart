@@ -23,6 +23,7 @@ import '../widgets/repetibilidad_table.dart';
 import '../widgets/excentricidad_table.dart';
 import '../widgets/exactitud_table.dart';
 import '../widgets/enlaces_sustitucion_table.dart';
+import '../widgets/intervalos_bascula_card.dart';
 import '../widgets/nombre_recibe.dart';
 import '../widgets/sync_check_badge.dart';
 import '../widgets/equipo_expediente_widgets.dart';
@@ -199,6 +200,9 @@ class _CapturaScreenState extends State<CapturaScreen>
   bool    _jChecked = false, _iChecked = false, _aChecked = false;
   bool    _usaSustitucion = false;
   int     _numEnlacesSustitucion = 5;
+  bool    _esMultiIntervalo = false;
+  List<Map<String, double>> _intervalos = [];
+  String? _intervalosError;
   bool?   _aplExcOverride;  // null = auto-determinar por instrumento
   String  _motivoNoExcentricidad = 'Tolva'; // Grúa | Patín | Tanque | Tolva | Silo | Otro
 
@@ -401,6 +405,12 @@ class _CapturaScreenState extends State<CapturaScreen>
         _os['tipo_instrumento'] = _tipoInstrumentoEfectivo;
         _aplicarParametrosPostTipoInstrumento();
       }
+      final ivInfoInst = extraerIntervalosDeMapa(inst);
+      _esMultiIntervalo = ivInfoInst.esMulti;
+      _intervalos = List<Map<String, double>>.from(ivInfoInst.intervalos);
+      _os['es_multi_intervalo'] = _esMultiIntervalo;
+      _os['intervalos'] = _esMultiIntervalo ? _intervalos : const <Map<String, double>>[];
+      _os['intervalos_json'] = (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null;
       _actualizarCargasSugeridas(force: false);
     });
     if (_marcaCtrl.text.trim().isNotEmpty) {
@@ -416,6 +426,19 @@ class _CapturaScreenState extends State<CapturaScreen>
 
     setState(() => _savingParcial = true);
     try {
+      final rulesParcial = _rules;
+      if (!rulesParcial.esRemision && !rulesParcial.esRevisionCeldas && _esMultiIntervalo) {
+        final normParcial = normalizarIntervalos(
+          esMultiIntervalo: true,
+          intervalos: _intervalos,
+          capacidadMax: _capMaxDouble,
+          divisionMin: _dValue,
+        );
+        if (normParcial['es_valido'] != true) {
+          _showError(normParcial['error']?.toString() ?? 'Revisa los intervalos múltiples capturados.');
+          return;
+        }
+      }
       final divNorm = formatearDivisionMinima(_divMinCtrl.text.trim());
       final payloadParcial = <String, dynamic>{
         'marca': _marcaCtrl.text.trim(),
@@ -434,6 +457,9 @@ class _CapturaScreenState extends State<CapturaScreen>
         'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
         'excentricidad_icono': _excentricidadIconoEfectivo,
         'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
+        'es_multi_intervalo': _esMultiIntervalo,
+        'intervalos': _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
+        'intervalos_json': (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null,
       };
 
       await _guardarBorrador(mostrarSnackbar: false);
@@ -588,6 +614,9 @@ class _CapturaScreenState extends State<CapturaScreen>
             : (dj is Map ? (dj['tipo_instrumento'] ?? dj['tipo_bascula'])?.toString() : ''));
 
     _asignarTipoInstrumentoDesdeRaw(tiRaw);
+    final ivInit = extraerIntervalosDeMapa(_os);
+    _esMultiIntervalo = ivInit.esMulti;
+    _intervalos = List<Map<String, double>>.from(ivInit.intervalos);
     _aplicarParametrosPostTipoInstrumento();
   }
 
@@ -984,6 +1013,16 @@ class _CapturaScreenState extends State<CapturaScreen>
           if (draft['unidad_medida'] != null && draft['unidad_medida'].toString().isNotEmpty) {
             _unidadMedida = draft['unidad_medida'].toString();
             _os['unidad_medida'] = _unidadMedida;
+          }
+          if (draft.containsKey('es_multi_intervalo') ||
+              draft.containsKey('intervalos') ||
+              draft.containsKey('intervalos_json')) {
+            final ivDraft = extraerIntervalosDeMapa(draft);
+            _esMultiIntervalo = ivDraft.esMulti;
+            _intervalos = List<Map<String, double>>.from(ivDraft.intervalos);
+            _os['es_multi_intervalo'] = _esMultiIntervalo;
+            _os['intervalos'] = _esMultiIntervalo ? _intervalos : const <Map<String, double>>[];
+            _os['intervalos_json'] = (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null;
           }
           if (draft['dictamen'] != null) {
             _dictamen = draft['dictamen'].toString();
@@ -1877,6 +1916,37 @@ class _CapturaScreenState extends State<CapturaScreen>
         ),
         const SizedBox(height: 12),
 
+        IntervalosBasculaCard(
+          esMultiIntervalo: _esMultiIntervalo,
+          intervalos: _intervalos,
+          baseCapacidad: _capMaxDouble,
+          baseDivision: _dValue,
+          unidad: _unidadMedida,
+          onChanged: (res) {
+            setState(() {
+              _esMultiIntervalo = res.esMulti;
+              _intervalos = List<Map<String, double>>.from(res.intervalos);
+              _intervalosError = res.error;
+              _os['es_multi_intervalo'] = _esMultiIntervalo;
+              _os['intervalos'] = _esMultiIntervalo ? _intervalos : const <Map<String, double>>[];
+              _os['intervalos_json'] = res.intervalosJson;
+              if (_esMultiIntervalo && res.isValid) {
+                if (res.capMax != null && res.capMax! > 0) {
+                  _capMaxCtrl.text = res.capMax!.toStringAsFixed(6).replaceAll(RegExp(r'\.?0+$'), '');
+                }
+                if (res.divMin != null && res.divMin! > 0) {
+                  _divMinCtrl.text = res.divMin!.toStringAsFixed(6).replaceAll(RegExp(r'\.?0+$'), '');
+                }
+              }
+            });
+            if (_esMultiIntervalo && res.isValid) {
+              _actualizarCargasSugeridas(force: false);
+              _sincronizarNotaMaxPrimaObservaciones();
+            }
+          },
+        ),
+        const SizedBox(height: 12),
+
         // ¿Aplica Excentricidad? — SIEMPRE editable por el técnico en campo
         Card(
           margin: EdgeInsets.zero,
@@ -2360,6 +2430,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       key: ValueKey('rep_${_dataVersion}_$_dValue'),
       rows: _repRows,
       divMin: _dValue,
+      intervalos: _esMultiIntervalo ? _intervalos : const [],
       cargaSugeridaHint: _cargaSugeridaRepHint,
       onChanged: (r) {
         _repRows = r;
@@ -2471,6 +2542,7 @@ class _CapturaScreenState extends State<CapturaScreen>
             numSecciones: _numSeccionesExc,
             rows: _excRows,
             divMin: _dValue,
+            intervalos: _esMultiIntervalo ? _intervalos : const [],
             geometria: _geometriaExcentricidad,
             tipoInstrumento: _tipoInstrumentoEfectivo.isNotEmpty ? _tipoInstrumentoEfectivo : _tipoInstrumento,
             aplicaExcentricidad: _aplExc,
@@ -2566,6 +2638,7 @@ class _CapturaScreenState extends State<CapturaScreen>
       numPuntos: nPuntos,
       rows: _exacRows,
       divMin: _dValue,
+      intervalos: _esMultiIntervalo ? _intervalos : const [],
       cargaSugeridaHint: _cargaSugeridaLinHint,
       onChanged: (r) {
         _exacRows = r;
@@ -2903,6 +2976,9 @@ class _CapturaScreenState extends State<CapturaScreen>
     _os['unidad_medida']         = _unidadMedida;
     _os['capacidad_max']         = _capMaxCtrl.text.trim();
     _os['division_minima']       = divNorm;
+    _os['es_multi_intervalo']    = _esMultiIntervalo;
+    _os['intervalos']            = _esMultiIntervalo ? _intervalos : const <Map<String, double>>[];
+    _os['intervalos_json']       = (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null;
 
     // Números regulatorios condicionales estrictos (CCA solo Calibración; DVE + Hologramas solo Inspección)
     final ccaClean = rules.tieneCalibracion ? _ccaEf : '';
@@ -3078,6 +3154,9 @@ class _CapturaScreenState extends State<CapturaScreen>
         'rep_rows':              _repRows,
         'exc_rows':              _excRows,
         'exac_rows':             _exacRows,
+        'es_multi_intervalo':    _esMultiIntervalo,
+        'intervalos':            _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
+        'intervalos_json':       (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null,
         'observaciones':         _obsCtrl.text.trim(),
         'firma_cliente_nombre':  _firmaClienteNombreCtrl.text.trim(),
         'dictamen':              _dictamen,
@@ -3144,20 +3223,40 @@ class _CapturaScreenState extends State<CapturaScreen>
       return;
     }
 
+    if (!rules.esRemision && !rules.esRevisionCeldas && _esMultiIntervalo) {
+      final normIv = normalizarIntervalos(
+        esMultiIntervalo: true,
+        intervalos: _intervalos,
+        capacidadMax: _capMaxDouble,
+        divisionMin: _dValue,
+      );
+      if (normIv['es_valido'] != true) {
+        _tabCtrl.animateTo(0);
+        _showError(normIv['error']?.toString() ?? _intervalosError ?? 'Revisa los intervalos múltiples capturados.');
+        return;
+      }
+    }
+
     // ── Validaciones metrológicas de división mínima (d) ───────────────
     // La exactitud se valida solo con las cargas patrón capturadas; la
     // sustitución (opcional) no interviene en esta validación.
     final d = rules.esRemision ? null : _dValue;
-    if (d != null && d > 0) {
+    double? _dForVal(double? cargaRef) => (_esMultiIntervalo && _intervalos.isNotEmpty)
+        ? obtenerDParaCarga(cargaRef, _intervalos, dDefault: d)
+        : d;
+    if ((d != null && d > 0) || (_esMultiIntervalo && _intervalos.isNotEmpty)) {
       for (int i = 0; i < _repRows.length; i++) {
         final r = _repRows[i];
+        final cargaRef = double.tryParse('${r['valor_kg'] ?? r['valor'] ?? ''}'.replaceAll(',', '.'));
+        final dRow = _dForVal(cargaRef);
+        if (dRow == null || dRow <= 0) continue;
         for (final k in ['valor_kg', 'lectura_inicial', 'lectura_final']) {
           final s = r[k]?.toString().trim() ?? '';
           if (s.isEmpty) continue;
           final v = double.tryParse(s.replaceAll(',', '.'));
-          if (v != null && v > 0 && !isValidDivMin(v, d)) {
+          if (v != null && v > 0 && !isValidDivMin(v, dRow)) {
             _tabCtrl.animateTo(1);
-            _showError('Repetibilidad (Fila ${i + 1}): El valor $v debe ser múltiplo de la división mínima ($d).');
+            _showError('Repetibilidad (Fila ${i + 1}): El valor $v debe ser múltiplo de la división mínima ($dRow).');
             return;
           }
         }
@@ -3165,13 +3264,16 @@ class _CapturaScreenState extends State<CapturaScreen>
       if (_aplExc) {
         for (int i = 0; i < _excRows.length; i++) {
           final r = _excRows[i];
+          final cargaRef = double.tryParse('${r['carga_kg'] ?? r['carga'] ?? ''}'.replaceAll(',', '.'));
+          final dRow = _dForVal(cargaRef);
+          if (dRow == null || dRow <= 0) continue;
           for (final k in ['carga_kg', 'carga', 'lectura_inicial', 'lectura_final']) {
             final s = r[k]?.toString().trim() ?? '';
             if (s.isEmpty) continue;
             final v = double.tryParse(s.replaceAll(',', '.'));
-            if (v != null && v > 0 && !isValidDivMin(v, d)) {
+            if (v != null && v > 0 && !isValidDivMin(v, dRow)) {
               _tabCtrl.animateTo(2);
-              _showError('Excentricidad (${r['posicion'] ?? r['posicion_nombre'] ?? 'Pos ${i + 1}'}): El valor $v debe ser múltiplo de la división mínima ($d).');
+              _showError('Excentricidad (${r['posicion'] ?? r['posicion_nombre'] ?? 'Pos ${i + 1}'}): El valor $v debe ser múltiplo de la división mínima ($dRow).');
               return;
             }
           }
@@ -3179,13 +3281,16 @@ class _CapturaScreenState extends State<CapturaScreen>
       }
       for (int i = 0; i < _exacRows.length; i++) {
         final r = _exacRows[i];
-        for (final k in ['carga_patron', 'lectura_subida', 'lectura_bajada']) {
+        final nomRef = double.tryParse('${r['valor_nominal'] ?? r['carga_patron'] ?? r['carga'] ?? ''}'.replaceAll(',', '.'));
+        final dRow = _dForVal(nomRef);
+        if (dRow == null || dRow <= 0) continue;
+        for (final k in ['valor_nominal', 'carga_patron', 'lectura_inicial', 'lectura_final', 'lectura_subida', 'lectura_bajada']) {
           final s = r[k]?.toString().trim() ?? '';
           if (s.isEmpty) continue;
           final v = double.tryParse(s.replaceAll(',', '.'));
-          if (v != null && v > 0 && !isValidDivMin(v, d)) {
+          if (v != null && v > 0 && !isValidDivMin(v, dRow)) {
             _tabCtrl.animateTo(3);
-            _showError('Exactitud (Punto ${i + 1}): El valor $v debe ser múltiplo de la división mínima ($d).');
+            _showError('Exactitud (Punto ${i + 1}): El valor $v debe ser múltiplo de la división mínima ($dRow).');
             return;
           }
         }
@@ -3358,6 +3463,9 @@ class _CapturaScreenState extends State<CapturaScreen>
       'tipo_no_aplica_exc':      _aplExc ? null : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad.toLowerCase()),
       'excentricidad_icono':     _excentricidadIconoEfectivo,
       'excentricidad_otro_especificacion': _excentricidadOtroEfectivo,
+      'es_multi_intervalo':      _esMultiIntervalo,
+      'intervalos':              _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
+      'intervalos_json':         (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null,
     };
     if (widget.osData['reabierta_rehacer'] == true || _os['reabierta_rehacer'] == true) {
       extraPayload['reabierta_rehacer'] = true;
@@ -3471,6 +3579,20 @@ class _CapturaScreenState extends State<CapturaScreen>
       return;
     }
 
+    if (!rules.esRemision && !rules.esRevisionCeldas && _esMultiIntervalo) {
+      final normIvPf = normalizarIntervalos(
+        esMultiIntervalo: true,
+        intervalos: _intervalos,
+        capacidadMax: _capMaxDouble,
+        divisionMin: _dValue,
+      );
+      if (normIvPf['es_valido'] != true) {
+        _tabCtrl.animateTo(0);
+        _showError(normIvPf['error']?.toString() ?? _intervalosError ?? 'Revisa los intervalos múltiples capturados.');
+        return;
+      }
+    }
+
     setState(() => _saving = true);
     try {
       await _guardarBorrador(mostrarSnackbar: false);
@@ -3523,6 +3645,9 @@ class _CapturaScreenState extends State<CapturaScreen>
         'unidad_medida': _unidadMedida,
         'capacidad_max': _capMaxCtrl.text.trim(),
         'division_minima': formatearDivisionMinima(_divMinCtrl.text.trim()),
+        'es_multi_intervalo': _esMultiIntervalo,
+        'intervalos': _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
+        'intervalos_json': (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null,
         'aplica_excentricidad': _aplExc,
         'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
         'excentricidad_icono': _excentricidadIconoEfectivo,
@@ -3562,6 +3687,9 @@ class _CapturaScreenState extends State<CapturaScreen>
         'alcance_max': double.tryParse(_capMaxCtrl.text.replaceAll(',', '.')),
         'div_minima': double.tryParse(_divMinCtrl.text.replaceAll(',', '.')),
         'unidad_medida': _unidadMedida,
+        'es_multi_intervalo': _esMultiIntervalo,
+        'intervalos': _esMultiIntervalo ? _intervalos : const <Map<String, double>>[],
+        'intervalos_json': (_esMultiIntervalo && _intervalos.isNotEmpty) ? jsonEncode(_intervalos) : null,
         'aplica_excentricidad': _aplExc,
         'motivo_no_excentricidad': _aplExc ? '' : (_esMotivoExcOtro ? 'otro' : _motivoNoExcentricidad),
         'excentricidad_icono': _excentricidadIconoEfectivo,

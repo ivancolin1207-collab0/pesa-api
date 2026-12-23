@@ -169,6 +169,9 @@ class CrearOrdenBody(BaseModel):
     num_enlaces_sustitucion: Optional[int] = None
     num_enlaces:             Optional[int] = None
     unidad_medida:           Optional[str] = "kg"
+    es_multi_intervalo:      Optional[bool] = False
+    intervalos:              Optional[List[dict]] = None
+    intervalos_json:         Optional[Union[str, List[dict]]] = None
     correo_destino:          Optional[str] = None
     correo_cliente:          Optional[str] = None
     entrenamiento:           Optional[bool] = False
@@ -292,6 +295,9 @@ class ActualizarInstrumentoBody(BaseModel):
     num_enlaces_sustitucion: Optional[int] = None
     num_enlaces:             Optional[int] = None
     unidad_medida:           Optional[str] = None
+    es_multi_intervalo:      Optional[bool] = None
+    intervalos:              Optional[List[dict]] = None
+    intervalos_json:         Optional[Union[str, List[dict]]] = None
     holograma_anterior:      Optional[str] = None
     holograma_actualizado:   Optional[str] = None
     sucursal_id:             Optional[int] = None
@@ -1212,6 +1218,8 @@ async def get_ordenes(
             COALESCE(os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion, FALSE) AS aplica_cargas_sustitucion,
             COALESCE(os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion, FALSE) AS aplica_enlaces_sustitucion,
             os.cantidad_enlaces AS cantidad_enlaces,
+            COALESCE(os.es_multi_intervalo, FALSE) AS es_multi_intervalo,
+            COALESCE(os.intervalos_json, '') AS intervalos_json,
             COALESCE(os.num_secciones, 0) AS num_secciones,
             COALESCE(os.secciones_camionera, 0) AS secciones_camionera,
             COALESCE(os.instrumento_capacidad, '') AS instrumento_capacidad,
@@ -1455,8 +1463,18 @@ async def get_ordenes(
                             _cj = dt_obj.get("celdas_json") or dt_obj.get("celdas")
                             if _cj is not None:
                                 d["celdas_json"] = _cj if isinstance(_cj, str) else json.dumps(_cj, ensure_ascii=False)
+                        _iv_dt_c = dt_obj.get("intervalos") if dt_obj.get("intervalos") is not None else dt_obj.get("intervalos_json")
+                        if not d.get("intervalos_json") and _iv_dt_c is not None:
+                            d["intervalos_json"] = _iv_dt_c if isinstance(_iv_dt_c, str) else json.dumps(_iv_dt_c, ensure_ascii=False)
+                        if not d.get("es_multi_intervalo") and dt_obj.get("es_multi_intervalo") is True:
+                            d["es_multi_intervalo"] = True
                 except Exception:
                     pass
+            _iv_ord = parse_intervalos_lista(d.get("intervalos") if d.get("intervalos") is not None else d.get("intervalos_json"))
+            _mi_ord = bool(d.get("es_multi_intervalo")) and len(_iv_ord) >= 2
+            d["es_multi_intervalo"] = _mi_ord
+            d["intervalos"] = _iv_ord if _mi_ord else []
+            d["intervalos_json"] = json.dumps(_iv_ord, ensure_ascii=False) if _mi_ord else "[]"
             d["pts_exactitud"] = d.get("pts_exactitud") or d.get("puntos_exactitud") or 5
             d["num_enlaces_sustitucion"] = d.get("num_enlaces_sustitucion") or d.get("cantidad_enlaces")
             d["num_enlaces"] = d.get("num_enlaces") or d.get("cantidad_enlaces")
@@ -2077,6 +2095,33 @@ async def _crear_lote_mixto_en_transaccion(
         f_div_str = _norm_div_min_str(f_div_raw) if f_div_raw not in (None, "") else None
         f_cap_num = _parse_float_opt(f_cap_raw)
         f_div_num = _parse_float_opt(f_div_str)
+        f_es_multi_raw = bool(
+            eq_raw.get("es_multi_intervalo")
+            if eq_raw.get("es_multi_intervalo") is not None
+            else (it_extra.get("es_multi_intervalo") if it_extra.get("es_multi_intervalo") is not None else getattr(body, "es_multi_intervalo", False))
+        )
+        f_iv_raw = (
+            eq_raw.get("intervalos") if eq_raw.get("intervalos") is not None
+            else (eq_raw.get("intervalos_json") if eq_raw.get("intervalos_json") is not None
+                  else (it_extra.get("intervalos") if it_extra.get("intervalos") is not None else it_extra.get("intervalos_json")))
+        )
+        try:
+            f_iv_norm = normalizar_intervalos(
+                f_es_multi_raw,
+                f_iv_raw,
+                capacidad_max=f_cap_num if f_cap_num is not None else f_cap_raw,
+                division_min=f_div_num if f_div_num is not None else f_div_raw,
+            )
+        except ValueError as e_iv_mix:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e_iv_mix))
+        f_es_multi = bool(f_iv_norm.get("es_multi_intervalo"))
+        f_iv_list = list(f_iv_norm.get("intervalos") or [])
+        f_iv_json = json.dumps(f_iv_list, ensure_ascii=False) if f_es_multi else "[]"
+        if f_es_multi and f_iv_list:
+            f_cap_num = float(f_iv_norm["capacidad_max"])
+            f_div_num = float(f_iv_norm["division_min"])
+            f_cap_str = str(f_cap_num)
+            f_div_str = _norm_div_min_str(f_div_num)
         f_cca = _limpiar_num_reg(eq_raw.get("numero_cca") or it_extra.get("numero_cca")) or None
         f_dve = _limpiar_num_reg(eq_raw.get("numero_dve") or it_extra.get("numero_dve")) or None
         f_obs_doc = str(
@@ -2201,6 +2246,9 @@ async def _crear_lote_mixto_en_transaccion(
                     "marca": f_marca, "modelo": f_modelo, "serie": f_serie, "ns": f_serie,
                     "id_indicador": f_ideq, "id_equipo": f_ideq,
                     "capacidad_maxima": f_cap_str, "division_minima": f_div_str, "ubicacion": f_ubic,
+                    "es_multi_intervalo": True if f_es_multi else None,
+                    "intervalos": f_iv_list if f_es_multi else None,
+                    "intervalos_json": f_iv_json if f_es_multi else None,
                     "numero_cca": f_cca, "cca": f_cca, "numero_dve": f_dve, "folio_dve": f_dve,
                     "direccion": cliente_dir, "sucursal": sucursal_nom,
                     "correo_destino": correo_in, "correo_cliente": correo_in,
@@ -2311,6 +2359,17 @@ async def _crear_lote_mixto_en_transaccion(
             except Exception:
                 pass
 
+        if f_es_multi:
+            try:
+                async with _db_tx(db):
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET es_multi_intervalo = TRUE, intervalos_json = $1 WHERE folio_os = $2",
+                        f_iv_json,
+                        folio,
+                    )
+            except Exception:
+                pass
+
         if pref == "OSOCC" and f_osocc_celdas_json:
             try:
                 async with _db_tx(db):
@@ -2350,6 +2409,9 @@ async def _crear_lote_mixto_en_transaccion(
             "id_equipo": f_ideq or "",
             "id_indicador": f_ideq or "",
             "ubicacion": f_ubic or "",
+            "es_multi_intervalo": f_es_multi,
+            "intervalos": f_iv_list,
+            "intervalos_json": f_iv_json,
             "id_lote": id_lote_val,
             "rango_lote": rango_lote_val,
             "creado_formato_at": creado_now.strftime("%Y-%m-%d %H:%M"),
@@ -2686,6 +2748,9 @@ async def _crear_orden_en_transaccion(
         ),
         "cantidad_enlaces": body.cantidad_enlaces or body.num_enlaces_sustitucion or body.num_enlaces,
         "unidad_medida": body.unidad_medida or "kg",
+        "es_multi_intervalo": body.es_multi_intervalo,
+        "intervalos": body.intervalos,
+        "intervalos_json": body.intervalos_json,
     }
     equipos_in = body.equipos if (isinstance(body.equipos, list) and len(body.equipos) > 0) else None
 
@@ -2766,6 +2831,33 @@ async def _crear_orden_en_transaccion(
         f_div_str = _norm_div_min_str(f_div_raw) if f_div_raw is not None and str(f_div_raw).strip() else None
         f_cap_num = _parse_float_opt(f_cap_raw)
         f_div_num = _parse_float_opt(f_div_str)
+        f_es_multi_raw = bool(
+            eq_raw.get("es_multi_intervalo")
+            if eq_raw.get("es_multi_intervalo") is not None
+            else body.es_multi_intervalo
+        )
+        f_iv_raw = (
+            eq_raw.get("intervalos") if eq_raw.get("intervalos") is not None
+            else (eq_raw.get("intervalos_json") if eq_raw.get("intervalos_json") is not None
+                  else (body.intervalos if body.intervalos is not None else body.intervalos_json))
+        )
+        try:
+            f_iv_norm = normalizar_intervalos(
+                f_es_multi_raw,
+                f_iv_raw,
+                capacidad_max=f_cap_num if f_cap_num is not None else f_cap_raw,
+                division_min=f_div_num if f_div_num is not None else f_div_raw,
+            )
+        except ValueError as e_iv_cr:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e_iv_cr))
+        f_es_multi = bool(f_iv_norm.get("es_multi_intervalo"))
+        f_iv_list = list(f_iv_norm.get("intervalos") or [])
+        f_iv_json = json.dumps(f_iv_list, ensure_ascii=False) if f_es_multi else "[]"
+        if f_es_multi and f_iv_list:
+            f_cap_num = float(f_iv_norm["capacidad_max"])
+            f_div_num = float(f_iv_norm["division_min"])
+            f_cap_str = str(f_cap_num)
+            f_div_str = _norm_div_min_str(f_div_num)
         f_tipo_inst_id = _to_int_opt(eq_raw.get("id_tipo_instrumento"), body.id_tipo_instrumento)
         _raw_ti_txt = str(eq_raw.get("tipo_instrumento") or body.tipo_instrumento or "").strip()
         if _raw_ti_txt.lower() in ("otro", "otro (especificar)"):
@@ -3052,6 +3144,9 @@ async def _crear_orden_en_transaccion(
                     "direccion": cliente_dir,
                     "sucursal": sucursal_nom,
                     "unidad_medida": f_unidad,
+                    "es_multi_intervalo": True if f_es_multi else None,
+                    "intervalos": f_iv_list if f_es_multi else None,
+                    "intervalos_json": f_iv_json if f_es_multi else None,
                     "correo_destino": correo_in,
                     "correo_cliente": correo_in,
                     "es_entrenamiento": es_entrenamiento_val if es_entrenamiento_val else None,
@@ -3195,6 +3290,17 @@ async def _crear_orden_en_transaccion(
                 if _is_unique_violation(exc_fb):
                     await _raise_folio_conflict(folio)
                 raise
+
+        if f_es_multi:
+            try:
+                async with _db_tx(db):
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET es_multi_intervalo = TRUE, intervalos_json = $1 WHERE folio_os = $2",
+                        f_iv_json,
+                        folio,
+                    )
+            except Exception:
+                pass
 
         if correo_in:
             try:
@@ -3636,6 +3742,34 @@ async def actualizar_instrumento_parcial(
         "holograma_anterior": body.holograma_anterior,
         "holograma_actualizado": body.holograma_actualizado,
     }
+    iv_patch_norm: Optional[dict[str, Any]] = None
+    if body.es_multi_intervalo is not None or body.intervalos is not None or body.intervalos_json is not None:
+        es_mi_req = bool(body.es_multi_intervalo) if body.es_multi_intervalo is not None else bool(dt_existing.get("es_multi_intervalo"))
+        iv_in_patch = body.intervalos if body.intervalos is not None else body.intervalos_json
+        try:
+            iv_patch_norm = normalizar_intervalos(
+                es_mi_req,
+                iv_in_patch,
+                capacidad_max=cap_num if cap_num is not None else cap_str,
+                division_min=div_num if div_num is not None else div_str,
+            )
+        except ValueError as e_iv_patch:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e_iv_patch))
+        if iv_patch_norm.get("es_multi_intervalo"):
+            cap_num = float(iv_patch_norm["capacidad_max"])
+            div_num = float(iv_patch_norm["division_min"])
+            cap_str = str(cap_num)
+            div_str = _norm_div_min_str(div_num)
+            merge_updates["capacidad_maxima"] = cap_str
+            merge_updates["division_minima"] = div_str
+            merge_updates["es_multi_intervalo"] = True
+            merge_updates["intervalos"] = list(iv_patch_norm["intervalos"])
+            merge_updates["intervalos_json"] = json.dumps(iv_patch_norm["intervalos"], ensure_ascii=False)
+        else:
+            dt_existing["es_multi_intervalo"] = False
+            dt_existing["es_multi_intervalo_clear"] = True
+            dt_existing["intervalos"] = []
+            dt_existing["intervalos_json"] = "[]"
     for k, v in merge_updates.items():
         if v is not None:
             dt_existing[k] = v
@@ -3768,6 +3902,17 @@ async def actualizar_instrumento_parcial(
             actual_id,
         )
 
+    if iv_patch_norm is not None:
+        try:
+            _mi_p = bool(iv_patch_norm.get("es_multi_intervalo"))
+            _ivj_p = json.dumps(iv_patch_norm.get("intervalos") or [], ensure_ascii=False) if _mi_p else "[]"
+            await db.execute(
+                "UPDATE ordenes_servicio SET es_multi_intervalo = $1, intervalos_json = $2 WHERE id = $3",
+                _mi_p, _ivj_p, actual_id,
+            )
+        except Exception:
+            pass
+
     if exc_ico_val is not None or exc_otro_val is not None:
         try:
             await db.execute(
@@ -3850,18 +3995,39 @@ async def actualizar_instrumento_parcial(
                         eff_marca, eff_modelo, serie_real, ind_real,
                         eff_ubic, cap_str, div_str, tipo_inst_val, dict(eq_exist)["id"],
                     )
+                    if iv_patch_norm is not None:
+                        try:
+                            _ce_mi = bool(iv_patch_norm.get("es_multi_intervalo"))
+                            _ce_ivj = json.dumps(iv_patch_norm.get("intervalos") or [], ensure_ascii=False) if _ce_mi else "[]"
+                            await db.execute(
+                                "UPDATE cliente_equipos SET es_multi_intervalo = $1, intervalos_json = $2 WHERE id = $3",
+                                _ce_mi, _ce_ivj, dict(eq_exist)["id"],
+                            )
+                        except Exception:
+                            pass
                 else:
-                    await db.execute(
+                    _new_ce_id = await db.fetchval(
                         """
                         INSERT INTO cliente_equipos (
                             sucursal_id, marca, modelo, numero_serie,
                             id_indicador_equipo, ubicacion_interna,
                             capacidad_maxima, division_minima, tipo_instrumento, activo
                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
+                        RETURNING id
                         """,
                         eff_suc_id, eff_marca, eff_modelo, serie_real,
                         ind_real, eff_ubic, cap_str, div_str, tipo_inst_val,
                     )
+                    if iv_patch_norm is not None and _new_ce_id:
+                        try:
+                            _ce_mi = bool(iv_patch_norm.get("es_multi_intervalo"))
+                            _ce_ivj = json.dumps(iv_patch_norm.get("intervalos") or [], ensure_ascii=False) if _ce_mi else "[]"
+                            await db.execute(
+                                "UPDATE cliente_equipos SET es_multi_intervalo = $1, intervalos_json = $2 WHERE id = $3",
+                                _ce_mi, _ce_ivj, int(_new_ce_id),
+                            )
+                        except Exception:
+                            pass
             except Exception as _ce_exc:
                 logger.debug("[PATCH INSTRUMENTO] cliente_equipos sync omitido: %s", _ce_exc)
 
@@ -5893,6 +6059,9 @@ class PendienteFirmaBody(BaseModel):
     div_minima: Optional[Union[float, int, str]] = None
     division_minima: Optional[Union[float, int, str]] = None
     unidad_medida: Optional[str] = None
+    es_multi_intervalo: Optional[bool] = None
+    intervalos: Optional[List[dict]] = None
+    intervalos_json: Optional[Union[str, List[dict]]] = None
     tipo_instrumento: Optional[str] = None
     celda_a_marca: Optional[str] = None
     celda_a_modelo: Optional[str] = None
@@ -6029,6 +6198,22 @@ async def ejecutar_pendiente_firma(
         )
     )
     div_eff = parse_opt_float_re(body.div_minima if body.div_minima is not None else body.division_minima)
+    iv_pf_norm: Optional[dict[str, Any]] = None
+    if body.es_multi_intervalo is not None or body.intervalos is not None or body.intervalos_json is not None:
+        _mi_pf = bool(body.es_multi_intervalo) if body.es_multi_intervalo is not None else False
+        _iv_pf_in = body.intervalos if body.intervalos is not None else body.intervalos_json
+        try:
+            iv_pf_norm = normalizar_intervalos(
+                _mi_pf,
+                _iv_pf_in,
+                capacidad_max=cap_eff,
+                division_min=div_eff,
+            )
+            if iv_pf_norm.get("es_multi_intervalo"):
+                cap_eff = float(iv_pf_norm["capacidad_max"])
+                div_eff = float(iv_pf_norm["division_min"])
+        except ValueError as e_iv_pf:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e_iv_pf))
     sust_eff = (
         body.aplica_cargas_sustitucion
         if body.aplica_cargas_sustitucion is not None
@@ -6117,6 +6302,16 @@ async def ejecutar_pendiente_firma(
                 WHERE id = $3
                 """,
                 _pf_n_int, _pf_cel_str, actual_id,
+            )
+        except Exception:
+            pass
+    if iv_pf_norm is not None:
+        try:
+            _mi_pfb = bool(iv_pf_norm.get("es_multi_intervalo"))
+            _ivj_pf = json.dumps(iv_pf_norm.get("intervalos") or [], ensure_ascii=False) if _mi_pfb else "[]"
+            await db.execute(
+                "UPDATE ordenes_servicio SET es_multi_intervalo = $1, intervalos_json = $2 WHERE id = $3",
+                _mi_pfb, _ivj_pf, actual_id,
             )
         except Exception:
             pass

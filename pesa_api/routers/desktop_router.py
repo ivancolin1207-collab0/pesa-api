@@ -19,6 +19,7 @@ PostgreSQL local:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import sys
@@ -32,6 +33,8 @@ from pydantic import BaseModel
 _SERVICIOS_DIR_DESK = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
 if _SERVICIOS_DIR_DESK not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR_DESK)
+
+from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 
 from services.control_recepcion_service import (  # noqa: E402
     DDL_CONTROL_RECEPCION_PG,
@@ -771,7 +774,14 @@ async def get_catalogos_resumen_desktop(
             ORDER BY ce.numero_serie ASC
             """
         )
-        equipos_sucursal = [_row_to_dict(r) for r in eq_rows]
+        equipos_sucursal = []
+        for r in eq_rows:
+            rd = _row_to_dict(r)
+            iv_r = parse_intervalos_lista(rd.get("intervalos_json") or rd.get("intervalos"))
+            mi_r = bool(rd.get("es_multi_intervalo")) and len(iv_r) >= 2
+            rd["es_multi_intervalo"] = mi_r
+            rd["intervalos"] = iv_r if mi_r else []
+            equipos_sucursal.append(rd)
     except Exception:
         equipos_sucursal = []
 
@@ -1173,6 +1183,19 @@ class EquipoSucursalBody(BaseModel):
     div_verificacion: Optional[float] = None
     unidad: str = "kg"
     ubicacion_interna: Optional[str] = None
+    es_multi_intervalo: Optional[bool] = False
+    intervalos: Optional[list[dict[str, Any]]] = None
+    intervalos_json: Optional[str] = None
+
+
+def _hidrata_cliente_equipo_dict(row: Any) -> dict[str, Any]:
+    d = _row_to_dict(row) if row else {}
+    iv_l = parse_intervalos_lista(d.get("intervalos_json") or d.get("intervalos"))
+    mi_l = bool(d.get("es_multi_intervalo")) and len(iv_l) >= 2
+    d["es_multi_intervalo"] = mi_l
+    d["intervalos"] = iv_l if mi_l else []
+    d["intervalos_json"] = json.dumps(iv_l, ensure_ascii=False) if mi_l else "[]"
+    return d
 
 
 @router.get("/catalogos/equipos-sucursal", summary="Listar equipos registrados en cliente_equipos")
@@ -1189,7 +1212,7 @@ async def get_equipos_sucursal_desktop(
             )
         else:
             rows = await db.fetch("SELECT * FROM cliente_equipos WHERE COALESCE(activo, TRUE) = TRUE ORDER BY numero_serie")
-        return [_row_to_dict(r) for r in rows]
+        return [_hidrata_cliente_equipo_dict(r) for r in rows]
     except Exception:
         return []
 
@@ -1200,21 +1223,53 @@ async def post_equipo_sucursal_desktop(
     db=Depends(get_db),
     current_user: dict = _ADMIN_OR_LOG,
 ):
-    row = await db.fetchrow(
-        """
-        INSERT INTO cliente_equipos (
-            sucursal_id, tipo_bascula, id_indicador_equipo, tipo_instrumento,
-            marca, modelo, numero_serie, capacidad_maxima, division_minima,
-            div_verificacion, unidad, ubicacion_interna, activo
+    iv_in = body.intervalos if body.intervalos is not None else body.intervalos_json
+    try:
+        iv_n = normalizar_intervalos(
+            bool(body.es_multi_intervalo),
+            iv_in,
+            capacidad_max=body.capacidad_maxima,
+            division_min=body.division_minima,
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE)
-        RETURNING *
-        """,
-        int(body.sucursal_id), body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
-        body.marca, body.modelo, body.numero_serie, body.capacidad_maxima, body.division_minima,
-        body.div_verificacion, body.unidad or "kg", body.ubicacion_interna,
-    )
-    return _row_to_dict(row) if row else {}
+    except ValueError as e_iv:
+        raise HTTPException(status_code=400, detail=str(e_iv))
+    es_mi = bool(iv_n.get("es_multi_intervalo"))
+    iv_j = json.dumps(iv_n["intervalos"], ensure_ascii=False) if es_mi else "[]"
+    cap_eff = float(iv_n["capacidad_max"]) if es_mi else body.capacidad_maxima
+    div_eff = float(iv_n["division_min"]) if es_mi else body.division_minima
+    try:
+        row = await db.fetchrow(
+            """
+            INSERT INTO cliente_equipos (
+                sucursal_id, tipo_bascula, id_indicador_equipo, tipo_instrumento,
+                marca, modelo, numero_serie, capacidad_maxima, division_minima,
+                div_verificacion, unidad, ubicacion_interna,
+                es_multi_intervalo, intervalos_json, activo
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE)
+            RETURNING *
+            """,
+            int(body.sucursal_id), body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+            body.marca, body.modelo, body.numero_serie, cap_eff, div_eff,
+            body.div_verificacion or div_eff, body.unidad or "kg", body.ubicacion_interna,
+            es_mi, iv_j,
+        )
+    except Exception:
+        row = await db.fetchrow(
+            """
+            INSERT INTO cliente_equipos (
+                sucursal_id, tipo_bascula, id_indicador_equipo, tipo_instrumento,
+                marca, modelo, numero_serie, capacidad_maxima, division_minima,
+                div_verificacion, unidad, ubicacion_interna, activo
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE)
+            RETURNING *
+            """,
+            int(body.sucursal_id), body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+            body.marca, body.modelo, body.numero_serie, cap_eff, div_eff,
+            body.div_verificacion or div_eff, body.unidad or "kg", body.ubicacion_interna,
+        )
+    return _hidrata_cliente_equipo_dict(row) if row else {}
 
 
 @router.put("/catalogos/equipos-sucursal/{eid}", summary="Actualizar equipo de sucursal")
@@ -1224,23 +1279,54 @@ async def put_equipo_sucursal_desktop(
     db=Depends(get_db),
     current_user: dict = _ADMIN_OR_LOG,
 ):
-    row = await db.fetchrow(
-        """
-        UPDATE cliente_equipos
-        SET tipo_bascula = $1, id_indicador_equipo = $2, tipo_instrumento = $3,
-            marca = $4, modelo = $5, numero_serie = $6, capacidad_maxima = $7,
-            division_minima = $8, div_verificacion = $9, unidad = $10, ubicacion_interna = $11
-        WHERE id = $12
-        RETURNING *
-        """,
-        body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
-        body.marca, body.modelo, body.numero_serie, body.capacidad_maxima,
-        body.division_minima, body.div_verificacion, body.unidad or "kg",
-        body.ubicacion_interna, int(eid),
-    )
+    iv_in = body.intervalos if body.intervalos is not None else body.intervalos_json
+    try:
+        iv_n = normalizar_intervalos(
+            bool(body.es_multi_intervalo),
+            iv_in,
+            capacidad_max=body.capacidad_maxima,
+            division_min=body.division_minima,
+        )
+    except ValueError as e_iv:
+        raise HTTPException(status_code=400, detail=str(e_iv))
+    es_mi = bool(iv_n.get("es_multi_intervalo"))
+    iv_j = json.dumps(iv_n["intervalos"], ensure_ascii=False) if es_mi else "[]"
+    cap_eff = float(iv_n["capacidad_max"]) if es_mi else body.capacidad_maxima
+    div_eff = float(iv_n["division_min"]) if es_mi else body.division_minima
+    try:
+        row = await db.fetchrow(
+            """
+            UPDATE cliente_equipos
+            SET tipo_bascula = $1, id_indicador_equipo = $2, tipo_instrumento = $3,
+                marca = $4, modelo = $5, numero_serie = $6, capacidad_maxima = $7,
+                division_minima = $8, div_verificacion = $9, unidad = $10, ubicacion_interna = $11,
+                es_multi_intervalo = $13, intervalos_json = $14
+            WHERE id = $12
+            RETURNING *
+            """,
+            body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+            body.marca, body.modelo, body.numero_serie, cap_eff,
+            div_eff, body.div_verificacion or div_eff, body.unidad or "kg",
+            body.ubicacion_interna, int(eid), es_mi, iv_j,
+        )
+    except Exception:
+        row = await db.fetchrow(
+            """
+            UPDATE cliente_equipos
+            SET tipo_bascula = $1, id_indicador_equipo = $2, tipo_instrumento = $3,
+                marca = $4, modelo = $5, numero_serie = $6, capacidad_maxima = $7,
+                division_minima = $8, div_verificacion = $9, unidad = $10, ubicacion_interna = $11
+            WHERE id = $12
+            RETURNING *
+            """,
+            body.tipo_bascula, body.id_indicador_equipo, body.tipo_instrumento,
+            body.marca, body.modelo, body.numero_serie, cap_eff,
+            div_eff, body.div_verificacion or div_eff, body.unidad or "kg",
+            body.ubicacion_interna, int(eid),
+        )
     if not row:
         raise HTTPException(status_code=404, detail="Equipo no encontrado.")
-    return _row_to_dict(row)
+    return _hidrata_cliente_equipo_dict(row)
 
 
 @router.delete("/catalogos/equipos-sucursal/{eid}", summary="Desactivar equipo de sucursal")

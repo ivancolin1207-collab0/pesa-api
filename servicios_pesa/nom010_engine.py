@@ -268,9 +268,26 @@ def clasificar_instrumento_nom010(
     unidad_capacidad: Optional[str] = None,
     unidad_division: Optional[str] = None,
     clase_forzada: Optional[str] = None,
+    *,
+    es_multi_intervalo: bool = False,
+    intervalos: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Clasifica el instrumento conforme a la Tabla 3 de NOM-010-SCFI-1994."""
-    cap_val, cap_unit = parse_valor_y_unidad(capacidad_maxima, default_unit=unidad_capacidad or "kg")
+    """Clasifica el instrumento conforme a la Tabla 3 de NOM-010-SCFI-1994.
+
+    Soporta básculas estándar (1 intervalo) y básculas multi-intervalo.
+    """
+    u_cap_in = (unidad_capacidad or "kg").strip().lower() or "kg"
+    ivs_norm: List[Dict[str, float]] = []
+    if es_multi_intervalo and intervalos:
+        try:
+            norm_res = normalizar_intervalos(True, intervalos, capacidad_maxima, division_e)
+            ivs_norm = norm_res["intervalos"]
+            capacidad_maxima = norm_res["capacidad_max"]
+            division_e = norm_res["division_min"]
+        except ValueError:
+            ivs_norm = []
+
+    cap_val, cap_unit = parse_valor_y_unidad(capacidad_maxima, default_unit=u_cap_in)
     div_val, div_unit = parse_valor_y_unidad(division_e, default_unit=unidad_division or cap_unit or "kg")
 
     if unidad_capacidad:
@@ -278,13 +295,28 @@ def clasificar_instrumento_nom010(
     if unidad_division:
         div_unit = unidad_division.strip().lower()
 
-    cap_g = convertir_a_gramos(cap_val, cap_unit)
-    e_g = convertir_a_gramos(div_val, div_unit)
+    if ivs_norm:
+        # En instrumentos multi-intervalo la clase se evalúa según el mayor n_i = Max_i / e_i
+        max_n = -1.0
+        ref_hasta = cap_val
+        ref_d = div_val
+        for iv in ivs_norm:
+            n_i = (iv["hasta"] / iv["d"]) if iv["d"] > 0 else 0.0
+            if n_i > max_n:
+                max_n = n_i
+                ref_hasta = iv["hasta"]
+                ref_d = iv["d"]
+        cap_g = convertir_a_gramos(ref_hasta, cap_unit)
+        e_g = convertir_a_gramos(ref_d, div_unit)
+        n = max_n
+    else:
+        cap_g = convertir_a_gramos(cap_val, cap_unit)
+        e_g = convertir_a_gramos(div_val, div_unit)
+        n = (cap_g / e_g) if e_g > 0 else 0.0
 
     factor_e_en_cap = _UNIT_TO_GRAMS.get(div_unit, 1000.0) / max(_UNIT_TO_GRAMS.get(cap_unit, 1000.0), 1e-12)
     e_en_unidad_carga = div_val * factor_e_en_cap
 
-    n = (cap_g / e_g) if e_g > 0 else 0.0
     forzada = normalizar_clase_exactitud(clase_forzada)
 
     if forzada:
@@ -311,6 +343,18 @@ def clasificar_instrumento_nom010(
         else:
             clase = "IIII"
 
+    if ivs_norm:
+        tramos_out = calcular_emt_nom010_multi_intervalo(
+            clase,
+            ivs_norm,
+            en_servicio=True,
+            unidad=cap_unit,
+        )
+        cap_g_total = convertir_a_gramos(cap_val, cap_unit)
+    else:
+        tramos_out = resumen_tramos_emt(clase, div_val, div_unit, cap_val, e_en_unidad_carga, cap_unit)
+        cap_g_total = cap_g
+
     return {
         "clase": clase,
         "clase_etiqueta": _CLASE_ETIQUETAS[clase],
@@ -320,11 +364,14 @@ def clasificar_instrumento_nom010(
         "division_e": div_val,
         "unidad_division": div_unit,
         "e_en_unidad_carga": e_en_unidad_carga,
-        "capacidad_g": cap_g,
+        "capacidad_g": cap_g_total,
         "e_g": e_g,
         "n_divisiones": round(n, 2),
         "n_escalones": round(n, 2),
-        "tramos": resumen_tramos_emt(clase, div_val, div_unit, cap_val, e_en_unidad_carga, cap_unit),
+        "es_multi_intervalo": bool(ivs_norm),
+        "intervalos": ivs_norm,
+        "resumen_intervalos": formatear_resumen_intervalos(ivs_norm, cap_unit) if ivs_norm else "",
+        "tramos": tramos_out,
     }
 
 
@@ -513,17 +560,25 @@ def evaluar_mediciones_nom010(
     puntos: List[Dict[str, Any]],
     unidad_carga: Optional[str] = None,
     unidad_division: Optional[str] = None,
+    *,
+    es_multi_intervalo: bool = False,
+    intervalos: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Evalúa errores antes/después, EMT en servicio y cumplimiento por punto.
 
-    Soporta tanto puntos normales (`carga_conocida`, `indicacion_inicial`, `indicacion_final`)
-    como puntos por cargas de sustitución (`es_sustitucion=True` o presencia de `regreso`,
-    `agua` / `agua_pesas` para que evalúe máximo error de indicación y regreso).
+    Soporta puntos normales, cargas de sustitución y básculas de intervalos múltiples.
     """
     u_carga = (unidad_carga or "kg").strip().lower()
     div_val, div_unit = parse_valor_y_unidad(division_e, default_unit=unidad_division or u_carga)
     if unidad_division:
         div_unit = unidad_division.strip().lower()
+
+    ivs_norm: List[Dict[str, float]] = []
+    if es_multi_intervalo and intervalos:
+        try:
+            ivs_norm = normalizar_intervalos(True, intervalos)["intervalos"]
+        except ValueError:
+            ivs_norm = []
 
     evaluados: List[Dict[str, Any]] = []
     max_err_inicial = 0.0
@@ -599,18 +654,32 @@ def evaluar_mediciones_nom010(
         if err_fin is None:
             err_fin = _to_float(row.get("error"))
 
-        emt_info = calcular_emt_servicio(
-            clase=clase,
-            carga=carga_ref,
-            division_e=div_val,
-            unidad_carga=u_carga,
-            unidad_division=div_unit,
-        )
+        if ivs_norm:
+            d_carga = obtener_d_para_carga(carga_ref, ivs_norm, div_val)
+            emt_info = obtener_emt_en_carga(
+                carga_ref,
+                clase,
+                ivs_norm,
+                en_servicio=True,
+                unidad=u_carga,
+            )
+            e_tag = f"e{emt_info['intervalo_idx']}"
+        else:
+            d_carga = div_val
+            emt_info = calcular_emt_servicio(
+                clase=clase,
+                carga=carga_ref,
+                division_e=div_val,
+                unidad_carga=u_carga,
+                unidad_division=div_unit,
+            )
+            e_tag = "e"
+
         emt_val = emt_info["emt_valor"]
-        emt_en_div = emt_info["emt_unidad_division"]
+        emt_en_div = emt_info.get("emt_unidad_division", emt_val)
 
         # Error may be captured in load unit; compare against emt_valor in load unit
-        if err_fin is not None and div_val > 0:
+        if err_fin is not None and (d_carga or div_val) > 0:
             cumple = abs(err_fin) <= emt_val + 1e-9
             hay_eval = True
             if not cumple:
@@ -632,10 +701,12 @@ def evaluar_mediciones_nom010(
         row["error_inicial"] = err_ini
         row["indicacion_final"] = ind_fin
         row["error_final"] = err_fin
+        row["d_carga"] = d_carga
+        row["intervalo_idx"] = emt_info.get("intervalo_idx")
         row["emt_multiplo_e"] = emt_info["multiplo_e"]
         row["emt_valor"] = emt_val
         row["emt_unidad_division"] = emt_en_div
-        row["emt_texto"] = f"±{_fmt_num(emt_val)} {u_carga} (±{_fmt_num(emt_info['multiplo_e'])} e)"
+        row["emt_texto"] = f"±{formatear_lectura_d(emt_val, d_carga or div_val)} {u_carga} (±{_fmt_num(emt_info['multiplo_e'])} {e_tag})"
         row["cumple"] = cumple
         row["es_sustitucion"] = es_sust
         evaluados.append(row)
@@ -928,4 +999,377 @@ def actualizar_observaciones_con_max_prima(
         nuevas_lineas.pop(0)
 
     return "\n".join(nuevas_lineas)
+
+
+# =============================================================================
+# Soporte NOM-010-SCFI-1994 para Básculas de Intervalos Múltiples (Multi-intervalo)
+# =============================================================================
+
+_SUBINDICES_ASCII_UNICODE = {1: "\u2081", 2: "\u2082", 3: "\u2083", 4: "\u2084", 5: "\u2085", 6: "\u2086"}
+
+
+def parse_intervalos_lista(raw: Any) -> List[Dict[str, Any]]:
+    """Extrae una lista de dicts de intervalos desde JSON string o lista Python."""
+    import json as _json
+
+    if raw is None or isinstance(raw, bool):
+        return []
+    val = raw
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in ("null", "none", "[]", "{}"):
+            return []
+        try:
+            val = _json.loads(s)
+        except Exception:
+            return []
+    if not isinstance(val, (list, tuple)):
+        return []
+    return [dict(item) for item in val if isinstance(item, dict)]
+
+
+def _parse_bool_multi(val: Any) -> bool:
+    if val is True or val == 1:
+        return True
+    if val is None or val is False or val == 0:
+        return False
+    return str(val).strip().lower() in ("1", "true", "si", "sí", "yes", "t")
+
+
+def normalizar_intervalos(
+    es_multi_intervalo: Any,
+    intervalos: Any,
+    capacidad_max: Any = None,
+    division_min: Any = None,
+) -> Dict[str, Any]:
+    """Valida y normaliza alcances encadenados de básculas de intervalos múltiples.
+
+    Reglas:
+      - `es_multi_intervalo == False`: retorna `es_multi_intervalo=False, intervalos=[]`,
+        conservando `capacidad_max` y `division_min` intactos.
+      - `es_multi_intervalo == True`:
+        * Requiere entre 2 y 6 intervalos.
+        * Intervalo 1 inicia en 0; cada intervalo siguiente inicia exactamente en el
+          `hasta` del intervalo anterior (`desde_i == hasta_{i-1}`).
+        * `hasta_i > desde_i`, `d_i > 0` y estrictamente creciente `d_1 < d_2 < ... < d_r`.
+        * Sincroniza `capacidad_max = intervalos[-1]["hasta"]` y `division_min = intervalos[0]["d"]`.
+    """
+    es_multi = _parse_bool_multi(es_multi_intervalo)
+    if not es_multi:
+        return {
+            "es_multi_intervalo": False,
+            "intervalos": [],
+            "capacidad_max": capacidad_max,
+            "division_min": division_min,
+        }
+
+    raw_list: Any = intervalos
+    if isinstance(raw_list, str):
+        import json as _json
+        s = raw_list.strip()
+        if not s:
+            raw_list = []
+        else:
+            try:
+                raw_list = _json.loads(s)
+            except Exception as exc:
+                raise ValueError("El formato JSON de los intervalos es inválido.") from exc
+
+    if not isinstance(raw_list, (list, tuple)) or len(raw_list) < 2:
+        raise ValueError("Una báscula multi-intervalo requiere al menos 2 intervalos configurados.")
+    if len(raw_list) > 6:
+        raise ValueError("Se permiten máximo 6 intervalos en una báscula multi-intervalo.")
+
+    limpios: List[Dict[str, float]] = []
+    prev_hasta = Decimal("0")
+    prev_d: Optional[Decimal] = None
+
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, dict):
+            raise ValueError(f"El intervalo {idx + 1} tiene estructura inválida.")
+
+        desde_raw = item.get("desde")
+        if desde_raw is None:
+            desde_raw = item.get("min")
+        if desde_raw is None:
+            desde_raw = item.get("inicio")
+
+        hasta_raw = item.get("hasta")
+        if hasta_raw is None:
+            hasta_raw = item.get("max")
+        if hasta_raw is None:
+            hasta_raw = item.get("fin")
+        if hasta_raw is None:
+            hasta_raw = item.get("capacidad")
+
+        d_raw = item.get("d")
+        if d_raw is None:
+            d_raw = item.get("division")
+        if d_raw is None:
+            d_raw = item.get("e")
+        if d_raw is None:
+            d_raw = item.get("div_min")
+        if d_raw is None:
+            d_raw = item.get("division_min")
+
+        hasta_dec = _to_decimal_flexible(hasta_raw)
+        if hasta_dec is None or hasta_dec <= 0:
+            raise ValueError(f"El límite 'Hasta' del intervalo {idx + 1} debe ser mayor a 0.")
+
+        d_dec = _to_decimal_flexible(d_raw)
+        if d_dec is None or d_dec <= 0:
+            raise ValueError(f"La división (d) del intervalo {idx + 1} debe ser mayor a 0.")
+
+        if idx == 0:
+            if desde_raw is not None and str(desde_raw).strip() != "":
+                desde_in = _to_decimal_flexible(desde_raw)
+                if desde_in is None or abs(desde_in) > Decimal("1e-9"):
+                    raise ValueError("El intervalo 1 debe iniciar exactamente en 0.")
+            desde_dec = Decimal("0")
+        else:
+            if desde_raw is not None and str(desde_raw).strip() != "":
+                desde_in = _to_decimal_flexible(desde_raw)
+                if desde_in is None or abs(desde_in - prev_hasta) > Decimal("1e-9"):
+                    raise ValueError(
+                        f"Los intervalos deben ser continuos: el intervalo {idx + 1} "
+                        f"debe iniciar en {_fmt_dec(prev_hasta, sep_miles=False)}."
+                    )
+            desde_dec = prev_hasta
+
+        if hasta_dec <= desde_dec:
+            raise ValueError(
+                f"En el intervalo {idx + 1}, 'Hasta' ({_fmt_dec(hasta_dec, sep_miles=False)}) "
+                f"debe ser mayor que 'Desde' ({_fmt_dec(desde_dec, sep_miles=False)})."
+            )
+
+        if prev_d is not None and d_dec <= prev_d:
+            raise ValueError(
+                f"La división (d) debe ser estrictamente creciente "
+                f"(intervalo {idx + 1}: d={_fmt_dec(d_dec, sep_miles=False)} "
+                f"debe ser mayor que {_fmt_dec(prev_d, sep_miles=False)})."
+            )
+
+        limpios.append({
+            "desde": float(desde_dec),
+            "hasta": float(hasta_dec),
+            "d": float(d_dec),
+        })
+        prev_hasta = hasta_dec
+        prev_d = d_dec
+
+    return {
+        "es_multi_intervalo": True,
+        "intervalos": limpios,
+        "capacidad_max": limpios[-1]["hasta"],
+        "division_min": limpios[0]["d"],
+    }
+
+
+def obtener_d_para_carga(
+    carga: Any,
+    intervalos: Any,
+    d_default: Any = 1.0,
+) -> float:
+    """Retorna la división `d_i` correspondiente al intervalo donde cae `carga`."""
+    def_val = _to_float(_to_decimal_flexible(d_default))
+    fallback = def_val if (def_val is not None and def_val > 0) else 1.0
+
+    ivs = parse_intervalos_lista(intervalos)
+    if not ivs:
+        return fallback
+
+    if carga is None or (isinstance(carga, str) and carga.strip() in ("", "-", "—", "/")):
+        d0 = _to_float(ivs[0].get("d") if ivs[0].get("d") is not None else ivs[0].get("division"))
+        return d0 if (d0 is not None and d0 > 0) else fallback
+
+    c_dec = _to_decimal_flexible(carga)
+    if c_dec is None:
+        return fallback
+    c_abs = abs(c_dec)
+
+    ordered: List[Tuple[Decimal, Decimal]] = []
+    for iv in ivs:
+        h_dec = _to_decimal_flexible(iv.get("hasta") if iv.get("hasta") is not None else iv.get("max"))
+        d_raw = iv.get("d") if iv.get("d") is not None else (iv.get("division") if iv.get("division") is not None else iv.get("e"))
+        d_dec = _to_decimal_flexible(d_raw)
+        if h_dec is not None and d_dec is not None and d_dec > 0:
+            ordered.append((h_dec, d_dec))
+
+    if not ordered:
+        return fallback
+
+    ordered.sort(key=lambda pair: pair[0])
+    if c_abs == 0:
+        return float(ordered[0][1])
+
+    for h_dec, d_dec in ordered:
+        if c_abs <= h_dec + Decimal("1e-12"):
+            return float(d_dec)
+    return float(ordered[-1][1])
+
+
+def formatear_resumen_intervalos(
+    intervalos: Any,
+    unidad: str = "kg",
+    *,
+    compacto: bool = False,
+) -> str:
+    """Genera texto legible de los intervalos:
+    - Estándar (`compacto=False`): `0–30 kg: 0.001 | 30–60 kg: 0.002 | 60–100 kg: 0.005 kg`
+    - Compacto (`compacto=True`):  `0–30: 0.001 | 30–60: 0.002 | 60–100: 0.005 kg`
+    """
+    ivs = parse_intervalos_lista(intervalos)
+    if not ivs:
+        return ""
+    u = str(unidad or "kg").strip() or "kg"
+    partes: List[str] = []
+    n_tot = len(ivs)
+    for idx, iv in enumerate(ivs):
+        d_from = _to_decimal_flexible(iv.get("desde") if iv.get("desde") is not None else 0) or Decimal("0")
+        d_to = _to_decimal_flexible(iv.get("hasta") if iv.get("hasta") is not None else iv.get("max"))
+        d_step = _to_decimal_flexible(iv.get("d") if iv.get("d") is not None else (iv.get("division") if iv.get("division") is not None else iv.get("e")))
+        if d_to is None or d_step is None or d_step <= 0:
+            continue
+        f_txt = _fmt_dec(d_from, sep_miles=True)
+        t_txt = _fmt_dec(d_to, sep_miles=True)
+        step_txt = formatear_lectura_d(d_step, d_step, sep_miles=False)
+        is_last = idx == n_tot - 1
+        if compacto:
+            partes.append(f"{f_txt}\u2013{t_txt}: {step_txt}" + (f" {u}" if is_last else ""))
+        else:
+            partes.append(f"{f_txt}\u2013{t_txt} {u}: {step_txt}" + (f" {u}" if is_last else ""))
+    return " | ".join(partes)
+
+
+def calcular_emt_nom010_multi_intervalo(
+    clase: Optional[str],
+    intervalos: Any,
+    en_servicio: bool = True,
+    *,
+    unidad: str = "kg",
+) -> List[Dict[str, Any]]:
+    """Calcula la tabla ordenada de tramos efectivos ±EMT (NOM-010-SCFI-1994) por intervalo.
+
+    Intersecta cada intervalo `[desde_i, hasta_i]` con su división `e_i = d_i` contra los tramos
+    oficiales de Tabla 4 (`1x` verificación inicial o `2x` en servicio).
+    """
+    norm = normalizar_intervalos(True, intervalos)
+    ivs = norm["intervalos"]
+    u = str(unidad or "kg").strip() or "kg"
+
+    clase_norm = normalizar_clase_exactitud(clase)
+    if not clase_norm:
+        max_n = -1.0
+        ref_hasta = ivs[0]["hasta"]
+        ref_d = ivs[0]["d"]
+        for iv in ivs:
+            n_i = (iv["hasta"] / iv["d"]) if iv["d"] > 0 else 0.0
+            if n_i > max_n:
+                max_n = n_i
+                ref_hasta = iv["hasta"]
+                ref_d = iv["d"]
+        clase_norm = clasificar_instrumento_nom010(
+            ref_hasta,
+            ref_d,
+            unidad_capacidad=u,
+            unidad_division=u,
+        )["clase"]
+
+    tramos_cls = _TRAMOS_NOM010[clase_norm]
+    factor = Decimal("1") if en_servicio else Decimal("0.5")
+    out: List[Dict[str, Any]] = []
+
+    for iv_idx, iv in enumerate(ivs, start=1):
+        desde_dec = Decimal(str(iv["desde"]))
+        hasta_dec = Decimal(str(iv["hasta"]))
+        e_dec = Decimal(str(iv["d"]))
+        e_fmt = formatear_lectura_d(e_dec, e_dec, sep_miles=False)
+        sub_u = _SUBINDICES_ASCII_UNICODE.get(iv_idx, str(iv_idx))
+        prev_tier = Decimal("0")
+
+        for t_idx, (max_e, mult_serv, desc) in enumerate(tramos_cls):
+            if max_e is not None:
+                tier_hi = Decimal(str(max_e)) * e_dec
+                if t_idx == len(tramos_cls) - 1 and hasta_dec > tier_hi:
+                    tier_hi = hasta_dec
+            else:
+                tier_hi = hasta_dec
+
+            lo = max(desde_dec, prev_tier)
+            hi = min(hasta_dec, tier_hi)
+            if hi > lo + Decimal("1e-12"):
+                mult_dec = Decimal(str(mult_serv)) * factor
+                emt_val_dec = mult_dec * e_dec
+                mult_txt = _fmt_dec(mult_dec, sep_miles=False)
+                emt_eq_txt = f"±{formatear_lectura_d(emt_val_dec, e_dec, sep_miles=True)} {u}"
+                if lo == 0:
+                    rango_carga = f"0 a {_fmt_dec(hi)} {u}"
+                else:
+                    rango_carga = f"> {_fmt_dec(lo)} a {_fmt_dec(hi)} {u}"
+
+                out.append({
+                    "tramo": len(out) + 1,
+                    "intervalo_idx": iv_idx,
+                    "intervalo_label": f"Int. {iv_idx} (e{sub_u} = {e_fmt} {u})",
+                    "intervalo_label_pdf": f"Int. {iv_idx} (e{iv_idx} = {e_fmt})",
+                    "rango_min": float(lo),
+                    "rango_max": float(hi),
+                    "rango_e": desc,
+                    "rango_carga": rango_carga,
+                    "e_i": float(e_dec),
+                    "e_texto": f"{e_fmt} {u}",
+                    "multiplo_e": float(mult_dec),
+                    "emt_en_e": float(mult_dec),
+                    "emt_label": f"±{mult_txt} e{sub_u}",
+                    "emt_label_pdf": f"±{mult_txt} e{iv_idx}",
+                    "emt_valor": float(emt_val_dec),
+                    "emt_unidad": u,
+                    "emt_en_carga": float(emt_val_dec),
+                    "emt_texto": emt_eq_txt,
+                    "emt_equivalente": emt_eq_txt,
+                    "clase": clase_norm,
+                })
+            prev_tier = tier_hi
+            if prev_tier >= hasta_dec - Decimal("1e-12"):
+                break
+
+    return out
+
+
+def obtener_emt_en_carga(
+    carga: Any,
+    clase: Optional[str],
+    intervalos: Any,
+    en_servicio: bool = True,
+    *,
+    unidad: str = "kg",
+) -> Dict[str, Any]:
+    """Obtiene el EMT efectivo NOM-010 para una `carga` específica en modo multi-intervalo."""
+    tramos = calcular_emt_nom010_multi_intervalo(
+        clase,
+        intervalos,
+        en_servicio=en_servicio,
+        unidad=unidad,
+    )
+    c_val = abs(_to_float(carga) or 0.0)
+    chosen = tramos[-1]
+    for tr in tramos:
+        if c_val <= float(tr["rango_max"]) + 1e-12:
+            chosen = tr
+            break
+
+    return {
+        "clase": chosen["clase"],
+        "carga": _to_float(carga) or 0.0,
+        "unidad_carga": str(unidad or "kg").strip() or "kg",
+        "intervalo_idx": chosen["intervalo_idx"],
+        "e_i": chosen["e_i"],
+        "multiplo_e": chosen["multiplo_e"],
+        "emt_valor": chosen["emt_valor"],
+        "emt_unidad_division": chosen["emt_valor"],
+        "unidad_division": chosen["emt_unidad"],
+        "tramo": chosen["rango_e"],
+        "rango_carga": chosen["rango_carga"],
+        "emt_texto": chosen["emt_texto"],
+    }
 

@@ -27,6 +27,7 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 
 from fastapi import APIRouter, Depends, HTTPException, Query, File, Form, UploadFile, Request, status
 from fastapi.responses import FileResponse, Response
@@ -955,6 +956,35 @@ async def upload_pdf_tablet_os(
                     )
                 except Exception:
                     pass
+            _iv_up_raw = (
+                p.get("intervalos")
+                if p.get("intervalos") is not None
+                else (p.get("intervalos_json") if p.get("intervalos_json") is not None else (dt_map.get("intervalos") if dt_map.get("intervalos") is not None else dt_map.get("intervalos_json")))
+            )
+            _mi_up_raw = (
+                p.get("es_multi_intervalo")
+                if p.get("es_multi_intervalo") is not None
+                else dt_map.get("es_multi_intervalo")
+            )
+            if _mi_up_raw is True or (_mi_up_raw is not False and parse_intervalos_lista(_iv_up_raw)):
+                try:
+                    _iv_up_n = normalizar_intervalos(
+                        True,
+                        _iv_up_raw,
+                        capacidad_max=cap_num_up,
+                        division_min=div_num_up,
+                    )
+                except ValueError as e_iv_up:
+                    raise HTTPException(status_code=400, detail=str(e_iv_up))
+                if _iv_up_n.get("es_multi_intervalo"):
+                    try:
+                        await db.execute(
+                            "UPDATE ordenes_servicio SET es_multi_intervalo = TRUE, intervalos_json = $1 WHERE id = $2",
+                            json.dumps(_iv_up_n["intervalos"], ensure_ascii=False),
+                            actual_id,
+                        )
+                    except Exception:
+                        pass
             fecha_raw = str(p.get("fecha") or p.get("fecha_servicio") or "").strip()
             if fecha_raw:
                 fecha_iso = fecha_raw[:10]
@@ -1216,6 +1246,33 @@ async def sync_data_os(
             )
     except Exception:
         pass
+
+    _dt_sd_dict = dt_src_sd if isinstance(dt_src_sd, dict) else {}
+    _iv_sd_raw = (
+        payload.get("intervalos")
+        if payload.get("intervalos") is not None
+        else (payload.get("intervalos_json") if payload.get("intervalos_json") is not None else (_dt_sd_dict.get("intervalos") if _dt_sd_dict.get("intervalos") is not None else _dt_sd_dict.get("intervalos_json")))
+    )
+    _mi_sd_raw = payload.get("es_multi_intervalo") if payload.get("es_multi_intervalo") is not None else _dt_sd_dict.get("es_multi_intervalo")
+    if _mi_sd_raw is True or (_mi_sd_raw is not False and parse_intervalos_lista(_iv_sd_raw)):
+        try:
+            _iv_sd_n = normalizar_intervalos(
+                True,
+                _iv_sd_raw,
+                capacidad_max=parse_opt_float_re(payload.get("alcance_max") or payload.get("capacidad_maxima") or payload.get("cap_maxima")),
+                division_min=parse_opt_float_re(payload.get("div_minima") or payload.get("division_minima")),
+            )
+        except ValueError as e_iv_sd:
+            raise HTTPException(status_code=400, detail=str(e_iv_sd))
+        if _iv_sd_n.get("es_multi_intervalo"):
+            try:
+                await db.execute(
+                    "UPDATE ordenes_servicio SET es_multi_intervalo = TRUE, intervalos_json = $1 WHERE id = $2",
+                    json.dumps(_iv_sd_n["intervalos"], ensure_ascii=False),
+                    actual_id,
+                )
+            except Exception:
+                pass
 
     if not row.get("es_entrenamiento") and not str(actual_folio or "").strip().upper().startswith("ENT-"):
         try:

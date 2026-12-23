@@ -193,6 +193,17 @@ def merge_datos_json_never_wipe(existing_raw: Any, incoming_raw: Any) -> Optiona
                     merged[k] = sub_obj
             else:
                 merged[k] = v
+        if inc_parsed.get("es_multi_intervalo") is False and inc_parsed.get("es_multi_intervalo_clear") is True:
+            merged["es_multi_intervalo"] = False
+            merged["intervalos"] = []
+            merged["intervalos_json"] = "[]"
+        elif (
+            merged.get("es_multi_intervalo") is False
+            and isinstance(ex_parsed.get("intervalos"), list)
+            and len(ex_parsed.get("intervalos") or []) >= 2
+            and bool(ex_parsed.get("es_multi_intervalo"))
+        ):
+            merged["es_multi_intervalo"] = True
         return json.dumps(merged, ensure_ascii=False)
 
     return clean_non_empty_json_text(incoming_raw)
@@ -558,6 +569,7 @@ def _build_os_data_for_regen(
             "cargas_sustitucion",
             "es_enlace_sustitucion",
             "aplica_excentricidad",
+            "es_multi_intervalo",
             "aplica_sustituto",
             "usa_sustituto",
             "tiene_sustituto",
@@ -597,6 +609,8 @@ def _build_os_data_for_regen(
             "unidad",
             "capacidad_maxima",
             "division_minima",
+            "intervalos",
+            "intervalos_json",
             "tipo_instrumento",
             "tipo_instrumento_otro",
             "marca",

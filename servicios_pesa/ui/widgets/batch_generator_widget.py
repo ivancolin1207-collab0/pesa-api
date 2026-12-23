@@ -48,6 +48,13 @@ except ImportError:
     _HAS_SESSION = False
     session = None
 
+try:
+    from ui.widgets.intervalos_widget import IntervalosBasculaWidget
+    _HAS_INTERVALOS_W = True
+except ImportError:
+    _HAS_INTERVALOS_W = False
+    IntervalosBasculaWidget = None
+
 # ─── Paleta dinámica (lee tokens vivos de ui.theme) ──────────────────────────
 from ui.theme import PALETTE, theme_manager, repolish_widget
 
@@ -381,6 +388,15 @@ class EquipoCard(QFrame):
                     self._cmb_no.setCurrentIndex(idx_m)
         if matched.get("aplica_cargas_sustitucion") is not None and hasattr(self, "_cmb_usa_enlaces"):
             self._cmb_usa_enlaces.setCurrentText("SÍ" if matched["aplica_cargas_sustitucion"] else "NO")
+        if getattr(self, "_w_intervalos", None) is not None:
+            self._w_intervalos.set_base_specs(
+                self._inp_alcance.text().strip(),
+                self._inp_division.text().strip(),
+            )
+            self._w_intervalos.set_data(
+                bool(matched.get("es_multi_intervalo")),
+                matched.get("intervalos") or matched.get("intervalos_json"),
+            )
 
     def _on_equipo_reg_selected(self, idx: int) -> None:
         if not hasattr(self, "_cmb_equipo_reg") or idx <= 0:
@@ -488,6 +504,15 @@ class EquipoCard(QFrame):
 
         self._inp_ubicacion = self._make_input("Ubicación (ej: Planta Norte)",     row2, "Ubicación")
         fields_lay.addLayout(row2)
+
+        if _HAS_INTERVALOS_W and IntervalosBasculaWidget is not None:
+            self._w_intervalos = IntervalosBasculaWidget(compact=True)
+            self._w_intervalos.changed.connect(self._on_intervalos_changed)
+            self._inp_alcance.textChanged.connect(self._on_base_specs_edited_card)
+            self._inp_division.textChanged.connect(self._on_base_specs_edited_card)
+            fields_lay.addWidget(self._w_intervalos)
+        else:
+            self._w_intervalos = None
 
         # ── Fila Extra OSOB: Orden de Servicio vinculada ──
         self._wgt_osob_extra = QWidget()
@@ -892,6 +917,33 @@ class EquipoCard(QFrame):
         col.addWidget(inp)
         layout.addLayout(col, stretch=1)
         return inp
+
+    def _on_base_specs_edited_card(self, _text: str = "") -> None:
+        if getattr(self, "_syncing_iv", False) or getattr(self, "_w_intervalos", None) is None:
+            return
+        self._w_intervalos.set_base_specs(
+            self._inp_alcance.text().strip(),
+            self._inp_division.text().strip(),
+        )
+
+    def _on_intervalos_changed(self) -> None:
+        if getattr(self, "_w_intervalos", None) is None:
+            return
+        iv_data = self._w_intervalos.get_data()
+        if iv_data.get("es_multi_intervalo") and iv_data.get("es_valido"):
+            self._syncing_iv = True
+            try:
+                cap = iv_data.get("capacidad_max")
+                div = iv_data.get("division_min")
+                if cap is not None:
+                    self._inp_alcance.setText(f"{cap:g} kg")
+                if div is not None:
+                    from services.metrology import formatear_division_minima
+                    _dt = formatear_division_minima(div)
+                    if _dt:
+                        self._inp_division.setText(_dt)
+            finally:
+                self._syncing_iv = False
 
 
     def _on_aplica_exc_changed(self):
@@ -1427,6 +1479,18 @@ class EquipoCard(QFrame):
             # ── Hologramas (solo relevante si el servicio contiene 'inspección') ──
             "holograma_anterior":      _holo_ant_val,
             "holograma_actualizado":   _holo_act_val,
+            **(self._get_intervalos_card_dict()),
+        }
+
+    def _get_intervalos_card_dict(self) -> dict:
+        w = getattr(self, "_w_intervalos", None)
+        if w is None:
+            return {"es_multi_intervalo": False, "intervalos": [], "intervalos_json": None}
+        d_iv = w.get_data()
+        return {
+            "es_multi_intervalo": bool(d_iv.get("es_multi_intervalo")),
+            "intervalos":         list(d_iv.get("intervalos") or []),
+            "intervalos_json":    d_iv.get("intervalos_json"),
         }
 
 
@@ -4022,6 +4086,7 @@ class BatchGeneratorWidget(QWidget):
                     "resumen_celdas", "ultima_revision_fecha", "ultima_revision_tecnico",
                     "aplica_excentricidad", "motivo_no_excentricidad", "aplica_cargas_sustitucion",
                     "celda_marca", "celda_modelo", "celda_capacidad", "celda_cantidad",
+                    "es_multi_intervalo", "intervalos", "intervalos_json",
                 ):
                     if extra.get(ek) is not None:
                         row_dict[ek] = extra[ek]
@@ -4106,24 +4171,55 @@ class BatchGeneratorWidget(QWidget):
                     try:
                         with conn.cursor() as cur:
                             if self_w._sid:
-                                cur.execute('''
-                                    SELECT numero_serie, marca, modelo, id_indicador_equipo,
-                                           ubicacion_interna, capacidad_maxima, division_minima, tipo_instrumento
-                                    FROM cliente_equipos
-                                    WHERE sucursal_id = %s AND activo IS NOT FALSE
-                                ''', (self_w._sid,))
-                                for row in cur.fetchall():
-                                    _push_eq(*row)
+                                try:
+                                    cur.execute("SAVEPOINT sp_ce_mi1")
+                                    cur.execute('''
+                                        SELECT numero_serie, marca, modelo, id_indicador_equipo,
+                                               ubicacion_interna, capacidad_maxima, division_minima, tipo_instrumento,
+                                               COALESCE(es_multi_intervalo, FALSE), intervalos_json
+                                        FROM cliente_equipos
+                                        WHERE sucursal_id = %s AND activo IS NOT FALSE
+                                    ''', (self_w._sid,))
+                                    _rows_ce = cur.fetchall()
+                                    cur.execute("RELEASE SAVEPOINT sp_ce_mi1")
+                                    for row in _rows_ce:
+                                        _push_eq(*row[:8], extra={"es_multi_intervalo": bool(row[8]), "intervalos_json": row[9]})
+                                except Exception:
+                                    cur.execute("ROLLBACK TO SAVEPOINT sp_ce_mi1")
+                                    cur.execute('''
+                                        SELECT numero_serie, marca, modelo, id_indicador_equipo,
+                                               ubicacion_interna, capacidad_maxima, division_minima, tipo_instrumento
+                                        FROM cliente_equipos
+                                        WHERE sucursal_id = %s AND activo IS NOT FALSE
+                                    ''', (self_w._sid,))
+                                    for row in cur.fetchall():
+                                        _push_eq(*row)
                             elif self_w._cid:
-                                cur.execute('''
-                                    SELECT ce.numero_serie, ce.marca, ce.modelo, ce.id_indicador_equipo,
-                                           ce.ubicacion_interna, ce.capacidad_maxima, ce.division_minima, ce.tipo_instrumento
-                                    FROM cliente_equipos ce
-                                    JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
-                                    WHERE cs.cliente_id = %s AND ce.activo IS NOT FALSE
-                                ''', (self_w._cid,))
-                                for row in cur.fetchall():
-                                    _push_eq(*row)
+                                try:
+                                    cur.execute("SAVEPOINT sp_ce_mi2")
+                                    cur.execute('''
+                                        SELECT ce.numero_serie, ce.marca, ce.modelo, ce.id_indicador_equipo,
+                                               ce.ubicacion_interna, ce.capacidad_maxima, ce.division_minima, ce.tipo_instrumento,
+                                               COALESCE(ce.es_multi_intervalo, FALSE), ce.intervalos_json
+                                        FROM cliente_equipos ce
+                                        JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
+                                        WHERE cs.cliente_id = %s AND ce.activo IS NOT FALSE
+                                    ''', (self_w._cid,))
+                                    _rows_ce = cur.fetchall()
+                                    cur.execute("RELEASE SAVEPOINT sp_ce_mi2")
+                                    for row in _rows_ce:
+                                        _push_eq(*row[:8], extra={"es_multi_intervalo": bool(row[8]), "intervalos_json": row[9]})
+                                except Exception:
+                                    cur.execute("ROLLBACK TO SAVEPOINT sp_ce_mi2")
+                                    cur.execute('''
+                                        SELECT ce.numero_serie, ce.marca, ce.modelo, ce.id_indicador_equipo,
+                                               ce.ubicacion_interna, ce.capacidad_maxima, ce.division_minima, ce.tipo_instrumento
+                                        FROM cliente_equipos ce
+                                        JOIN cliente_sucursales cs ON cs.id = ce.sucursal_id
+                                        WHERE cs.cliente_id = %s AND ce.activo IS NOT FALSE
+                                    ''', (self_w._cid,))
+                                    for row in cur.fetchall():
+                                        _push_eq(*row)
 
                             if self_w._sid:
                                 cur.execute('''
@@ -6448,6 +6544,9 @@ class BatchGeneratorWidget(QWidget):
                 "ubicacion": None if es_rma_single else (eq0.get("ubicacion") or eq0.get("equipo_ubicacion")),
                 "capacidad_maxima": None if es_rma_single else (eq0.get("capacidad_maxima") or eq0.get("alcance_max") or datos.get("capacidad_maxima")),
                 "division_minima": None if es_rma_single else (eq0.get("division_minima") or eq0.get("div_minima") or datos.get("division_minima")),
+                "es_multi_intervalo": False if es_rma_single else bool(eq0.get("es_multi_intervalo")),
+                "intervalos": [] if es_rma_single else (eq0.get("intervalos") or []),
+                "intervalos_json": None if es_rma_single else eq0.get("intervalos_json"),
                 "num_secciones": None if es_rma_single else (eq0.get("num_secciones") or datos.get("secciones_camionera")),
                 "numero_cca": None if es_rma_single else (eq0.get("numero_cca") or global_cca or None),
                 "inicial_calibrador": None if es_rma_single else (eq0.get("inicial_calibrador") or datos.get("inicial_calibrador") or None),
@@ -6692,6 +6791,19 @@ class BatchGeneratorWidget(QWidget):
                     )
                     folios_out.append(fol)
                     ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+                    if p_i != "RMA" and bool(it_i.get("es_multi_intervalo")):
+                        try:
+                            cur.execute("SAVEPOINT sp_lm_mi")
+                            cur.execute(
+                                "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE folio_os = %s",
+                                (True, it_i.get("intervalos_json"), fol),
+                            )
+                            cur.execute("RELEASE SAVEPOINT sp_lm_mi")
+                        except Exception:
+                            try:
+                                cur.execute("ROLLBACK TO SAVEPOINT sp_lm_mi")
+                            except Exception:
+                                pass
 
                 if not es_ent:
                     for p_u in unique_prefixes:
@@ -6840,6 +6952,19 @@ class BatchGeneratorWidget(QWidget):
                     )
                     folios_out.append(fol)
                     ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+                    if p_i != "RMA" and bool(it_i.get("es_multi_intervalo")):
+                        try:
+                            cur.execute("SAVEPOINT sp_lm_mi")
+                            cur.execute(
+                                "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE folio_os = %s",
+                                (True, it_i.get("intervalos_json"), fol),
+                            )
+                            cur.execute("RELEASE SAVEPOINT sp_lm_mi")
+                        except Exception:
+                            try:
+                                cur.execute("ROLLBACK TO SAVEPOINT sp_lm_mi")
+                            except Exception:
+                                pass
 
                 if not es_ent:
                     for p_u in unique_prefixes:
@@ -7035,6 +7160,13 @@ class BatchGeneratorWidget(QWidget):
                         datos_eq["usa_sustitucion"]      = aplica_sustitucion
                         datos_eq["es_enlace_sustitucion"] = aplica_sustitucion
                         datos_eq["es_sustitucion"]       = aplica_sustitucion
+                        datos_eq["es_multi_intervalo"]   = bool(datos_eq.get("es_multi_intervalo"))
+                        datos_eq["intervalos"]           = list(datos_eq.get("intervalos") or [])
+                        datos_eq["intervalos_json"]      = (
+                            datos_eq.get("intervalos_json")
+                            if datos_eq["es_multi_intervalo"]
+                            else None
+                        )
 
                         from services.metrology import limpiar_numero_regulatorio as _limp_reg
                         _num_cca_eq = _limp_reg(datos_eq.get("numero_cca") or datos_eq.get("cca") or datos.get("numero_cca")) or None
@@ -7289,6 +7421,27 @@ class BatchGeneratorWidget(QWidget):
                                         )
                                     except Exception:
                                         pass
+                            try:
+                                cur.execute("SAVEPOINT sp_os_mi")
+                                cur.execute(
+                                    """
+                                    UPDATE ordenes_servicio
+                                    SET es_multi_intervalo = %s,
+                                        intervalos_json = %s
+                                    WHERE folio_os = %s
+                                    """,
+                                    (
+                                        bool(datos_eq.get("es_multi_intervalo")),
+                                        datos_eq.get("intervalos_json"),
+                                        folio,
+                                    ),
+                                )
+                                cur.execute("RELEASE SAVEPOINT sp_os_mi")
+                            except Exception:
+                                try:
+                                    cur.execute("ROLLBACK TO SAVEPOINT sp_os_mi")
+                                except Exception:
+                                    pass
                         except Exception as _exc_enl:
                             logger.debug("[RESERVAR] Columnas extendidas de enlaces omitidas: %s", _exc_enl)
 
@@ -7532,6 +7685,19 @@ class BatchGeneratorWidget(QWidget):
                     )
                     folios_out.append(fol)
                     ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
+                    if p_i != "RMA" and bool(it_i.get("es_multi_intervalo")):
+                        try:
+                            cur.execute("SAVEPOINT sp_lm_mi")
+                            cur.execute(
+                                "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE folio_os = %s",
+                                (True, it_i.get("intervalos_json"), fol),
+                            )
+                            cur.execute("RELEASE SAVEPOINT sp_lm_mi")
+                        except Exception:
+                            try:
+                                cur.execute("ROLLBACK TO SAVEPOINT sp_lm_mi")
+                            except Exception:
+                                pass
 
                 if not es_ent:
                     for p_u in unique_prefixes:

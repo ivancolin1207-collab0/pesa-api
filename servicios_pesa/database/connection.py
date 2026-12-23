@@ -282,6 +282,9 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS cantidad_celdas INTEGER DEFAULT 1;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS celdas_json TEXT;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS orden_en_lote INTEGER;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT;",
+            "DO $$ BEGIN ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
             "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_tipo_documento;",
             "ALTER TABLE control_folios ALTER COLUMN tipo_folio TYPE VARCHAR(16);",
             "ALTER TABLE control_folios DROP CONSTRAINT IF EXISTS chk_tipo_folio;",
@@ -322,8 +325,10 @@ class DatabasePool:
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='es_entrenamiento')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='cca_revisado')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='vendedor_solicitante')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='intervalos_json')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='cat_tecnicos' AND column_name='acceso_dashboard_cca')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='intervalos_json')
                             AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL
                             AND to_regclass('public.kpi_global_areas') IS NOT NULL
                             AND to_regclass('public.vendedores_solicitantes') IS NOT NULL

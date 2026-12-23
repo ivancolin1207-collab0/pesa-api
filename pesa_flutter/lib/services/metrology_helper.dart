@@ -1039,6 +1039,225 @@ String formatearInfoEnvioCorreoLote(List<Map<String, dynamic>> items) {
   return base;
 }
 
+// ============================================================================
+// SOPORTE METROLÓGICO MULTI-INTERVALO (OIML R 76 / NOM-010-SCFI)
+// ============================================================================
+
+double? _toDoubleIv(dynamic v) {
+  if (v == null) return null;
+  if (v is num) {
+    final d = v.toDouble();
+    return d.isFinite ? d : null;
+  }
+  final s = v.toString().trim().replaceAll(',', '.');
+  if (s.isEmpty) return null;
+  final m = RegExp(r'[+-]?\d+(?:\.\d+)?').firstMatch(s);
+  if (m == null) return null;
+  final d = double.tryParse(m.group(0)!);
+  return (d != null && d.isFinite) ? d : null;
+}
+
+String _fmtNumCleanIv(double v) {
+  final fixed = v.toStringAsFixed(6).replaceAll(RegExp(r'\.?0+$'), '');
+  return fixed == '-0' ? '0' : fixed;
+}
+
+/// Parsea una lista JSON o List<Map> de intervalos [{desde, hasta, d}, ...]
+/// ordenada por (`desde`, `hasta`).
+List<Map<String, double>> parseIntervalosLista(dynamic raw) {
+  if (raw == null) return [];
+  dynamic src = raw;
+  if (src is String) {
+    final trimmed = src.trim();
+    if (trimmed.isEmpty || trimmed == 'null' || trimmed == '[]') return [];
+    try {
+      src = jsonDecode(trimmed);
+    } catch (_) {
+      return [];
+    }
+  }
+  if (src is! List) return [];
+  final out = <Map<String, double>>[];
+  for (final item in src) {
+    if (item is! Map) continue;
+    final desde = _toDoubleIv(item['desde'] ?? item['inicio'] ?? item['min'] ?? item['lim_inf'] ?? item['de']);
+    final hasta = _toDoubleIv(item['hasta'] ?? item['fin'] ?? item['max'] ?? item['lim_sup'] ?? item['a']);
+    final dVal  = _toDoubleIv(item['d'] ?? item['division'] ?? item['division_minima'] ?? item['div_min'] ?? item['e']);
+    if (desde == null || hasta == null || dVal == null) continue;
+    out.add(<String, double>{
+      'desde': double.parse(desde.toStringAsFixed(9)),
+      'hasta': double.parse(hasta.toStringAsFixed(9)),
+      'd':     double.parse(dVal.toStringAsFixed(9)),
+    });
+  }
+  out.sort((a, b) {
+    final c1 = (a['desde'] ?? 0).compareTo(b['desde'] ?? 0);
+    return c1 != 0 ? c1 : (a['hasta'] ?? 0).compareTo(b['hasta'] ?? 0);
+  });
+  return out;
+}
+
+/// Valida y normaliza intervalos encadenados NOM-010:
+/// - Si `esMultiIntervalo == false`: retorna lista vacía válida (single-interval).
+/// - Si `esMultiIntervalo == true`: exige 2..6 intervalos continuos (`desde_0 == 0`,
+///   `desde_i == hasta_{i-1}`, `hasta_i > desde_i`, `d_i > 0`, `d_i > d_{i-1}`).
+Map<String, dynamic> normalizarIntervalos({
+  required bool esMultiIntervalo,
+  required dynamic intervalos,
+  double? capacidadMax,
+  double? divisionMin,
+  bool strict = false,
+}) {
+  if (!esMultiIntervalo) {
+    return <String, dynamic>{
+      'es_multi_intervalo': false,
+      'intervalos': <Map<String, double>>[],
+      'intervalos_json': null,
+      'capacidad_max': capacidadMax,
+      'division_min': divisionMin,
+      'es_valido': true,
+      'error': null,
+    };
+  }
+
+  final parsed = parseIntervalosLista(intervalos);
+  String? errorMsg;
+  const double tol = 1e-9;
+
+  if (parsed.length < 2) {
+    errorMsg = 'Captura al menos 2 intervalos encadenados para una báscula multi-intervalo.';
+  } else if (parsed.length > 6) {
+    errorMsg = 'Se permiten como máximo 6 intervalos por instrumento.';
+  } else {
+    for (int i = 0; i < parsed.length; i++) {
+      final desde = parsed[i]['desde']!;
+      final hasta = parsed[i]['hasta']!;
+      final dVal  = parsed[i]['d']!;
+      if (i == 0 && desde.abs() > tol) {
+        errorMsg = 'El primer intervalo debe iniciar en 0.';
+        break;
+      }
+      if (hasta <= desde + tol) {
+        errorMsg = 'En el intervalo ${i + 1}, "Hasta" debe ser mayor que "Desde".';
+        break;
+      }
+      if (dVal <= 0) {
+        errorMsg = 'La división d del intervalo ${i + 1} debe ser mayor que 0.';
+        break;
+      }
+      if (i > 0) {
+        final prevHasta = parsed[i - 1]['hasta']!;
+        final prevD     = parsed[i - 1]['d']!;
+        if ((desde - prevHasta).abs() > tol) {
+          errorMsg = 'El intervalo ${i + 1} debe iniciar en ${_fmtNumCleanIv(prevHasta)} para ser continuo.';
+          break;
+        }
+        if (dVal <= prevD + tol) {
+          errorMsg = 'La división d del intervalo ${i + 1} debe ser estrictamente mayor que ${_fmtNumCleanIv(prevD)}.';
+          break;
+        }
+      }
+    }
+  }
+
+  if (errorMsg != null) {
+    if (strict) throw FormatException(errorMsg);
+    return <String, dynamic>{
+      'es_multi_intervalo': true,
+      'intervalos': parsed,
+      'intervalos_json': null,
+      'capacidad_max': capacidadMax,
+      'division_min': divisionMin,
+      'es_valido': false,
+      'error': errorMsg,
+    };
+  }
+
+  final cleanList = parsed
+      .map((iv) => <String, double>{
+            'desde': iv['desde']!,
+            'hasta': iv['hasta']!,
+            'd':     iv['d']!,
+          })
+      .toList();
+
+  return <String, dynamic>{
+    'es_multi_intervalo': true,
+    'intervalos': cleanList,
+    'intervalos_json': jsonEncode(cleanList),
+    'capacidad_max': cleanList.last['hasta']!,
+    'division_min': cleanList.first['d']!,
+    'es_valido': true,
+    'error': null,
+  };
+}
+
+/// Retorna la división `d` aplicable para una carga dada en modo multi-intervalo.
+/// Frontera NOM-010/OIML: si `carga == hasta_i`, pertenece al intervalo inferior `i` (`carga <= hasta_i`).
+double? obtenerDParaCarga(
+  double? carga,
+  List<Map<String, double>>? intervalos, {
+  double? dDefault,
+}) {
+  if (intervalos == null || intervalos.isEmpty) return dDefault;
+  if (carga == null) return intervalos.first['d'] ?? dDefault;
+  final c = carga.abs();
+  const double tol = 1e-9;
+  for (final iv in intervalos) {
+    final hasta = iv['hasta'] ?? 0;
+    if (c <= hasta + tol) {
+      return iv['d'] ?? dDefault;
+    }
+  }
+  return intervalos.last['d'] ?? dDefault;
+}
+
+/// Formatea un resumen legible: "0–30 kg: d=0.001 · 30–60 kg: d=0.002 · 60–100 kg: d=0.005".
+String formatearResumenIntervalos(
+  dynamic intervalos, {
+  String unidad = 'kg',
+  bool compacto = false,
+}) {
+  final list = parseIntervalosLista(intervalos);
+  if (list.isEmpty) return '';
+  final u = unidad.trim().isNotEmpty ? unidad.trim() : 'kg';
+  final parts = <String>[];
+  for (final iv in list) {
+    final desdeS = _fmtNumCleanIv(iv['desde']!);
+    final hastaS = _fmtNumCleanIv(iv['hasta']!);
+    final dS     = _fmtNumCleanIv(iv['d']!);
+    if (compacto) {
+      parts.add('$desdeS–$hastaS: $dS $u');
+    } else {
+      parts.add('$desdeS–$hastaS $u: d=$dS $u');
+    }
+  }
+  return parts.join(' · ');
+}
+
+bool _parseMultiBool(dynamic v) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  final s = (v ?? '').toString().trim().toLowerCase();
+  return s == 'true' || s == '1' || s == 'si' || s == 'sí' || s == 'yes';
+}
+
+/// Extrae `(esMulti, intervalos)` inspeccionando claves raíz y JSONs anidados.
+({bool esMulti, List<Map<String, double>> intervalos}) extraerIntervalosDeMapa(
+  Map<String, dynamic> src,
+) {
+  final dt = _extraerMapaDatosTecnicos(src);
+  final rawFlag = src['es_multi_intervalo'] ?? dt['es_multi_intervalo'];
+  final rawList = src['intervalos'] ??
+      src['intervalos_json'] ??
+      dt['intervalos'] ??
+      dt['intervalos_json'];
+  final ivs = parseIntervalosLista(rawList);
+  final bool flag = rawFlag != null ? _parseMultiBool(rawFlag) : ivs.length >= 2;
+  return (esMulti: flag, intervalos: flag ? ivs : <Map<String, double>>[]);
+}
+
+
 
 
 

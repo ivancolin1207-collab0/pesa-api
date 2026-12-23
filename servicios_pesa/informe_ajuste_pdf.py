@@ -35,6 +35,9 @@ from nom010_engine import (
     clasificar_instrumento_nom010,
     evaluar_mediciones_nom010,
     formatear_lectura_d,
+    formatear_resumen_intervalos,
+    obtener_d_para_carga,
+    parse_intervalos_lista,
 )
 try:
     from services.os_pdf_generator import es_linealidad_sustitucion
@@ -821,6 +824,8 @@ def _evaluar_lista_subprueba(
     unidad: str,
     *,
     es_repetibilidad: bool = False,
+    es_multi_intervalo: bool = False,
+    intervalos: Any = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Normaliza filas de Repetibilidad o Excentricidad y calcula métricas resumen."""
     if not rows:
@@ -831,6 +836,8 @@ def _evaluar_lista_subprueba(
         puntos=rows,
         unidad_carga=unidad,
         unidad_division=unidad,
+        es_multi_intervalo=es_multi_intervalo,
+        intervalos=intervalos,
     )
     pts = eval_out["puntos"]
     lects_fin: List[float] = []
@@ -1059,11 +1066,38 @@ def filtrar_puntos_linealidad_medidos(puntos: List[Dict[str, Any]]) -> List[Dict
     return filtrados
 
 
-def _build_emt_step_segments(clase: str, e_load: float, x_max: float) -> List[Tuple[float, float, float]]:
+def _build_emt_step_segments(
+    clase: str,
+    e_load: float,
+    x_max: float,
+    tramos_emt: Optional[List[Dict[str, Any]]] = None,
+) -> List[Tuple[float, float, float]]:
     """Devuelve lista de segmentos `(x_ini, x_fin, emt_abs)` escalonados NOM-010 en servicio."""
-    tramos_def = _TRAMOS_NOM010.get(str(clase or "III").upper()) or _TRAMOS_NOM010["III"]
     e_val = max(float(e_load or 1.0), 1e-9)
     lim_x = max(float(x_max or 1.0), e_val)
+    if tramos_emt:
+        segs_custom: List[Tuple[float, float, float]] = []
+        for tr in tramos_emt:
+            emt_v = _parse_real_num(tr.get("emt_valor"))
+            if emt_v is None:
+                continue
+            d_v = _parse_real_num(tr.get("desde_carga"))
+            h_v = _parse_real_num(tr.get("hasta_carga"))
+            x0 = max(0.0, float(d_v if d_v is not None else 0.0))
+            x1 = min(lim_x, float(h_v if h_v is not None else lim_x))
+            if segs_custom and x0 < segs_custom[-1][1]:
+                x0 = segs_custom[-1][1]
+            if x1 > x0 + 1e-12:
+                segs_custom.append((x0, x1, float(emt_v)))
+            if x1 >= lim_x - 1e-12:
+                break
+        if segs_custom:
+            if segs_custom[-1][1] < lim_x - 1e-12:
+                last_y = segs_custom[-1][2]
+                segs_custom.append((segs_custom[-1][1], lim_x, last_y))
+            return segs_custom
+
+    tramos_def = _TRAMOS_NOM010.get(str(clase or "III").upper()) or _TRAMOS_NOM010["III"]
     segs: List[Tuple[float, float, float]] = []
     prev_x = 0.0
     for max_e, mult, _desc in tramos_def:
@@ -1185,6 +1219,8 @@ def _draw_grafica_error_linealidad(
     e_en_unidad_carga: float,
     unidad_med: str,
     usa_sustitucion: bool = False,
+    tramos_emt: Optional[List[Dict[str, Any]]] = None,
+    es_multi_intervalo: bool = False,
 ) -> float:
     """Dibuja gráfica vectorial nativa (reportlab.graphics.shapes) de Error de Linealidad vs ±EMT."""
     box_h = max(56.0, float(box_h))
@@ -1266,7 +1302,11 @@ def _draw_grafica_error_linealidad(
     u_lbl = _clean_pdf_txt(unidad_med or "kg", "kg")
     e_load = float(e_en_unidad_carga or _parse_real_num(div_e) or 1.0)
     d_fmt = _fmt_d(e_load, div_e, sep_miles=True)
-    y_axis_title = f"Error ({u_lbl}) \u00b7 d = {d_fmt} {u_lbl}"
+    y_axis_title = (
+        f"Error ({u_lbl}) \u00b7 Multi-intervalo (d min = {d_fmt} {u_lbl})"
+        if es_multi_intervalo
+        else f"Error ({u_lbl}) \u00b7 d = {d_fmt} {u_lbl}"
+    )
 
     pts_valid = [pt for pt in (puntos or []) if _parse_real_num(pt.get("carga_conocida")) is not None]
     xs_all = [float(_parse_real_num(pt.get("carga_conocida")) or 0.0) for pt in pts_valid]
@@ -1324,7 +1364,7 @@ def _draw_grafica_error_linealidad(
             if ef is not None:
                 pts_fin.append((xv, ef))
 
-    emt_segs = _build_emt_step_segments(clase, e_load, x_max)
+    emt_segs = _build_emt_step_segments(clase, e_load, x_max, tramos_emt=tramos_emt)
     max_emt = max((seg[2] for seg in emt_segs), default=e_load)
     if usa_sustitucion:
         escala = calcular_escala_y_por_division(
@@ -1603,17 +1643,30 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Normalizar clasificación NOM-010 y evaluación (siempre recalcular tramos continuos)
     unidad_med = _clean_pdf_txt(datos.get("unidad_medida") or "kg", "kg")
-    cap_max = datos.get("capacidad_maxima") or 0
-    div_e = datos.get("division_e") or datos.get("division_minima") or 1
+    raw_ivs = datos.get("intervalos") if datos.get("intervalos") is not None else datos.get("intervalos_json")
+    parsed_iv = parse_intervalos_lista(raw_ivs)
+    es_mi = bool(datos.get("es_multi_intervalo")) and len(parsed_iv) >= 2
+    cap_max = (parsed_iv[-1]["hasta"] if (es_mi and parsed_iv) else None) or datos.get("capacidad_maxima") or 0
+    div_e = (parsed_iv[0]["d"] if (es_mi and parsed_iv) else None) or datos.get("division_e") or datos.get("division_minima") or 1
     nom_info = clasificar_instrumento_nom010(
         capacidad_maxima=cap_max,
         division_e=div_e,
         unidad_capacidad=unidad_med,
         unidad_division=unidad_med,
         clase_forzada=datos.get("clase_exactitud"),
+        es_multi_intervalo=es_mi,
+        intervalos=parsed_iv if es_mi else None,
     )
     clase = nom_info["clase"]
     tramos = nom_info["tramos"]
+    es_mi = bool(nom_info.get("es_multi_intervalo"))
+    parsed_iv = list(nom_info.get("intervalos") or [])
+
+    def _d_para_pt(pt: Optional[Dict[str, Any]]) -> Any:
+        if es_mi and parsed_iv and isinstance(pt, dict):
+            c_pt = pt.get("carga_conocida") if pt.get("carga_conocida") is not None else pt.get("agua_pesas")
+            return obtener_d_para_carga(c_pt, parsed_iv, div_e)
+        return div_e
 
     mediciones_raw = filtrar_puntos_linealidad_medidos(datos.get("mediciones") or [])
     eval_res = evaluar_mediciones_nom010(
@@ -1622,6 +1675,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         puntos=mediciones_raw,
         unidad_carga=unidad_med,
         unidad_division=unidad_med,
+        es_multi_intervalo=es_mi,
+        intervalos=parsed_iv if es_mi else None,
     )
     puntos = eval_res["puntos"]
     usa_sust = es_linealidad_sustitucion(datos, mediciones_raw) or any(
@@ -1650,15 +1705,18 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         "material": "",
     }]
     n_pat = len(pat_src)
-    compact_p1 = n_pat >= 4
-    sec_bar_h = 14.5 if compact_p1 else 15.0
-    sec_bar_after = 2.8 if compact_p1 else 3.2
-    sec_gap = 6.5 if compact_p1 else 7.5
-    kv_v_pad = 3.0 if compact_p1 else 3.5
-    kv_min_h = 23.5 if compact_p1 else 25.5
-    kv_lead = 9.6 if compact_p1 else 10.4
-    emt_hdr_h = 14.5 if compact_p1 else 15.0
-    emt_row_h = 14.5 if compact_p1 else 15.5
+    n_tramos = max(1, len(tramos))
+    compact_p1 = n_pat >= 4 or n_tramos >= 7
+    sec_bar_h = 13.5 if n_tramos >= 10 else (14.5 if compact_p1 else 15.0)
+    sec_bar_after = 2.2 if n_tramos >= 10 else (2.8 if compact_p1 else 3.2)
+    sec_gap = 4.2 if n_tramos >= 10 else (6.0 if compact_p1 else 7.5)
+    kv_v_pad = 2.6 if n_tramos >= 10 else (3.0 if compact_p1 else 3.5)
+    kv_min_h = 21.5 if n_tramos >= 10 else (23.5 if compact_p1 else 25.5)
+    kv_lead = 9.0 if n_tramos >= 10 else (9.6 if compact_p1 else 10.4)
+    emt_hdr_h = 12.0 if n_tramos >= 10 else (13.8 if compact_p1 else 15.0)
+    emt_row_h = max(8.8, min(14.5, 165.0 / float(n_tramos))) if n_tramos > 4 else (14.5 if compact_p1 else 15.5)
+    emt_hdr_fs = 6.6 if n_tramos >= 12 else (7.1 if compact_p1 else FONT_TABLE_HEADER[1])
+    emt_cell_fs = 6.4 if n_tramos >= 12 else (7.1 if n_tramos >= 7 else FONT_TABLE_CELL[1])
 
     # Sección 1: Cliente y Servicio
     y = _draw_section_bar(c, margin, y, usable_w, "1. DATOS DEL CLIENTE Y SERVICIO", bar_h=sec_bar_h, after_gap=sec_bar_after)
@@ -1706,9 +1764,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                 ("Tipo de Instrumento", _clean_pdf_txt(_resolver_tipo_instrumento_limpio(datos)), None),
             ],
             [
-                ("Capacidad Máxima (Máx)", _fmt_num(cap_max, unidad_med), None),
-                ("División de Verificación (e)", _fmt_num(div_e, unidad_med), None),
-                ("Clase de Exactitud (NOM-010)", _clean_pdf_txt(nom_info["clase_etiqueta"]), None),
+                ("Capacidad Máxima (Máx)", f"{_fmt_num(nom_info['capacidad_maxima'], unidad_med)} (Multi-intervalo)" if es_mi else _fmt_num(cap_max, unidad_med), 0.30 if es_mi else None),
+                ("Intervalos de Verificación (e1..ek)" if es_mi else "División de Verificación (e)", formatear_resumen_intervalos(parsed_iv, unidad=unidad_med, compacto=False) if es_mi else _fmt_num(div_e, unidad_med), 0.44 if es_mi else None),
+                ("Clase de Exactitud (NOM-010)", _clean_pdf_txt(nom_info["clase_etiqueta"]), 0.26 if es_mi else None),
             ],
         ],
         min_row_h=kv_min_h,
@@ -1726,30 +1784,56 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     )
     c.setFillColor(FONT_NOTE_SMALL[2])
     c.setFont(FONT_NOTE_SMALL[0], FONT_NOTE_SMALL[1])
-    c.drawString(
-        margin + 3.0,
-        y - 7.5,
-        f"En servicio se aplica el doble de verificación inicial (Tabla 4, NOM-010-SCFI-1994) para Clase {nom_info['clase_etiqueta']}: ±1 e, ±2 e y ±3 e.",
-    )
-    y -= 12.0
-
-    emt_cols = [0.44 * usable_w, 0.24 * usable_w, 0.32 * usable_w]
-    emt_headers = ["Rango de Carga", "EMT (± e)", "EMT Equivalente"]
-    emt_rows_tbl = [
-        [
-            (_clean_pdf_txt(tr.get("rango_carga")), FONT_TABLE_CELL[2], FONT_REGULAR),
-            (_clean_pdf_txt(tr.get("emt_label")), FONT_TABLE_CELL[2], FONT_REGULAR),
-            (_clean_pdf_txt(tr.get("emt_texto")), FONT_TABLE_CELL[2], FONT_REGULAR),
+    if es_mi:
+        c.drawString(
+            margin + 3.0,
+            y - 7.5,
+            f"En servicio se aplica el doble de verificación inicial (Tabla 4, NOM-010-SCFI-1994) para Clase {nom_info['clase_etiqueta']} por intervalo (e1..e{len(parsed_iv)}).",
+        )
+        y -= 11.0
+        emt_cols = [0.14 * usable_w, 0.40 * usable_w, 0.20 * usable_w, 0.26 * usable_w]
+        emt_headers = ["Intervalo", "Rango de Carga", "EMT (± e)", "EMT Equivalente"]
+        emt_rows_tbl = [
+            [
+                (_clean_pdf_txt(tr.get("intervalo_label_pdf") or tr.get("intervalo_label") or f"e{tr.get('intervalo_idx', 1)}"), FONT_TABLE_CELL[2], FONT_BOLD),
+                (_clean_pdf_txt(tr.get("rango_carga")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_clean_pdf_txt(tr.get("emt_label_pdf") or tr.get("emt_label")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_clean_pdf_txt(tr.get("emt_texto")), FONT_TABLE_CELL[2], FONT_REGULAR),
+            ]
+            for tr in tramos
         ]
-        for tr in tramos[:3]
-    ]
-    y = _draw_table_block(
-        c, margin, y, emt_cols, emt_headers, emt_rows_tbl,
-        hdr_h=emt_hdr_h,
-        row_h=emt_row_h,
-        hdr_font_size=FONT_TABLE_HEADER[1],
-        cell_font_size=FONT_TABLE_CELL[1],
-    )
+        y = _draw_table_block(
+            c, margin, y, emt_cols, emt_headers, emt_rows_tbl,
+            hdr_h=emt_hdr_h,
+            row_h=emt_row_h,
+            hdr_font_size=emt_hdr_fs,
+            cell_font_size=emt_cell_fs,
+        )
+    else:
+        c.drawString(
+            margin + 3.0,
+            y - 7.5,
+            f"En servicio se aplica el doble de verificación inicial (Tabla 4, NOM-010-SCFI-1994) para Clase {nom_info['clase_etiqueta']}: ±1 e, ±2 e y ±3 e.",
+        )
+        y -= 12.0
+
+        emt_cols = [0.44 * usable_w, 0.24 * usable_w, 0.32 * usable_w]
+        emt_headers = ["Rango de Carga", "EMT (± e)", "EMT Equivalente"]
+        emt_rows_tbl = [
+            [
+                (_clean_pdf_txt(tr.get("rango_carga")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_clean_pdf_txt(tr.get("emt_label")), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_clean_pdf_txt(tr.get("emt_texto")), FONT_TABLE_CELL[2], FONT_REGULAR),
+            ]
+            for tr in tramos[:3]
+        ]
+        y = _draw_table_block(
+            c, margin, y, emt_cols, emt_headers, emt_rows_tbl,
+            hdr_h=emt_hdr_h,
+            row_h=emt_row_h,
+            hdr_font_size=FONT_TABLE_HEADER[1],
+            cell_font_size=FONT_TABLE_CELL[1],
+        )
     y -= sec_gap
 
     # Sección 4: Patrones de Referencia y Trazabilidad (multi-patrón con wrapping real y densidad adaptativa)
@@ -1904,6 +1988,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         e_en_unidad_carga=float(nom_info.get("e_en_unidad_carga") or _parse_real_num(div_e) or 1.0),
         unidad_med=unidad_med,
         usa_sustitucion=usa_sust,
+        tramos_emt=tramos,
+        es_multi_intervalo=es_mi,
     )
 
     # Sección 5: Firmas abiertas minimalistas (SIN contornos ni textos duplicados)
@@ -2055,7 +2141,7 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         [[
             ("Cliente", _clean_pdf_txt(datos.get("cliente_nombre")), 0.38),
             ("Instrumento / Serie", inst_full, 0.34),
-            ("Clase NOM-010 / División e", f"{nom_info['clase_etiqueta']}  |  e = {_fmt_num(div_e, unidad_med)}", 0.28),
+            ("Clase NOM-010 / División e", f"{nom_info['clase_etiqueta']}  |  Multi-intervalo ({len(parsed_iv)})" if es_mi else f"{nom_info['clase_etiqueta']}  |  e = {_fmt_num(div_e, unidad_med)}", 0.28),
         ]],
         min_row_h=24.5,
         v_pad_pt=3.4,
@@ -2065,7 +2151,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
 
     # Preparar datos de Repetibilidad, Excentricidad y Linealidad
     rep_pts, rep_stats = _evaluar_lista_subprueba(
-        datos.get("repetibilidad") or [], clase, div_e, unidad_med, es_repetibilidad=True
+        datos.get("repetibilidad") or [], clase, div_e, unidad_med,
+        es_repetibilidad=True, es_multi_intervalo=es_mi, intervalos=parsed_iv if es_mi else None,
     )
     exc_raw = datos.get("excentricidad") or []
     aplica_exc_flag = datos.get("aplica_excentricidad")
@@ -2077,7 +2164,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             aplica_exc = False
 
     exc_pts, exc_stats = _evaluar_lista_subprueba(
-        exc_raw if aplica_exc else [], clase, div_e, unidad_med, es_repetibilidad=False
+        exc_raw if aplica_exc else [], clase, div_e, unidad_med,
+        es_repetibilidad=False, es_multi_intervalo=es_mi, intervalos=parsed_iv if es_mi else None,
     )
 
     # Precalcular altura real de Observaciones y calcular altura de filas conservando 7.5/7.8 pt
@@ -2142,14 +2230,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     if rep_pts:
         rep_tbl_rows: List[List[Tuple[str, Any, str]]] = []
         for idx_r, pt in enumerate(rep_pts[:6], start=1):
-            emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+            d_pt = _d_para_pt(pt)
+            emt_t = f"±{_fmt_d(pt.get('emt_valor'), d_pt, unidad_med)}" if pt.get("emt_valor") is not None else "-"
             rep_tbl_rows.append([
                 (str(pt.get("punto") or idx_r), FONT_TABLE_CELL[2], FONT_REGULAR),
                 (_fmt_num(pt.get("carga_conocida"), sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_inicial"), d_pt, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_inicial"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("indicacion_final"), d_pt, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                (_fmt_d(pt.get("error_final"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
                 (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
             ])
         y = _draw_table_block(
@@ -2164,15 +2253,16 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         )
 
     y -= 2.5
+    d_rep_sum = _d_para_pt(rep_pts[0]) if rep_pts else div_e
     y = _draw_summary_bar(
         c,
         margin,
         y,
         usable_w,
         [
-            ("Error máx. inicial", _fmt_d(rep_stats["max_err_inicial"], div_e, unidad_med)),
-            ("Error máx. final", _fmt_d(rep_stats["max_err_final"], div_e, unidad_med)),
-            ("Diferencia máx. entre lecturas (repetibilidad)", _fmt_d(rep_stats["max_diff"], div_e, unidad_med)),
+            ("Error máx. inicial", _fmt_d(rep_stats["max_err_inicial"], d_rep_sum, unidad_med)),
+            ("Error máx. final", _fmt_d(rep_stats["max_err_final"], d_rep_sum, unidad_med)),
+            ("Diferencia máx. entre lecturas (repetibilidad)", _fmt_d(rep_stats["max_diff"], d_rep_sum, unidad_med)),
         ],
         pad_v=5.0,
         pad_h=8.0,
@@ -2200,14 +2290,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         if exc_pts:
             exc_tbl_rows: List[List[Tuple[str, Any, str]]] = []
             for idx_e, pt in enumerate(exc_pts[:8], start=1):
-                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e)}" if pt.get("emt_valor") is not None else "-"
+                d_pt = _d_para_pt(pt)
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), d_pt)}" if pt.get("emt_valor") is not None else "-"
                 exc_tbl_rows.append([
                     (_clean_pdf_txt(pt.get("posicion") or pt.get("punto") or idx_e), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_num(pt.get("carga_conocida"), sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("indicacion_inicial"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("indicacion_final"), div_e, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_inicial"), d_pt, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_inicial"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), d_pt, sep_miles=True), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_final"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
                 ])
             end_left_y = _draw_table_block(
@@ -2222,14 +2313,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
             )
 
         end_left_y -= 2.5
+        d_exc_sum = _d_para_pt(exc_pts[0]) if exc_pts else div_e
         end_left_y = _draw_summary_bar(
             c,
             margin,
             end_left_y,
             left_w,
             [
-                ("Error máx. inicial", _fmt_d(exc_stats["max_err_inicial"], div_e, unidad_med)),
-                ("Error máx. final", _fmt_d(exc_stats["max_err_final"], div_e, unidad_med)),
+                ("Error máx. inicial", _fmt_d(exc_stats["max_err_inicial"], d_exc_sum, unidad_med)),
+                ("Error máx. final", _fmt_d(exc_stats["max_err_final"], d_exc_sum, unidad_med)),
             ],
             pad_v=5.0,
             pad_h=8.0,
@@ -2330,7 +2422,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         if puntos:
             sust_rows: List[List[Tuple[str, Any, str]]] = []
             for idx_s, pt in enumerate(puntos[:18], start=1):
-                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+                d_pt = _d_para_pt(pt)
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), d_pt, unidad_med)}" if pt.get("emt_valor") is not None else "-"
                 err_cell_s = (
                     pt.get("error_final")
                     if pt.get("error_final") is not None
@@ -2341,9 +2434,9 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                     (_fmt_num(pt.get("pesas") if pt.get("pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_num(pt.get("agua")), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_num(pt.get("agua_pesas") if pt.get("agua_pesas") is not None else pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("regreso"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(err_cell_s, div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("regreso"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(err_cell_s, d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
                 ])
             y = _draw_table_block(
@@ -2369,14 +2462,15 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
         if puntos:
             lin_rows: List[List[Tuple[str, Any, str]]] = []
             for idx_pt, pt in enumerate(puntos[:18], start=1):
-                emt_t = f"±{_fmt_d(pt.get('emt_valor'), div_e, unidad_med)}" if pt.get("emt_valor") is not None else "-"
+                d_pt = _d_para_pt(pt)
+                emt_t = f"±{_fmt_d(pt.get('emt_valor'), d_pt, unidad_med)}" if pt.get("emt_valor") is not None else "-"
                 lin_rows.append([
                     (str(pt.get("punto") or idx_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (_fmt_num(pt.get("carga_conocida")), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("indicacion_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("error_inicial"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("indicacion_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
-                    (_fmt_d(pt.get("error_final"), div_e), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_inicial"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_inicial"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("indicacion_final"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
+                    (_fmt_d(pt.get("error_final"), d_pt), FONT_TABLE_CELL[2], FONT_REGULAR),
                     (emt_t, FONT_TABLE_CELL[2], FONT_REGULAR),
                 ])
             y = _draw_table_block(
@@ -2394,6 +2488,8 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
     y -= 2.5
     if usa_sust:
         err_mags_sust: List[float] = []
+        d_sust_sum = div_e
+        max_sust_seen = -1.0
         for pt in puntos:
             err_pt = _parse_real_num(pt.get("error_final"))
             if err_pt is None:
@@ -2402,18 +2498,35 @@ def generar_pdf_informe_ajuste(datos: Dict[str, Any], output_path: Optional[str]
                 )
             if err_pt is not None:
                 err_mags_sust.append(abs(err_pt))
+                if abs(err_pt) >= max_sust_seen:
+                    max_sust_seen = abs(err_pt)
+                    d_sust_sum = _d_para_pt(pt)
         max_err_sust = max(
             err_mags_sust,
             default=float(eval_res.get("max_error_final") or eval_res.get("max_error_inicial") or 0.0),
         )
         lin_summary_items = [
-            ("Error máximo encontrado", _fmt_d(max_err_sust, div_e, unidad_med)),
+            ("Error máximo encontrado", _fmt_d(max_err_sust, d_sust_sum, unidad_med)),
             ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
         ]
     else:
+        d_ini_sum = div_e
+        d_fin_sum = div_e
+        if puntos:
+            max_i_abs = -1.0
+            max_f_abs = -1.0
+            for pt in puntos:
+                ei_v = _parse_real_num(pt.get("error_inicial"))
+                ef_v = _parse_real_num(pt.get("error_final"))
+                if ei_v is not None and abs(ei_v) >= max_i_abs:
+                    max_i_abs = abs(ei_v)
+                    d_ini_sum = _d_para_pt(pt)
+                if ef_v is not None and abs(ef_v) >= max_f_abs:
+                    max_f_abs = abs(ef_v)
+                    d_fin_sum = _d_para_pt(pt)
         lin_summary_items = [
-            ("Error máx. inicial (antes)", _fmt_d(eval_res["max_error_inicial"], div_e, unidad_med)),
-            ("Error máx. final (después)", _fmt_d(eval_res["max_error_final"], div_e, unidad_med)),
+            ("Error máx. inicial (antes)", _fmt_d(eval_res["max_error_inicial"], d_ini_sum, unidad_med)),
+            ("Error máx. final (después)", _fmt_d(eval_res["max_error_final"], d_fin_sum, unidad_med)),
             ("Referencia normativa", "Errores Máximos Tolerados de acuerdo a la NOM-010-SCFI-1994"),
         ]
     y = _draw_summary_bar(

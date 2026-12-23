@@ -15,6 +15,8 @@ class ExcentricidadTable extends StatefulWidget {
   final ValueChanged<List<Map<String, dynamic>>> onChanged;
   /// División mínima en kg — controla decimales y validación de múltiplos
   final double? divMin;
+  /// Intervalos encadenados cuando es báscula multi-intervalo
+  final List<Map<String, double>>? intervalos;
   /// Tipo de geometría: 'circular', 'camionera', o 'plataforma' (rectangular/cuadrada)
   final String? geometria;
   /// Tipo de instrumento para inferencia adicional si la geometría no está definida
@@ -43,6 +45,7 @@ class ExcentricidadTable extends StatefulWidget {
     required this.rows,
     required this.onChanged,
     this.divMin,
+    this.intervalos,
     this.geometria,
     this.tipoInstrumento,
     this.aplicaExcentricidad = true,
@@ -247,10 +250,14 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
 
   void _notify() => widget.onChanged(_serialize());
 
+  double? _dForCarga(double? carga) =>
+      obtenerDParaCarga(carga, widget.intervalos, dDefault: widget.divMin);
+
   List<Map<String, dynamic>> _serialize() {
     final cleanCarga = _cargaCtrl.text.trim().replaceAll(',', '.');
     final carga = double.tryParse(cleanCarga) ?? 0.0;
-    final dec = decimalsFromDivMin(widget.divMin);
+    final double? dEff = _dForCarga(carga > 0 ? carga : null);
+    final dec = decimalsFromDivMin(dEff);
 
     return List.generate(_numPos, (i) {
       final iniText = i < _inicialCtrls.length ? _inicialCtrls[i].text.trim().replaceAll(',', '.') : '';
@@ -273,9 +280,9 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
         'decimales':       dec,
         'geometria':       _geometriaActual,
         'num_secciones':   _numPos,
-        'valido_d':        isValidDivMin(carga, widget.divMin) &&
-                           (ini == null || isValidDivMin(ini, widget.divMin)) &&
-                           isValidDivMin(fin, widget.divMin),
+        'valido_d':        isValidDivMin(carga, dEff) &&
+                           (ini == null || isValidDivMin(ini, dEff)) &&
+                           isValidDivMin(fin, dEff),
       };
     });
   }
@@ -415,9 +422,10 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
       );
     }
 
-    final dec = decimalsFromDivMin(widget.divMin);
     final cargaVal = double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.'));
-    final cargaInvalida = cargaVal != null && !isValidDivMin(cargaVal, widget.divMin);
+    final double? dEff = _dForCarga(cargaVal);
+    final dec = decimalsFromDivMin(dEff);
+    final cargaInvalida = cargaVal != null && !isValidDivMin(cargaVal, dEff);
 
     final configColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -580,9 +588,9 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                         ),
                       ],
                     ),
-                    if (widget.divMin != null)
+                    if (dEff != null)
                       Text(
-                        'd = ${widget.divMin} ($dec dec.)',
+                        'd = $dEff ($dec dec.)',
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: FontWeight.w600,
@@ -598,7 +606,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                       final raw = _cargaCtrl.text.trim().replaceAll(',', '.');
                       final double? n = double.tryParse(raw);
                       if (n != null) {
-                        final formatted = formatMetrologicalValue(n, widget.divMin);
+                        final formatted = formatMetrologicalValue(n, _dForCarga(n));
                         if (_cargaCtrl.text != formatted) {
                           _cargaCtrl.text = formatted;
                         }
@@ -665,7 +673,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
                 if (cargaInvalida) ...[
                   const SizedBox(height: 6),
                   Text(
-                    divMinErrorMsg(widget.divMin),
+                    divMinErrorMsg(dEff),
                     style: TextStyle(color: c.dotRed, fontSize: 11, fontWeight: FontWeight.w600),
                   ),
                 ],
@@ -812,7 +820,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
               children: [
                 Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
                 Text(
-                  maxIni != null ? formatMetrologicalValue(maxIni, widget.divMin) : '—',
+                  maxIni != null ? formatMetrologicalValue(maxIni, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxIni ?? 0) > 0 ? c.brandAccent : c.dotGreen),
                 ),
               ],
@@ -825,7 +833,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
               children: [
                 Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
                 Text(
-                  maxFin != null ? formatMetrologicalValue(maxFin, widget.divMin) : '—',
+                  maxFin != null ? formatMetrologicalValue(maxFin, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxFin ?? 0) > 0 ? c.brandAccent : c.dotGreen),
                 ),
               ],
@@ -878,18 +886,18 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
             style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12, color: c.textPrimary),
           ),
         ),
-        _inputField(_inicialCtrls[i], dec, c),
-        _inputField(_finalCtrls[i], dec, c),
+        _inputField(_inicialCtrls[i], dec, c, dEff: _dForCarga(carga > 0 ? carga : null)),
+        _inputField(_finalCtrls[i], dec, c, dEff: _dForCarga(carga > 0 ? carga : null)),
         Padding(
           padding: const EdgeInsets.all(4),
           child: err == null
               ? Center(
                   child: Text('—', style: TextStyle(color: c.textSecondary, fontSize: 12)))
               : Text(
-                  formatMetrologicalValue(err, widget.divMin),
+                  formatMetrologicalValue(err, _dForCarga(carga > 0 ? carga : null)),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    color: err.abs() > (widget.divMin ?? 0.001)
+                    color: err.abs() > (_dForCarga(carga > 0 ? carga : null) ?? 0.001)
                         ? c.brandAccent
                         : c.dotGreen,
                     fontWeight: FontWeight.w700,
@@ -901,9 +909,10 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
     );
   }
 
-  Widget _inputField(TextEditingController ctrl, int dec, PesaPalette c) {
+  Widget _inputField(TextEditingController ctrl, int dec, PesaPalette c, {double? dEff}) {
+    final dTarget = dEff ?? widget.divMin;
     final val = double.tryParse(ctrl.text.trim().replaceAll(',', '.'));
-    final invalido = val != null && !isValidDivMin(val, widget.divMin);
+    final invalido = val != null && !isValidDivMin(val, dTarget);
     final Color errorFill = c.isDark ? const Color(0xFF34181D) : const Color(0xFFFFEBEE);
 
     return Padding(
@@ -914,7 +923,7 @@ class _ExcentricidadTableState extends State<ExcentricidadTable>
             final raw = ctrl.text.trim().replaceAll(',', '.');
             final double? n = double.tryParse(raw);
             if (n != null) {
-              final formatted = formatMetrologicalValue(n, widget.divMin);
+              final formatted = formatMetrologicalValue(n, dTarget);
               if (ctrl.text != formatted) {
                 ctrl.text = formatted;
               }

@@ -158,6 +158,9 @@ class OSCompleta(BaseModel):
     cantidad_enlaces:      Optional[int]   = None
     num_enlaces_sustitucion: Optional[int] = None
     num_enlaces:           Optional[int]   = None
+    es_multi_intervalo:    Optional[bool]  = False
+    intervalos:            Optional[List[dict]] = None
+    intervalos_json:       Optional[Union[str, List[dict]]] = None
     inicial_calibrador:    Optional[str]   = None
     dve:                   Optional[str]   = None
     num_secciones:         Optional[int]   = 0
@@ -304,6 +307,9 @@ class PushPayload(BaseModel):
     num_enlaces_sustitucion: Optional[int] = None
     num_enlaces: Optional[int] = None
     factor_sustitucion: Optional[str] = None
+    es_multi_intervalo: Optional[bool] = None
+    intervalos:         Optional[List[dict]] = None
+    intervalos_json:    Optional[Union[str, List[dict]]] = None
     capacidad_maxima: Optional[Union[float, int, str]] = None
     alcance_max:      Optional[Union[float, int, str]] = None
     division_minima:  Optional[Union[float, int, str]] = None
@@ -642,6 +648,8 @@ async def sync_pull(
             COALESCE(os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion, FALSE) AS aplica_cargas_sustitucion,
             COALESCE(os.aplica_cargas_sustitucion, os.aplica_enlaces_sustitucion, os.usa_sustitucion, FALSE) AS aplica_enlaces_sustitucion,
             os.cantidad_enlaces                      AS cantidad_enlaces,
+            COALESCE(os.es_multi_intervalo, FALSE)   AS es_multi_intervalo,
+            COALESCE(os.intervalos_json, '')         AS intervalos_json,
             COALESCE(os.num_secciones,         0)    AS num_secciones,
             COALESCE(os.instrumento_capacidad, '')   AS instrumento_capacidad,
             COALESCE(os.instrumento_division,  '')   AS instrumento_division,
@@ -694,7 +702,7 @@ async def sync_pull(
             COALESCE(os.puesto_ing, '') AS puesto_ing,
             COALESCE(os.firma_cliente_nombre, os.nombre_ing, '') AS firma_cliente_nombre,
             COALESCE(os.dictamen, '') AS dictamen,
-            'kg'                             AS unidad_medida,
+            COALESCE(NULLIF(TRIM(os.unidad_medida), ''), 'kg') AS unidad_medida,
             COALESCE(os.sync_check_status, 'ASIGNADA') AS sync_check_status,
             os.fecha_descarga_tablet,
             os.fecha_subida_servidor,
@@ -1065,8 +1073,29 @@ async def sync_pull(
                                 _cj = dt_obj.get("celdas_json") or dt_obj.get("celdas")
                                 if _cj is not None:
                                     d["celdas_json"] = _cj if isinstance(_cj, str) else json.dumps(_cj, ensure_ascii=False)
+                            _iv_dt = dt_obj.get("intervalos") if dt_obj.get("intervalos") is not None else dt_obj.get("intervalos_json")
+                            if not d.get("intervalos_json") and _iv_dt is not None:
+                                d["intervalos_json"] = _iv_dt if isinstance(_iv_dt, str) else json.dumps(_iv_dt, ensure_ascii=False)
+                            if not d.get("es_multi_intervalo") and dt_obj.get("es_multi_intervalo") is True:
+                                d["es_multi_intervalo"] = True
                     except Exception:
                         pass
+                try:
+                    import sys as _sys_iv
+                    from pathlib import Path as _Path_iv
+                    _sd_iv = str(_Path_iv(__file__).resolve().parents[2] / "servicios_pesa")
+                    if _sd_iv not in _sys_iv.path:
+                        _sys_iv.path.insert(0, _sd_iv)
+                    from nom010_engine import parse_intervalos_lista as _parse_iv_pull
+                    _iv_pull = _parse_iv_pull(d.get("intervalos") if d.get("intervalos") is not None else d.get("intervalos_json"))
+                    _mi_pull = bool(d.get("es_multi_intervalo")) and len(_iv_pull) >= 2
+                    d["es_multi_intervalo"] = _mi_pull
+                    d["intervalos"] = _iv_pull if _mi_pull else []
+                    d["intervalos_json"] = json.dumps(_iv_pull, ensure_ascii=False) if _mi_pull else "[]"
+                except Exception:
+                    d["es_multi_intervalo"] = bool(d.get("es_multi_intervalo"))
+                    d["intervalos"] = []
+                    d["intervalos_json"] = str(d.get("intervalos_json") or "[]")
                 d["pts_exactitud"] = d.get("pts_exactitud") or d.get("puntos_exactitud") or 5
                 d["num_enlaces_sustitucion"] = d.get("num_enlaces_sustitucion") or d.get("cantidad_enlaces")
                 d["num_enlaces"] = d.get("num_enlaces") or d.get("cantidad_enlaces")
@@ -1154,6 +1183,8 @@ async def sync_push(
                    COALESCE(pendiente_firma, FALSE) AS pendiente_firma,
                    tipo_documento, modalidad, observaciones, marca, modelo, ns, id_equipo, ubicacion,
                    alcance_max, capacidad_maxima, div_minima, division_minima,
+                   COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+                   COALESCE(intervalos_json, '') AS intervalos_json,
                    celda_a_marca, celda_a_modelo, celda_a_capacidad, datos_tecnicos_json,
                    firmado_at,
                    NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
@@ -1586,6 +1617,69 @@ async def sync_push(
                 logger.warning("[SYNC PUSH] Error guardando correo/cancelación para %s: %s", payload.folio_os, e_mc)
 
         # Actualizar datos_tecnicos_json con regla estricta NEVER-WIPE ("{}" o "[]" jamás borra mediciones)
+        _iv_push_raw = (
+            payload.intervalos
+            if payload.intervalos is not None
+            else (payload.intervalos_json if payload.intervalos_json is not None else None)
+        )
+        _iv_norm_res: Optional[dict[str, Any]] = None
+        try:
+            import sys as _sys_ps
+            from pathlib import Path as _Path_ps
+            _sd_ps = str(_Path_ps(__file__).resolve().parents[2] / "servicios_pesa")
+            if _sd_ps not in _sys_ps.path:
+                _sys_ps.path.insert(0, _sd_ps)
+            from nom010_engine import normalizar_intervalos as _norm_iv_push, parse_intervalos_lista as _parse_iv_push
+            _dt_push_dict = {}
+            if isinstance(_dt_incoming_push, dict):
+                _dt_push_dict = _dt_incoming_push
+            elif isinstance(_dt_incoming_push, str) and _dt_incoming_push.strip().startswith("{"):
+                try:
+                    _dt_push_dict = json.loads(_dt_incoming_push)
+                except Exception:
+                    _dt_push_dict = {}
+            _iv_cand_push = (
+                _iv_push_raw
+                if _iv_push_raw is not None
+                else (_dt_push_dict.get("intervalos") if _dt_push_dict.get("intervalos") is not None else _dt_push_dict.get("intervalos_json"))
+            )
+            _mi_flag_push = (
+                payload.es_multi_intervalo
+                if payload.es_multi_intervalo is not None
+                else _dt_push_dict.get("es_multi_intervalo")
+            )
+            if _mi_flag_push is True or (_mi_flag_push is not False and _parse_iv_push(_iv_cand_push)):
+                _iv_norm_res = _norm_iv_push(
+                    True if _mi_flag_push is True or _parse_iv_push(_iv_cand_push) else False,
+                    _iv_cand_push,
+                    capacidad_max=payload.capacidad_maxima or payload.alcance_max,
+                    division_min=payload.division_minima or payload.div_minima,
+                )
+            elif _mi_flag_push is False and _iv_cand_push is not None:
+                _iv_norm_res = {"es_multi_intervalo": False, "intervalos": []}
+        except ValueError as e_iv_push:
+            raise HTTPException(status_code=400, detail=str(e_iv_push))
+        except Exception:
+            _iv_norm_res = None
+
+        if _iv_norm_res is not None and isinstance(_dt_incoming_push, str):
+            try:
+                _tmp_dt = json.loads(_dt_incoming_push) if _dt_incoming_push.strip().startswith("{") else {}
+                if isinstance(_tmp_dt, dict):
+                    _tmp_dt["es_multi_intervalo"] = bool(_iv_norm_res["es_multi_intervalo"])
+                    _tmp_dt["intervalos"] = _iv_norm_res["intervalos"]
+                    if not _iv_norm_res["es_multi_intervalo"]:
+                        _tmp_dt["es_multi_intervalo_clear"] = True
+                    _dt_incoming_push = json.dumps(_tmp_dt, ensure_ascii=False)
+            except Exception:
+                pass
+        elif _iv_norm_res is not None and isinstance(_dt_incoming_push, dict):
+            _dt_incoming_push = dict(_dt_incoming_push)
+            _dt_incoming_push["es_multi_intervalo"] = bool(_iv_norm_res["es_multi_intervalo"])
+            _dt_incoming_push["intervalos"] = _iv_norm_res["intervalos"]
+            if not _iv_norm_res["es_multi_intervalo"]:
+                _dt_incoming_push["es_multi_intervalo_clear"] = True
+
         dt_merged_str = merge_datos_json_never_wipe(
             row.get("datos_tecnicos_json"),
             _dt_incoming_push,
@@ -1769,6 +1863,37 @@ async def sync_push(
                         pass
             except Exception as e_ext:
                 logger.warning("[SYNC PUSH] Error guardando campos extra de equipo para %s: %s", payload.folio_os, e_ext)
+
+        if _iv_norm_res is not None:
+            try:
+                _ex_iv_has = bool(row.get("es_multi_intervalo")) and len(str(row.get("intervalos_json") or "").strip()) > 2
+                if _iv_norm_res["es_multi_intervalo"]:
+                    _iv_s = json.dumps(_iv_norm_res["intervalos"], ensure_ascii=False)
+                    _cap_mi = _iv_norm_res.get("capacidad_max")
+                    _div_mi = _iv_norm_res.get("division_min")
+                    await db.execute(
+                        """
+                        UPDATE ordenes_servicio SET
+                            es_multi_intervalo = TRUE,
+                            intervalos_json    = $1,
+                            alcance_max        = COALESCE($2, alcance_max),
+                            capacidad_maxima   = COALESCE($2, capacidad_maxima),
+                            div_minima         = COALESCE($3, div_minima),
+                            division_minima    = COALESCE($3, division_minima)
+                        WHERE id = $4
+                        """,
+                        _iv_s,
+                        float(_cap_mi) if _cap_mi is not None else None,
+                        float(_div_mi) if _div_mi is not None else None,
+                        os_id,
+                    )
+                elif not _ex_iv_has or (payload.es_multi_intervalo is False and payload.intervalos is not None):
+                    await db.execute(
+                        "UPDATE ordenes_servicio SET es_multi_intervalo = FALSE, intervalos_json = '[]' WHERE id = $1",
+                        os_id,
+                    )
+            except Exception as e_iv_col:
+                logger.debug("[SYNC PUSH] Columnas multi-intervalo omitidas (%s): %s", payload.folio_os, e_iv_col)
 
         fecha_ejecucion_raw = (payload.fecha or payload.fecha_servicio or "").strip()
         if fecha_ejecucion_raw:
@@ -2295,6 +2420,8 @@ async def sync_equipos_catalogo(
             ec.capacidad_max, ec.division_min, ec.unidad, ec.funcionamiento,
             ec.puntos_apoyo, ec.aplica_excentricidad, ec.motivo_no_excentricidad,
             ec.aplica_cargas_sustitucion,
+            COALESCE(ec.es_multi_intervalo, FALSE) AS es_multi_intervalo,
+            COALESCE(ec.intervalos_json, '') AS intervalos_json,
             ec.indicador_marca, ec.indicador_modelo, ec.indicador_sn,
             ec.celda_marca, ec.celda_modelo, ec.celda_capacidad, ec.celda_cantidad, ec.celda_tipo,
             ec.caja_sumas_marca, ec.caja_sumas_modelo, ec.caja_sumas_canales,
@@ -2317,6 +2444,16 @@ async def sync_equipos_catalogo(
     for r in eq_rows:
         d = dict(r)
         d["resumen_celdas"] = formatear_resumen_celdas(d)
+        try:
+            from nom010_engine import parse_intervalos_lista as _parse_iv_cat
+            _iv_c = _parse_iv_cat(d.get("intervalos_json") or d.get("intervalos"))
+            _mi_c = bool(d.get("es_multi_intervalo")) and len(_iv_c) >= 2
+            d["es_multi_intervalo"] = _mi_c
+            d["intervalos"] = _iv_c if _mi_c else []
+            d["intervalos_json"] = json.dumps(_iv_c, ensure_ascii=False) if _mi_c else "[]"
+        except Exception:
+            d["es_multi_intervalo"] = bool(d.get("es_multi_intervalo"))
+            d["intervalos"] = []
         for df in ("ultima_fecha_servicio", "ultima_revision_fecha", "updated_at"):
             v = d.get(df)
             if isinstance(v, _dt.datetime):

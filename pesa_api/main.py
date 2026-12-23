@@ -233,6 +233,11 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT",
+                "DO $$ BEGIN ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
+                "DO $$ BEGIN ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
+                "DO $$ BEGIN ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_creado_formato_at ON ordenes_servicio (creado_formato_at DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
             ]:

@@ -10,6 +10,8 @@ class RepetibilidadTable extends StatefulWidget {
   final ValueChanged<List<Map<String, dynamic>>> onChanged;
   /// División mínima en kg — controla decimales y validación de múltiplos
   final double? divMin;
+  /// Intervalos encadenados cuando es báscula multi-intervalo
+  final List<Map<String, double>>? intervalos;
   /// Carga objetivo sugerida según NOM-010 (ej. 'Carga sugerida (50% Máx): 500 kg')
   final String? cargaSugeridaHint;
   /// Widget opcional al final de la tabla (ej. botón de avance)
@@ -20,6 +22,7 @@ class RepetibilidadTable extends StatefulWidget {
     required this.rows,
     required this.onChanged,
     this.divMin,
+    this.intervalos,
     this.cargaSugeridaHint,
     this.footer,
   });
@@ -96,10 +99,14 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
 
   void _notify() => widget.onChanged(_serialize());
 
+  double? _dForCarga(double? carga) =>
+      obtenerDParaCarga(carga, widget.intervalos, dDefault: widget.divMin);
+
   List<Map<String, dynamic>> _serialize() {
     final cleanCarga = _cargaCtrl.text.trim().replaceAll(',', '.');
     final carga = double.tryParse(cleanCarga) ?? 0.0;
-    final dec = decimalsFromDivMin(widget.divMin);
+    final double? dEff = _dForCarga(carga > 0 ? carga : null);
+    final dec = decimalsFromDivMin(dEff);
 
     return _rows.asMap().entries.map((e) {
       final iniRaw = e.value.inicialCtrl.text.trim().replaceAll(',', '.');
@@ -118,9 +125,9 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
         'lectura_final':  fin,
         'error':          error,
         'decimales':      dec,
-        'valido_d':       isValidDivMin(carga, widget.divMin) &&
-                          (ini == null || isValidDivMin(ini, widget.divMin)) &&
-                          isValidDivMin(fin, widget.divMin),
+        'valido_d':       isValidDivMin(carga, dEff) &&
+                          (ini == null || isValidDivMin(ini, dEff)) &&
+                          isValidDivMin(fin, dEff),
       };
     }).toList();
   }
@@ -129,17 +136,18 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
   Widget build(BuildContext context) {
     super.build(context); // requerido por AutomaticKeepAliveClientMixin
     final c = PesaColors.of(context);
-    final dec = decimalsFromDivMin(widget.divMin);
     final cargaVal = double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.'));
-    final cargaInvalida = cargaVal != null && !isValidDivMin(cargaVal, widget.divMin);
+    final double? dEff = _dForCarga(cargaVal);
+    final dec = decimalsFromDivMin(dEff);
+    final cargaInvalida = cargaVal != null && !isValidDivMin(cargaVal, dEff);
 
     // Revisar si hay algún campo inválido en las repeticiones
     bool hayCamposInvalidos = cargaInvalida;
     for (final r in _rows) {
       final ini = double.tryParse(r.inicialCtrl.text.trim().replaceAll(',', '.'));
       final fin = double.tryParse(r.finalCtrl.text.trim().replaceAll(',', '.'));
-      if (ini != null && !isValidDivMin(ini, widget.divMin)) hayCamposInvalidos = true;
-      if (fin != null && !isValidDivMin(fin, widget.divMin)) hayCamposInvalidos = true;
+      if (ini != null && !isValidDivMin(ini, dEff)) hayCamposInvalidos = true;
+      if (fin != null && !isValidDivMin(fin, dEff)) hayCamposInvalidos = true;
     }
 
     final Color errorFill = c.isDark ? const Color(0xFF34181D) : const Color(0xFFFFEBEE);
@@ -182,7 +190,8 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                               final raw = _cargaCtrl.text.trim().replaceAll(',', '.');
                               final double? n = double.tryParse(raw);
                               if (n != null) {
-                                final formatted = formatMetrologicalValue(n, widget.divMin);
+                                final double? dRowF = _dForCarga(n);
+                                final formatted = formatMetrologicalValue(n, dRowF);
                                 if (_cargaCtrl.text != formatted) {
                                   _cargaCtrl.text = formatted;
                                 }
@@ -249,7 +258,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                       const SizedBox(width: 8),
                       Flexible(
                         child: Text(
-                          'Propagada a los 3 puntos\n(d=${widget.divMin ?? '?'})',
+                          'Propagada a los 3 puntos\n(d=${dEff ?? '?'})',
                           style: TextStyle(fontSize: 10, color: c.textSecondary),
                           textAlign: TextAlign.right,
                         ),
@@ -276,7 +285,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                     Padding(
                       padding: const EdgeInsets.only(top: 8, left: 32),
                       child: Text(
-                        divMinErrorMsg(widget.divMin),
+                        divMinErrorMsg(dEff),
                         style: TextStyle(color: c.dotRed, fontSize: 11, fontWeight: FontWeight.w600),
                       ),
                     ),
@@ -302,7 +311,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      divMinErrorMsg(widget.divMin),
+                      divMinErrorMsg(dEff),
                       style: TextStyle(color: c.dotRed, fontSize: 12, fontWeight: FontWeight.w600),
                     ),
                   ),
@@ -405,7 +414,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
               children: [
                 Text('ERROR MÁX. INICIAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
                 Text(
-                  maxIni != null ? formatMetrologicalValue(maxIni, widget.divMin) : '—',
+                  maxIni != null ? formatMetrologicalValue(maxIni, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxIni ?? 0) > 0 ? c.brandAccent : c.dotGreen),
                 ),
               ],
@@ -418,7 +427,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
               children: [
                 Text('ERROR MÁX. FINAL:', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.textSecondary)),
                 Text(
-                  maxFin != null ? formatMetrologicalValue(maxFin, widget.divMin) : '—',
+                  maxFin != null ? formatMetrologicalValue(maxFin, _dForCarga(double.tryParse(_cargaCtrl.text.trim().replaceAll(',', '.')))) : '—',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: (maxFin ?? 0) > 0 ? c.brandAccent : c.dotGreen),
                 ),
               ],
@@ -482,16 +491,16 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
             ),
           ),
         ),
-        _cellInput(_rows[i].inicialCtrl, dec, c, hint: dec == 0 ? '0' : '0.${'0' * dec}'),
-        _cellInput(_rows[i].finalCtrl, dec, c, hint: dec == 0 ? '0' : '0.${'0' * dec}'),
+        _cellInput(_rows[i].inicialCtrl, dec, c, dEff: _dForCarga(carga), hint: dec == 0 ? '0' : '0.${'0' * dec}'),
+        _cellInput(_rows[i].finalCtrl, dec, c, dEff: _dForCarga(carga), hint: dec == 0 ? '0' : '0.${'0' * dec}'),
         _cell(err == null
             ? Center(
                 child: Text('—', style: TextStyle(color: c.textSecondary, fontSize: 13)))
             : Text(
-                formatMetrologicalValue(err, widget.divMin),
+                formatMetrologicalValue(err, _dForCarga(carga)),
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: err.abs() > (widget.divMin ?? 0.001)
+                  color: err.abs() > (_dForCarga(carga) ?? 0.001)
                       ? c.brandAccent
                       : c.dotGreen,
                   fontWeight: FontWeight.w700,
@@ -507,9 +516,10 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
     child: child,
   );
 
-  Widget _cellInput(TextEditingController ctrl, int dec, PesaPalette c, {String? hint}) {
+  Widget _cellInput(TextEditingController ctrl, int dec, PesaPalette c, {double? dEff, String? hint}) {
+    final dTarget = dEff ?? widget.divMin;
     final val = double.tryParse(ctrl.text.trim().replaceAll(',', '.'));
-    final invalido = val != null && !isValidDivMin(val, widget.divMin);
+    final invalido = val != null && !isValidDivMin(val, dTarget);
     final Color errorFill = c.isDark ? const Color(0xFF34181D) : const Color(0xFFFFEBEE);
 
     return Padding(
@@ -520,7 +530,7 @@ class _RepetibilidadTableState extends State<RepetibilidadTable>
             final raw = ctrl.text.trim().replaceAll(',', '.');
             final double? n = double.tryParse(raw);
             if (n != null) {
-              final formatted = formatMetrologicalValue(n, widget.divMin);
+              final formatted = formatMetrologicalValue(n, dTarget);
               if (ctrl.text != formatted) {
                 ctrl.text = formatted;
               }

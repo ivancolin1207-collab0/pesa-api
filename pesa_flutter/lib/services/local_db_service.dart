@@ -95,10 +95,18 @@ class LocalDbService {
         'puesto_ing',
         'pdf_path_local',
         'pdf_b64_local',
+        'es_multi_intervalo',
+        'intervalos_json',
       ]) {
         if (!_isNonEmptyVal(merged[k]) && _isNonEmptyVal(local[k])) {
           merged[k] = local[k];
         }
+      }
+      if ((merged['es_multi_intervalo'] == null || merged['es_multi_intervalo'] == 0 || merged['es_multi_intervalo'] == false) &&
+          (local['es_multi_intervalo'] == 1 || local['es_multi_intervalo'] == true) &&
+          _isNonEmptyVal(local['intervalos_json'])) {
+        merged['es_multi_intervalo'] = 1;
+        merged['intervalos_json'] = local['intervalos_json'];
       }
       return merged;
     }
@@ -140,6 +148,8 @@ class LocalDbService {
       'ubicacion',
       'alcance_max',
       'div_minima',
+      'es_multi_intervalo',
+      'intervalos_json',
       'tipo_instrumento',
       'numero_cca',
       'numero_dve',
@@ -413,6 +423,8 @@ class LocalDbService {
       fecha_asignacion_firma TEXT,
       firma_recabada_por     TEXT,
       es_entrenamiento       INTEGER DEFAULT 0,
+      es_multi_intervalo     INTEGER DEFAULT 0,
+      intervalos_json        TEXT,
       updated_at             TEXT
     )
   ''';
@@ -573,6 +585,8 @@ class LocalDbService {
     'fecha_asignacion_firma': 'TEXT',
     'firma_recabada_por': 'TEXT',
     'es_entrenamiento': 'INTEGER DEFAULT 0',
+    'es_multi_intervalo': 'INTEGER DEFAULT 0',
+    'intervalos_json': 'TEXT',
     'updated_at': 'TEXT',
   };
 
@@ -1534,6 +1548,15 @@ class LocalDbService {
           'pdf_url':           raw['pdf_url']?.toString(),
           'instrumento_capacidad': raw['instrumento_capacidad']?.toString(),
           'instrumento_division':  raw['instrumento_division']?.toString(),
+          'es_multi_intervalo': (() {
+            final ivInfo = extraerIntervalosDeMapa(Map<String, dynamic>.from(raw));
+            return ivInfo.esMulti ? 1 : 0;
+          })(),
+          'intervalos_json': (() {
+            final ivInfo = extraerIntervalosDeMapa(Map<String, dynamic>.from(raw));
+            if (!ivInfo.esMulti || ivInfo.intervalos.isEmpty) return null;
+            return jsonEncode(ivInfo.intervalos);
+          })(),
           'secciones_camionera':   _toInt(raw['secciones_camionera'] ?? raw['num_celdas_camionera'], 0),
           'num_secciones':         _toInt(raw['num_secciones'], 0),
           'unidad_medida':     raw['unidad_medida']?.toString() ?? 'kg',
@@ -3209,6 +3232,15 @@ class LocalDbService {
       }
       if (instrumentData['div_minima'] != null) {
         updateMap['div_minima'] = _toDouble(instrumentData['div_minima']);
+      }
+      if (instrumentData.containsKey('es_multi_intervalo') ||
+          instrumentData.containsKey('intervalos') ||
+          instrumentData.containsKey('intervalos_json')) {
+        final ivInfo = extraerIntervalosDeMapa(instrumentData);
+        updateMap['es_multi_intervalo'] = ivInfo.esMulti ? 1 : 0;
+        updateMap['intervalos_json'] = (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty)
+            ? jsonEncode(ivInfo.intervalos)
+            : null;
       }
       if (instrumentData['aplica_excentricidad'] != null) {
         updateMap['aplica_excentricidad'] = _toBoolInt(instrumentData['aplica_excentricidad']);
@@ -5534,6 +5566,20 @@ class LocalDbService {
 
     final double? capNum = double.tryParse(capStr.split(' ').first.replaceAll(',', '.'));
     final double? divNum = double.tryParse(divStr.split(' ').first.replaceAll(',', '.'));
+    final hasMiKeys = datos.containsKey('es_multi_intervalo') ||
+        datos.containsKey('intervalos') ||
+        datos.containsKey('intervalos_json');
+    final ivInfo = extraerIntervalosDeMapa(datos);
+    if (hasMiKeys) {
+      dtMap['es_multi_intervalo'] = ivInfo.esMulti;
+      if (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty) {
+        dtMap['intervalos'] = ivInfo.intervalos;
+        dtMap['intervalos_json'] = jsonEncode(ivInfo.intervalos);
+      } else {
+        dtMap.remove('intervalos');
+        dtMap.remove('intervalos_json');
+      }
+    }
 
     final String prevEstado = (existing?['estado'] ?? '').toString().toUpperCase().trim();
     final bool yaCerrada = {'CERRADO', 'CERRADA', 'COMPLETADA', 'COMPLETADA_DIGITAL', 'COMPLETADA_FISICA', 'FIRMADA'}.contains(prevEstado);
@@ -5551,6 +5597,8 @@ class LocalDbService {
       if (capNum != null) 'alcance_max': capNum,
       if (divStr.isNotEmpty) 'instrumento_division': divStr,
       if (divNum != null) 'div_minima': divNum,
+      if (hasMiKeys) 'es_multi_intervalo': ivInfo.esMulti ? 1 : 0,
+      if (hasMiKeys) 'intervalos_json': (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty) ? jsonEncode(ivInfo.intervalos) : null,
       if (aplicaExc != null) 'aplica_excentricidad': aplicaExc ? 1 : 0,
       if (motivoNoExc.isNotEmpty) 'motivo_no_excentricidad': motivoNoExc,
       if (excIcono.isNotEmpty) 'excentricidad_icono': excIcono,
@@ -5589,6 +5637,8 @@ class LocalDbService {
         if (motivoNoExc.isNotEmpty) 'motivo_no_excentricidad': motivoNoExc,
         if (excIcono.isNotEmpty) 'excentricidad_icono': excIcono,
         if (excOtroEsp.isNotEmpty) 'excentricidad_otro_especificacion': excOtroEsp,
+        if (hasMiKeys) 'es_multi_intervalo': ivInfo.esMulti ? 1 : 0,
+        if (hasMiKeys) 'intervalos_json': (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty) ? jsonEncode(ivInfo.intervalos) : null,
       });
       await saveDraft(folioKey, draftActual);
     } catch (_) {}
@@ -6044,6 +6094,15 @@ class LocalDbService {
     }
     if (payload['alcance_max'] != null) updateMap['alcance_max'] = _toDouble(payload['alcance_max']);
     if (payload['div_minima'] != null) updateMap['div_minima'] = _toDouble(payload['div_minima']);
+    if (payload.containsKey('es_multi_intervalo') ||
+        payload.containsKey('intervalos') ||
+        payload.containsKey('intervalos_json')) {
+      final ivInfo = extraerIntervalosDeMapa(payload);
+      updateMap['es_multi_intervalo'] = ivInfo.esMulti ? 1 : 0;
+      updateMap['intervalos_json'] = (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty)
+          ? jsonEncode(ivInfo.intervalos)
+          : null;
+    }
     if (payload['aplica_excentricidad'] != null) {
       updateMap['aplica_excentricidad'] = _toBoolInt(payload['aplica_excentricidad']);
     }
@@ -6259,6 +6318,8 @@ class LocalDbService {
           tipo_instrumento          TEXT,
           capacidad_max             TEXT,
           division_min              TEXT,
+          es_multi_intervalo        INTEGER DEFAULT 0,
+          intervalos_json           TEXT,
           unidad                    TEXT DEFAULT 'kg',
           funcionamiento            TEXT,
           puntos_apoyo              INTEGER,
@@ -6289,6 +6350,8 @@ class LocalDbService {
           updated_at                TEXT
         )
       ''');
+      await _ensureColumn(db, 'equipos_cliente', 'es_multi_intervalo', 'INTEGER DEFAULT 0');
+      await _ensureColumn(db, 'equipos_cliente', 'intervalos_json', 'TEXT');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_cli ON equipos_cliente(cliente_id, sucursal_id)');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_sn ON equipos_cliente(numero_serie_norm)');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_eq_loc_id ON equipos_cliente(id_equipo_norm)');
@@ -6345,6 +6408,11 @@ class LocalDbService {
             'tipo_instrumento': eq['tipo_instrumento']?.toString(),
             'capacidad_max': eq['capacidad_max']?.toString(),
             'division_min': eq['division_min']?.toString(),
+            'es_multi_intervalo': (eq['es_multi_intervalo'] == true || eq['es_multi_intervalo'] == 1) ? 1 : 0,
+            'intervalos_json': (() {
+              final ivs = parseIntervalosLista(eq['intervalos'] ?? eq['intervalos_json']);
+              return ivs.isNotEmpty ? jsonEncode(ivs) : null;
+            })(),
             'unidad': eq['unidad']?.toString() ?? 'kg',
             'funcionamiento': eq['funcionamiento']?.toString(),
             'puntos_apoyo': eq['puntos_apoyo'],
@@ -6546,6 +6614,14 @@ class LocalDbService {
     final tecNom = limpiarValorRealEquipo(orden['tecnico'] ?? orden['tecnico_nombre']);
     final capVal = limpiarValorRealEquipo(orden['instrumento_capacidad'] ?? orden['capacidad_max'] ?? orden['alcance_max']);
     final divVal = limpiarValorRealEquipo(orden['instrumento_division'] ?? orden['division_min'] ?? orden['div_minima']);
+    final ivInfoOrden = extraerIntervalosDeMapa(orden);
+    final bool miOrden = orden.containsKey('es_multi_intervalo')
+        ? ivInfoOrden.esMulti
+        : (match?['es_multi_intervalo'] == 1 || match?['es_multi_intervalo'] == true);
+    final String? ivMatchStr = match != null ? match['intervalos_json']?.toString() : null;
+    final String? ivJsonOrden = (ivInfoOrden.esMulti && ivInfoOrden.intervalos.isNotEmpty)
+        ? jsonEncode(ivInfoOrden.intervalos)
+        : (miOrden ? ivMatchStr : null);
     final celdaCap = limpiarValorRealEquipo(orden['celda_a_capacidad'] ?? orden['celda_capacidad']);
     final celdaCant = int.tryParse('${orden['celda_a_cantidad'] ?? orden['num_celdas'] ?? orden['celda_cantidad'] ?? ''}');
 
@@ -6564,6 +6640,8 @@ class LocalDbService {
       'tipo_instrumento': limpiarValorRealEquipo(orden['tipo_instrumento']) ?? match?['tipo_instrumento'],
       'capacidad_max': capVal ?? match?['capacidad_max'],
       'division_min': divVal ?? match?['division_min'],
+      'es_multi_intervalo': miOrden ? 1 : 0,
+      'intervalos_json': ivJsonOrden,
       'indicador_marca': limpiarValorRealEquipo(orden['indicador_marca']) ?? match?['indicador_marca'],
       'indicador_modelo': limpiarValorRealEquipo(orden['indicador_modelo']) ?? match?['indicador_modelo'],
       'celda_marca': celdaMar ?? match?['celda_marca'],

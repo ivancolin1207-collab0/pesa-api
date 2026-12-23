@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 
 import '../services/api_service.dart';
 import '../services/local_db_service.dart';
+import '../services/metrology_helper.dart';
 import '../theme/pesa_theme.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/pesa_components.dart';
@@ -509,6 +510,37 @@ class _BasculasCeldasScreenState extends State<BasculasCeldasScreen> {
                     '${eq['marca'] ?? '—'} ${eq['modelo'] ?? ''} · Cap: ${eq['capacidad_max'] ?? '—'} · Ubic: ${eq['ubicacion'] ?? '—'}',
                     style: TextStyle(fontSize: 12, color: c.textSecondary),
                   ),
+                  if (extraerIntervalosDeMapa(eq).esMulti && extraerIntervalosDeMapa(eq).intervalos.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2, bottom: 2),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: c.brandSoft,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              'Multi-intervalo',
+                              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c.brandAccent),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              formatearResumenIntervalos(
+                                extraerIntervalosDeMapa(eq).intervalos,
+                                unidad: (eq['unidad'] ?? 'kg').toString(),
+                                compacto: true,
+                              ),
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.textSecondary),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   Text(
                     'Celdas: ${_resumenCeldasItem(eq)}'
                     '${hasRev ? "  ·  Rev: ${eq['ultima_revision_folio']}" : ""}',
@@ -559,6 +591,15 @@ class _BasculasCeldasScreenState extends State<BasculasCeldasScreen> {
               ),
               const Divider(height: 18),
               _kvRow(c, 'Báscula / Indicador', '${det['marca'] ?? '—'} ${det['modelo'] ?? ''} (Cap: ${det['capacidad_max'] ?? '—'}, d: ${det['division_min'] ?? '—'})'),
+              if (extraerIntervalosDeMapa(det).esMulti && extraerIntervalosDeMapa(det).intervalos.isNotEmpty)
+                _kvRow(
+                  c,
+                  'Intervalos (Multi)',
+                  formatearResumenIntervalos(
+                    extraerIntervalosDeMapa(det).intervalos,
+                    unidad: (det['unidad'] ?? 'kg').toString(),
+                  ),
+                ),
               _kvRow(c, 'Celdas de Carga', _resumenCeldasItem(det)),
               _kvRow(c, 'Caja de Sumas', '${det['caja_sumas_marca'] ?? ''} ${det['caja_sumas_modelo'] ?? '—'}'.trim()),
               _kvRow(

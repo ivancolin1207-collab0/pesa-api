@@ -643,6 +643,14 @@ class PdfService {
     final divRaw = _s(os, 'div_minima', _s(os, 'division_minima', _s(os, 'div_min', '')));
     final div    = formatearDivisionMinima(divRaw);
     final unidad = _s(os, 'unidad_medida', 'kg');
+    final ivInfo = extraerIntervalosDeMapa(os);
+    final bool esMultiIv = ivInfo.esMulti && ivInfo.intervalos.length >= 2;
+    final String resumenIv = esMultiIv
+        ? formatearResumenIntervalos(ivInfo.intervalos, unidad: unidad)
+        : '';
+    final String capFormatted = cap.isNotEmpty
+        ? '${formatoMilesEspacio(cap.toLowerCase().endsWith(unidad.toLowerCase()) ? cap : '$cap $unidad')}${esMultiIv ? ' (Multi-intervalo)' : ''}'
+        : (esMultiIv ? 'Multi-intervalo' : '');
     final apoyo  = _s(os, 'puntos_apoyo', '4');
     final cca      = extraerNumeroCca(os);
     final folioDve = extraerNumeroDve(os);
@@ -668,11 +676,13 @@ class PdfService {
       _equipoRow([_FD('MARCA', marca, 0.28), _FD('MODELO', modelo, 0.36), _FD('SERIE / N/S', ns, 0.36)]),
       _equipoRow([_FD('ID INDICADOR / EQUIPO', idEq, 0.30), _FD('TIPO DE INSTRUMENTO', tipo, 0.36), _FD('FUNCIONAMIENTO', func, 0.34)]),
       _equipoRow([
-        _FD('CAPACIDAD MÁXIMA', cap.isNotEmpty ? formatoMilesEspacio(cap.toLowerCase().endsWith(unidad.toLowerCase()) ? cap : '$cap $unidad') : '', 0.28),
+        _FD('CAPACIDAD MÁXIMA', capFormatted, 0.28),
         _FD('DIVISIÓN MÍNIMA', div.isNotEmpty ? formatoMilesEspacio(div.toLowerCase().endsWith(unidad.toLowerCase()) ? div : '$div $unidad') : '', 0.24),
         _FD('PUNTOS DE APOYO', apoyo, 0.18),
         _FD('UBICACIÓN', ubic, 0.30),
       ]),
+      if (resumenIv.isNotEmpty)
+        _equipoRow([_FD('INTERVALOS', resumenIv, 1.0)]),
       // Renglón CCA + casillas J I A — solo si el servicio incluye Calibración
       if (mostrarCca)
         _equipoJiaRow(cca: cca, j: j, i: i, a: a),
@@ -908,14 +918,23 @@ class PdfService {
         ? (os['unidad_medida'] ?? 'kg').toString().trim() : 'kg';
 
     final double? cargaGlobal = _toNum(os['valor_repetibilidad'] ?? os['carga_repetibilidad']);
+    final ivInfo = extraerIntervalosDeMapa(os);
+    int _decFor(double? cargaVal) {
+      if (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty) {
+        return getDecimalsFromD(obtenerDParaCarga(cargaVal, ivInfo.intervalos));
+      }
+      return dec;
+    }
 
     double? _roundClean(double v) => double.parse(v.toStringAsFixed(6));
 
     // Calcular error máximo inicial y final con respecto a la carga
     double maxErrIni = 0;
     double maxErrFin = 0;
+    double? cargaRefMax;
     for (final r in display) {
       final carga = _toNum(r['valor'] ?? r['valor_kg'] ?? r['carga']) ?? cargaGlobal;
+      if (carga != null && cargaRefMax == null) cargaRefMax = carga;
       final ini   = _toNum(r['lectura_inicial']);
       final fin   = _toNum(r['lectura_final']);
       if (ini != null && carga != null) {
@@ -927,6 +946,7 @@ class PdfService {
         if (eFin > maxErrFin) maxErrFin = eFin;
       }
     }
+    final int decSummary = _decFor(cargaRefMax ?? cargaGlobal);
 
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
@@ -947,22 +967,23 @@ class PdfService {
           final carga = _toNum(r['valor'] ?? r['valor_kg'] ?? r['carga']) ?? cargaGlobal;
           final ini   = _toNum(r['lectura_inicial']);
           final fin   = _toNum(r['lectura_final']);
+          final decRow = _decFor(carga);
           double? err;
           if (fin != null && carga != null) {
             err = double.parse((fin - carga).toStringAsFixed(6));
           }
           return _dataRow([
             carga != null ? '${e.key + 1}' : '',
-            carga != null ? _fmtDec(carga, dec) : '',
-            ini != null ? _fmtDec(ini, dec) : (fin != null || carga != null ? '/' : ''),
-            fin != null ? _fmtDec(fin, dec) : '',
-            err != null ? _fmtDec(err, dec) : '',
+            carga != null ? _fmtDec(carga, decRow) : '',
+            ini != null ? _fmtDec(ini, decRow) : (fin != null || carga != null ? '/' : ''),
+            fin != null ? _fmtDec(fin, decRow) : '',
+            err != null ? _fmtDec(err, decRow) : '',
           ], [0.08, 0.22, 0.24, 0.24, 0.22], e.key % 2 == 1);
         }),
         // Footer dual Error Máximo Inicial / Final
         _errMaxDualRow(
-          _fmtDec(maxErrIni, dec),
-          _fmtDec(maxErrFin, dec),
+          _fmtDec(maxErrIni, decSummary),
+          _fmtDec(maxErrFin, decSummary),
           enBlanco: _esFormatoFisico(os, tieneDatos: rows.isNotEmpty),
         ),
       ],
@@ -996,15 +1017,29 @@ class PdfService {
         : 'Clase III';
     final titulo = 'EXACTITUD - $claseClean';
 
+    final ivInfo = extraerIntervalosDeMapa(os);
+    int _decFor(double? cargaVal) {
+      if (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty) {
+        return getDecimalsFromD(obtenerDParaCarga(cargaVal, ivInfo.intervalos));
+      }
+      return dec;
+    }
+
     double maxErrIni = 0;
     double maxErrFin = 0;
+    int decMaxIni = dec;
+    int decMaxFin = dec;
     for (final r in display) {
       final nom = _toNum(r['valor_nominal'] ?? r['carga_patron'] ?? r['carga']);
       final ini = _toNum(r['lectura_inicial']);
       final fin = _toNum(r['lectura_final'] ?? r['lectura_subida'] ?? r['lectura']);
+      final decRow = _decFor(nom);
       if (ini != null && nom != null) {
         final eIni = double.parse((ini - nom).toStringAsFixed(6)).abs();
-        if (eIni > maxErrIni) maxErrIni = eIni;
+        if (eIni > maxErrIni) {
+          maxErrIni = eIni;
+          decMaxIni = decRow;
+        }
       }
       double? err;
       if (fin != null && nom != null) {
@@ -1012,7 +1047,10 @@ class PdfService {
       } else if (r['error'] != null) {
         err = _toNum(r['error']);
       }
-      if (err != null && err.abs() > maxErrFin) maxErrFin = err.abs();
+      if (err != null && err.abs() > maxErrFin) {
+        maxErrFin = err.abs();
+        decMaxFin = decRow;
+      }
     }
 
     return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
@@ -1029,6 +1067,7 @@ class PdfService {
         final nom = _toNum(r['valor_nominal'] ?? r['carga_patron'] ?? r['carga']);
         final fin = _toNum(r['lectura_final'] ?? r['lectura_subida'] ?? r['lectura']);
         final ini = _toNum(r['lectura_inicial']);
+        final decRow = _decFor(nom);
         double? err;
         if (fin != null && nom != null) {
           err = double.parse((fin - nom).toStringAsFixed(6));
@@ -1037,15 +1076,15 @@ class PdfService {
         }
         return _dataRow([
           nom != null || fin != null ? '${e.key + 1}' : '',
-          nom != null ? _fmtDec(nom, dec) : '',
-          ini != null ? _fmtDec(ini, dec) : (fin != null || nom != null ? '/' : ''),
-          fin != null ? _fmtDec(fin, dec) : '',
-          err != null ? _fmtDec(err, dec) : '',
+          nom != null ? _fmtDec(nom, decRow) : '',
+          ini != null ? _fmtDec(ini, decRow) : (fin != null || nom != null ? '/' : ''),
+          fin != null ? _fmtDec(fin, decRow) : '',
+          err != null ? _fmtDec(err, decRow) : '',
         ], [0.08, 0.22, 0.245, 0.245, 0.21], e.key % 2 == 1);
       }),
       _errMaxDualRow(
-        _fmtDec(maxErrIni, dec),
-        _fmtDec(maxErrFin, dec),
+        _fmtDec(maxErrIni, decMaxIni),
+        _fmtDec(maxErrFin, decMaxFin),
         enBlanco: _esFormatoFisico(os, tieneDatos: validRows.isNotEmpty),
       ),
     ]);
@@ -1111,6 +1150,14 @@ class PdfService {
 
     final double? centroIni = display.isNotEmpty ? _toNum(display.first['lectura_inicial']) : null;
     final double? centroFin = display.isNotEmpty ? _toNum(display.first['lectura_final']) : null;
+    final ivInfoExc = extraerIntervalosDeMapa(os);
+    int _decForExc(double? cargaVal) {
+      if (ivInfoExc.esMulti && ivInfoExc.intervalos.isNotEmpty) {
+        return getDecimalsFromD(obtenerDParaCarga(cargaVal, ivInfoExc.intervalos));
+      }
+      return dec;
+    }
+    final int decExc = _decForExc(cargaGlobal);
 
     double maxErrIni = 0;
     double maxErrFin = 0;
@@ -1137,7 +1184,7 @@ class PdfService {
     }
 
     final String excTitulo = (cargaGlobal != null && cargaGlobal > 0)
-        ? 'EXCENTRICIDAD (Carga: ${_fmtDec(cargaGlobal, dec)} $u)'
+        ? 'EXCENTRICIDAD (Carga: ${_fmtDec(cargaGlobal, decExc)} $u)'
         : 'EXCENTRICIDAD';
 
     return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
@@ -1154,6 +1201,7 @@ class PdfService {
         final fin   = _toNum(r['lectura_final']);
         final cRaw  = _toNum(r['carga'] ?? r['carga_kg']);
         final carga = (cRaw != null && cRaw > 0) ? cRaw : cargaGlobal;
+        final decRow = _decForExc(carga);
         final lbl   = e.key < labels.length ? labels[e.key] : 'Pos ${e.key + 1}';
 
         final double? refFin = (carga != null && carga > 0) ? carga : centroFin;
@@ -1166,14 +1214,14 @@ class PdfService {
 
         return _dataRow([
           lbl,
-          ini != null ? _fmtDec(ini, dec) : (fin != null || carga != null ? '/' : ''),
-          fin != null ? _fmtDec(fin, dec) : '',
-          err != null ? _fmtDec(err, dec) : '',
+          ini != null ? _fmtDec(ini, decRow) : (fin != null || carga != null ? '/' : ''),
+          fin != null ? _fmtDec(fin, decRow) : '',
+          err != null ? _fmtDec(err, decRow) : '',
         ], [0.28, 0.24, 0.24, 0.24], e.key % 2 == 1);
       }),
       _errMaxDualRow(
-        _fmtDec(maxErrIni, dec),
-        _fmtDec(maxErrFin, dec),
+        _fmtDec(maxErrIni, decExc),
+        _fmtDec(maxErrFin, decExc),
         enBlanco: _esFormatoFisico(os, tieneDatos: tieneDatosExc),
       ),
     ]);

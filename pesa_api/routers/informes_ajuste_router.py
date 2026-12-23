@@ -122,6 +122,9 @@ class InformeAjusteBody(BaseModel):
     excentricidad_otro_especificacion: Optional[str] = ""
     forma_excentricidad: Optional[str] = "rectangular"
     aplica_cargas_sustitucion: Optional[bool] = False
+    es_multi_intervalo: Optional[bool] = False
+    intervalos: Optional[List[Dict[str, Any]]] = None
+    intervalos_json: Optional[str] = None
     observaciones: Optional[str] = ""
     dictamen: Optional[str] = None
     tecnico_id: Optional[int] = None
@@ -627,6 +630,8 @@ async def precargar_desde_os(
                COALESCE(os.usa_sustitucion, FALSE) AS usa_sustitucion,
                COALESCE(os.aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
                COALESCE(os.aplica_enlaces_sustitucion, FALSE) AS aplica_enlaces_sustitucion,
+               COALESCE(os.es_multi_intervalo, FALSE) AS es_multi_intervalo,
+               COALESCE(os.intervalos_json, '') AS intervalos_json,
                COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                os.aplica_excentricidad,
                COALESCE(os.motivo_no_excentricidad, '') AS motivo_no_excentricidad,
@@ -731,7 +736,9 @@ async def precargar_desde_os(
         try:
             er = await db.fetchrow(
                 """
-                SELECT id, marca, modelo, numero_serie, id_equipo, ubicacion, capacidad_max, division_min
+                SELECT id, marca, modelo, numero_serie, id_equipo, ubicacion, capacidad_max, division_min,
+                       COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+                       COALESCE(intervalos_json, '') AS intervalos_json
                 FROM equipos_cliente
                 WHERE id_cliente = $1
                   AND (
@@ -826,6 +833,8 @@ async def listar_informes_ajuste(
                COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+               COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+               COALESCE(intervalos_json, '') AS intervalos_json,
                observaciones, dictamen, max_error_inicial, max_error_final,
                tecnico_id, tecnico_nombre,
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
@@ -885,6 +894,8 @@ async def listar_bandeja_informes_ajuste(
                COALESCE(excentricidad_otro_especificacion, '') AS excentricidad_otro_especificacion,
                COALESCE(forma_excentricidad, '') AS forma_excentricidad,
                COALESCE(aplica_cargas_sustitucion, FALSE) AS aplica_cargas_sustitucion,
+               COALESCE(es_multi_intervalo, FALSE) AS es_multi_intervalo,
+               COALESCE(intervalos_json, '') AS intervalos_json,
                observaciones, dictamen, max_error_inicial, max_error_final,
                tecnico_id, tecnico_nombre,
                reviso_usuario_id, reviso_nombre, reviso_puesto, reviso_fecha,
@@ -1182,7 +1193,10 @@ async def crear_informe_ajuste(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     payload["estado"] = estado_inicial
-    norm = _recalcular_y_normalizar_payload(payload)
+    try:
+        norm = _recalcular_y_normalizar_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     norm["estado"] = estado_inicial
 
     f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio"))
@@ -1217,7 +1231,8 @@ async def crear_informe_ajuste(
                 tecnico_id, tecnico_nombre, firma_tecnico_b64,
                 estado, nota_correccion, es_entrenamiento, correo_destino, correo_cc, pdf_base64, created_by,
                 motivo_no_excentricidad, excentricidad_icono, excentricidad_otro_especificacion,
-                forma_excentricidad, aplica_cargas_sustitucion, folio_bloqueado
+                forma_excentricidad, aplica_cargas_sustitucion,
+                es_multi_intervalo, intervalos_json, folio_bloqueado
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
@@ -1229,7 +1244,8 @@ async def crear_informe_ajuste(
                 $30, $31, $32, $33,
                 $34, $35, $36,
                 $37, '', $38, $39, $40, $41, $42,
-                $43, $44, $45, $46, $47, $48
+                $43, $44, $45, $46, $47,
+                $49, $50, $48
             )
             RETURNING id
             """,
@@ -1255,6 +1271,8 @@ async def crear_informe_ajuste(
             norm.get("forma_excentricidad") or "rectangular",
             bool(norm.get("aplica_cargas_sustitucion", False)),
             folio_bloq,
+            bool(norm.get("es_multi_intervalo", False)),
+            norm.get("intervalos_json") or "[]",
         )
     out = await _fetch_informe_full(db, row["id"])
     out.pop("pdf_base64", None)
@@ -1298,9 +1316,9 @@ async def actualizar_informe_ajuste(
     merged["estado"] = estado_dest
     try:
         validar_patrones_para_estado(merged, estado_dest)
+        norm = _recalcular_y_normalizar_payload(merged)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    norm = _recalcular_y_normalizar_payload(merged)
     norm["estado"] = estado_dest
 
     f_serv_iso = parsear_fecha_iso(norm.get("fecha_servicio"))
@@ -1335,6 +1353,7 @@ async def actualizar_informe_ajuste(
                 motivo_no_excentricidad = $34, forma_excentricidad = $35, aplica_cargas_sustitucion = $36,
                 numero_informe = $37, folio_bloqueado = $38,
                 excentricidad_icono = $39, excentricidad_otro_especificacion = $40,
+                es_multi_intervalo = $41, intervalos_json = $42,
                 updated_at = NOW()
             WHERE id = $33
             """,
@@ -1361,6 +1380,8 @@ async def actualizar_informe_ajuste(
             folio_bloq,
             norm.get("excentricidad_icono") or "",
             norm.get("excentricidad_otro_especificacion") or "",
+            bool(norm.get("es_multi_intervalo", False)),
+            norm.get("intervalos_json") or "[]",
         )
     out = await _fetch_informe_full(db, informe_id)
     out.pop("pdf_base64", None)

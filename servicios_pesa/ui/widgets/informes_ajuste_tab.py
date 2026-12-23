@@ -65,9 +65,14 @@ from nom010_engine import (
     es_multiplo_de_d,
     evaluar_mediciones_nom010,
     formatear_lectura_d,
+    formatear_resumen_intervalos,
     generar_leyenda_max_prima,
+    normalizar_intervalos,
+    obtener_d_para_carga,
+    parse_intervalos_lista,
     sugerir_cargas_objetivo,
 )
+from ui.widgets.intervalos_widget import IntervalosBasculaWidget
 from services.informe_ajuste_service import (
     DEFAULT_METODO_AJUSTE,
     DEFAULT_NORMA_APLICABLE,
@@ -2325,13 +2330,17 @@ class InformesAjusteTab(QWidget):
         grid.addWidget(_lbl("Cap. Máx.  /  División e  /  Unidad"), 10, 1)
         grid.addLayout(spec_row, 11, 1)
 
-        grid.addWidget(_lbl("Clase Exactitud NOM-010-SCFI-1994"), 12, 0)
-        grid.addWidget(self.cmb_clase, 13, 0)
+        self.w_intervalos = IntervalosBasculaWidget(compact=True)
+        self.w_intervalos.changed.connect(self._on_intervalos_changed)
+        grid.addWidget(self.w_intervalos, 12, 0, 1, 2)
+
+        grid.addWidget(_lbl("Clase Exactitud NOM-010-SCFI-1994"), 13, 0)
+        grid.addWidget(self.cmb_clase, 14, 0)
 
         self.lbl_nom_resumen = QLabel("Clase — · n = —")
         self.lbl_nom_resumen.setProperty("role", "subSectionTitle")
-        grid.addWidget(_lbl("Clasificación y Escalones"), 12, 1)
-        grid.addWidget(self.lbl_nom_resumen, 13, 1)
+        grid.addWidget(_lbl("Clasificación y Escalones"), 13, 1)
+        grid.addWidget(self.lbl_nom_resumen, 14, 1)
 
         lay.addLayout(grid)
 
@@ -2341,7 +2350,7 @@ class InformesAjusteTab(QWidget):
         self.tbl_emt.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.tbl_emt.verticalHeader().setVisible(False)
         self.tbl_emt.verticalHeader().setDefaultSectionSize(32)
-        self.tbl_emt.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_emt.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.tbl_emt.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tbl_emt.setFixedHeight(132)
         eh = self.tbl_emt.horizontalHeader()
@@ -3983,6 +3992,13 @@ class InformesAjusteTab(QWidget):
             idx_u = self.cmb_unidad.findText(unid)
             if idx_u >= 0:
                 self.cmb_unidad.setCurrentIndex(idx_u)
+            if hasattr(self, "w_intervalos"):
+                self.w_intervalos.set_base_specs(d.get("capacidad_maxima"), d.get("division_e"))
+                self.w_intervalos.set_unit(unid or "kg")
+                self.w_intervalos.set_data(
+                    bool(d.get("es_multi_intervalo")),
+                    d.get("intervalos") or d.get("intervalos_json"),
+                )
             cls_val = d.get("clase_exactitud")
             idx_c = self.cmb_clase.findData(cls_val)
             self.cmb_clase.setCurrentIndex(idx_c if idx_c >= 0 else 0)
@@ -4089,6 +4105,8 @@ class InformesAjusteTab(QWidget):
             ed.setReadOnly(not editable)
         self.cmb_unidad.setEnabled(editable)
         self.cmb_clase.setEnabled(editable)
+        if hasattr(self, "w_intervalos"):
+            self.w_intervalos.set_editable(editable)
         self._patrones_editable = editable
         for row in self._patron_rows:
             row.set_editable(editable)
@@ -4297,6 +4315,45 @@ class InformesAjusteTab(QWidget):
         item.setData(Qt.ItemDataRole.UserRole + 10, True)
         return False
 
+    def _intervalos_contexto(self) -> tuple[bool, list[dict[str, Any]]]:
+        if hasattr(self, "w_intervalos") and self.w_intervalos.is_multi_intervalo():
+            ok_iv, _err_iv, norm_iv = self.w_intervalos.validate()
+            ivs = list(norm_iv.get("intervalos") or [])
+            if len(ivs) >= 2 and ok_iv:
+                return (True, ivs)
+            raw_ivs = self.w_intervalos.get_intervalos()
+            if len(raw_ivs) >= 2:
+                return (True, raw_ivs)
+        return (False, [])
+
+    def _d_para_fila(self, carga: Any, fallback_d_raw: Optional[str] = None) -> str:
+        eff_fb = fallback_d_raw or self._division_e_raw()
+        es_mi, ivs = self._intervalos_contexto()
+        if es_mi and ivs:
+            try:
+                d_val = obtener_d_para_carga(carga, ivs, _safe_float_cell_txt(eff_fb) or 1.0)
+                if d_val and d_val > 0:
+                    if abs(d_val - round(d_val)) < 1e-12:
+                        return str(int(round(d_val)))
+                    return f"{d_val:.10f}".rstrip("0").rstrip(".")
+            except Exception:
+                pass
+        return eff_fb
+
+    def _on_intervalos_changed(self) -> None:
+        if self._updating_ui:
+            return
+        if hasattr(self, "w_intervalos") and self.w_intervalos.is_multi_intervalo():
+            ok_iv, _err_iv, norm_iv = self.w_intervalos.validate()
+            if ok_iv and norm_iv.get("intervalos"):
+                self._updating_ui = True
+                try:
+                    self.ed_cap.setText(_fmt_cell(norm_iv["capacidad_max"]))
+                    self.ed_div_e.setText(_fmt_cell(norm_iv["division_min"]))
+                finally:
+                    self._updating_ui = False
+        self._recalcular_nom010_en_vivo(schedule_preview=True)
+
     def _validar_todas_lecturas_d(self) -> int:
         d_raw = self._division_e_raw()
         unidad = self.cmb_unidad.currentText()
@@ -4326,11 +4383,14 @@ class InformesAjusteTab(QWidget):
                 tbl.blockSignals(True)
                 try:
                     for r in range(tbl.rowCount()):
+                        carga_it = tbl.item(r, 1)
+                        carga_val = _safe_float_cell(carga_it) if carga_it is not None else None
+                        d_fila = self._d_para_fila(carga_val, d_raw)
                         for c_i in (2, 4):
                             it = tbl.item(r, c_i)
                             if it is None:
                                 continue
-                            if not self._estilizar_celda_lectura(it, it.text(), d_raw, unidad):
+                            if not self._estilizar_celda_lectura(it, it.text(), d_fila, unidad):
                                 invalid_cnt += 1
                 finally:
                     tbl.blockSignals(False)
@@ -4340,8 +4400,10 @@ class InformesAjusteTab(QWidget):
         self._lecturas_d_invalidas_count = invalid_cnt
         if hasattr(self, "frm_alerta_division_d") and hasattr(self, "lbl_alerta_division_d"):
             if invalid_cnt > 0:
+                es_mi_al, _ = self._intervalos_contexto()
+                d_msg = "cada intervalo configurado" if es_mi_al else f"d = {d_raw} {unidad}"
                 self.lbl_alerta_division_d.setText(
-                    f"Hay {invalid_cnt} lectura(s) marcadas en rojo que no son múltiplo de d = {d_raw} {unidad}. "
+                    f"Hay {invalid_cnt} lectura(s) marcadas en rojo que no son múltiplo de {d_msg}. "
                     "Corrígelas antes de enviar a revisión (puedes guardar borrador)."
                 )
                 self.frm_alerta_division_d.setVisible(True)
@@ -4361,6 +4423,10 @@ class InformesAjusteTab(QWidget):
         div_e = _safe_float_cell_txt(d_raw) or 1.0
         unidad = self.cmb_unidad.currentText()
         cls_forzada = self.cmb_clase.currentData()
+        if hasattr(self, "w_intervalos"):
+            self.w_intervalos.set_unit(unidad)
+            self.w_intervalos.set_base_specs(cap, div_e)
+        es_mi, ivs_act = self._intervalos_contexto()
 
         nom = clasificar_instrumento_nom010(
             capacidad_maxima=cap,
@@ -4368,22 +4434,48 @@ class InformesAjusteTab(QWidget):
             unidad_capacidad=unidad,
             unidad_division=unidad,
             clase_forzada=cls_forzada,
+            es_multi_intervalo=es_mi,
+            intervalos=ivs_act if es_mi else None,
         )
         n_val = nom.get("n_escalones") or nom.get("n_divisiones") or 0
         n_txt = f"{n_val:,.0f}" if n_val else "—"
-        self.lbl_nom_resumen.setText(f"Clase {nom['clase_etiqueta']} · n = {n_txt} · EMT en servicio 2× NOM-010-SCFI-1994")
+        if es_mi and ivs_act:
+            self.lbl_nom_resumen.setText(
+                f"Clase {nom['clase_etiqueta']} · Multi-intervalo ({len(ivs_act)}) · Máx {_fmt_cell(nom['capacidad_maxima'])} {unidad} · EMT 2× NOM-010"
+            )
+        else:
+            self.lbl_nom_resumen.setText(f"Clase {nom['clase_etiqueta']} · n = {n_txt} · EMT en servicio 2× NOM-010-SCFI-1994")
 
-        tramos = nom["tramos"][:3]
-        self.tbl_emt.setRowCount(len(tramos))
-        for i, tr in enumerate(tramos):
-            for c_i, val in enumerate((
-                tr["rango_carga"],
-                tr["emt_label"],
-                tr["emt_texto"],
-            )):
-                it = QTableWidgetItem(val)
-                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.tbl_emt.setItem(i, c_i, it)
+        tramos = list(nom["tramos"]) if es_mi else list(nom["tramos"][:3])
+        if es_mi:
+            self.tbl_emt.setColumnCount(4)
+            self.tbl_emt.setHorizontalHeaderLabels(["Intervalo", "Rango de Carga", "EMT (± e)", "EMT Equivalente"])
+            self.tbl_emt.setFixedHeight(min(240, max(132, 34 + len(tramos) * 28)))
+            self.tbl_emt.setRowCount(len(tramos))
+            for i, tr in enumerate(tramos):
+                for c_i, val in enumerate((
+                    tr.get("intervalo_label") or f"e{tr.get('intervalo_idx', 1)}",
+                    tr["rango_carga"],
+                    tr["emt_label"],
+                    tr["emt_texto"],
+                )):
+                    it = QTableWidgetItem(val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.tbl_emt.setItem(i, c_i, it)
+        else:
+            self.tbl_emt.setColumnCount(3)
+            self.tbl_emt.setHorizontalHeaderLabels(["Rango de Carga", "EMT (± e)", "EMT Equivalente"])
+            self.tbl_emt.setFixedHeight(132)
+            self.tbl_emt.setRowCount(len(tramos))
+            for i, tr in enumerate(tramos):
+                for c_i, val in enumerate((
+                    tr["rango_carga"],
+                    tr["emt_label"],
+                    tr["emt_texto"],
+                )):
+                    it = QTableWidgetItem(val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.tbl_emt.setItem(i, c_i, it)
 
         # Recalcular tablas Linealidad, Repetibilidad y Excentricidad en vivo según división d
         self._recalcular_exactitud_en_tabla(nom["clase"], div_e, unidad, d_raw=d_raw)
@@ -4421,7 +4513,7 @@ class InformesAjusteTab(QWidget):
         return ""
 
     def _set_row_medicion(self, row: int, pt: Dict[str, Any], d_raw: Optional[str] = None) -> None:
-        eff_d = d_raw or self._division_e_raw()
+        eff_d = self._d_para_fila(pt.get("carga_conocida"), d_raw or self._division_e_raw())
         ind_i_txt = self._fmt_lectura_celda_o_raw(pt.get("raw_ind_inicial"), pt.get("indicacion_inicial"), eff_d)
         ind_f_txt = self._fmt_lectura_celda_o_raw(pt.get("raw_ind_final"), pt.get("indicacion_final"), eff_d)
         err_i_txt = formatear_lectura_d(pt.get("error_inicial"), eff_d) if pt.get("error_inicial") is not None else ""
@@ -4447,11 +4539,15 @@ class InformesAjusteTab(QWidget):
         self, clase: str, div_e: float, unidad: str, d_raw: Optional[str] = None
     ) -> None:
         eff_d = d_raw or self._division_e_raw()
+        es_mi, ivs_act = self._intervalos_contexto()
         self._updating_ui = True
         self.tbl_mediciones.blockSignals(True)
         try:
             pts = self._leer_tabla_exactitud()
-            ev = evaluar_mediciones_nom010(clase, div_e, pts, unidad_carga=unidad, unidad_division=unidad)
+            ev = evaluar_mediciones_nom010(
+                clase, div_e, pts, unidad_carga=unidad, unidad_division=unidad,
+                es_multi_intervalo=es_mi, intervalos=ivs_act if es_mi else None,
+            )
             self.tbl_mediciones.setRowCount(len(ev["puntos"]))
             for i, (orig, pt) in enumerate(zip(pts, ev["puntos"])):
                 merged = dict(pt)
@@ -4494,12 +4590,13 @@ class InformesAjusteTab(QWidget):
     def _poblar_tabla_subprueba(
         self, tbl: QTableWidget, rows: List[Dict[str, Any]], kind: str, d_raw: Optional[str] = None
     ) -> None:
-        eff_d = d_raw or self._division_e_raw()
+        eff_d_base = d_raw or self._division_e_raw()
         self._updating_ui = True
         tbl.blockSignals(True)
         try:
             tbl.setRowCount(len(rows))
             for i, r in enumerate(rows):
+                eff_d = self._d_para_fila(r.get("carga_conocida"), eff_d_base)
                 lbl_0 = str(r.get("posicion") or r.get("punto") or (i + 1)) if kind == "exc" else str(r.get("punto") or (i + 1))
                 ind_i_txt = self._fmt_lectura_celda_o_raw(r.get("raw_ind_inicial"), r.get("indicacion_inicial"), eff_d)
                 ind_f_txt = self._fmt_lectura_celda_o_raw(r.get("raw_ind_final"), r.get("indicacion_final"), eff_d)
@@ -4552,7 +4649,11 @@ class InformesAjusteTab(QWidget):
             })
         if not raw_pts:
             return out
-        ev = evaluar_mediciones_nom010(cls, div_e, raw_pts, unidad, unidad)
+        es_mi, ivs_act = self._intervalos_contexto()
+        ev = evaluar_mediciones_nom010(
+            cls, div_e, raw_pts, unidad, unidad,
+            es_multi_intervalo=es_mi, intervalos=ivs_act if es_mi else None,
+        )
         for orig, calc in zip(raw_pts, ev["puntos"]):
             m = dict(calc)
             m["posicion"] = orig["posicion"]
@@ -4728,6 +4829,9 @@ class InformesAjusteTab(QWidget):
             "division_e": _safe_float_cell_txt(self.ed_div_e.text()) or 1.0,
             "unidad_medida": self.cmb_unidad.currentText(),
             "clase_exactitud": self.cmb_clase.currentData(),
+            "es_multi_intervalo": self.w_intervalos.get_data()["es_multi_intervalo"] if hasattr(self, "w_intervalos") else False,
+            "intervalos": self.w_intervalos.get_data()["intervalos"] if hasattr(self, "w_intervalos") else [],
+            "intervalos_json": self.w_intervalos.get_data()["intervalos_json"] if hasattr(self, "w_intervalos") else "[]",
             "patrones_utilizados": (pats_sel := self._patrones_seleccionados_objs()),
             "patrones_ids": [int(p["id"]) for p in pats_sel if p.get("id") is not None],
             "patrones_snapshot": [dict(p) for p in pats_sel],
@@ -4881,6 +4985,11 @@ class InformesAjusteTab(QWidget):
         self._render_preview_pixmaps()
 
     def _guardar_informe(self, enviar_a_revision: bool = False) -> Optional[Dict[str, Any]]:
+        if hasattr(self, "w_intervalos") and self.w_intervalos.is_multi_intervalo():
+            ok_iv, err_iv, _norm_iv = self.w_intervalos.validate()
+            if not ok_iv:
+                QMessageBox.warning(self, "Intervalos múltiples inválidos", err_iv)
+                return None
         if enviar_a_revision:
             if not self._verificar_patrones_obligatorios():
                 return None

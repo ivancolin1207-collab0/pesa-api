@@ -108,7 +108,10 @@ class CapturaDigitalDialog(QDialog):
         )
         self.setProperty("canvas", True)
         self._setup_ui()
-        QTimer.singleShot(0, self._load_os_data)
+        if self._os_data and (not _DEPS_OK or _db_pool is None or not self._os_id):
+            self._load_os_from_dict(self._os_data)
+        else:
+            QTimer.singleShot(0, self._load_os_data)
 
     # ── Setup UI ─────────────────────────────────────────────────────────────
 
@@ -321,6 +324,14 @@ class CapturaDigitalDialog(QDialog):
             row2.addLayout(vl)
         lay.addLayout(row2)
 
+        from ui.widgets.intervalos_widget import IntervalosBasculaWidget
+        self._w_intervalos = IntervalosBasculaWidget(compact=True)
+        self._w_intervalos.set_unit(self._cmb_unidad.currentText() or "kg")
+        self._w_intervalos.changed.connect(self._on_intervalos_changed)
+        self._le_capacidad.textChanged.connect(lambda: self._w_intervalos.set_base_specs(self._le_capacidad.text(), self._le_div_min.text()))
+        self._le_div_min.textChanged.connect(lambda: self._w_intervalos.set_base_specs(self._le_capacidad.text(), self._le_div_min.text()))
+        lay.addWidget(self._w_intervalos)
+
         # Cargar autocomplete histórico después de que el diálogo termine de construirse
         QTimer.singleShot(300, self._load_autocomplete_historico)
 
@@ -398,6 +409,26 @@ class CapturaDigitalDialog(QDialog):
         self._cmb_tipo_inst.currentTextChanged.connect(self._on_tipo_inst_changed)
 
         return grp
+
+    def _on_intervalos_changed(self) -> None:
+        if not hasattr(self, "_w_intervalos"):
+            return
+        if self._w_intervalos.is_multi_intervalo():
+            ok, _err, norm = self._w_intervalos.validate()
+            if ok and norm.get("intervalos"):
+                self._le_capacidad.blockSignals(True)
+                self._le_div_min.blockSignals(True)
+                try:
+                    self._le_capacidad.setText(str(norm["capacidad_max"]))
+                    from services.metrology import formatear_division_minima
+                    self._le_div_min.setText(formatear_division_minima(str(norm["division_min"])))
+                finally:
+                    self._le_capacidad.blockSignals(False)
+                    self._le_div_min.blockSignals(False)
+                if self._pruebas_widget and hasattr(self._pruebas_widget, "set_intervalos"):
+                    self._pruebas_widget.set_intervalos(True, norm["intervalos"])
+        elif self._pruebas_widget and hasattr(self._pruebas_widget, "set_intervalos"):
+            self._pruebas_widget.set_intervalos(False, [])
 
     def _on_tipo_inst_changed(self, text: str) -> None:
         """Actualiza automáticamente excentricidad y receptor al cambiar Tipo de Instrumento."""
@@ -571,6 +602,8 @@ class CapturaDigitalDialog(QDialog):
 
     def _load_os_data(self) -> None:
         if not _DEPS_OK or _db_pool is None or not self._os_id:
+            if isinstance(self._os_data, dict) and self._os_data:
+                self._load_os_from_dict(self._os_data)
             return
         try:
             conn = _db_pool.get_connection()
@@ -620,7 +653,9 @@ class CapturaDigitalDialog(QDialog):
                             10,
                             COALESCE(tc.nombre_completo, ''),
                             COALESCE(os.marca, ''),
-                            COALESCE(os.modelo, '')
+                            COALESCE(os.modelo, ''),
+                            COALESCE(os.es_multi_intervalo, FALSE),
+                            os.intervalos_json
                         FROM ordenes_servicio os
                         LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
                         LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
@@ -632,20 +667,50 @@ class CapturaDigitalDialog(QDialog):
                         (self._os_id,)
                     )
                     row = cur.fetchone()
+                    sucursal_fb = ""
+                    if row and (not row[3] or str(row[3]).strip() in ('', '—', '-')):
+                        try:
+                            cur.execute(
+                                """
+                                SELECT COALESCE(
+                                    NULLIF(s.direccion, ''),
+                                    NULLIF(s.nombre_sucursal, '')
+                                )
+                                FROM cliente_sucursales s
+                                WHERE s.cliente_id = (
+                                    SELECT id_cliente FROM ordenes_servicio WHERE id = %s
+                                )
+                                ORDER BY s.id ASC
+                                LIMIT 1
+                                """,
+                                (self._os_id,)
+                            )
+                            row2 = cur.fetchone()
+                            if row2 and row2[0]:
+                                sucursal_fb = row2[0]
+                        except Exception as e2:
+                            logger.warning("Fallback sucursal BD fallo: %s", e2)
                 conn.commit()
             finally:
                 _db_pool.release_connection(conn)
 
             if not row:
+                if isinstance(self._os_data, dict) and self._os_data:
+                    self._load_os_from_dict(self._os_data)
                 return
 
             (folio, fecha, cliente, sucursal, tecnico, tipo_srv, tipo_ins,
              estado, modalidad, datos_json_str, obs_prev, id_tipo_ins,
              aplica_exc, num_celdas, clase_exactitud, num_puntos,
-             tecnico_nombre, marca, modelo) = row
+             tecnico_nombre, marca, modelo, es_mi_db, iv_json_db) = row
+
+            if (not sucursal or str(sucursal).strip() in ('', '—', '-')) and sucursal_fb:
+                sucursal = sucursal_fb
 
             self._folio = folio or self._folio
+            prev_data = dict(self._os_data or {})
             self._os_data = {
+                **prev_data,
                 "folio_os": folio, "fecha": fecha, "cliente": cliente,
                 "sucursal": sucursal, "tecnico": tecnico,
                 "tipo_servicio": tipo_srv, "tipo_instrumento": tipo_ins,
@@ -654,45 +719,126 @@ class CapturaDigitalDialog(QDialog):
                 "num_celdas_camionera": num_celdas,
                 "clase_exactitud": clase_exactitud,
                 "num_puntos_exactitud": num_puntos or 10,
+                "es_multi_intervalo": bool(es_mi_db) or bool(prev_data.get("es_multi_intervalo")),
+                "intervalos_json": iv_json_db if iv_json_db is not None else prev_data.get("intervalos_json"),
             }
             try:
                 self._datos_json_previos = json.loads(datos_json_str or "{}")
             except (json.JSONDecodeError, TypeError):
                 self._datos_json_previos = {}
 
+            self._apply_loaded_os_state(
+                folio=folio,
+                fecha=fecha,
+                cliente=cliente,
+                sucursal=sucursal,
+                tecnico=tecnico,
+                tipo_srv=tipo_srv,
+                tipo_ins=tipo_ins,
+                obs_prev=obs_prev,
+                id_tipo_ins=id_tipo_ins,
+                aplica_exc=aplica_exc,
+                num_celdas=num_celdas,
+                clase_exactitud=clase_exactitud,
+                num_puntos=num_puntos,
+                tecnico_nombre=tecnico_nombre,
+                marca=marca,
+                modelo=modelo,
+            )
+
+        except Exception as exc:
+            if isinstance(self._os_data, dict) and self._os_data:
+                logger.warning("CapturaDigitalDialog._load_os_data fallback local por error BD: %s", exc)
+                try:
+                    self._load_os_from_dict(self._os_data)
+                    return
+                except Exception:
+                    pass
+            import traceback
+            traceback.print_exc()
+            logger.error("CapturaDigitalDialog._load_os_data FALLO: %s", exc)
+            # Mostrar al usuario para que no quede en blanco silenciosamente
+            try:
+                QMessageBox.warning(
+                    self, "Error al cargar datos",
+                    f"No se pudieron cargar los datos guardados de la orden.\n\nError: {exc}"
+                )
+            except Exception:
+                pass
+
+    def _load_os_from_dict(self, raw_data: dict) -> None:
+        """Hidrata el diálogo a partir de un dict recibido sin requerir BD local."""
+        data = dict(raw_data or {})
+        self._os_data = data
+        folio = data.get("folio_os") or data.get("folio") or self._folio or ""
+        self._folio = folio or self._folio
+        raw_dj = data.get("datos_tecnicos_json") or data.get("datos_json") or {}
+        if isinstance(raw_dj, str):
+            try:
+                self._datos_json_previos = json.loads(raw_dj or "{}")
+            except (json.JSONDecodeError, TypeError):
+                self._datos_json_previos = {}
+        elif isinstance(raw_dj, dict):
+            self._datos_json_previos = dict(raw_dj)
+        else:
+            self._datos_json_previos = {}
+
+        try:
+            num_celdas = int(data.get("num_celdas_camionera") or data.get("numero_celdas") or 0)
+        except (TypeError, ValueError):
+            num_celdas = 0
+        try:
+            num_puntos = int(data.get("num_puntos_exactitud") or data.get("num_puntos") or 10)
+        except (TypeError, ValueError):
+            num_puntos = 10
+
+        self._apply_loaded_os_state(
+            folio=folio,
+            fecha=str(data.get("fecha") or ""),
+            cliente=str(data.get("cliente") or data.get("razon_social") or ""),
+            sucursal=str(data.get("sucursal") or data.get("sucursal_direccion") or data.get("direccion_planta") or data.get("ubicacion") or ""),
+            tecnico=str(data.get("tecnico") or data.get("tecnico_nombre") or ""),
+            tipo_srv=str(data.get("tipo_servicio") or ""),
+            tipo_ins=str(data.get("tipo_instrumento") or self._datos_json_previos.get("tipo_instrumento") or ""),
+            obs_prev=str(data.get("observaciones") or ""),
+            id_tipo_ins=data.get("id_tipo_instrumento"),
+            aplica_exc=data.get("aplica_excentricidad"),
+            num_celdas=num_celdas,
+            clase_exactitud=str(data.get("clase_exactitud") or data.get("id_clase_exactitud") or "3"),
+            num_puntos=num_puntos,
+            tecnico_nombre=str(data.get("tecnico_nombre") or data.get("tecnico") or ""),
+            marca=str(data.get("marca") or ""),
+            modelo=str(data.get("modelo") or ""),
+        )
+
+    def _apply_loaded_os_state(
+        self,
+        *,
+        folio: str,
+        fecha: str,
+        cliente: str,
+        sucursal: str,
+        tecnico: str,
+        tipo_srv: str,
+        tipo_ins: str,
+        obs_prev: str,
+        id_tipo_ins: Any,
+        aplica_exc: Any,
+        num_celdas: int,
+        clase_exactitud: str,
+        num_puntos: int,
+        tecnico_nombre: str,
+        marca: str,
+        modelo: str,
+    ) -> None:
+        if True:
             self.setWindowTitle(f"Captura Digital — {folio}")
             self._lbl_folio.setText(folio or "—")
             self._lbl_fecha.setText(str(fecha or "—"))
             self._lbl_cliente.setText(cliente or "—")
-            # Resolver sucursal — triple fallback con nombres de columna correctos
-            if not sucursal or sucursal.strip() in ('', '—', '-'):
-                # Fallback 1: consulta directa usando cliente_id (nombre real en BD)
-                try:
-                    with conn.cursor() as cur2:
-                        cur2.execute(
-                            """
-                            SELECT COALESCE(
-                                NULLIF(s.direccion, ''),
-                                NULLIF(s.nombre_sucursal, '')
-                            )
-                            FROM cliente_sucursales s
-                            WHERE s.cliente_id = (
-                                SELECT id_cliente FROM ordenes_servicio WHERE id = %s
-                            )
-                            ORDER BY s.id ASC
-                            LIMIT 1
-                            """,
-                            (self._os_id,)
-                        )
-                        row2 = cur2.fetchone()
-                        if row2 and row2[0]:
-                            sucursal = row2[0]
-                            logger.info("Sucursal resuelta via fallback BD: %s", sucursal)
-                except Exception as e2:
-                    logger.warning("Fallback sucursal BD fallo: %s", e2)
 
             # Fallback 2: campos auxiliares de orden_data pasados desde el dashboard
-            if not sucursal or sucursal.strip() in ('', '—', '-'):
+            if not sucursal or str(sucursal).strip() in ('', '—', '-'):
                 sucursal = (
                     self._os_data.get('sucursal_direccion') or
                     self._os_data.get('direccion_planta') or
@@ -700,8 +846,7 @@ class CapturaDigitalDialog(QDialog):
                     ''
                 )
 
-            print(f"DEBUG SUCURSAL FINAL: '{sucursal}' — os_id={self._os_id}")
-            self._lbl_sucursal.setText(sucursal.strip() if sucursal else '')
+            self._lbl_sucursal.setText(str(sucursal).strip() if sucursal else '')
             self._lbl_sucursal.setProperty("role", "chip")
             self._lbl_tecnico.setText(tecnico or "—")
             self._lbl_tipo_srv.setText(tipo_srv or "—")
@@ -724,6 +869,31 @@ class CapturaDigitalDialog(QDialog):
             from services.metrology import formatear_division_minima
             self._le_capacidad.setText(str(djp.get("alcance_max") or self._os_data.get("alcance_max") or ""))
             self._le_div_min.setText(formatear_division_minima(djp.get("div_minima") or self._os_data.get("div_minima") or ""))
+            _mi_raw = (
+                djp.get("es_multi_intervalo")
+                if djp.get("es_multi_intervalo") is not None
+                else self._os_data.get("es_multi_intervalo")
+            )
+            if isinstance(_mi_raw, str):
+                _mi_load = _mi_raw.strip().lower() in ("1", "true", "si", "sí", "yes")
+            else:
+                _mi_load = bool(_mi_raw)
+            _iv_load = (
+                djp.get("intervalos")
+                if djp.get("intervalos") is not None
+                else (djp.get("intervalos_json") or self._os_data.get("intervalos") or self._os_data.get("intervalos_json"))
+            )
+            if isinstance(_iv_load, str):
+                try:
+                    _iv_load = json.loads(_iv_load)
+                except Exception:
+                    _iv_load = []
+            if hasattr(self, "_w_intervalos"):
+                self._w_intervalos.set_unit(djp.get("unidad_medida") or self._os_data.get("unidad_medida") or "kg")
+                self._w_intervalos.set_base_specs(self._le_capacidad.text(), self._le_div_min.text())
+                self._w_intervalos.set_data(_mi_load, _iv_load)
+                if self._pruebas_widget and hasattr(self._pruebas_widget, "set_intervalos") and _mi_load and _iv_load:
+                    self._pruebas_widget.set_intervalos(True, _iv_load)
             self._le_ubicacion.setText(str(djp.get("ubicacion") or self._os_data.get("ubicacion") or ""))
             self._le_holo_ant.setText(djp.get("holograma_anterior") or "")
             self._le_holo_nuevo.setText(djp.get("holograma_nuevo") or "")
@@ -895,32 +1065,19 @@ class CapturaDigitalDialog(QDialog):
                     self._pruebas_widget.set_unidad(unidad_bd)
                 # Propagar div_minima para que los spinboxes tengan los decimales correctos
                 # y la validación de paso quede activa desde la carga
-                _div_raw = (self._datos_json_previos.get("div_minima")
+                _d_raw = (self._datos_json_previos.get("div_minima")
                             or self._os_data.get("div_minima")
                             or self._os_data.get("division_min")
                             or "")
-                if _div_raw:
+                if _d_raw:
                     try:
                         from services.metrology import parse_d
-                        _d_val = parse_d(str(_div_raw))
+                        _d_val = parse_d(str(_d_raw))
                         if _d_val and _d_val > 0:
                             if hasattr(self._pruebas_widget, 'set_division_minima'):
                                 self._pruebas_widget.set_division_minima(_d_val)
                     except Exception as _de:
                         logger.debug("No se pudo propagar div_minima al cargar: %s", _de)
-
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            logger.error("CapturaDigitalDialog._load_os_data FALLO: %s", exc)
-            # Mostrar al usuario para que no quede en blanco silenciosamente
-            try:
-                QMessageBox.warning(
-                    self, "Error al cargar datos",
-                    f"No se pudieron cargar los datos guardados de la orden.\n\nError: {exc}"
-                )
-            except Exception:
-                pass
 
     # ── Guardar ──────────────────────────────────────────────────────────────
 
@@ -1001,6 +1158,9 @@ class CapturaDigitalDialog(QDialog):
                 "dve": self._le_dve.text().strip(),
                 "alcance_max": self._le_capacidad.text().strip(),
                 "div_minima": formatear_division_minima(self._le_div_min.text().strip()),
+                "es_multi_intervalo": self._w_intervalos.get_data()["es_multi_intervalo"] if hasattr(self, "_w_intervalos") else False,
+                "intervalos": self._w_intervalos.get_data()["intervalos"] if hasattr(self, "_w_intervalos") else [],
+                "intervalos_json": self._w_intervalos.get_data()["intervalos_json"] if hasattr(self, "_w_intervalos") else "[]",
                 "ubicacion": self._le_ubicacion.text().strip(),
                 "funcionamiento": self._cmb_funcionamiento.currentText(),
                 "puntos_apoyo": self._spn_puntos_apoyo.value(),
@@ -1100,6 +1260,9 @@ class CapturaDigitalDialog(QDialog):
                 "alcance_max": self._le_capacidad.text().strip() or self._os_data.get("alcance_max", ""),
                 "div_minima": formatear_division_minima(self._le_div_min.text().strip() or self._os_data.get("div_minima", "")),
                 "unidad_medida": self._cmb_unidad.currentText(),
+                "es_multi_intervalo": self._w_intervalos.get_data()["es_multi_intervalo"] if hasattr(self, "_w_intervalos") else False,
+                "intervalos": self._w_intervalos.get_data()["intervalos"] if hasattr(self, "_w_intervalos") else [],
+                "intervalos_json": self._w_intervalos.get_data()["intervalos_json"] if hasattr(self, "_w_intervalos") else "[]",
                 "ubicacion": self._le_ubicacion.text().strip() or self._os_data.get("ubicacion", ""),
                 "aplica_excentricidad": (self._cmb_excentricidad.currentText() == "Sí"),
                 "motivo_no_aplica": self._motivo_no_aplica if self._cmb_excentricidad.currentText() != "Sí" else "",
@@ -1251,6 +1414,13 @@ class CapturaDigitalDialog(QDialog):
                 return
 
             # Filtrar filas vacías (sin carga/valor nominal) antes de guardar/PDF
+            if hasattr(self, "_w_intervalos") and self._w_intervalos.is_multi_intervalo():
+                ok_iv, err_iv, _norm_iv = self._w_intervalos.validate()
+                if not ok_iv:
+                    QMessageBox.warning(self, "Intervalos múltiples inválidos", err_iv)
+                    self._btn_guardar.setEnabled(True)
+                    self._btn_guardar.setText("Guardar y Generar PDF Final")
+                    return
             def _filtrar_filas(rows: list) -> list:
                 resultado = []
                 for r in rows:
@@ -1291,6 +1461,9 @@ class CapturaDigitalDialog(QDialog):
                 "alcance_max": self._le_capacidad.text().strip(),
                 "div_minima": formatear_division_minima(self._le_div_min.text().strip()),
                 "unidad_medida": self._cmb_unidad.currentText(),  # kg / g / t / lb
+                "es_multi_intervalo": self._w_intervalos.get_data()["es_multi_intervalo"] if hasattr(self, "_w_intervalos") else False,
+                "intervalos": self._w_intervalos.get_data()["intervalos"] if hasattr(self, "_w_intervalos") else [],
+                "intervalos_json": self._w_intervalos.get_data()["intervalos_json"] if hasattr(self, "_w_intervalos") else "[]",
                 "ubicacion": self._le_ubicacion.text().strip(),
                 "aplica_excentricidad": (self._cmb_excentricidad.currentText() == "Sí"),
                 "motivo_no_aplica": self._motivo_no_aplica if self._cmb_excentricidad.currentText() != "Sí" else "",
@@ -1326,6 +1499,9 @@ class CapturaDigitalDialog(QDialog):
                 "alcance_max": self._le_capacidad.text().strip() or self._os_data.get("alcance_max", ""),
                 "div_minima": formatear_division_minima(self._le_div_min.text().strip() or self._os_data.get("div_minima", "")),
                 "unidad_medida": self._cmb_unidad.currentText(),  # para títulos dinámicos en PDF
+                "es_multi_intervalo": self._w_intervalos.get_data()["es_multi_intervalo"] if hasattr(self, "_w_intervalos") else False,
+                "intervalos": self._w_intervalos.get_data()["intervalos"] if hasattr(self, "_w_intervalos") else [],
+                "intervalos_json": self._w_intervalos.get_data()["intervalos_json"] if hasattr(self, "_w_intervalos") else "[]",
                 "ubicacion": self._le_ubicacion.text().strip() or self._os_data.get("ubicacion", ""),
                 "aplica_excentricidad": (self._cmb_excentricidad.currentText() == "Sí"),
                 "motivo_no_aplica": self._motivo_no_aplica if self._cmb_excentricidad.currentText() != "Sí" else "",
@@ -1424,6 +1600,20 @@ class CapturaDigitalDialog(QDialog):
                 affected = cur.rowcount
 
             conn.commit()
+            try:
+                _es_mi_db = bool(datos_json.get("es_multi_intervalo"))
+                _iv_j_db = str(datos_json.get("intervalos_json") or json.dumps(datos_json.get("intervalos") or [], ensure_ascii=False))
+                with conn.cursor() as cur_iv:
+                    cur_iv.execute(
+                        "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE id = %s",
+                        (_es_mi_db, _iv_j_db if _es_mi_db else "[]", self._os_id),
+                    )
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
             if affected == 0:
                 raise RuntimeError(

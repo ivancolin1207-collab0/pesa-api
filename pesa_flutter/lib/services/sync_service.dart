@@ -1386,6 +1386,17 @@ class SyncService extends ChangeNotifier {
         if (os['aplica_excentricidad'] != null)
           'aplica_excentricidad': os['aplica_excentricidad'] == 1 || os['aplica_excentricidad'] == true,
         'unidad_medida': os['unidad_medida'] ?? 'kg',
+        ...(() {
+          final ivInfo = extraerIntervalosDeMapa(Map<String, dynamic>.from(os));
+          final ivJson = (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty)
+              ? jsonEncode(ivInfo.intervalos)
+              : null;
+          return <String, dynamic>{
+            'es_multi_intervalo': ivInfo.esMulti,
+            'intervalos': ivInfo.esMulti ? ivInfo.intervalos : const [],
+            if (ivJson != null) 'intervalos_json': ivJson,
+          };
+        })(),
         if (os['datos_tecnicos_json'] != null ||
             RmaHelper.extraerPartidasRma(os).isNotEmpty ||
             RmaHelper.resolverObservacionesRma(os).isNotEmpty)
@@ -1555,11 +1566,18 @@ class SyncService extends ChangeNotifier {
     }
 
     await db.guardarPendienteFirmaLocal(f, payload, sincronizadoServidor: synced);
+    final ivInfoPf = extraerIntervalosDeMapa(payload);
     updateLocalOrder(f, {
       'estado': 'PENDIENTE_FIRMA',
       'estatus': 'PENDIENTE_FIRMA',
       'pendiente_firma': 1,
       'sync_status': synced ? 'SINCRONIZADO' : 'PENDIENTE_FIRMA',
+      if (payload.containsKey('es_multi_intervalo'))
+        'es_multi_intervalo': ivInfoPf.esMulti ? 1 : 0,
+      if (payload.containsKey('intervalos_json') || payload.containsKey('intervalos'))
+        'intervalos_json': (ivInfoPf.esMulti && ivInfoPf.intervalos.isNotEmpty)
+            ? jsonEncode(ivInfoPf.intervalos)
+            : null,
       if (payload['firma_tecnico'] != null && payload['firma_tecnico'].toString().trim().isNotEmpty)
         'firma_tecnico': payload['firma_tecnico'].toString().trim(),
       if (payload['correo_cliente'] != null && payload['correo_cliente'].toString().trim().isNotEmpty) ...{
@@ -1876,10 +1894,15 @@ class SyncService extends ChangeNotifier {
         final os = await LocalDbService.instance.getOsByFolio(folio);
         if (os == null) continue;
         final metaEquipo = extraerMetaCorreoOrden(os);
+        final ivInfoAsg = extraerIntervalosDeMapa(Map<String, dynamic>.from(os));
         final uploadData = <String, dynamic>{
           ...metaEquipo,
           if (os['ns'] != null) 'ns': os['ns'],
           if (os['ubicacion'] != null) 'ubicacion': os['ubicacion'],
+          'es_multi_intervalo': ivInfoAsg.esMulti,
+          'intervalos': ivInfoAsg.esMulti ? ivInfoAsg.intervalos : const [],
+          if (ivInfoAsg.esMulti && ivInfoAsg.intervalos.isNotEmpty)
+            'intervalos_json': jsonEncode(ivInfoAsg.intervalos),
           if (os['datos_tecnicos_json'] != null) 'datos_tecnicos_json': os['datos_tecnicos_json'],
         };
 
@@ -2093,6 +2116,15 @@ class SyncService extends ChangeNotifier {
             'puesto_ing': os['puesto_ing'],
             'dictamen': os['dictamen'],
             'unidad_medida': os['unidad_medida'] ?? 'kg',
+            ...(() {
+              final ivInfo = extraerIntervalosDeMapa(Map<String, dynamic>.from(os));
+              return <String, dynamic>{
+                'es_multi_intervalo': ivInfo.esMulti,
+                'intervalos': ivInfo.esMulti ? ivInfo.intervalos : const [],
+                if (ivInfo.esMulti && ivInfo.intervalos.isNotEmpty)
+                  'intervalos_json': jsonEncode(ivInfo.intervalos),
+              };
+            })(),
           },
         ).timeout(
           const Duration(seconds: 30),

@@ -384,17 +384,44 @@ class MetrologicaTableWidget(QWidget):
 
     # ── API Pública ───────────────────────────────────────────────────────────
 
+    def _dec_for_row(self, row: int, default_dec: int) -> int:
+        if getattr(self, "_es_multi_intervalo", False) and getattr(self, "_intervalos", None):
+            try:
+                from nom010_engine import obtener_d_para_carga
+                col_c = self.NOMINAL_COL if self.NOMINAL_COL >= 0 else 1
+                sb_c = self._table.cellWidget(row, col_c)
+                carga_v = _val_or_none(sb_c) if isinstance(sb_c, QDoubleSpinBox) else None
+                if carga_v is None and self.SHOW_VALOR and hasattr(self, "_spin_valor"):
+                    carga_v = _val_or_none(self._spin_valor)
+                d_row = obtener_d_para_carga(carga_v, self._intervalos, getattr(self, "_d", None) or 1.0)
+                return decimals_from_d(d_row)
+            except Exception:
+                pass
+        return default_dec
+
+    def set_intervalos(self, es_multi_intervalo: bool, intervalos: Any) -> None:
+        try:
+            from nom010_engine import parse_intervalos_lista
+            parsed = parse_intervalos_lista(intervalos)
+        except Exception:
+            parsed = []
+        self._es_multi_intervalo = bool(es_multi_intervalo) and len(parsed) >= 2
+        self._intervalos = parsed if self._es_multi_intervalo else []
+        d_eff = self._intervalos[0]["d"] if (self._es_multi_intervalo and self._intervalos) else (getattr(self, "_d", None) or 1.0)
+        self.set_division_minima(d_eff)
+
     def set_division_minima(self, d: float) -> None:
         """Actualiza la resolución de todos los spinboxes y el footer según d."""
         self._d = d
         decimals = decimals_from_d(d)
         # Reconfigurar todos los spinboxes existentes
         for row in range(self._table.rowCount()):
+            row_dec = self._dec_for_row(row, decimals)
             for col in range(1, len(self.HEADERS)):
                 sb = self._table.cellWidget(row, col)
                 if isinstance(sb, QDoubleSpinBox):
                     current_val = sb.value() if sb.value() != sb.minimum() else None
-                    sb.setDecimals(decimals)
+                    sb.setDecimals(row_dec)
                     if current_val is not None:
                         sb.setValue(current_val)
                     # Conectar validación de paso si no está ya conectada
@@ -404,6 +431,15 @@ class MetrologicaTableWidget(QWidget):
                         pass
                     sb.editingFinished.connect(self._on_value_changed)
                     _d_val = d  # captura para closure
+                    if getattr(self, "_es_multi_intervalo", False) and getattr(self, "_intervalos", None):
+                        try:
+                            from nom010_engine import obtener_d_para_carga
+                            col_c = self.NOMINAL_COL if self.NOMINAL_COL >= 0 else 1
+                            sb_c = self._table.cellWidget(row, col_c)
+                            c_r = _val_or_none(sb_c) if isinstance(sb_c, QDoubleSpinBox) else None
+                            _d_val = obtener_d_para_carga(c_r, self._intervalos, d)
+                        except Exception:
+                            pass
                     sb.editingFinished.connect(lambda _sb=sb, _d=_d_val: _snap_to_d(_sb, _d))
         if self.SHOW_VALOR and hasattr(self, '_spin_valor'):
             current = self._spin_valor.value() if self._spin_valor.value() != self._spin_valor.minimum() else None
@@ -1539,11 +1575,29 @@ class ExactitudWidget(MetrologicaTableWidget):
         self._recalculate()
         self.data_changed.emit()
 
+    def _dec_exact_row(self, row: int, default_dec: int) -> int:
+        if getattr(self, "_es_multi_intervalo", False) and getattr(self, "_intervalos", None) and not self._modo_sustitucion:
+            try:
+                from nom010_engine import obtener_d_para_carga
+                sb_c = self._table.cellWidget(row, 1)
+                c_v = _val_or_none(sb_c) if sb_c else None
+                return decimals_from_d(obtener_d_para_carga(c_v, self._intervalos, getattr(self, "_d", None) or 1.0))
+            except Exception:
+                pass
+        return default_dec
+
     def _on_nominal_changed(self, row: int) -> None:
         if self._blocking:
             return
         d = getattr(self, '_d', None)
-        decimals = decimals_from_d(d) if d else 4
+        decimals = self._dec_exact_row(row, decimals_from_d(d) if d else 4)
+        for c_idx in (2, 3):
+            sb_x = self._table.cellWidget(row, c_idx)
+            if isinstance(sb_x, QDoubleSpinBox) and sb_x.decimals() != decimals:
+                cur_x = sb_x.value() if sb_x.value() != sb_x.minimum() else None
+                sb_x.setDecimals(decimals)
+                if cur_x is not None:
+                    sb_x.setValue(cur_x)
         sb_nom = self._table.cellWidget(row, 1)
         sb_fin = self._table.cellWidget(row, 3)
         err_item = self._table.item(row, 4)
@@ -1566,7 +1620,7 @@ class ExactitudWidget(MetrologicaTableWidget):
         if self._blocking:
             return
         d = getattr(self, '_d', None)
-        decimals = decimals_from_d(d) if d else 4
+        decimals = self._dec_exact_row(row, decimals_from_d(d) if d else 4)
         sb_nom = self._table.cellWidget(row, 1)
         sb_fin = self._table.cellWidget(row, 3)
         err_item = self._table.item(row, 4)
@@ -1644,16 +1698,28 @@ class ExactitudWidget(MetrologicaTableWidget):
             self._apply_err_label(self._lbl_error_max_ini, errors_ini, decimals, format_fn=fmt_fn)
         self._apply_err_label(self._lbl_error_max, errors, decimals, format_fn=fmt_fn)
 
+    def set_intervalos(self, es_multi_intervalo: bool, intervalos: Any) -> None:
+        try:
+            from nom010_engine import parse_intervalos_lista
+            parsed = parse_intervalos_lista(intervalos)
+        except Exception:
+            parsed = []
+        self._es_multi_intervalo = bool(es_multi_intervalo) and len(parsed) >= 2
+        self._intervalos = parsed if self._es_multi_intervalo else []
+        d_eff = self._intervalos[0]["d"] if (self._es_multi_intervalo and self._intervalos) else (getattr(self, "_d", None) or 1.0)
+        self.set_division_minima(d_eff)
+
     def set_division_minima(self, d: float) -> None:
         self._d = d
         decimals = decimals_from_d(d)
         for row in range(self._table.rowCount()):
+            row_dec = self._dec_exact_row(row, decimals)
             max_col = 6 if self._modo_sustitucion else 4
             for col in range(1, max_col):
                 sb = self._table.cellWidget(row, col)
                 if isinstance(sb, QDoubleSpinBox):
                     current_val = sb.value() if sb.value() != sb.minimum() else None
-                    sb.setDecimals(decimals)
+                    sb.setDecimals(row_dec if col in (2, 3) else decimals)
                     if current_val is not None:
                         sb.setValue(current_val)
             if self._modo_sustitucion:
@@ -1997,6 +2063,15 @@ class PruebasMetrologicasWidget(QWidget):
         if indicadores_jia:
             self.exactitud.set_indicadores_jia(indicadores_jia)
 
+
+    def set_intervalos(self, es_multi_intervalo: bool, intervalos: Any) -> None:
+        """Propaga intervalos múltiples a repetibilidad, excentricidad y exactitud."""
+        if hasattr(self.repetibilidad, "set_intervalos"):
+            self.repetibilidad.set_intervalos(es_multi_intervalo, intervalos)
+        if hasattr(self.excentricidad, "set_intervalos"):
+            self.excentricidad.set_intervalos(es_multi_intervalo, intervalos)
+        if hasattr(self.exactitud, "set_intervalos"):
+            self.exactitud.set_intervalos(es_multi_intervalo, intervalos)
 
     def set_division_minima(self, d: float) -> None:
         """Propaga la resolución d a los tres sub-widgets."""
