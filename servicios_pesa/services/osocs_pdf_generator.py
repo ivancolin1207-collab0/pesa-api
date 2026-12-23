@@ -175,8 +175,11 @@ class OsocsPdfGenerator:
     def _draw_header(self, c, d: dict, total_cajas: int, compact: bool = False, digital: bool = False) -> float:
         cw = self.CW
         y = self.H - self.MT
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _df_cs = resolver_doble_fecha_pdf(d, digital=digital)
         folio = str(d.get("folio_os") or d.get("folio") or "OSOCS-26-001").strip()
-        fecha_str = _fmt_fecha(d.get("fecha"))
+        fecha_str = _df_cs["servicio_iso"] or _fmt_fecha(d.get("fecha_servicio") or d.get("fecha"))
+        conc_str = _df_cs["conclusion_iso"] if digital else "____/____/____"
         origen_tipo, origen_dest = resolver_origen_texto(d)
         suc = str(d.get("sucursal_nombre") or d.get("sucursal") or d.get("planta") or d.get("direccion") or "").strip()
         tec = str(d.get("tecnico_nombre") or d.get("tecnico") or "").strip()
@@ -227,8 +230,8 @@ class OsocsPdfGenerator:
         c.setFont("Helvetica", 6.4)
         c.drawCentredString(cx, y - 28, "HERMETICIDAD, CANALES, POTENCIÓMETROS Y DICTAMEN  ·  OSOCS")
         c.setFillColor(_RED)
-        c.setFont("Helvetica-Bold", 7.5)
-        c.drawCentredString(cx, y - 40, f"FOLIO: {folio}    |    FECHA: {fecha_str}    |    CAJAS: {total_cajas}")
+        c.setFont("Helvetica-Bold", 7.0)
+        c.drawCentredString(cx, y - 40, f"FOLIO: {folio}  |  SERVICIO: {fecha_str}  |  CONCLUSIÓN: {conc_str}  |  CAJAS: {total_cajas}")
 
         y -= hdr_h + 4.0
 
@@ -327,6 +330,13 @@ class OsocsPdfGenerator:
             c.setFillColor(_DARK)
             c.setFont("Helvetica-Bold", 6.1)
             c.drawCentredString(bx + half_w / 2.0, line_y - 10.0, nom[:44] if nom else "Nombre y Firma")
+            if bx == rx and digital and sig and not preview_sf:
+                from services.control_recepcion_service import resolver_doble_fecha_pdf
+                _st_cs = resolver_doble_fecha_pdf(d, digital=True).get("conclusion_stamp")
+                if _st_cs:
+                    c.setFillColor(_GRAY_DARK)
+                    c.setFont("Helvetica", 5.5)
+                    c.drawCentredString(bx + half_w / 2.0, line_y - 17.5, _st_cs)
 
         return y - box_h
 

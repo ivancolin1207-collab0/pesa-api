@@ -213,26 +213,40 @@ class ScannerService:
                          tipo_archivo, tamano_bytes, tecnico_id),
                     )
 
-                # Actualizar estado de OS a ESCANEADA + firmado_at/fecha sin alterar creado_formato_at
+                # Actualizar estado de OS a ESCANEADA + firmado_at/fecha_conclusion conservando fecha_servicio existente
                 from services.control_recepcion_service import now_mexico_naive
                 now_mx = now_mexico_naive()
                 try:
                     cur.execute(
                         """
                         UPDATE ordenes_servicio
-                        SET estado = 'ESCANEADA',
-                            firmado_at = COALESCE(firmado_at, %s),
-                            fecha = %s,
-                            updated_at = NOW()
+                        SET estado                = 'ESCANEADA',
+                            firmado_at            = COALESCE(firmado_at, %s),
+                            fecha_conclusion      = COALESCE(fecha_conclusion, firmado_at, %s),
+                            fecha_servicio        = COALESCE(fecha_servicio, fecha, %s),
+                            fecha_servicio_origen = COALESCE(fecha_servicio_origen, 'CAPTURA_TECNICO'),
+                            updated_at            = NOW()
                         WHERE id = %s
                         """,
-                        (now_mx, now_mx.date(), os_id),
+                        (now_mx, now_mx, now_mx.date(), os_id),
                     )
                 except Exception:
-                    cur.execute(
-                        "UPDATE ordenes_servicio SET estado = 'ESCANEADA' WHERE id = %s",
-                        (os_id,),
-                    )
+                    try:
+                        cur.execute(
+                            """
+                            UPDATE ordenes_servicio
+                            SET estado = 'ESCANEADA',
+                                firmado_at = COALESCE(firmado_at, %s),
+                                updated_at = NOW()
+                            WHERE id = %s
+                            """,
+                            (now_mx, os_id),
+                        )
+                    except Exception:
+                        cur.execute(
+                            "UPDATE ordenes_servicio SET estado = 'ESCANEADA' WHERE id = %s",
+                            (os_id,),
+                        )
 
         logger.info(f"OS ID={os_id} marcada como ESCANEADA en BD.")
 

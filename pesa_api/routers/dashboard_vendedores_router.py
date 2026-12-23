@@ -25,7 +25,11 @@ _SERVICIOS_DIR = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
 if _SERVICIOS_DIR not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR)
 
-from services.control_recepcion_service import _norm_txt, now_mexico_naive  # noqa: E402
+from services.control_recepcion_service import (  # noqa: E402
+    _norm_txt,
+    normalizar_criterio_fecha,
+    now_mexico_naive,
+)
 from services.dashboard_vendedores_service import (  # noqa: E402
     DDL_VENDEDORES_PG,
     VENDEDORES_NOMBRES,
@@ -82,7 +86,7 @@ async def _consultar_payload_vendedores(
 ) -> dict[str, Any]:
     await _asegurar_schema_vendedores(db)
     desde_dt, hasta_dt = _rango_fechas_filtro(periodo, desde=desde, hasta=hasta)
-    crit = "firmado" if "firm" in _norm_txt(campo_fecha) else "creacion"
+    crit = normalizar_criterio_fecha(campo_fecha)
 
     where_parts = [
         "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
@@ -103,9 +107,13 @@ async def _consultar_payload_vendedores(
         p1, p2 = f"${idx_p}", f"${idx_p + 1}"
         idx_p += 2
         params.extend([desde_dt, hasta_dt])
-        if crit == "firmado":
+        if crit == "servicio":
             where_parts.append(
-                f"(os.firmado_at IS NOT NULL AND os.firmado_at::date >= {p1} AND os.firmado_at::date <= {p2})"
+                f"(COALESCE(os.fecha_servicio, os.fecha::date) >= {p1} AND COALESCE(os.fecha_servicio, os.fecha::date) <= {p2})"
+            )
+        elif crit == "firmado":
+            where_parts.append(
+                f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= {p1} AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= {p2})"
             )
         else:
             where_parts.append(
@@ -116,8 +124,10 @@ async def _consultar_payload_vendedores(
         p1 = f"${idx_p}"
         idx_p += 1
         params.append(desde_dt)
-        if crit == "firmado":
-            where_parts.append(f"(os.firmado_at IS NOT NULL AND os.firmado_at::date >= {p1})")
+        if crit == "servicio":
+            where_parts.append(f"(COALESCE(os.fecha_servicio, os.fecha::date) >= {p1})")
+        elif crit == "firmado":
+            where_parts.append(f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= {p1})")
         else:
             where_parts.append(
                 f"((os.creado_formato_at IS NOT NULL AND os.creado_formato_at::date >= {p1}) "
@@ -127,8 +137,10 @@ async def _consultar_payload_vendedores(
         p1 = f"${idx_p}"
         idx_p += 1
         params.append(hasta_dt)
-        if crit == "firmado":
-            where_parts.append(f"(os.firmado_at IS NOT NULL AND os.firmado_at::date <= {p1})")
+        if crit == "servicio":
+            where_parts.append(f"(COALESCE(os.fecha_servicio, os.fecha::date) <= {p1})")
+        elif crit == "firmado":
+            where_parts.append(f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= {p1})")
         else:
             where_parts.append(
                 f"((os.creado_formato_at IS NOT NULL AND os.creado_formato_at::date <= {p1}) "
@@ -162,6 +174,12 @@ async def _consultar_payload_vendedores(
                 COALESCE(os.numero_cca, '') AS numero_cca,
                 os.datos_tecnicos_json,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
                 os.firmado_at::text AS firmado_at,
                 COALESCE(os.pdf_descargado, FALSE) AS pdf_descargado,

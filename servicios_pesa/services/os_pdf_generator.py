@@ -804,7 +804,7 @@ class OsPdfGenerator:
                    modo_preview_sin_firma: bool = False) -> None:
         y = self.H
         y = self._draw_header(c, y, os_data)
-        y = self._draw_fecha(c, y, os_data, digital=digital)
+        y = self._draw_fecha(c, y, os_data, digital=digital, modo_preview_sin_firma=modo_preview_sin_firma)
         y = self._draw_cliente(c, y, os_data)
         y = self._draw_equipo(c, y, os_data)
         y -= 8   # gap entre ficha técnica (incl. fila J/I/A) y PRUEBAS METROLÓGICAS
@@ -944,36 +944,45 @@ class OsPdfGenerator:
     # No se imprime ningún valor del sistema para evitar errores de fecha.
 
     def _draw_fecha(self, c, y: float, os_data: dict,
-                    digital: bool = False) -> float:
+                    digital: bool = False,
+                    modo_preview_sin_firma: bool = False) -> float:
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+
         y -= 6
+        df_info = resolver_doble_fecha_pdf(
+            os_data,
+            digital=digital,
+            modo_preview_sin_firma=modo_preview_sin_firma,
+        )
         c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawString(self.ML, y, "FECHA:")
-
         if digital:
-            # Regla metrológica: la fecha del documento debe ser la fecha en
-            # que el técnico EJECUTA y FINALIZA la orden, NO la fecha de creación
-            # logística.  Prioridad:
-            #   1. fecha_servicio  (guardada al generar el PDF final)
-            #   2. fecha_cierre    (si existe columna de cierre)
-            #   3. Hoy             (fecha real de generación del certificado)
-            from datetime import date as _date
-            fecha_str = ""
-            for campo in ("fecha_servicio", "fecha_cierre", "fecha_ejecucion"):
-                v = os_data.get(campo)
-                if v:
-                    fecha_str = str(v).strip().split(" ")[0]  # solo YYYY-MM-DD
-                    break
-            if not fecha_str:
-                fecha_str = _date.today().strftime("%Y-%m-%d")
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML, y, "FECHA DE SERVICIO:")
+            c.setFont("Helvetica", 7.5)
+            c.drawString(self.ML + 88, y, df_info["servicio_iso"] or "—")
 
-            c.setFont("Helvetica", 8)
-            c.drawString(self.ML + 36, y, fecha_str)
+            conc_x = self.ML + 215
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(conc_x, y, "FECHA DE CONCLUSIÓN:")
+            if df_info["signed"]:
+                c.setFillColor(_BLACK)
+                c.setFont("Helvetica", 7.5)
+                c.drawString(conc_x + 102, y, df_info["conclusion_iso"])
+            else:
+                c.setFillColor(colors.HexColor("#4B5563"))
+                c.setFont("Helvetica-Oblique", 7.5)
+                c.drawString(conc_x + 102, y, "Pendiente de firma")
         else:
-            # Modo físico: líneas en blanco para llenado manual con bolígrafo
-            c.setFont("Helvetica", 8)
-            c.drawString(self.ML + 36, y, "________________________")
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML, y, "FECHA DE SERVICIO:")
+            c.setFont("Helvetica", 7.5)
+            c.drawString(self.ML + 88, y, "_____________________")
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML + 215, y, "FECHA DE CONCLUSIÓN:")
+            c.setFont("Helvetica", 7.5)
+            c.drawString(self.ML + 317, y, "_____________________")
 
+        c.setFillColor(_BLACK)
         y -= 10
         return y
 
@@ -3343,7 +3352,7 @@ class OsPdfGenerator:
         left_x  = self.ML + gap
         right_x = self.ML + gap + col_w + gap
 
-        img_h = 40   # altura máxima de la imagen de firma en el PDF
+        img_h = 37   # altura máxima de la imagen de firma en el PDF (conserva 1 pág con sello de conclusión)
 
         has_firma_cli = False
         # Intentar estampar firma del técnico si hay base64 disponible
@@ -3517,6 +3526,12 @@ class OsPdfGenerator:
 
         final_y = firma_y - 30
 
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _df_sig = resolver_doble_fecha_pdf(
+            os_data,
+            digital=digital,
+            modo_preview_sin_firma=modo_preview_sin_firma,
+        )
         if not has_firma_cli:
             c.setFillColor(colors.HexColor("#555555"))
             c.setFont("Helvetica-Oblique", 6)
@@ -3527,6 +3542,11 @@ class OsPdfGenerator:
             )
             c.drawCentredString(right_x + col_w / 2, firma_y - 32, lbl_sin_firma)
             final_y = firma_y - 40
+        elif _df_sig.get("conclusion_stamp"):
+            c.setFillColor(colors.HexColor("#4B5563"))
+            c.setFont("Helvetica", 6.8)
+            c.drawCentredString(right_x + col_w / 2, firma_y - 31, _df_sig["conclusion_stamp"])
+            final_y = firma_y - 38
 
         return final_y
 
@@ -3875,21 +3895,10 @@ class OsobPdfGenerator:
             or ""
         ).strip()
 
-        # Fecha: en digital o si viene fecha, formatear DD / MM / 2026
-        fecha_raw = d.get("fecha") or d.get("fecha_servicio")
-        fecha_str = "____ / ____ / 2026"
-        if fecha_raw:
-            try:
-                if isinstance(fecha_raw, (date, datetime)):
-                    fecha_str = fecha_raw.strftime("%d / %m / %Y")
-                else:
-                    s = str(fecha_raw).strip()[:10]
-                    dt_p = datetime.strptime(s, "%Y-%m-%d")
-                    fecha_str = dt_p.strftime("%d / %m / %Y")
-            except Exception:
-                fecha_str = str(fecha_raw)
-        elif digital:
-            fecha_str = datetime.now().strftime("%d / %m / %Y")
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _df_osob = resolver_doble_fecha_pdf(d, digital=digital)
+        fecha_str = _df_osob["servicio_dmy"] or "____ / ____ / 2026"
+        conc_osob = _df_osob["conclusion_dmy"] if digital else "____ / ____ / 2026"
 
         # Logos institucionales a la izquierda
         logo_x = self.ML
@@ -3946,15 +3955,16 @@ class OsobPdfGenerator:
         c.rect(self.ML, y - ctrl_h, self.CW, ctrl_h, fill=1, stroke=1)
 
         c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 7.0)
-        c.drawString(self.ML + 6, y - 9.5, f"Folio: {folio}")
-        c.drawString(self.ML + 175, y - 9.5, f"|   Fecha: {fecha_str}")
-        os_lbl = "|   Orden de Servicio: "
-        c.drawString(self.ML + 355, y - 9.5, os_lbl)
-        os_val_x = self.ML + 355 + c.stringWidth(os_lbl, "Helvetica-Bold", 7.0)
+        c.setFont("Helvetica-Bold", 6.4)
+        c.drawString(self.ML + 5, y - 9.5, f"Folio: {folio}")
+        c.drawString(self.ML + 102, y - 9.5, f"| Servicio: {fecha_str}")
+        c.drawString(self.ML + 225, y - 9.5, f"| Conclusión: {conc_osob}")
+        os_lbl = "| OS: "
+        c.drawString(self.ML + 365, y - 9.5, os_lbl)
+        os_val_x = self.ML + 365 + c.stringWidth(os_lbl, "Helvetica-Bold", 6.4)
         if orden_vinculada:
-            c.setFont("Helvetica-Bold", 7.2)
-            c.drawString(os_val_x + 2, y - 9.5, orden_vinculada[:28])
+            c.setFont("Helvetica-Bold", 6.6)
+            c.drawString(os_val_x + 2, y - 9.5, orden_vinculada[:24])
         c.setStrokeColor(_GRAY_DARK)
         c.setLineWidth(0.4)
         c.line(os_val_x, y - 11, self.ML + self.CW - 8, y - 11)
@@ -4525,6 +4535,12 @@ class OsobPdfGenerator:
             c.drawString(rx + 42, y - 47.0, "Pendiente de firma y conformidad del cliente")
         elif digital and firma_cli_b64:
             self._draw_sig_b64(c, firma_cli_b64, rx + 45, y - 54.0, width=110, height=21)
+            from services.control_recepcion_service import resolver_doble_fecha_pdf
+            _st_osob = resolver_doble_fecha_pdf(d, digital=True).get("conclusion_stamp")
+            if _st_osob:
+                c.setFillColor(colors.HexColor("#4B5563"))
+                c.setFont("Helvetica", 5.4)
+                c.drawRightString(rx + half_w - 6, y - 9.0, _st_osob)
 
         return y - box_h
 
@@ -4709,6 +4725,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         output_path: Optional[str] = None,
         force: bool = True,
         calca: bool = False,
+        digital: Optional[bool] = None,
         modo_preview_sin_firma: bool = False,
     ) -> str:
         if not _REPORTLAB_AVAILABLE:
@@ -4745,7 +4762,11 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.setSubject("FORMATO DE DIAGNÓSTICO Y REVISIÓN DE CELDA DE CARGA")
 
         from services.entrenamiento_utils import dibujar_marca_agua_entrenamiento
-        is_digital = (self._is_digital_filled(d) or bool(celdas and any(cel.get("numero_serie") or any((cel.get("lecturas") or {}).values()) for cel in celdas))) and not calca
+        is_digital = (
+            bool(digital)
+            if digital is not None
+            else (self._is_digital_filled(d) or bool(celdas and any(cel.get("numero_serie") or any((cel.get("lecturas") or {}).values()) for cel in celdas)))
+        ) and not calca
         num_copies = 2 if calca else 1
 
         if n_celdas > 1:
@@ -4822,10 +4843,13 @@ class OsoccPdfGenerator(OsobPdfGenerator):
 
     def _draw_multicelda_header(self, c, d: dict, total_celdas: int, compact: bool = False) -> float:
         """Encabezado corporativo minimalista para OSOCC multi-celda (1 o más hojas)."""
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _df_om = resolver_doble_fecha_pdf(d, digital=True)
         cw = self.CW
         y = self.H - 22.0
         folio = str(d.get("folio_os") or "OSOCC-26-001").strip()
-        fecha_str = self._fmt_fecha(d.get("fecha"))
+        fecha_str = _df_om["servicio_iso"] or self._fmt_fecha(d.get("fecha_servicio") or d.get("fecha"))
+        conc_om = _df_om["conclusion_iso"]
         destino_raw = str(d.get("destino_celda") or d.get("destino") or "").strip().upper()
         cli_val = str(d.get("cliente_destino") or d.get("cliente") or d.get("razon_social") or "").strip()
         if not destino_raw:
@@ -4875,13 +4899,14 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.setFont("Helvetica-Bold", 8.5)
         c.drawString(box_x + 6, y - 13.5, f"FOLIO: {folio}")
         c.setFillColor(_DARK_HDR)
-        c.setFont("Helvetica", 6.4)
-        c.drawString(box_x + 6, y - 24.0, f"Fecha: {fecha_str}")
+        c.setFont("Helvetica", 6.0)
+        c.drawString(box_x + 6, y - 23.0, f"Servicio: {fecha_str}")
+        c.drawString(box_x + 6, y - 31.0, f"Conclusión: {conc_om}")
         max_dest = max(24, int((box_w - 12) / 3.6))
-        c.drawString(box_x + 6, y - 34.0, dest_label[:max_dest])
+        c.drawString(box_x + 6, y - 39.0, dest_label[:max_dest])
         c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 6.8)
-        c.drawString(box_x + 6, y - 45.0, f"Total de celdas evaluadas: {total_celdas}")
+        c.setFont("Helvetica-Bold", 6.5)
+        c.drawString(box_x + 6, y - 47.5, f"Total de celdas evaluadas: {total_celdas}")
 
         # Centro: Logo Rice Lake discreto arriba o título centrado entre logo y caja derecha
         center_left = self.ML + 108.0
@@ -5182,14 +5207,32 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         cli_line = f"{cli_nombre} - {cli_puesto}".strip(" -") if (cli_nombre or cli_puesto) else ""
         if cli_line and not preview_sin_firma:
             c.drawCentredString(rx + half_w / 2.0, line_y - 17.5, cli_line[:44])
+        if digital and firma_cli_b64 and not preview_sin_firma:
+            from services.control_recepcion_service import resolver_doble_fecha_pdf
+            _st_om = resolver_doble_fecha_pdf(d, digital=True).get("conclusion_stamp")
+            if _st_om:
+                c.setFillColor(colors.HexColor("#4B5563"))
+                c.setFont("Helvetica", 5.8)
+                c.drawCentredString(rx + half_w / 2.0, line_y - 25.0, _st_om)
 
         self._finish_multicelda_page(c, d, page_num, total_pages)
         return page_num
 
     def _is_digital_filled(self, d: dict) -> bool:
-        mod = str(d.get("modalidad") or "").strip().upper()
+        mod = str(d.get("modalidad") or "").strip().upper().replace("Í", "I")
         est = str(d.get("estado") or "").strip().upper()
-        if d.get("osocc_digital") or d.get("inspeccion_fisica_celda") or d.get("mediciones_electricas_celda") or d.get("dictamen_celda") or d.get("celdas"):
+        if (
+            d.get("osocc_digital")
+            or d.get("inspeccion_fisica_celda")
+            or d.get("mediciones_electricas_celda")
+            or d.get("dictamen_celda")
+            or d.get("celdas")
+            or d.get("firma_cliente")
+            or d.get("firma_cliente_b64")
+            or d.get("fecha_conclusion")
+        ):
+            return True
+        if mod in ("DIGITAL", "HIBRIDO"):
             return True
         if est in ("CERRADA", "CERRADO", "COMPLETADA", "COMPLETADA_DIGITAL", "FINALIZADA") and mod != "FISICO":
             return True
@@ -5304,8 +5347,11 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.setLineWidth(0.5)
         c.rect(self.ML, ctrl_y, cw, ctrl_h, fill=1, stroke=1)
 
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _df_oc = resolver_doble_fecha_pdf(d, digital=digital)
         folio = str(d.get("folio_os") or "OSOCC-26-001").strip()
-        fecha_str = self._fmt_fecha(d.get("fecha"))
+        fecha_str = _df_oc["servicio_iso"] or self._fmt_fecha(d.get("fecha_servicio") or d.get("fecha"))
+        conc_oc = _df_oc["conclusion_iso"] if digital else "____/____/____"
         ref_orden = str(d.get("orden_referencia") or d.get("ref_orden") or "").strip()
 
         destino_raw = str(d.get("destino_celda") or d.get("destino") or "").strip().upper()
@@ -5331,13 +5377,15 @@ class OsoccPdfGenerator(OsobPdfGenerator):
         c.setStrokeColor(_GRAY_MED)
         c.line(sep1, ctrl_y, sep1, ctrl_y + ctrl_h)
 
-        # Col 2: Fecha
+        # Col 2: Servicio / Conclusión
         c.setFillColor(_DARK_HDR)
-        c.setFont("Helvetica-Bold", 6.8)
-        c.drawString(sep1 + 5, ctrl_y + 4.8, "Fecha:")
+        c.setFont("Helvetica-Bold", 5.8)
+        c.drawString(sep1 + 4, ctrl_y + 9.4, "Serv:")
+        c.drawString(sep1 + 4, ctrl_y + 2.4, "Conc:")
         c.setFillColor(_BLACK)
-        c.setFont("Helvetica-Bold", 7.2)
-        c.drawString(sep1 + 31, ctrl_y + 4.8, fecha_str)
+        c.setFont("Helvetica", 5.8)
+        c.drawString(sep1 + 24, ctrl_y + 9.4, fecha_str)
+        c.drawString(sep1 + 24, ctrl_y + 2.4, conc_oc[:20])
 
         # Separador 2
         sep2 = self.ML + 220
@@ -5777,6 +5825,12 @@ class OsoccPdfGenerator(OsobPdfGenerator):
             c.drawString(rx + 42, y - 47.0, "Pendiente de firma y conformidad del cliente")
         elif digital and firma_cli_b64:
             self._draw_sig_b64(c, firma_cli_b64, rx + 45, y - 54.0, width=110, height=21)
+            from services.control_recepcion_service import resolver_doble_fecha_pdf
+            _st_oc = resolver_doble_fecha_pdf(d, digital=True).get("conclusion_stamp")
+            if _st_oc:
+                c.setFillColor(colors.HexColor("#4B5563"))
+                c.setFont("Helvetica", 5.4)
+                c.drawRightString(rx + half_w - 6, y - 9.0, _st_oc)
 
         return y - box_h
 

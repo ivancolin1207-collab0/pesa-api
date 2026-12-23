@@ -7,13 +7,32 @@ Endpoints de administración y mantenimiento de datos.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
+import re
+import sys
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
+_SERVICIOS_DIR_ADMIN = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
+if _SERVICIOS_DIR_ADMIN not in sys.path:
+    sys.path.insert(0, _SERVICIOS_DIR_ADMIN)
+
+from pesa_api.core.data_safety import (
+    clean_non_empty_b64,
+    clean_non_empty_str,
+    es_estado_cerrado_o_firmado,
+    es_orden_fisica_escaneada,
+    guardar_respaldo_firma_inmutable,
+    merge_datos_json_never_wipe,
+    parse_fecha_iso_date,
+    recuperar_respaldo_desde_boveda,
+    regenerar_pdf_en_memoria_solo_lectura,
+)
 from pesa_api.core.database import get_db
 from pesa_api.core.security import es_admin, get_current_user, require_roles
 
@@ -734,6 +753,314 @@ async def guardar_firma_usuario_admin(
     return await ejecutar_guardar_firma_usuario_admin(
         usuario_id=usuario_id,
         payload=body,
+        db=db,
+        current_user=current_user,
+    )
+
+
+# ---------------------------------------------------------------------------
+# PUT /api/admin/ordenes/{folio}/fecha-servicio  (y /api/v1/admin/...)
+# ---------------------------------------------------------------------------
+class AjustarFechaServicioBody(BaseModel):
+    fecha_servicio: str
+    motivo: str
+    sincronizar_informe: bool = True
+
+
+async def ejecutar_ajustar_fecha_servicio_admin(
+    folio: str,
+    body: AjustarFechaServicioBody,
+    db,
+    current_user: dict,
+) -> dict[str, Any]:
+    """
+    Ajuste exclusivo de ADMIN de la `fecha_servicio` de una orden (firmada o abierta)
+    SIN alterar `fecha_conclusion`, `firmado_at`, `firma_cliente*`, `firma_tecnico*` ni mediciones.
+    Regenera inmediatamente el PDF digital en las 3 capas de almacenamiento conservando firmas.
+    """
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso denegado: Solo el rol ADMIN puede ajustar la fecha de servicio.",
+        )
+
+    from services.control_recepcion_service import (
+        DDL_FECHAS_TRAZABILIDAD_PG,
+        now_mexico_naive,
+        parsear_timestamp_mexico_naive,
+    )
+
+    fecha_raw = str(body.fecha_servicio or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", fecha_raw):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Formato de fecha_servicio inválido. Use YYYY-MM-DD.",
+        )
+    try:
+        nueva_fecha = date.fromisoformat(fecha_raw)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Fecha de servicio inválida.",
+        )
+
+    motivo_clean = str(body.motivo or "").strip()
+    if len(motivo_clean) < 5:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El motivo del ajuste es obligatorio (mínimo 5 caracteres).",
+        )
+
+    for ddl_f in DDL_FECHAS_TRAZABILIDAD_PG:
+        try:
+            await db.execute(ddl_f)
+        except Exception:
+            pass
+
+    clean_folio = str(folio or "").strip()
+    row = await db.fetchrow(
+        """
+        SELECT o.*,
+               t.nombre_completo AS tecnico_nombre,
+               COALESCE(NULLIF(TRIM(to_jsonb(t)->>'firma_base64'), ''), NULLIF(TRIM(to_jsonb(t)->>'firma_digital'), ''), '') AS tecnico_firma_catalogo,
+               c.razon_social AS cliente_razon,
+               cs.direccion AS sucursal_direccion,
+               ts.nombre AS tipo_servicio_nombre,
+               ti.nombre AS tipo_instrumento_nombre
+        FROM ordenes_servicio o
+        LEFT JOIN cat_tecnicos t ON o.id_tecnico = t.id
+        LEFT JOIN cat_clientes c ON o.id_cliente = c.id
+        LEFT JOIN cliente_sucursales cs ON o.sucursal_id = cs.id
+        LEFT JOIN cat_tipo_servicio ts ON o.id_tipo_servicio = ts.id
+        LEFT JOIN cat_tipo_instrumento ti ON o.id_tipo_instrumento = ti.id
+        WHERE UPPER(TRIM(o.folio_os)) = UPPER(TRIM($1))
+        ORDER BY o.id DESC
+        LIMIT 1
+        """,
+        clean_folio,
+    )
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Orden '{clean_folio}' no encontrada.",
+        )
+
+    row_dict = dict(row)
+    os_id = int(row_dict["id"])
+    actual_folio = str(row_dict["folio_os"]).strip()
+
+    conc_raw = row_dict.get("fecha_conclusion") or row_dict.get("firmado_at")
+    conc_dt = parsear_timestamp_mexico_naive(conc_raw)
+    if conc_dt is not None and nueva_fecha > conc_dt.date():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La fecha de servicio no puede ser posterior a la fecha de conclusión",
+        )
+
+    admin_nom = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Administrador"
+    ).strip()
+    now_mx = now_mexico_naive()
+
+    dt_patch = {
+        "fecha_servicio": nueva_fecha.isoformat(),
+        "fecha": nueva_fecha.isoformat(),
+        "fecha_servicio_origen": "AJUSTE_ADMIN",
+        "fecha_servicio_ajustada_por": admin_nom,
+        "fecha_servicio_ajustada_at": now_mx.strftime("%Y-%m-%d %H:%M:%S"),
+        "fecha_servicio_motivo_ajuste": motivo_clean,
+    }
+    if conc_dt is not None:
+        dt_patch["fecha_conclusion"] = conc_dt.strftime("%Y-%m-%d %H:%M:%S")
+        dt_patch["firmado_at"] = conc_dt.strftime("%Y-%m-%d %H:%M:%S")
+    dt_merged = merge_datos_json_never_wipe(row_dict.get("datos_tecnicos_json"), dt_patch)
+
+    await db.execute(
+        """
+        UPDATE ordenes_servicio
+        SET fecha_servicio               = $1,
+            fecha                        = $1,
+            fecha_servicio_origen        = 'AJUSTE_ADMIN',
+            fecha_servicio_ajustada_por  = $2,
+            fecha_servicio_ajustada_at   = $3,
+            fecha_servicio_motivo_ajuste = $4,
+            datos_tecnicos_json          = COALESCE(NULLIF(TRIM($5), ''), datos_tecnicos_json),
+            pdf_version                  = COALESCE(pdf_version, 1) + 1,
+            sync_version                 = COALESCE(sync_version, 0) + 1,
+            updated_at                   = NOW()
+        WHERE id = $6
+        """,
+        nueva_fecha,
+        admin_nom,
+        now_mx,
+        motivo_clean,
+        dt_merged,
+        os_id,
+    )
+
+    row_dict["fecha_servicio"] = nueva_fecha
+    row_dict["fecha"] = nueva_fecha
+    row_dict["fecha_servicio_origen"] = "AJUSTE_ADMIN"
+    row_dict["fecha_servicio_ajustada_por"] = admin_nom
+    row_dict["fecha_servicio_ajustada_at"] = now_mx
+    row_dict["fecha_servicio_motivo_ajuste"] = motivo_clean
+    if dt_merged:
+        row_dict["datos_tecnicos_json"] = dt_merged
+    if conc_dt is not None:
+        row_dict["fecha_conclusion"] = conc_dt
+        row_dict["firmado_at"] = conc_dt
+
+    pdf_regenerado = False
+    es_fisica = es_orden_fisica_escaneada(row_dict)
+    tiene_pdf_o_cerrada = bool(
+        clean_non_empty_b64(row_dict.get("pdf_b64") or row_dict.get("pdf_base64"))
+        or bool(row_dict.get("has_pdf") or row_dict.get("pdf_generado"))
+        or es_estado_cerrado_o_firmado(
+            row_dict.get("estado"),
+            row_dict.get("estatus"),
+            row_dict.get("firma_cliente") or row_dict.get("firma_cliente_b64"),
+            conc_dt,
+        )
+    )
+
+    if not es_fisica and tiene_pdf_o_cerrada:
+        try:
+            vb = await recuperar_respaldo_desde_boveda(db, actual_folio, os_id)
+            rep_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_repetibilidad WHERE id_os = $1 ORDER BY posicion_id", os_id)]
+            exc_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_excentricidad WHERE id_os = $1 ORDER BY posicion_id", os_id)]
+            exac_ro = [dict(x) for x in await db.fetch("SELECT * FROM det_exactitud WHERE id_os = $1 ORDER BY punto_id", os_id)]
+            new_pdf_bytes = regenerar_pdf_en_memoria_solo_lectura(
+                row_dict,
+                rep=rep_ro,
+                exc=exc_ro,
+                exac=exac_ro,
+                vault_backup=vb,
+                ignorar_pdf_cacheado=True,
+            )
+            if new_pdf_bytes and new_pdf_bytes.startswith(b"%PDF") and len(new_pdf_bytes) > 500:
+                new_b64 = base64.b64encode(new_pdf_bytes).decode("ascii")
+                await db.execute(
+                    """
+                    UPDATE ordenes_servicio
+                    SET pdf_b64      = $1,
+                        pdf_base64   = $1,
+                        has_pdf      = TRUE,
+                        pdf_generado = TRUE,
+                        updated_at   = NOW()
+                    WHERE id = $2
+                    """,
+                    new_b64,
+                    os_id,
+                )
+                try:
+                    upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
+                    os.makedirs(upload_dir, exist_ok=True)
+                    p_file = os.path.join(upload_dir, f"{actual_folio}.pdf")
+                    p_tmp = p_file + ".tmp"
+                    with open(p_tmp, "wb") as f_out:
+                        f_out.write(new_pdf_bytes)
+                    os.replace(p_tmp, p_file)
+                except Exception as exc_disk:
+                    logger.debug("[AJUSTE_FECHA] Error escribiendo disco %s: %s", actual_folio, exc_disk)
+
+                f_cli_v = clean_non_empty_b64(
+                    row_dict.get("firma_cliente")
+                    or row_dict.get("firma_cliente_b64")
+                    or (vb or {}).get("firma_cliente_b64")
+                )
+                f_tec_v = clean_non_empty_b64(
+                    row_dict.get("firma_tecnico")
+                    or row_dict.get("firma_tecnico_b64")
+                    or (vb or {}).get("firma_tecnico_b64")
+                    or row_dict.get("tecnico_firma_catalogo")
+                )
+                await guardar_respaldo_firma_inmutable(
+                    db,
+                    id_os=os_id,
+                    folio_os=actual_folio,
+                    estado=str(row_dict.get("estado") or "Cerrado"),
+                    firma_cliente_b64=f_cli_v,
+                    firma_tecnico_b64=f_tec_v,
+                    nombre_cliente_firma=clean_non_empty_str(row_dict.get("nombre_ing") or row_dict.get("firma_cliente_nombre")),
+                    puesto_cliente_firma=clean_non_empty_str(row_dict.get("puesto_ing")),
+                    datos_tecnicos_json=dt_merged,
+                    pdf_b64=new_b64,
+                    origen="admin_ajuste_fecha_servicio",
+                    creado_por=admin_nom,
+                )
+                pdf_regenerado = True
+        except Exception as exc_regen:
+            logger.warning("[AJUSTE_FECHA] Error regenerando PDF %s: %s", actual_folio, exc_regen, exc_info=True)
+
+    informes_sincronizados = 0
+    if bool(body.sincronizar_informe):
+        try:
+            inf_rows = await db.fetch(
+                "SELECT * FROM informes_servicio WHERE UPPER(TRIM(folio_os)) = UPPER(TRIM($1))",
+                actual_folio,
+            )
+            if inf_rows:
+                from informe_ajuste_pdf import generar_pdf_informe_ajuste
+                from services.informe_ajuste_service import _hidrata_row_informe
+                for ir in inf_rows:
+                    ir_dict = dict(ir)
+                    ir_dict["fecha_servicio"] = nueva_fecha.isoformat()
+                    inf_hid = _hidrata_row_informe(ir_dict)
+                    inf_hid["fecha_servicio"] = nueva_fecha.isoformat()
+                    inf_pdf_bytes = generar_pdf_informe_ajuste(inf_hid)
+                    inf_pdf_b64 = base64.b64encode(inf_pdf_bytes).decode("ascii")
+                    await db.execute(
+                        """
+                        UPDATE informes_servicio
+                        SET fecha_servicio = $1,
+                            pdf_base64     = $2,
+                            updated_at     = NOW()
+                        WHERE id = $3
+                        """,
+                        nueva_fecha,
+                        inf_pdf_b64,
+                        int(ir_dict["id"]),
+                    )
+                    informes_sincronizados += 1
+        except Exception as exc_inf:
+            logger.warning("[AJUSTE_FECHA] Error sincronizando informe de %s: %s", actual_folio, exc_inf)
+
+    diff_dias = max(0, (conc_dt.date() - nueva_fecha).days) if conc_dt is not None else None
+    logger.info(
+        "[AJUSTE_FECHA] %s fecha_servicio=%s por=%s pdf_regen=%s informes_sync=%d",
+        actual_folio, nueva_fecha.isoformat(), admin_nom, pdf_regenerado, informes_sincronizados,
+    )
+    return {
+        "ok": True,
+        "folio_os": actual_folio,
+        "fecha_servicio": nueva_fecha.isoformat(),
+        "fecha_conclusion": conc_dt.strftime("%Y-%m-%d %H:%M") if conc_dt else None,
+        "diferencia_dias_firma": diff_dias,
+        "fecha_servicio_origen": "AJUSTE_ADMIN",
+        "fecha_servicio_ajustada_por": admin_nom,
+        "fecha_servicio_ajustada_at": now_mx.strftime("%Y-%m-%d %H:%M"),
+        "fecha_servicio_motivo_ajuste": motivo_clean,
+        "pdf_regenerado": pdf_regenerado,
+        "informes_sincronizados": informes_sincronizados,
+    }
+
+
+@router.put(
+    "/ordenes/{folio}/fecha-servicio",
+    summary="Ajustar Fecha de Servicio de una OS sin perder firmas (Solo Admin)",
+)
+async def ajustar_fecha_servicio_admin(
+    folio: str,
+    body: AjustarFechaServicioBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return await ejecutar_ajustar_fecha_servicio_admin(
+        folio=folio,
+        body=body,
         db=db,
         current_user=current_user,
     )

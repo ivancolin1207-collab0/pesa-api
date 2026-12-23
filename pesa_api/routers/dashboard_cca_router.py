@@ -100,7 +100,7 @@ def _nombre_revisor(current_user: dict[str, Any]) -> str:
 )
 async def get_dashboard_cca(
     periodo: str = Query(default="mes"),
-    campo_fecha: str = Query(default="creacion"),
+    campo_fecha: str = Query(default="servicio"),
     tecnico: str = Query(default=""),
     servicio: str = Query(default=""),
     estatus_os: str = Query(default=""),
@@ -118,7 +118,8 @@ async def get_dashboard_cca(
     """
     await _asegurar_schema_dashboard_cca(db)
     desde_dt, hasta_dt = _resolver_rango_periodo_cca(periodo)
-    crit = "firmado" if "firm" in str(campo_fecha or "").lower() else "creacion"
+    from services.control_recepcion_service import normalizar_criterio_fecha
+    crit = normalizar_criterio_fecha(campo_fecha)
 
     where_parts: list[str] = [
         "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
@@ -136,9 +137,15 @@ async def get_dashboard_cca(
     params: list[Any] = []
     idx = 1
     if desde_dt is not None and hasta_dt is not None:
-        if crit == "firmado":
+        if crit == "servicio":
             where_parts.append(
-                f"(os.firmado_at IS NOT NULL AND os.firmado_at::date >= ${idx} AND os.firmado_at::date <= ${idx + 1})"
+                f"(COALESCE(os.fecha_servicio, os.fecha::date) >= ${idx} AND COALESCE(os.fecha_servicio, os.fecha::date) <= ${idx + 1})"
+            )
+            params.extend([desde_dt, hasta_dt])
+            idx += 2
+        elif crit == "firmado":
+            where_parts.append(
+                f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= ${idx} AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= ${idx + 1})"
             )
             params.extend([desde_dt, hasta_dt])
             idx += 2
@@ -184,6 +191,12 @@ async def get_dashboard_cca(
                 COALESCE(os.numero_cca, '') AS numero_cca,
                 os.datos_tecnicos_json,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 {creado_expr} AS creado_formato_at,
                 os.firmado_at::text AS firmado_at,
                 (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)

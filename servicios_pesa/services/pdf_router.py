@@ -480,7 +480,14 @@ def regenerar_pdf(os_id: int, folio: str, force: bool = True) -> Optional[str]:
             # Reestampamos la firma oficial del perfil del técnico manteniendo
             # 100% intactas todas las lecturas y datos metrológicos del documento original.
             res_pdf = None
-            if not rep and not exc and not exac and os_data.get("pdf_b64"):
+            if (
+                not force
+                and not os_data.get("fecha_servicio_ajustada_at")
+                and not rep
+                and not exc
+                and not exac
+                and os_data.get("pdf_b64")
+            ):
                 res_pdf = _reestampar_firma_en_pdf(os_data, output_path)
 
             if not res_pdf:

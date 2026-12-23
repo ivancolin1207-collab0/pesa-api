@@ -246,21 +246,23 @@ class RePdfGenerator:
         c.drawCentredString(center_x, top - 36, "PESAJE SISTEMAS Y AUTOMATIZACION")
 
         # Línea divisoria removida según solicitud
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+
         sep_y = top - 52
-        c.setFillColor(_BLACK); c.setFont("Helvetica-Bold", 8)
-        fecha_val = str(rv.get("fecha") or rv.get("fecha_servicio") or "").strip()
+        c.setFillColor(_BLACK); c.setFont("Helvetica-Bold", 7.5)
         has_dig = bool(
             rv.get("lecturas_ohms")
             or rv.get("firma_cliente")
             or rv.get("firma_receptor_b64")
-            or str(rv.get("estado") or "").upper() in ("FINALIZADA", "CERRADA", "REALIZADO", "SINCRONIZADO")
+            or str(rv.get("estado") or "").upper() in ("FINALIZADA", "CERRADA", "REALIZADO", "SINCRONIZADO", "PENDIENTE_FIRMA")
         )
-        if fecha_val and has_dig:
-            c.drawString(self.ML, sep_y - 10, f"FECHA: {fecha_val}")
+        _df_re = resolver_doble_fecha_pdf(rv, digital=has_dig, modo_preview_sin_firma=bool(rv.get("modo_preview_sin_firma")))
+        if _df_re["servicio_iso"] and (has_dig or rv.get("fecha_servicio") or rv.get("fecha")):
+            c.drawString(self.ML, sep_y - 10, f"FECHA DE SERVICIO: {_df_re['servicio_iso']}   |   FECHA DE CONCLUSIÓN: {_df_re['conclusion_iso']}")
             c.setStrokeColor(_GRAY_MED); c.setLineWidth(0.4)
-            c.line(self.ML + 34, sep_y - 11.5, self.ML + 180, sep_y - 11.5)
+            c.line(self.ML, sep_y - 12.0, self.ML + 310, sep_y - 12.0)
         else:
-            c.drawString(self.ML, sep_y - 10, "FECHA: _______________________________")
+            c.drawString(self.ML, sep_y - 10, "FECHA DE SERVICIO: _______________   |   FECHA DE CONCLUSIÓN: _______________")
         return sep_y - 14
 
     def _draw_section(self, c, num, title, y, gap=2):
@@ -697,7 +699,12 @@ class RePdfGenerator:
             if name:
                 c.setFillColor(_BLACK); c.setFont("Helvetica", 6.5)
                 c.drawCentredString(x_pos + col_w / 2, y - 17, str(name))
-        return y - 20
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+        _st_re = resolver_doble_fecha_pdf(rv, digital=bool(firma_cli_b64), modo_preview_sin_firma=bool(rv.get("modo_preview_sin_firma"))).get("conclusion_stamp")
+        if firma_cli_b64 and _st_re:
+            c.setFillColor(colors.HexColor("#4B5563")); c.setFont("Helvetica", 6.0)
+            c.drawCentredString(self.ML + cw - col_w + col_w / 2, y - 24, _st_re)
+        return y - 26
 
 
     def _draw_estructura_diagrama(self, c, y, rv):

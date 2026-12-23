@@ -1016,5 +1016,45 @@ class ApiClient:
             resp = self.get(f"/api/v1/dashboard-vendedores/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
         return resp
 
+    def ajustar_fecha_servicio_admin(
+        self,
+        folio: str,
+        fecha_servicio: str,
+        motivo: str,
+        *,
+        sincronizar_informe: bool = True,
+        timeout: tuple[float, float] = (10.0, 45.0),
+    ) -> dict[str, Any]:
+        """Actualiza Fecha de Servicio (exclusivo ADMIN) sin tocar firmas ni Fecha de Conclusión."""
+        clean = str(folio or "").strip()
+        body: dict[str, Any] = {
+            "fecha_servicio": str(fecha_servicio or "").strip()[:10],
+            "motivo": str(motivo or "").strip(),
+            "sincronizar_informe": bool(sincronizar_informe),
+        }
+        resp = self.put(
+            f"/api/admin/ordenes/{clean}/fecha-servicio",
+            json_body=body,
+            timeout=timeout,
+            retries=0,
+        )
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.put(
+                f"/api/v1/admin/ordenes/{clean}/fecha-servicio",
+                json_body=body,
+                timeout=timeout,
+                retries=0,
+            )
+        if getattr(resp, "status_code", 0) != 200:
+            detail = ""
+            try:
+                detail = str((resp.json() or {}).get("detail") or "")
+            except Exception:
+                detail = (getattr(resp, "text", "") or "")[:240]
+            raise RuntimeError(
+                detail or f"Error al ajustar fecha de servicio (HTTP {getattr(resp, 'status_code', 0)})"
+            )
+        return dict(resp.json() or {})
+
 
 api_client = ApiClient()

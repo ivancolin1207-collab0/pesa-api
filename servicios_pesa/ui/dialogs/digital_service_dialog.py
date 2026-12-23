@@ -658,8 +658,8 @@ class DigitalServiceDialog(QDialog):
         self._lbl_cliente.setWordWrap(True)
         lay.addWidget(self._lbl_cliente, 1, 1)
 
-        # Fecha (editable)
-        lay.addWidget(self._field_label("Fecha del Servicio"), 0, 2)
+        # Fecha de Servicio (editable antes de firmar)
+        lay.addWidget(self._field_label("Fecha de Servicio"), 0, 2)
         self._dte_fecha = QDateEdit()
         self._dte_fecha.setObjectName("date_field")
         self._dte_fecha.setCalendarPopup(True)
@@ -675,11 +675,16 @@ class DigitalServiceDialog(QDialog):
         self._lbl_direccion.setWordWrap(True)
         lay.addWidget(self._lbl_direccion, 3, 0, 1, 3)
 
-        # Técnico asignado
+        # Técnico asignado + Fecha de Conclusión (solo lectura)
         lay.addWidget(self._field_label("Técnico Responsable"), 4, 0, 1, 2)
+        lay.addWidget(self._field_label("Fecha de Conclusión"), 4, 2)
         self._lbl_tecnico = QLabel("—")
         self._lbl_tecnico.setObjectName("readonly_field")
         lay.addWidget(self._lbl_tecnico, 5, 0, 1, 2)
+
+        self._lbl_fecha_conclusion = QLabel("Pendiente de firma")
+        self._lbl_fecha_conclusion.setObjectName("readonly_field")
+        lay.addWidget(self._lbl_fecha_conclusion, 5, 2)
 
         return card
 
@@ -1200,16 +1205,29 @@ class DigitalServiceDialog(QDialog):
         tecnico = d.get("tecnico_nombre") or d.get("tecnico") or "—"
         self._lbl_tecnico.setText(str(tecnico))
 
-        # Fecha
-        if "fecha" in d and d["fecha"]:
+        # Fecha de Servicio + Fecha de Conclusión (solo lectura)
+        f_serv = d.get("fecha_servicio") or d.get("fecha")
+        if f_serv:
             try:
-                f = d["fecha"]
+                f = f_serv
                 if isinstance(f, str):
                     f = date.fromisoformat(f[:10])
                 if isinstance(f, date):
                     self._dte_fecha.setDate(QDate(f.year, f.month, f.day))
             except Exception:
                 pass
+        conc_raw = str(d.get("fecha_conclusion") or d.get("firmado_at") or "").strip()
+        if conc_raw and conc_raw.lower() not in ("none", "null"):
+            self._lbl_fecha_conclusion.setText(conc_raw[:16].replace("T", " "))
+        else:
+            self._lbl_fecha_conclusion.setText("Pendiente de firma")
+        concluida = bool(conc_raw and conc_raw.lower() not in ("none", "null")) or bool(d.get("firma_cliente_b64"))
+        self._dte_fecha.setEnabled(not concluida)
+        self._dte_fecha.setToolTip(
+            "Fecha de Servicio bloqueada porque la orden ya fue concluida/firmada."
+            if concluida
+            else "Fecha real en que se ejecutó el servicio en planta."
+        )
 
         # Observaciones previas (si las hay)
         obs = d.get("observaciones_tecnico") or d.get("observaciones") or ""
@@ -1660,6 +1678,16 @@ class DigitalServiceDialog(QDialog):
             else {"es_multi_intervalo": False, "intervalos": [], "intervalos_json": None}
         )
 
+        conc_exist = str(self._os_data.get("fecha_conclusion") or self._os_data.get("firmado_at") or "").strip()
+        if not conc_exist or conc_exist.lower() in ("none", "null"):
+            try:
+                from services.control_recepcion_service import now_mexico_naive
+                conc_ts = now_mexico_naive().strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                conc_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            conc_ts = conc_exist
+
         return {
             # Encabezado
             "folio_os":          self._folio_os,
@@ -1668,6 +1696,8 @@ class DigitalServiceDialog(QDialog):
             "direccion":         self._lbl_direccion.text(),
             "tecnico":           self._lbl_tecnico.text(),
             "fecha":             fecha.isoformat(),
+            "fecha_servicio":    fecha.isoformat(),
+            "fecha_conclusion":  conc_ts,
             # Instrumento
             "equipo_id":         self._inp_equipo_id.text().strip(),
             "equipo_marca":      self._inp_eq_marca.text().strip(),
@@ -1759,6 +1789,32 @@ class DigitalServiceDialog(QDialog):
                     self._os_id,
                 ))
                 try:
+                    cur.execute("SAVEPOINT sp_doble_fecha_ds")
+                    conc_dt_val = data.get("fecha_conclusion") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    cur.execute(
+                        """
+                        UPDATE ordenes_servicio
+                        SET fecha_servicio   = CASE WHEN (fecha_conclusion IS NOT NULL OR firmado_at IS NOT NULL)
+                                                    THEN COALESCE(fecha_servicio, fecha::date)
+                                                    ELSE %s::date END,
+                            firmado_at       = COALESCE(firmado_at, %s::timestamp),
+                            fecha_conclusion = COALESCE(fecha_conclusion, firmado_at, %s::timestamp)
+                        WHERE id = %s
+                        """,
+                        (
+                            data["fecha_servicio"],
+                            conc_dt_val,
+                            conc_dt_val,
+                            self._os_id,
+                        ),
+                    )
+                    cur.execute("RELEASE SAVEPOINT sp_doble_fecha_ds")
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_doble_fecha_ds")
+                    except Exception:
+                        pass
+                try:
                     cur.execute("SAVEPOINT sp_multi_iv")
                     cur.execute(
                         """
@@ -1821,6 +1877,8 @@ class DigitalServiceDialog(QDialog):
                 "razon_social":           data["cliente"],
                 "direccion_cliente":      data["direccion"],
                 "fecha":                  data["fecha"],
+                "fecha_servicio":         data["fecha_servicio"],
+                "fecha_conclusion":       "",
                 "observaciones":          data["observaciones"],
                 "equipo_marca":           data["equipo_marca"],
                 "equipo_modelo":          data["equipo_modelo"],
@@ -1895,6 +1953,9 @@ class DigitalServiceDialog(QDialog):
                 "razon_social":           data["cliente"],
                 "direccion_cliente":      data["direccion"],
                 "fecha":                  data["fecha"],
+                "fecha_servicio":         data["fecha_servicio"],
+                "fecha_conclusion":       data["fecha_conclusion"],
+                "firmado_at":             data["fecha_conclusion"],
                 "observaciones":          data["observaciones"],
                 # Instrumento
                 "equipo_marca":           data["equipo_marca"],
@@ -1937,17 +1998,21 @@ class DigitalServiceDialog(QDialog):
                     conn_p = _db_pool.get_connection()
                     try:
                         with conn_p.cursor() as cur_p:
+                            conc_dt_val = data.get("fecha_conclusion") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             try:
                                 cur_p.execute(
                                     """
                                     UPDATE ordenes_servicio
                                     SET pdf_b64 = %s, pdf_base64 = %s, pdf_path = %s,
                                         pdf_generado = TRUE, has_pdf = TRUE, estatus = 'Cerrado',
-                                        fecha_cierre = NOW(), pdf_version = COALESCE(pdf_version, 1) + 1,
+                                        fecha_cierre = COALESCE(fecha_cierre, NOW()),
+                                        firmado_at = COALESCE(firmado_at, %s::timestamp),
+                                        fecha_conclusion = COALESCE(fecha_conclusion, firmado_at, %s::timestamp),
+                                        pdf_version = COALESCE(pdf_version, 1) + 1,
                                         updated_at = NOW()
                                     WHERE id = %s OR folio_os = %s
                                     """,
-                                    (b64_pdf, b64_pdf, pdf_path, self._os_id, self._folio_os),
+                                    (b64_pdf, b64_pdf, pdf_path, conc_dt_val, conc_dt_val, self._os_id, self._folio_os),
                                 )
                             except Exception:
                                 conn_p.rollback()

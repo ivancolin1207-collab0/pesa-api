@@ -233,6 +233,12 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio DATE",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_conclusion TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_origen TEXT DEFAULT 'AUTO'",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_por TEXT",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_at TIMESTAMP",
+                "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_motivo_ajuste TEXT",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT",
                 "DO $$ BEGIN ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE equipos_cliente ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
@@ -240,6 +246,8 @@ async def lifespan(app: FastAPI):
                 "DO $$ BEGIN ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE informes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_creado_formato_at ON ordenes_servicio (creado_formato_at DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_servicio ON ordenes_servicio (fecha_servicio DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_conclusion ON ordenes_servicio (fecha_conclusion DESC)",
             ]:
                 await conn.execute(ddl)
 
@@ -373,6 +381,9 @@ async def lifespan(app: FastAPI):
                 from services.control_recepcion_service import (
                     SQL_BACKFILL_CREADO_FALLBACK_PG,
                     SQL_BACKFILL_CREADO_PG,
+                    SQL_BACKFILL_FECHA_CONCLUSION_PG,
+                    SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG,
+                    SQL_BACKFILL_FECHA_SERVICIO_PG,
                     SQL_BACKFILL_FIRMADO_PG,
                     SQL_BACKFILL_RECEPCION_DESCARGAS_PG,
                     SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG,
@@ -382,6 +393,11 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     await conn.execute(SQL_BACKFILL_CREADO_FALLBACK_PG)
                 await conn.execute(SQL_BACKFILL_FIRMADO_PG)
+                try:
+                    await conn.execute(SQL_BACKFILL_FECHA_SERVICIO_PG)
+                except Exception:
+                    await conn.execute(SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG)
+                await conn.execute(SQL_BACKFILL_FECHA_CONCLUSION_PG)
                 try:
                     await conn.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
                     await conn.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)

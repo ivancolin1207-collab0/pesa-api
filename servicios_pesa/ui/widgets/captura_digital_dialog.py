@@ -3,6 +3,7 @@ captura_digital_dialog.py — Dialogo de Captura Metrologica Digital Interactiva
 Servicios PESA v2.3
 """
 from __future__ import annotations
+from datetime import date, datetime
 import json, logging, os, sys, subprocess, base64
 from typing import Optional
 from services.metrology import formatear_division_minima
@@ -10,9 +11,9 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QTextEdit, QComboBox, QScrollArea, QWidget,
     QFrame, QFormLayout, QGroupBox, QCheckBox, QMessageBox, QSpinBox,
-    QCompleter, QTabWidget,
+    QCompleter, QTabWidget, QDateEdit,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QStringListModel, QThread
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QStringListModel, QThread, QDate
 
 logger = logging.getLogger(__name__)
 
@@ -225,7 +226,12 @@ class CapturaDigitalDialog(QDialog):
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self._lbl_folio    = self._ro_field(self._folio)
-        self._lbl_fecha    = self._ro_field(self._os_data.get('fecha', ''))
+        self._dte_fecha_servicio = QDateEdit()
+        self._dte_fecha_servicio.setCalendarPopup(True)
+        self._dte_fecha_servicio.setDisplayFormat("yyyy-MM-dd")
+        self._dte_fecha_servicio.setFixedHeight(32)
+        self._dte_fecha_servicio.setDate(QDate.currentDate())
+        self._lbl_fecha_conclusion = self._ro_field("Pendiente de firma")
         self._lbl_cliente  = self._ro_field(self._os_data.get('cliente', ''))
         self._lbl_sucursal = self._ro_field(self._os_data.get('sucursal', ''))
         self._lbl_tecnico  = self._ro_field(self._os_data.get('tecnico', ''))
@@ -236,7 +242,8 @@ class CapturaDigitalDialog(QDialog):
         
         for label, widget in [
             ("Folio OS:", self._lbl_folio),
-            ("Fecha:", self._lbl_fecha),
+            ("Fecha de Servicio:", self._dte_fecha_servicio),
+            ("Fecha de Conclusión:", self._lbl_fecha_conclusion),
             ("Cliente:", self._lbl_cliente),
             ("Sucursal / Planta:", self._lbl_sucursal),
             ("Tecnico asignado:", self._lbl_tecnico),
@@ -668,6 +675,76 @@ class CapturaDigitalDialog(QDialog):
                     )
                     row = cur.fetchone()
                     sucursal_fb = ""
+                    fechas_extra = ("", "", False)
+                    if row:
+                        try:
+                            cur.execute(
+                                """
+                                SELECT COALESCE(os.fecha_servicio, os.fecha::date)::text,
+                                       COALESCE(os.fecha_conclusion, os.firmado_at)::text,
+                                       (COALESCE(TRIM(os.firma_cliente_b64), '') <> ''
+                                        OR os.fecha_conclusion IS NOT NULL
+                                        OR os.firmado_at IS NOT NULL)
+                                FROM ordenes_servicio os
+                                WHERE os.id = %s
+                                """,
+                                (self._os_id,),
+                            )
+                            rf_ex = cur.fetchone()
+                            if rf_ex:
+                                fechas_extra = (
+                                    str(rf_ex[0] or ""),
+                                    str(rf_ex[1] or ""),
+                                    bool(rf_ex[2]),
+                                )
+                        except Exception:
+                            conn.rollback()
+                            cur.execute(
+                                """
+                                SELECT os.folio_os, os.fecha::text,
+                                       COALESCE(cl.razon_social, ''),
+                                       COALESCE(
+                                           NULLIF(
+                                               CASE
+                                                   WHEN suc.nombre_sucursal IS NOT NULL AND suc.direccion IS NOT NULL
+                                                        AND suc.nombre_sucursal <> suc.direccion
+                                                        THEN suc.nombre_sucursal || ' — ' || suc.direccion
+                                                   WHEN suc.direccion IS NOT NULL AND suc.direccion <> ''
+                                                        THEN suc.direccion
+                                                   WHEN suc.nombre_sucursal IS NOT NULL AND suc.nombre_sucursal <> ''
+                                                        THEN suc.nombre_sucursal
+                                                   ELSE NULL
+                                               END,
+                                           ''),
+                                           NULLIF(os.ubicacion, '')
+                                       ) AS sucursal_completa,
+                                       COALESCE(tc.nombre_completo, ''),
+                                       COALESCE(ts.nombre, os.tipo_servicio, ''),
+                                       COALESCE(ti.nombre, ''),
+                                       os.estado, os.modalidad,
+                                       COALESCE(os.datos_tecnicos_json, '{}'),
+                                       COALESCE(os.observaciones, ''),
+                                       os.id_tipo_instrumento,
+                                       os.aplica_excentricidad,
+                                       COALESCE(os.numero_celdas, 0),
+                                       COALESCE(CAST(os.id_clase_exactitud AS text), '3'),
+                                       10,
+                                       COALESCE(tc.nombre_completo, ''),
+                                       COALESCE(os.marca, ''),
+                                       COALESCE(os.modelo, ''),
+                                       COALESCE(os.es_multi_intervalo, FALSE),
+                                       os.intervalos_json
+                                FROM ordenes_servicio os
+                                LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+                                LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
+                                LEFT JOIN cat_tipo_servicio ts ON os.id_tipo_servicio = ts.id
+                                LEFT JOIN cliente_sucursales suc ON os.sucursal_id = suc.id
+                                LEFT JOIN cat_tipo_instrumento ti ON os.id_tipo_instrumento = ti.id
+                                WHERE os.id = %s
+                                """,
+                                (self._os_id,),
+                            )
+                            row = cur.fetchone()
                     if row and (not row[3] or str(row[3]).strip() in ('', '—', '-')):
                         try:
                             cur.execute(
@@ -708,10 +785,31 @@ class CapturaDigitalDialog(QDialog):
                 sucursal = sucursal_fb
 
             self._folio = folio or self._folio
+            f_serv_db, f_conc_db, has_cli_sign = fechas_extra
             prev_data = dict(self._os_data or {})
+            try:
+                self._datos_json_previos = json.loads(datos_json_str or "{}")
+            except (json.JSONDecodeError, TypeError):
+                self._datos_json_previos = {}
+
+            fecha_serv_eff = (
+                f_serv_db
+                or str(self._datos_json_previos.get("fecha_servicio") or "")
+                or str(prev_data.get("fecha_servicio") or "")
+                or str(fecha or "")
+            )
+            fecha_conc_eff = (
+                f_conc_db
+                or str(self._datos_json_previos.get("fecha_conclusion") or self._datos_json_previos.get("firmado_at") or "")
+                or str(prev_data.get("fecha_conclusion") or prev_data.get("firmado_at") or "")
+            )
+
             self._os_data = {
                 **prev_data,
-                "folio_os": folio, "fecha": fecha, "cliente": cliente,
+                "folio_os": folio, "fecha": fecha,
+                "fecha_servicio": fecha_serv_eff,
+                "fecha_conclusion": fecha_conc_eff,
+                "cliente": cliente,
                 "sucursal": sucursal, "tecnico": tecnico,
                 "tipo_servicio": tipo_srv, "tipo_instrumento": tipo_ins,
                 "estado": estado, "modalidad": modalidad,
@@ -722,14 +820,13 @@ class CapturaDigitalDialog(QDialog):
                 "es_multi_intervalo": bool(es_mi_db) or bool(prev_data.get("es_multi_intervalo")),
                 "intervalos_json": iv_json_db if iv_json_db is not None else prev_data.get("intervalos_json"),
             }
-            try:
-                self._datos_json_previos = json.loads(datos_json_str or "{}")
-            except (json.JSONDecodeError, TypeError):
-                self._datos_json_previos = {}
 
             self._apply_loaded_os_state(
                 folio=folio,
                 fecha=fecha,
+                fecha_servicio=fecha_serv_eff,
+                fecha_conclusion=fecha_conc_eff,
+                tiene_firma_cliente=bool(has_cli_sign or fecha_conc_eff),
                 cliente=cliente,
                 sucursal=sucursal,
                 tecnico=tecnico,
@@ -795,6 +892,24 @@ class CapturaDigitalDialog(QDialog):
         self._apply_loaded_os_state(
             folio=folio,
             fecha=str(data.get("fecha") or ""),
+            fecha_servicio=str(
+                data.get("fecha_servicio")
+                or self._datos_json_previos.get("fecha_servicio")
+                or data.get("fecha")
+                or ""
+            ),
+            fecha_conclusion=str(
+                data.get("fecha_conclusion")
+                or data.get("firmado_at")
+                or self._datos_json_previos.get("fecha_conclusion")
+                or self._datos_json_previos.get("firmado_at")
+                or ""
+            ),
+            tiene_firma_cliente=bool(
+                data.get("firma_cliente_b64")
+                or data.get("fecha_conclusion")
+                or data.get("firmado_at")
+            ),
             cliente=str(data.get("cliente") or data.get("razon_social") or ""),
             sucursal=str(data.get("sucursal") or data.get("sucursal_direccion") or data.get("direccion_planta") or data.get("ubicacion") or ""),
             tecnico=str(data.get("tecnico") or data.get("tecnico_nombre") or ""),
@@ -816,6 +931,9 @@ class CapturaDigitalDialog(QDialog):
         *,
         folio: str,
         fecha: str,
+        fecha_servicio: str = "",
+        fecha_conclusion: str = "",
+        tiene_firma_cliente: bool = False,
         cliente: str,
         sucursal: str,
         tecnico: str,
@@ -834,7 +952,27 @@ class CapturaDigitalDialog(QDialog):
         if True:
             self.setWindowTitle(f"Captura Digital — {folio}")
             self._lbl_folio.setText(folio or "—")
-            self._lbl_fecha.setText(str(fecha or "—"))
+            serv_iso = str(fecha_servicio or fecha or "").strip()[:10]
+            try:
+                if serv_iso:
+                    d_s = date.fromisoformat(serv_iso)
+                    self._dte_fecha_servicio.setDate(QDate(d_s.year, d_s.month, d_s.day))
+                else:
+                    self._dte_fecha_servicio.setDate(QDate.currentDate())
+            except Exception:
+                self._dte_fecha_servicio.setDate(QDate.currentDate())
+            bloqueada_srv = bool(tiene_firma_cliente or str(fecha_conclusion or "").strip())
+            self._dte_fecha_servicio.setEnabled(not bloqueada_srv)
+            self._dte_fecha_servicio.setToolTip(
+                "Fecha de Servicio bloqueada porque la orden ya fue concluida/firmada."
+                if bloqueada_srv
+                else "Fecha real en que se ejecutó el servicio en planta (ISO/IEC 17025)."
+            )
+            conc_clean = str(fecha_conclusion or "").strip()
+            if conc_clean and conc_clean.lower() not in ("none", "null"):
+                self._lbl_fecha_conclusion.setText(conc_clean[:16].replace("T", " "))
+            else:
+                self._lbl_fecha_conclusion.setText("Pendiente de firma")
             self._lbl_cliente.setText(cliente or "—")
 
             # Fallback 2: campos auxiliares de orden_data pasados desde el dashboard
@@ -1140,12 +1278,18 @@ class CapturaDigitalDialog(QDialog):
             obs_text = self._txt_obs.toPlainText().strip() if hasattr(self, "_txt_obs") else ""
             cliente_firma = getattr(self, '_le_cliente_firma', None)
             cliente_firma_text = cliente_firma.text().strip() if cliente_firma else ""
+            fecha_serv_iso = (
+                self._dte_fecha_servicio.date().toString("yyyy-MM-dd")
+                if hasattr(self, "_dte_fecha_servicio")
+                else str(self._os_data.get("fecha_servicio") or self._os_data.get("fecha") or date.today().isoformat())[:10]
+            )
             datos_json = {
                 **self._datos_json_previos,
                 "repetibilidad":  rep_rows,
                 "excentricidad":  exc_rows,
                 "exactitud":      exac_rows,
                 "observaciones":  obs_text,
+                "fecha_servicio": fecha_serv_iso,
                 "unidad_medida":  self._cmb_unidad.currentText() if hasattr(self, '_cmb_unidad') else "kg",
                 "tecnico_ejecutor": self._le_tecnico_exec.text().strip(),
                 "marca": self._le_marca.text().strip(),
@@ -1269,7 +1413,12 @@ class CapturaDigitalDialog(QDialog):
                 "tipo_receptor": self._cmb_receptor.currentText(),
                 "funcionamiento": self._cmb_funcionamiento.currentText(),
                 "puntos_apoyo": self._spn_puntos_apoyo.value(),
-                "fecha_servicio": _today_mod.today().strftime("%Y-%m-%d"),
+                "fecha_servicio": (
+                    self._dte_fecha_servicio.date().toString("yyyy-MM-dd")
+                    if hasattr(self, "_dte_fecha_servicio")
+                    else str(self._os_data.get("fecha_servicio") or self._os_data.get("fecha") or date.today().isoformat())[:10]
+                ),
+                "fecha_conclusion": "",
                 "firma_cliente": "",
                 "firma_cliente_b64": "",
                 "modo_preview_sin_firma": True,
@@ -1311,6 +1460,11 @@ class CapturaDigitalDialog(QDialog):
             try:
                 with conn.cursor() as cur:
                     try:
+                        from services.control_recepcion_service import now_mexico_naive as _now_mx
+                        _conc_dt = _now_mx()
+                    except Exception:
+                        _conc_dt = datetime.now()
+                    try:
                         cur.execute(
                             """
                             UPDATE ordenes_servicio
@@ -1320,12 +1474,14 @@ class CapturaDigitalDialog(QDialog):
                                 pdf_generado = TRUE,
                                 has_pdf = TRUE,
                                 estatus = 'Cerrado',
-                                fecha_cierre = NOW(),
+                                fecha_cierre = COALESCE(fecha_cierre, NOW()),
+                                firmado_at = COALESCE(firmado_at, %s),
+                                fecha_conclusion = COALESCE(fecha_conclusion, firmado_at, %s),
                                 pdf_version = COALESCE(pdf_version, 1) + 1,
                                 updated_at = NOW()
                             WHERE id = %s
                             """,
-                            (b64_str, b64_str, pdf_path, self._os_id),
+                            (b64_str, b64_str, pdf_path, _conc_dt, _conc_dt, self._os_id),
                         )
                     except Exception:
                         conn.rollback()
@@ -1516,10 +1672,26 @@ class CapturaDigitalDialog(QDialog):
                 "cliente_firma": cliente_firma_text,
                 "firma_cliente_nombre": cliente_firma_text,
             }
-            # Fecha real de ejecución metrológica = hoy al generar el PDF final
-            from datetime import date as _today_mod
-            _fecha_servicio = _today_mod.today().strftime("%Y-%m-%d")
+            from services.control_recepcion_service import now_mexico_naive as _now_mx
+            _fecha_servicio = (
+                self._dte_fecha_servicio.date().toString("yyyy-MM-dd")
+                if hasattr(self, "_dte_fecha_servicio")
+                else str(self._os_data.get("fecha_servicio") or self._os_data.get("fecha") or date.today().isoformat())[:10]
+            )
+            _conc_exist = str(
+                self._os_data.get("fecha_conclusion")
+                or self._os_data.get("firmado_at")
+                or self._datos_json_previos.get("fecha_conclusion")
+                or ""
+            ).strip()
+            _conc_ts = _conc_exist if _conc_exist and _conc_exist.lower() not in ("none", "null") else _now_mx().strftime("%Y-%m-%d %H:%M:%S")
+            datos_json["fecha_servicio"] = _fecha_servicio
+            datos_json["fecha_conclusion"] = _conc_ts
+            datos_json["firmado_at"] = _conc_ts
             os_data_pdf["fecha_servicio"] = _fecha_servicio
+            os_data_pdf["fecha"] = _fecha_servicio
+            os_data_pdf["fecha_conclusion"] = _conc_ts
+            os_data_pdf["firmado_at"] = _conc_ts
 
 
             # Buscar firma del técnico asignado
@@ -1583,20 +1755,37 @@ class CapturaDigitalDialog(QDialog):
             # Extraer firma_cliente_nombre del payload para guardar en columna dedicada
             firma_cli = str(datos_json.get("cliente_firma") or
                            datos_json.get("firma_cliente_nombre") or "").strip()
+            fecha_serv_param = str(datos_json.get("fecha_servicio") or "").strip()[:10] or None
 
             with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE ordenes_servicio "
-                    "SET datos_tecnicos_json = %s, "
-                    "    observaciones       = %s, "
-                    "    estado              = %s, "
-                    "    modalidad           = 'Digital', "
-                    "    firma_cliente_nombre = %s, "
-                    "    fecha_servicio      = CURRENT_DATE, "
-                    "    updated_at          = NOW() "
-                    "WHERE id = %s",
-                    (json_str, obs, nuevo_estado, firma_cli, self._os_id)
-                )
+                try:
+                    cur.execute(
+                        "UPDATE ordenes_servicio "
+                        "SET datos_tecnicos_json = %s, "
+                        "    observaciones       = %s, "
+                        "    estado              = %s, "
+                        "    modalidad           = 'Digital', "
+                        "    firma_cliente_nombre = %s, "
+                        "    fecha_servicio      = CASE WHEN (fecha_conclusion IS NOT NULL OR firmado_at IS NOT NULL) "
+                        "                               THEN COALESCE(fecha_servicio, fecha::date) "
+                        "                               ELSE COALESCE(%s::date, fecha_servicio, fecha::date, CURRENT_DATE) END, "
+                        "    updated_at          = NOW() "
+                        "WHERE id = %s",
+                        (json_str, obs, nuevo_estado, firma_cli, fecha_serv_param, self._os_id)
+                    )
+                except Exception:
+                    conn.rollback()
+                    cur.execute(
+                        "UPDATE ordenes_servicio "
+                        "SET datos_tecnicos_json = %s, "
+                        "    observaciones       = %s, "
+                        "    estado              = %s, "
+                        "    modalidad           = 'Digital', "
+                        "    firma_cliente_nombre = %s, "
+                        "    updated_at          = NOW() "
+                        "WHERE id = %s",
+                        (json_str, obs, nuevo_estado, firma_cli, self._os_id)
+                    )
                 affected = cur.rowcount
 
             conn.commit()

@@ -73,9 +73,19 @@ def is_dark_mode() -> bool:
     return bool(getattr(theme_manager, "is_dark", False))
 
 try:
-    from auth.session_context import session as _session
+    from auth.session_context import es_admin as _es_admin_ctx, session as _session
 except ImportError:
     _session = None
+    _es_admin_ctx = None
+
+
+def _is_admin_cca() -> bool:
+    if _session is None:
+        return False
+    try:
+        return bool(_session.has_role("admin") or (_es_admin_ctx is not None and _es_admin_ctx(_session)))
+    except Exception:
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -754,8 +764,9 @@ class DashboardCcaTab(QWidget):
 
         self._cmb_fecha_crit = QComboBox()
         self._cmb_fecha_crit.setFixedHeight(28)
+        self._cmb_fecha_crit.addItem("Fecha: Servicio", "servicio")
+        self._cmb_fecha_crit.addItem("Fecha: Conclusión / Firma", "firmado")
         self._cmb_fecha_crit.addItem("Fecha: Creación", "creacion")
-        self._cmb_fecha_crit.addItem("Fecha: Firmado", "firmado")
         self._cmb_fecha_crit.currentIndexChanged.connect(self._on_filter_reset_and_load)
         row1.addWidget(self._cmb_fecha_crit)
 
@@ -866,7 +877,7 @@ class DashboardCcaTab(QWidget):
     def _current_filters(self) -> dict[str, Any]:
         return {
             "periodo": self._periodo,
-            "campo_fecha": str(self._cmb_fecha_crit.currentData() or "creacion"),
+            "campo_fecha": str(self._cmb_fecha_crit.currentData() or "servicio"),
             "tecnico": str(self._cmb_tecnico.currentData() or ""),
             "servicio": str(self._cmb_servicio.currentData() or ""),
             "estatus_os": str(self._cmb_estatus_os.currentData() or ""),
@@ -1115,7 +1126,7 @@ class DashboardCcaTab(QWidget):
 
                 if es_lote:
                     cca_comp = bool(grp.get("cca_completo"))
-                    h_row = 64
+                    h_row = 66
                     parent_item.setSizeHint(0, QSize(0, h_row))
                     if cca_comp:
                         for c_i in range(len(_HEADERS)):
@@ -1125,7 +1136,7 @@ class DashboardCcaTab(QWidget):
 
                     for det in det_list:
                         child_item = QTreeWidgetItem(parent_item)
-                        child_item.setSizeHint(0, QSize(0, 56))
+                        child_item.setSizeHint(0, QSize(0, 58))
                         if det.get("cca_revisado"):
                             for c_i in range(len(_HEADERS)):
                                 child_item.setBackground(c_i, QBrush(green_bg))
@@ -1135,7 +1146,7 @@ class DashboardCcaTab(QWidget):
                         parent_item.setExpanded(True)
                 else:
                     det = det_list[0]
-                    parent_item.setSizeHint(0, QSize(0, 62))
+                    parent_item.setSizeHint(0, QSize(0, 64))
                     if det.get("cca_revisado"):
                         for c_i in range(len(_HEADERS)):
                             parent_item.setBackground(c_i, QBrush(green_bg))
@@ -1175,17 +1186,36 @@ class DashboardCcaTab(QWidget):
         tipo_servicio: str,
         estatus_lbl: str,
         estatus_key: str,
+        fecha_servicio_lbl: str = "",
+        fecha_conclusion_lbl: str = "",
+        fecha_servicio_ajustada: bool = False,
+        tooltip_fecha: str = "",
     ) -> None:
-        # FECHAS
+        # FECHAS (Doble Fecha Metrológica)
         w_f, l_f = self._cell_container()
-        l1 = QLabel(f"Creado: {creado_lbl or '—'}")
+        serv_txt = fecha_servicio_lbl or creado_lbl or "—"
+        if fecha_servicio_ajustada:
+            serv_txt += " · Aj."
+        l1 = QLabel(f"Servicio: {serv_txt}")
         l1.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11px; background: transparent;")
-        f_col = PALETTE["sem_green_fg"] if (firmado_lbl and firmado_lbl != "Sin firmar") else PALETTE["text_tertiary"]
-        delta_txt = f" · {delta_lbl}" if delta_lbl else ""
-        l2 = QLabel(f"Firmado: {firmado_lbl}{delta_txt}")
+        conc_val = fecha_conclusion_lbl or firmado_lbl or "Sin firmar"
+        conc_low = conc_val.strip().lower()
+        if conc_val and conc_low not in ("sin firmar", "pendiente de firma", "pendiente"):
+            f_col = PALETTE["sem_green_fg"]
+            delta_txt = f" · {delta_lbl}" if (delta_lbl and delta_lbl != "Mismo día") else ""
+            l2_txt = f"Conclusión: {conc_val}{delta_txt}"
+        elif estatus_key == "pendiente_firma" or "pendiente" in conc_low:
+            f_col = PALETTE["sem_amber_fg"]
+            l2_txt = "• Pend. firma"
+        else:
+            f_col = PALETTE["text_tertiary"]
+            l2_txt = "• Sin firmar"
+        l2 = QLabel(l2_txt)
         l2.setStyleSheet(f"color: {f_col}; font-size: 11px; font-weight: 600; background: transparent;")
         l_f.addWidget(l1)
         l_f.addWidget(l2)
+        if tooltip_fecha:
+            w_f.setToolTip(tooltip_fecha)
         self._tree.setItemWidget(item, _COL_FECHAS, w_f)
 
         # CLIENTE (+ Planta combinada en modo COMPACT)
@@ -1287,6 +1317,10 @@ class DashboardCcaTab(QWidget):
             tipo_servicio=str(grp.get("tipo_servicio") or "Calibración"),
             estatus_lbl=str(grp.get("estatus") or "En Proceso"),
             estatus_key=str(grp.get("estatus_key") or "proceso"),
+            fecha_servicio_lbl=str(grp.get("fecha_servicio_label") or ""),
+            fecha_conclusion_lbl=str(grp.get("fecha_conclusion_label") or ""),
+            fecha_servicio_ajustada=any(bool(d.get("fecha_servicio_ajustada_por")) for d in det_list),
+            tooltip_fecha=str(grp.get("tooltip_doble_fecha") or ""),
         )
 
         # REVISIÓN CCA (Tri-state lote)
@@ -1415,6 +1449,10 @@ class DashboardCcaTab(QWidget):
             tipo_servicio=str(det.get("tipo_servicio") or "Calibración"),
             estatus_lbl=str(det.get("estatus") or "En Proceso"),
             estatus_key=str(det.get("estatus_key") or "proceso"),
+            fecha_servicio_lbl=str(det.get("fecha_servicio_label") or ""),
+            fecha_conclusion_lbl=str(det.get("fecha_conclusion_label") or ""),
+            fecha_servicio_ajustada=bool(det.get("fecha_servicio_ajustada_por")),
+            tooltip_fecha=str(det.get("tooltip_doble_fecha") or ""),
         )
 
         # REVISIÓN CCA interactiva individual
@@ -1513,7 +1551,66 @@ class DashboardCcaTab(QWidget):
 
         lay.addWidget(btn_pdf)
         lay.addWidget(btn_nota)
+
+        if _is_admin_cca():
+            try:
+                from ui.theme import OverflowMenuButton as _CcaOverflowBtn
+            except Exception:
+                _CcaOverflowBtn = None
+            btn_more = _CcaOverflowBtn() if _CcaOverflowBtn else QPushButton("⋯")
+            btn_more.setFixedSize(26, 26)
+            btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+            if not _CcaOverflowBtn:
+                btn_more.setStyleSheet(
+                    f"QPushButton {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']};"
+                    f" border: 1px solid {PALETTE['border_strong']}; border-radius: 6px; font-weight: 700; }}"
+                    f"QPushButton:hover {{ background: {PALETTE['surface_hover']}; }}"
+                )
+            menu_more = QMenu(btn_more)
+            if is_batch:
+                det_list_m = grp.get("ordenes_detalle") or []
+                sub_adj = menu_more.addMenu("📅 Ajustar Fecha de Servicio")
+                for d_m in det_list_m:
+                    fol_m = str(d_m.get("folio") or "").strip()
+                    if not fol_m:
+                        continue
+                    act_f = sub_adj.addAction(fol_m)
+                    act_f.triggered.connect(
+                        lambda _=False, dm=d_m, gm=grp: self._abrir_ajustar_fecha_servicio_cca(dm, gm)
+                    )
+            else:
+                act_adj = menu_more.addAction("📅 Ajustar Fecha de Servicio...")
+                act_adj.triggered.connect(
+                    lambda _=False, dm=det, gm=grp: self._abrir_ajustar_fecha_servicio_cca(dm, gm)
+                )
+            btn_more.setMenu(menu_more)
+            lay.addWidget(btn_more)
+
         self._tree.setItemWidget(item, _COL_ACCIONES, w)
+
+    def _abrir_ajustar_fecha_servicio_cca(self, det: dict[str, Any], grp: dict[str, Any]) -> None:
+        if not _is_admin_cca():
+            return
+        folio = str(det.get("folio") or "").strip()
+        if not folio:
+            return
+        from ui.dialogs.ajustar_fecha_servicio_dialog import AjustarFechaServicioDialog
+        dlg = AjustarFechaServicioDialog(
+            folio=folio,
+            cliente=str(det.get("cliente") or grp.get("cliente") or ""),
+            fecha_servicio_actual=str(det.get("fecha_servicio") or ""),
+            fecha_conclusion=det.get("fecha_conclusion") or det.get("firmado_at"),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+            GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(folio)
+        except Exception:
+            pass
+        _CCA_SWR_CACHE.clear()
+        self.refresh(force=True)
 
     # ── Interactive Check & Nota Handlers ─────────────────────────────────────
 
@@ -1805,11 +1902,11 @@ class DashboardCcaTab(QWidget):
         hdr = self._tree.header()
         vp_w = int(self._tree.viewport().width() or 980)
         fixed_cols = {
-            _COL_FECHAS: 168,
+            _COL_FECHAS: 186,
             _COL_SERVICIO: 145,
             _COL_ESTATUS: 110,
             _COL_REV_CCA: 170,
-            _COL_ACCIONES: 116,
+            _COL_ACCIONES: 148 if _is_admin_cca() else 116,
         }
         for col_i, w in fixed_cols.items():
             hdr.setSectionResizeMode(col_i, QHeaderView.ResizeMode.Fixed)

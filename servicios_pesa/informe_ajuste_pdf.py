@@ -237,6 +237,16 @@ def _parse_bool(val: Any, default: bool = True) -> bool:
     return s not in ("NO", "N", "0", "FALSE", "F")
 
 
+def _int_opt(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(float(str(val).strip()))
+        return n if n > 0 else None
+    except Exception:
+        return None
+
+
 def _draw_paragraph_box(
     c: canvas.Canvas,
     text: str,

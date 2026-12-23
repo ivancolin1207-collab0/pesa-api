@@ -41,6 +41,9 @@ from services.control_recepcion_service import (  # noqa: E402
     DDL_FECHAS_TRAZABILIDAD_PG,
     SQL_BACKFILL_CREADO_FALLBACK_PG,
     SQL_BACKFILL_CREADO_PG,
+    SQL_BACKFILL_FECHA_CONCLUSION_PG,
+    SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG,
+    SQL_BACKFILL_FECHA_SERVICIO_PG,
     SQL_BACKFILL_FIRMADO_PG,
     calcular_resumen_fechas,
     formatear_timestamp_mx,
@@ -99,6 +102,17 @@ async def _ensure_fechas_cols_desktop(db) -> None:
             await db.execute(SQL_BACKFILL_FIRMADO_PG)
         except Exception:
             pass
+        try:
+            await db.execute(SQL_BACKFILL_FECHA_SERVICIO_PG)
+        except Exception:
+            try:
+                await db.execute(SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG)
+            except Exception:
+                pass
+        try:
+            await db.execute(SQL_BACKFILL_FECHA_CONCLUSION_PG)
+        except Exception:
+            pass
     except Exception as exc_d:
         logger.debug("DDL fechas desktop omitido: %s", exc_d)
     _FECHAS_COLS_DESKTOP_ENSURED = True
@@ -115,7 +129,7 @@ async def get_desktop_dashboard(
     estado: Optional[str] = Query(None),
     q: str = Query(""),
     modo_entrenamiento: bool = Query(False),
-    criterio_fecha: str = Query("firmado", description="firmado | creacion"),
+    criterio_fecha: str = Query("firmado", description="servicio | firmado | conclusion | creacion"),
     limit: int = Query(500, ge=1, le=1000),
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -138,11 +152,12 @@ async def get_desktop_dashboard(
         except ValueError:
             raise HTTPException(status_code=400, detail="fecha_hasta inválida (YYYY-MM-DD).")
 
-    fecha_expr = (
-        "COALESCE(os.creado_formato_at::date, os.fecha::date)"
-        if crit == "creacion"
-        else "COALESCE(os.firmado_at::date, os.fecha::date)"
-    )
+    if crit == "servicio":
+        fecha_expr = "COALESCE(os.fecha_servicio, os.fecha::date)"
+    elif crit == "creacion":
+        fecha_expr = "COALESCE(os.creado_formato_at::date, os.fecha::date)"
+    else:
+        fecha_expr = "COALESCE(os.fecha_conclusion::date, os.firmado_at::date, os.fecha::date)"
 
     # --- A) KPIs del periodo (mismo universo que tabla) ---
     kpi_conds: list[str] = []
@@ -314,7 +329,9 @@ async def get_desktop_dashboard(
             ns, id_equipo, ubicacion_equipo, numero_cca, numero_dve,
             correo_cc, motivo_cancelacion, cancelada_por, fecha_cancelacion,
             pendiente_firma, tecnico_recaba_firma_id, tecnico_recaba_firma_nombre,
-            firma_recabada_por, creado_formato_at, creado_por, firmado_at
+            firma_recabada_por, creado_formato_at, creado_por, firmado_at,
+            fecha_servicio, fecha_conclusion, fecha_servicio_origen,
+            fecha_servicio_ajustada_por, fecha_servicio_ajustada_at, fecha_servicio_motivo_ajuste
         FROM (
             SELECT DISTINCT ON (COALESCE(os.id::text, 'F:' || os.folio_os))
                 os.folio_os,
@@ -387,9 +404,16 @@ async def get_desktop_dashboard(
                 COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
                 COALESCE(os.creado_por, '') AS creado_por,
                 os.firmado_at::text AS firmado_at,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 os.fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::timestamp AS _serv_sort,
                 os.creado_formato_at AS _cre_sort,
-                os.firmado_at AS _fir_sort
+                COALESCE(os.fecha_conclusion, os.firmado_at) AS _fir_sort
             FROM ordenes_servicio os
             LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
             LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
@@ -402,7 +426,7 @@ async def get_desktop_dashboard(
             WHERE 1=1 {where_sql}
         ) sub
         ORDER BY
-            {"COALESCE(sub._cre_sort, sub.fecha::timestamp)" if crit == "creacion" else "COALESCE(sub._fir_sort, sub.fecha::timestamp)"} DESC NULLS LAST,
+            {"COALESCE(sub._serv_sort, sub.fecha::timestamp)" if crit == "servicio" else ("COALESCE(sub._cre_sort, sub.fecha::timestamp)" if crit == "creacion" else "COALESCE(sub._fir_sort, sub.fecha::timestamp)")} DESC NULLS LAST,
             sub.id DESC,
             CASE WHEN sub.folio_os ~ '-[0-9]+$'
                  THEN CAST(REGEXP_REPLACE(sub.folio_os, '^.*-([0-9]+)$', '\\1') AS INTEGER)
@@ -502,8 +526,19 @@ async def get_desktop_dashboard(
         fol_k = str(rd.get("folio_os") or "").strip()
         lote_k = str(rd.get("id_lote") or "").strip()
         cre_eff = rd.get("creado_formato_at") or rd.get("fecha_str")
-        fir_eff = rd.get("firmado_at")
-        res_f = calcular_resumen_fechas(cre_eff, fir_eff)
+        fir_eff = rd.get("fecha_conclusion") or rd.get("firmado_at")
+        res_f = calcular_resumen_fechas(
+            cre_eff,
+            fir_eff,
+            fecha_servicio=rd.get("fecha_servicio") or rd.get("fecha_str"),
+            fecha_conclusion=rd.get("fecha_conclusion"),
+            estado=rd.get("estatus_real") or rd.get("estado_final"),
+            pendiente_firma=rd.get("pendiente_firma"),
+            fecha_servicio_origen=rd.get("fecha_servicio_origen"),
+            fecha_servicio_ajustada_por=rd.get("fecha_servicio_ajustada_por"),
+            fecha_servicio_ajustada_at=rd.get("fecha_servicio_ajustada_at"),
+            fecha_servicio_motivo_ajuste=rd.get("fecha_servicio_motivo_ajuste"),
+        )
         d_info = descargas_map.get(fol_k.upper()) or {}
         fue_desc = bool(d_info.get("fue_descargado"))
         ult_desc_at = d_info.get("ultimo_descargado_at")
@@ -520,6 +555,18 @@ async def get_desktop_dashboard(
             "creado_formato_at": res_f["creado_at"],
             "creado_por": str(rd.get("creado_por") or "").strip(),
             "firmado_at": res_f["firmado_at"],
+            "fecha_servicio": res_f["fecha_servicio"],
+            "fecha_servicio_corta": res_f["fecha_servicio_corta"],
+            "fecha_conclusion": res_f["fecha_conclusion"],
+            "fecha_conclusion_fecha": res_f["fecha_conclusion_fecha"],
+            "fecha_conclusion_corta": res_f["fecha_conclusion_corta"],
+            "diferencia_dias_firma": res_f["diferencia_dias_firma"],
+            "es_pendiente_firma": res_f["es_pendiente_firma"],
+            "fecha_servicio_origen": res_f["fecha_servicio_origen"],
+            "fecha_servicio_ajustada_por": res_f["fecha_servicio_ajustada_por"],
+            "fecha_servicio_ajustada_at": res_f["fecha_servicio_ajustada_at"],
+            "fecha_servicio_motivo_ajuste": res_f["fecha_servicio_motivo_ajuste"],
+            "tooltip_doble_fecha": res_f["tooltip_doble_fecha"],
             "dias_diferencia": res_f["dias_diferencia"],
             "etiqueta_delta": res_f["etiqueta_delta"],
             "chip_corto": res_f["chip_corto"],
@@ -618,11 +665,26 @@ async def get_desktop_orden(
             pass
     res_f = calcular_resumen_fechas(
         d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
-        d.get("firmado_at"),
+        d.get("fecha_conclusion") or d.get("firmado_at"),
+        fecha_servicio=d.get("fecha_servicio") or d.get("fecha"),
+        fecha_conclusion=d.get("fecha_conclusion"),
+        estado=d.get("estatus") or d.get("estado"),
+        pendiente_firma=d.get("pendiente_firma"),
+        fecha_servicio_origen=d.get("fecha_servicio_origen"),
+        fecha_servicio_ajustada_por=d.get("fecha_servicio_ajustada_por"),
+        fecha_servicio_ajustada_at=d.get("fecha_servicio_ajustada_at"),
+        fecha_servicio_motivo_ajuste=d.get("fecha_servicio_motivo_ajuste"),
     )
     d["creado_formato_at"] = res_f["creado_at"]
     d["creado_por"] = str(d.get("creado_por") or "").strip()
     d["firmado_at"] = res_f["firmado_at"]
+    d["fecha_servicio"] = res_f["fecha_servicio"]
+    d["fecha_conclusion"] = res_f["fecha_conclusion"]
+    d["diferencia_dias_firma"] = res_f["diferencia_dias_firma"]
+    d["fecha_servicio_ajustada_por"] = res_f["fecha_servicio_ajustada_por"]
+    d["fecha_servicio_ajustada_at"] = res_f["fecha_servicio_ajustada_at"]
+    d["fecha_servicio_motivo_ajuste"] = res_f["fecha_servicio_motivo_ajuste"]
+    d["tooltip_doble_fecha"] = res_f["tooltip_doble_fecha"]
     d["dias_diferencia"] = res_f["dias_diferencia"]
     d["etiqueta_delta"] = res_f["etiqueta_delta"]
     d["chip_corto"] = res_f["chip_corto"]

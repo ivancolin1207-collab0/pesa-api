@@ -124,7 +124,7 @@ class LPPdfGenerator:
         titulo_paragraph = Paragraph("<b>TOMA DE DIAGNÓSTICO Y LEVANTAMIENTO TÉCNICO</b><br/><font color='#C8102E' size='8'>Uso Interno — Ingeniería & Proyectos</font>", style_title)
         
         folio = os_data.get("folio_os", "LP-")
-        fecha_obj = os_data.get("fecha")
+        fecha_obj = os_data.get("fecha_servicio") or os_data.get("fecha")
         if isinstance(fecha_obj, str):
             _f_s = fecha_obj.strip()
             try:

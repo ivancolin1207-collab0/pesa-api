@@ -20,7 +20,9 @@ from typing import Any, Iterable, Mapping, Optional
 
 from services.control_recepcion_service import (
     _norm_txt,
+    calcular_resumen_fechas,
     es_admin,
+    normalizar_criterio_fecha,
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
@@ -95,6 +97,12 @@ def asegurar_schema_dashboard_cca_sqlite(conn: Any) -> None:
             _ensure_col(tbl_ord, "cca_revisado_at", "TEXT")
             _ensure_col(tbl_ord, "cca_revisado_por", "TEXT")
             _ensure_col(tbl_ord, "cca_revisado_nota", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio", "TEXT")
+            _ensure_col(tbl_ord, "fecha_conclusion", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_origen", "TEXT DEFAULT 'AUTO'")
+            _ensure_col(tbl_ord, "fecha_servicio_ajustada_por", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_ajustada_at", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_motivo_ajuste", "TEXT")
             cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl_ord}_cca_revisado ON {tbl_ord}(cca_revisado)")
 
     for tbl_usr in ("usuarios", "cat_tecnicos"):
@@ -391,8 +399,21 @@ def _serializar_orden_cca(row: Mapping[str, Any]) -> dict[str, Any]:
     tipo_srv = _resolver_campo(row, dt, "tipo_servicio", "servicio", "tipo_servicio_nombre") or "Calibración"
 
     creado_raw = row.get("creado_formato_at") or row.get("created_at") or row.get("fecha")
-    firmado_raw = row.get("firmado_at") or (
+    firmado_raw = row.get("fecha_conclusion") or row.get("firmado_at") or (
         row.get("fecha_cierre") if est_key == "cerrado" else None
+    )
+    serv_raw = row.get("fecha_servicio") or dt.get("fecha_servicio") or row.get("fecha")
+    res_f = calcular_resumen_fechas(
+        creado_raw,
+        firmado_raw,
+        fecha_servicio=serv_raw,
+        fecha_conclusion=row.get("fecha_conclusion"),
+        estado=est_label,
+        pendiente_firma=(est_key == "pendiente_firma"),
+        fecha_servicio_origen=row.get("fecha_servicio_origen"),
+        fecha_servicio_ajustada_por=row.get("fecha_servicio_ajustada_por"),
+        fecha_servicio_ajustada_at=row.get("fecha_servicio_ajustada_at"),
+        fecha_servicio_motivo_ajuste=row.get("fecha_servicio_motivo_ajuste"),
     )
     cca_rev = _as_bool(row.get("cca_revisado"))
     cca_rev_at = _fmt_dt_corta(row.get("cca_revisado_at")) if cca_rev else None
@@ -433,13 +454,28 @@ def _serializar_orden_cca(row: Mapping[str, Any]) -> dict[str, Any]:
         "creado_label": _fmt_fecha_corta_mx(creado_raw),
         "firmado_at": _fmt_dt_corta(firmado_raw) or None,
         "firmado_label": _fmt_fecha_corta_mx(firmado_raw) if firmado_raw else "Sin firmar",
-        "delta_dias_label": _delta_dias_label(creado_raw, firmado_raw),
+        "fecha_servicio": res_f["fecha_servicio"],
+        "fecha_servicio_corta": res_f["fecha_servicio_corta"],
+        "fecha_conclusion": res_f["fecha_conclusion"],
+        "fecha_conclusion_fecha": res_f["fecha_conclusion_fecha"],
+        "fecha_conclusion_corta": res_f["fecha_conclusion_corta"],
+        "diferencia_dias_firma": res_f["diferencia_dias_firma"],
+        "fecha_servicio_origen": res_f["fecha_servicio_origen"],
+        "fecha_servicio_ajustada_por": res_f["fecha_servicio_ajustada_por"],
+        "fecha_servicio_ajustada_at": res_f["fecha_servicio_ajustada_at"],
+        "fecha_servicio_motivo_ajuste": res_f["fecha_servicio_motivo_ajuste"],
+        "tooltip_doble_fecha": res_f["tooltip_doble_fecha"],
+        "delta_dias_label": (
+            f"+{res_f['diferencia_dias_firma']}d"
+            if (res_f["diferencia_dias_firma"] is not None and res_f["diferencia_dias_firma"] > 0)
+            else _delta_dias_label(creado_raw, firmado_raw)
+        ),
         "es_entrenamiento": _es_entrenamiento_row(row),
         "cca_revisado": cca_rev,
         "cca_revisado_at": cca_rev_at,
         "cca_revisado_por": cca_rev_por or None,
         "cca_revisado_nota": cca_rev_nota,
-        "_sort_dt": parsear_timestamp_mexico_naive(creado_raw) or datetime(2000, 1, 1),
+        "_sort_dt": parsear_timestamp_mexico_naive(serv_raw) or parsear_timestamp_mexico_naive(creado_raw) or datetime(2000, 1, 1),
     }
 
 
@@ -572,10 +608,23 @@ def construir_dashboard_cca_payload(
 
         creados_valid = [d for d in det_list if d["creado_at"]]
         firmados_valid = [d for d in det_list if d["firmado_at"]]
+        servs_valid = [d["fecha_servicio"] for d in det_list if d.get("fecha_servicio")]
         creado_g = creados_valid[0]["creado_at"] if creados_valid else None
         creado_lbl_g = creados_valid[0]["creado_label"] if creados_valid else "—"
-        firmado_g = firmados_valid[-1]["firmado_at"] if firmados_valid and len(firmados_valid) == len(det_list) else (firmados_valid[-1]["firmado_at"] if firmados_valid else None)
+        firmado_g = firmados_valid[-1]["firmado_at"] if firmados_valid else None
         firmado_lbl_g = firmados_valid[-1]["firmado_label"] if firmados_valid else "Sin firmar"
+        serv_g = max(servs_valid) if servs_valid else ""
+        adj_det = next((d for d in det_list if d.get("fecha_servicio_ajustada_por")), None)
+        res_grp_cca = calcular_resumen_fechas(
+            creado_g,
+            firmado_g,
+            fecha_servicio=serv_g,
+            estado=grp_st_lbl,
+            pendiente_firma=(grp_st_key == "pendiente_firma"),
+            fecha_servicio_ajustada_por=(adj_det or {}).get("fecha_servicio_ajustada_por"),
+            fecha_servicio_ajustada_at=(adj_det or {}).get("fecha_servicio_ajustada_at"),
+            fecha_servicio_motivo_ajuste=(adj_det or {}).get("fecha_servicio_motivo_ajuste"),
+        )
 
         notas_u = [d["cca_revisado_nota"] for d in det_list if d.get("cca_revisado_nota")]
         ccas_u = [d["numero_cca"] for d in det_list if d.get("numero_cca")]
@@ -583,7 +632,7 @@ def construir_dashboard_cca_payload(
         for d in det_list:
             d.pop("_sort_dt", None)
 
-        sort_dt = max((parsear_timestamp_mexico_naive(d["creado_at"]) or datetime(2000, 1, 1)) for d in det_list)
+        sort_dt = max((parsear_timestamp_mexico_naive(d.get("fecha_servicio") or d["creado_at"]) or datetime(2000, 1, 1)) for d in det_list)
 
         grupos_base.append(
             {
@@ -606,7 +655,21 @@ def construir_dashboard_cca_payload(
                 "creado_label": creado_lbl_g,
                 "firmado_at": firmado_g,
                 "firmado_label": firmado_lbl_g,
-                "delta_dias_label": _delta_dias_label(creado_g, firmado_g),
+                "fecha_servicio": res_grp_cca["fecha_servicio"],
+                "fecha_servicio_corta": res_grp_cca["fecha_servicio_corta"],
+                "fecha_conclusion": res_grp_cca["fecha_conclusion"],
+                "fecha_conclusion_fecha": res_grp_cca["fecha_conclusion_fecha"],
+                "fecha_conclusion_corta": res_grp_cca["fecha_conclusion_corta"],
+                "diferencia_dias_firma": res_grp_cca["diferencia_dias_firma"],
+                "fecha_servicio_ajustada_por": res_grp_cca["fecha_servicio_ajustada_por"],
+                "fecha_servicio_ajustada_at": res_grp_cca["fecha_servicio_ajustada_at"],
+                "fecha_servicio_motivo_ajuste": res_grp_cca["fecha_servicio_motivo_ajuste"],
+                "tooltip_doble_fecha": res_grp_cca["tooltip_doble_fecha"],
+                "delta_dias_label": (
+                    f"+{res_grp_cca['diferencia_dias_firma']}d"
+                    if (res_grp_cca["diferencia_dias_firma"] is not None and res_grp_cca["diferencia_dias_firma"] > 0)
+                    else _delta_dias_label(creado_g, firmado_g)
+                ),
                 "cca_total": cca_total,
                 "cca_revisadas_count": revisadas_count,
                 "cca_completo": cca_completo,
@@ -820,7 +883,7 @@ def consultar_dashboard_cca_pg(
     conn: Any,
     *,
     periodo: str = "mes",
-    campo_fecha: str = "creacion",
+    campo_fecha: str = "servicio",
     tecnico: str = "",
     servicio: str = "",
     estatus_os: str = "",
@@ -835,7 +898,7 @@ def consultar_dashboard_cca_pg(
 
     _asegurar_schema_pg_sync(conn)
     desde_dt, hasta_dt = _rango_fechas_periodo(periodo)
-    crit = "firmado" if "firm" in _norm_txt(campo_fecha) else "creacion"
+    crit = normalizar_criterio_fecha(campo_fecha)
 
     where_parts = [
         "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
@@ -848,8 +911,11 @@ def consultar_dashboard_cca_pg(
 
     params: list[Any] = []
     if desde_dt is not None and hasta_dt is not None:
-        if crit == "firmado":
-            where_parts.append("(os.firmado_at IS NOT NULL AND os.firmado_at::date >= %s AND os.firmado_at::date <= %s)")
+        if crit == "servicio":
+            where_parts.append("(COALESCE(os.fecha_servicio, os.fecha::date) >= %s AND COALESCE(os.fecha_servicio, os.fecha::date) <= %s)")
+            params.extend([desde_dt, hasta_dt])
+        elif crit == "firmado":
+            where_parts.append("(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= %s AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= %s)")
             params.extend([desde_dt, hasta_dt])
         else:
             where_parts.append(
@@ -885,6 +951,12 @@ def consultar_dashboard_cca_pg(
                 COALESCE(os.numero_cca, '') AS numero_cca,
                 os.datos_tecnicos_json,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
                 os.firmado_at::text AS firmado_at,
                 (COALESCE(os.has_pdf, FALSE) OR COALESCE(os.pdf_generado, FALSE)

@@ -3124,7 +3124,7 @@ def construir_borrador_desde_os(
 
     correo_cliente = str(os_row.get("correo_destino") or os_row.get("correo_cliente") or "").strip()
     direccion = str(os_row.get("cliente_direccion") or os_row.get("sucursal_nombre") or os_row.get("direccion") or "").strip()
-    fecha_serv = os_row.get("fecha") or date.today().isoformat()
+    fecha_serv = os_row.get("fecha_servicio") or os_row.get("fecha") or date.today().isoformat()
     if hasattr(fecha_serv, "isoformat"):
         fecha_serv = fecha_serv.isoformat()[:10]
     obs_val = str(
@@ -4342,7 +4342,7 @@ class InformeAjusteDesktopRepo:
                 )
                 cur.execute(
                     f"""
-                    SELECT os.id AS os_id, os.folio_os, os.fecha AS fecha_servicio,
+                    SELECT os.id AS os_id, os.folio_os, COALESCE(os.fecha_servicio, os.fecha) AS fecha_servicio,
                            os.id_cliente AS cliente_id,
                            COALESCE(c.razon_social, os.cliente, '') AS cliente_nombre,
                            os.id_tecnico AS tecnico_id,

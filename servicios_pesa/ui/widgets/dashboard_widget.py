@@ -849,7 +849,11 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
     clean = [str(f).strip() for f in (folios or []) if str(f or "").strip()]
     if not clean or conn is None:
         return {}
-    from services.control_recepcion_service import calcular_resumen_fechas, formatear_timestamp_mx
+    from services.control_recepcion_service import (
+        calcular_resumen_fechas,
+        formatear_timestamp_mx,
+        normalizar_fecha_iso,
+    )
 
     rows_meta: list = []
     try:
@@ -860,7 +864,15 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
                     SELECT folio_os,
                            COALESCE(creado_formato_at, created_at, fecha::timestamp)::text AS cre,
                            COALESCE(creado_por, '') AS cpor,
-                           firmado_at::text AS fir
+                           firmado_at::text AS fir,
+                           COALESCE(fecha_servicio, fecha::date)::text AS fserv,
+                           COALESCE(fecha_conclusion, firmado_at)::text AS fconc,
+                           COALESCE(NULLIF(TRIM(estatus), ''), NULLIF(TRIM(estado), ''), 'En Proceso') AS est_r,
+                           COALESCE(pendiente_firma, FALSE) AS pend_f,
+                           COALESCE(fecha_servicio_origen, '') AS fs_orig,
+                           COALESCE(fecha_servicio_ajustada_por, '') AS fs_adj_por,
+                           fecha_servicio_ajustada_at::text AS fs_adj_at,
+                           COALESCE(fecha_servicio_motivo_ajuste, '') AS fs_mot
                     FROM ordenes_servicio
                     WHERE folio_os = ANY(%s)
                     """,
@@ -874,7 +886,15 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
                     SELECT folio_os,
                            fecha::timestamp::text AS cre,
                            '' AS cpor,
-                           NULL::text AS fir
+                           NULL::text AS fir,
+                           fecha::date::text AS fserv,
+                           NULL::text AS fconc,
+                           COALESCE(estado, '') AS est_r,
+                           FALSE AS pend_f,
+                           '' AS fs_orig,
+                           '' AS fs_adj_por,
+                           NULL::text AS fs_adj_at,
+                           '' AS fs_mot
                     FROM ordenes_servicio
                     WHERE folio_os = ANY(%s)
                     """,
@@ -928,7 +948,18 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
         fol_k = str(row[0] or "").strip()
         if not fol_k:
             continue
-        res_f = calcular_resumen_fechas(row[1], row[3])
+        res_f = calcular_resumen_fechas(
+            row[1],
+            row[3],
+            fecha_servicio=normalizar_fecha_iso(row[4]),
+            fecha_conclusion=row[5],
+            estado=row[6],
+            pendiente_firma=bool(row[7]),
+            fecha_servicio_origen=row[8],
+            fecha_servicio_ajustada_por=row[9],
+            fecha_servicio_ajustada_at=row[10],
+            fecha_servicio_motivo_ajuste=row[11],
+        )
         d_info = desc_map.get(fol_k.upper()) or {}
         fue_d = bool(d_info.get("fue_descargado"))
         item = {
@@ -940,6 +971,19 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
             "etiqueta_delta": res_f["etiqueta_delta"],
             "chip_corto": res_f["chip_corto"],
             "nivel_fecha": res_f["nivel"],
+            "fecha_servicio": res_f.get("fecha_servicio"),
+            "fecha_servicio_corta": res_f.get("fecha_servicio_corta"),
+            "fecha_conclusion": res_f.get("fecha_conclusion"),
+            "fecha_conclusion_fecha": res_f.get("fecha_conclusion_fecha"),
+            "fecha_conclusion_hora": res_f.get("fecha_conclusion_hora"),
+            "fecha_conclusion_corta": res_f.get("fecha_conclusion_corta"),
+            "diferencia_dias_firma": res_f.get("diferencia_dias_firma"),
+            "es_pendiente_firma": bool(res_f.get("es_pendiente_firma")),
+            "fecha_servicio_origen": res_f.get("fecha_servicio_origen"),
+            "fecha_servicio_ajustada_por": res_f.get("fecha_servicio_ajustada_por"),
+            "fecha_servicio_ajustada_at": res_f.get("fecha_servicio_ajustada_at"),
+            "fecha_servicio_motivo_ajuste": res_f.get("fecha_servicio_motivo_ajuste"),
+            "tooltip_doble_fecha": res_f.get("tooltip_doble_fecha"),
             "fue_descargado": fue_d,
             "descargado": fue_d,
             "ultimo_descargado_at": d_info.get("ultimo_descargado_at"),
@@ -952,14 +996,17 @@ def _fetch_fechas_meta_pg(conn, folios: list[str]) -> dict[str, dict[str, Any]]:
 
 
 class FechasTrazabilidadDelegate(QStyledItemDelegate):
-    """Pinta 2 líneas limpias en FECHAS: Creado vs Realizado/Firmado + píldora delta."""
+    """Pinta 2 líneas limpias en FECHAS: Fecha de Servicio vs Fecha de Conclusión + píldora delta."""
 
     ROLE_FECHAS_META = Qt.ItemDataRole.UserRole + 31
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         from PyQt6.QtCore import QRectF as _QRectF
         from ui.theme import PALETTE as _P
-        from services.control_recepcion_service import formatear_fecha_hora_corta_es
+        from services.control_recepcion_service import (
+            formatear_fecha_corta_es,
+            formatear_fecha_hora_corta_es,
+        )
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -972,72 +1019,85 @@ class FechasTrazabilidadDelegate(QStyledItemDelegate):
         if not isinstance(meta, dict):
             meta = {}
 
-        cre_raw = meta.get("creado_formato_at") or meta.get("creado_at") or disp_fb
-        fir_raw = meta.get("firmado_at") or ""
+        serv_raw = meta.get("fecha_servicio") or meta.get("creado_formato_at") or meta.get("creado_at") or disp_fb
+        conc_raw = meta.get("fecha_conclusion") or meta.get("firmado_at") or ""
         chip_txt = str(meta.get("chip_corto") or "").strip()
         nivel_f = str(meta.get("nivel_fecha") or "").strip().lower()
-        if not chip_txt:
-            chip_txt = "Pendiente" if not fir_raw else "Mismo día"
-        elif chip_txt.lower() == "sin firmar":
-            chip_txt = "Pendiente"
+        diff_dias = meta.get("diferencia_dias_firma")
+        es_pend_firma = bool(meta.get("es_pendiente_firma")) or (nivel_f == "pendiente_firma")
+        adj_por = str(meta.get("fecha_servicio_ajustada_por") or "").strip()
 
-        cre_c = formatear_fecha_hora_corta_es(cre_raw) if cre_raw else "—"
-        fir_c = formatear_fecha_hora_corta_es(fir_raw) if fir_raw else ""
+        serv_c = formatear_fecha_corta_es(serv_raw) if serv_raw else "—"
+        conc_c = formatear_fecha_hora_corta_es(conc_raw) if conc_raw else ""
 
         pad_x = 8
-        top_r = QRect(rect.left() + pad_x, rect.top() + 7, max(40, rect.width() - pad_x * 2), 18)
+        top_r = QRect(rect.left() + pad_x, rect.top() + 8, max(40, rect.width() - pad_x * 2), 18)
         f1 = QFont(option.font)
         f1.setPixelSize(10)
         f1.setWeight(QFont.Weight.Medium)
         fm1 = QFontMetrics(f1)
         painter.setFont(f1)
         painter.setPen(QColor(_P["text_secondary"]))
+        serv_line = f"Servicio: {serv_c}" + (" · Aj." if adj_por else "")
         painter.drawText(
             top_r,
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            fm1.elidedText(f"Creado: {cre_c}", Qt.TextElideMode.ElideRight, top_r.width()),
+            fm1.elidedText(serv_line, Qt.TextElideMode.ElideRight, top_r.width()),
         )
 
-        # Línea 2: píldora derecha + Firmado/Pendiente izquierda
-        f_chip = QFont(option.font)
-        f_chip.setPixelSize(9)
-        f_chip.setWeight(QFont.Weight.DemiBold)
-        fm_c = QFontMetrics(f_chip)
-        pw = min(68, fm_c.horizontalAdvance(chip_txt) + 12)
-        px = rect.right() - pad_x - pw
-        py = rect.top() + 28
-        pill_r = _QRectF(float(px), float(py), float(pw), 18.0)
+        # Píldora delta derecha SOLO cuando hay +Nd de firma diferida o pendiente relevante
+        show_pill = False
+        if isinstance(diff_dias, (int, float)) and int(diff_dias) > 0 and conc_c and conc_c != "—":
+            show_pill = True
+            if not chip_txt or chip_txt.lower() == "mismo día":
+                chip_txt = f"+{int(diff_dias)}d"
+        elif nivel_f in ("retraso", "diferido", "parcial") and chip_txt:
+            show_pill = True
 
-        if nivel_f == "mismo_dia":
-            p_bg, p_fg = _P["sem_green_bg"], _P["sem_green_fg"]
-        elif nivel_f in ("diferido", "parcial"):
-            p_bg, p_fg = _P["sem_amber_bg"], _P["sem_amber_fg"]
-        elif nivel_f == "retraso":
-            p_bg, p_fg = _P["sem_red_bg"], _P["sem_red_fg"]
-        else:
-            p_bg, p_fg = _P["surface_muted"], _P["text_secondary"]
+        px = rect.right() - pad_x
+        if show_pill and chip_txt:
+            f_chip = QFont(option.font)
+            f_chip.setPixelSize(9)
+            f_chip.setWeight(QFont.Weight.DemiBold)
+            fm_c = QFontMetrics(f_chip)
+            pw = min(64, fm_c.horizontalAdvance(chip_txt) + 12)
+            px = rect.right() - pad_x - pw
+            py = rect.top() + 30
+            pill_r = _QRectF(float(px), float(py), float(pw), 18.0)
 
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(p_bg))
-        painter.drawRoundedRect(pill_r, 6.0, 6.0)
-        painter.setFont(f_chip)
-        painter.setPen(QColor(p_fg))
-        painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, chip_txt)
+            if nivel_f == "mismo_dia":
+                p_bg, p_fg = _P["sem_green_bg"], _P["sem_green_fg"]
+            elif nivel_f in ("diferido", "parcial", "pendiente_firma"):
+                p_bg, p_fg = _P["sem_amber_bg"], _P["sem_amber_fg"]
+            elif nivel_f == "retraso":
+                p_bg, p_fg = _P["sem_red_bg"], _P["sem_red_fg"]
+            else:
+                p_bg, p_fg = _P["surface_muted"], _P["text_secondary"]
 
-        avail_l = max(32, px - (rect.left() + pad_x) - 6)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(p_bg))
+            painter.drawRoundedRect(pill_r, 6.0, 6.0)
+            painter.setFont(f_chip)
+            painter.setPen(QColor(p_fg))
+            painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, chip_txt)
+
+        avail_l = max(36, px - (rect.left() + pad_x) - (6 if show_pill else 0))
         f2 = QFont(option.font)
         f2.setPixelSize(11)
         f2.setWeight(QFont.Weight.DemiBold)
-        if fir_c and fir_c != "—":
-            l2_txt = f"Firmado: {fir_c}"
+        if conc_c and conc_c != "—":
+            l2_txt = f"Conclusión: {conc_c}"
             l2_col = QColor(_P["sem_green_fg"])
+        elif es_pend_firma:
+            l2_txt = "• Pend. firma"
+            l2_col = QColor(_P["sem_amber_fg"])
         else:
             l2_txt = "• Sin firmar"
             l2_col = QColor(_P["sem_red_fg"]) if nivel_f == "retraso" else QColor(_P["text_secondary"])
         painter.setFont(f2)
         painter.setPen(l2_col)
         painter.drawText(
-            QRect(rect.left() + pad_x, rect.top() + 27, avail_l, 20),
+            QRect(rect.left() + pad_x, rect.top() + 29, avail_l, 20),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             QFontMetrics(f2).elidedText(l2_txt, Qt.TextElideMode.ElideRight, avail_l),
         )
@@ -1046,8 +1106,8 @@ class FechasTrazabilidadDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
         folio_idx = index.siblingAtColumn(1)
         dyn_h = folio_idx.data(FolioInstrumentoDelegate.ROLE_ROW_HEIGHT) if folio_idx.isValid() else None
-        base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 54
-        return QSize(182, max(54, base_h))
+        base_h = int(dyn_h) if (dyn_h and int(dyn_h) > 0) else 58
+        return QSize(188, max(58, base_h))
 
 
 class DescargaBadgeDelegate(QStyledItemDelegate):
@@ -1883,9 +1943,8 @@ class _DashboardLoader(QThread):
         self._estado_filt = combo_estado
         self._load_filters = load_filters
         self._modo_entrenamiento = bool(modo_entrenamiento)
-        self._criterio_fecha = (
-            "creacion" if str(criterio_fecha or "").strip().lower() == "creacion" else "firmado"
-        )
+        from services.control_recepcion_service import normalizar_criterio_fecha
+        self._criterio_fecha = normalizar_criterio_fecha(criterio_fecha)
 
     # ------------------------------------------------------------------
     def _run_api(self) -> None:
@@ -2049,6 +2108,10 @@ class _DashboardLoader(QThread):
                 rf = calcular_resumen_fechas(
                     d.get("creado_formato_at") or d.get("created_at") or d.get("fecha"),
                     d.get("firmado_at"),
+                    fecha_servicio=d.get("fecha_servicio") or d.get("fecha"),
+                    fecha_conclusion=d.get("fecha_conclusion") or d.get("firmado_at"),
+                    estado=d.get("estatus") or d.get("estado"),
+                    pendiente_firma=d.get("pendiente_firma"),
                 )
                 mi = {
                     "folio_os": fk,
@@ -2059,6 +2122,15 @@ class _DashboardLoader(QThread):
                     "etiqueta_delta": rf["etiqueta_delta"],
                     "chip_corto": rf["chip_corto"],
                     "nivel_fecha": rf["nivel"],
+                    "fecha_servicio": rf.get("fecha_servicio"),
+                    "fecha_servicio_corta": rf.get("fecha_servicio_corta"),
+                    "fecha_conclusion": rf.get("fecha_conclusion"),
+                    "fecha_conclusion_fecha": rf.get("fecha_conclusion_fecha"),
+                    "fecha_conclusion_hora": rf.get("fecha_conclusion_hora"),
+                    "fecha_conclusion_corta": rf.get("fecha_conclusion_corta"),
+                    "diferencia_dias_firma": rf.get("diferencia_dias_firma"),
+                    "es_pendiente_firma": bool(rf.get("es_pendiente_firma")),
+                    "tooltip_doble_fecha": rf.get("tooltip_doble_fecha"),
                 }
                 meta_off[fk] = mi
                 meta_off[fk.upper()] = mi
@@ -2083,11 +2155,12 @@ class _DashboardLoader(QThread):
         params: list = []
 
         # Periodo seleccionado — idéntico a _run_table (según criterio_fecha)
-        fecha_col_pg = (
-            "COALESCE(os.creado_formato_at::date, os.fecha::date)"
-            if self._criterio_fecha == "creacion"
-            else "COALESCE(os.firmado_at::date, os.fecha::date)"
-        )
+        if self._criterio_fecha == "creacion":
+            fecha_col_pg = "COALESCE(os.creado_formato_at::date, os.created_at::date, os.fecha::date)"
+        elif self._criterio_fecha == "servicio":
+            fecha_col_pg = "COALESCE(os.fecha_servicio, os.fecha::date)"
+        else:
+            fecha_col_pg = "COALESCE(os.fecha_conclusion::date, os.firmado_at::date, os.fecha_servicio, os.fecha::date)"
         if self._fd and self._fh:
             conds.append(f"{fecha_col_pg} >= %s AND {fecha_col_pg} <= %s")
             params.extend([self._fd, self._fh])
@@ -2200,11 +2273,12 @@ class _DashboardLoader(QThread):
                 where_extra.append("(COALESCE(os.es_entrenamiento, FALSE) = TRUE OR UPPER(TRIM(COALESCE(os.folio_os, ''))) LIKE 'ENT-%%')")
             else:
                 where_extra.append("COALESCE(os.es_entrenamiento, FALSE) = FALSE AND UPPER(TRIM(COALESCE(os.folio_os, ''))) NOT LIKE 'ENT-%%'")
-        fecha_col_pg = (
-            "COALESCE(os.creado_formato_at::date, os.fecha::date)"
-            if self._criterio_fecha == "creacion"
-            else "COALESCE(os.firmado_at::date, os.fecha::date)"
-        )
+        if self._criterio_fecha == "creacion":
+            fecha_col_pg = "COALESCE(os.creado_formato_at::date, os.created_at::date, os.fecha::date)"
+        elif self._criterio_fecha == "servicio":
+            fecha_col_pg = "COALESCE(os.fecha_servicio, os.fecha::date)"
+        else:
+            fecha_col_pg = "COALESCE(os.fecha_conclusion::date, os.firmado_at::date, os.fecha_servicio, os.fecha::date)"
         if self._fd and self._fh and not self._modo_entrenamiento:
             where_extra.append(f"{fecha_col_pg} >= %s AND {fecha_col_pg} <= %s")
             params.extend([self._fd, self._fh])
@@ -2657,11 +2731,10 @@ class _SearchWorker(QThread):
         criterio_fecha: str = "firmado",
     ):
         super().__init__(parent if isinstance(parent, QWidget) else None)
+        from services.control_recepcion_service import normalizar_criterio_fecha
         self.search_text = search_text
         self.tec_id_filter = tec_id_filter
-        self.criterio_fecha = (
-            "creacion" if str(criterio_fecha or "").strip().lower() == "creacion" else "firmado"
-        )
+        self.criterio_fecha = normalizar_criterio_fecha(criterio_fecha)
 
     def run(self):
         try:
@@ -3559,11 +3632,12 @@ class DashboardWidget(QWidget):
         self._combo_criterio_fecha = QComboBox()
         self._combo_criterio_fecha.setObjectName("cmb_criterio_fecha_dash")
         self._combo_criterio_fecha.setFixedHeight(34)
-        self._combo_criterio_fecha.setMinimumWidth(196)
-        self._combo_criterio_fecha.addItem("Filtrar por: Realizado/Firma", "firmado")
+        self._combo_criterio_fecha.setMinimumWidth(212)
+        self._combo_criterio_fecha.addItem("Filtrar por: Conclusión / Firma", "firmado")
+        self._combo_criterio_fecha.addItem("Filtrar por: Fecha de Servicio", "servicio")
         self._combo_criterio_fecha.addItem("Filtrar por: Creación", "creacion")
         self._combo_criterio_fecha.setToolTip(
-            "Define si el periodo y orden usan la fecha de realización/firma o la fecha de creación del formato"
+            "Define si el periodo filtra por Fecha de Conclusión / Firma, Fecha de Servicio o Fecha de Creación"
         )
         self._combo_criterio_fecha.currentIndexChanged.connect(lambda _: self._on_criterio_fecha_changed())
         row1.addWidget(self._combo_criterio_fecha)
@@ -4023,8 +4097,8 @@ class DashboardWidget(QWidget):
 
     def _get_criterio_fecha(self) -> str:
         if hasattr(self, "_combo_criterio_fecha") and self._combo_criterio_fecha is not None:
-            val = str(self._combo_criterio_fecha.currentData() or "firmado").strip().lower()
-            self._criterio_fecha = "creacion" if val == "creacion" else "firmado"
+            from services.control_recepcion_service import normalizar_criterio_fecha
+            self._criterio_fecha = normalizar_criterio_fecha(self._combo_criterio_fecha.currentData())
         return getattr(self, "_criterio_fecha", "firmado")
 
     def _on_criterio_fecha_changed(self) -> None:
@@ -5308,7 +5382,7 @@ class DashboardWidget(QWidget):
         elif specs or cca or dve:
             min_base = 64
         else:
-            min_base = 54
+            min_base = 58
         altura_final = max(min_base, h_folio, h_suc, h_cli, h_tec)
 
         item.setData(self._COL_FOLIO, FolioInstrumentoDelegate.ROLE_ROW_HEIGHT, altura_final)
@@ -5373,8 +5447,9 @@ class DashboardWidget(QWidget):
         meta = self._fechas_meta.get(fol_k) or self._fechas_meta.get(fol_k.upper())
         if isinstance(meta, dict):
             return dict(meta)
-        from services.control_recepcion_service import calcular_resumen_fechas
-        res = calcular_resumen_fechas(fallback_fecha or None, None)
+        from services.control_recepcion_service import calcular_resumen_fechas, normalizar_fecha_iso
+        fb_iso = normalizar_fecha_iso(fallback_fecha)
+        res = calcular_resumen_fechas(fallback_fecha or None, None, fecha_servicio=fb_iso)
         return {
             "folio_os": fol_k,
             "creado_formato_at": res["creado_at"],
@@ -5384,16 +5459,27 @@ class DashboardWidget(QWidget):
             "etiqueta_delta": res["etiqueta_delta"],
             "chip_corto": res["chip_corto"],
             "nivel_fecha": res["nivel"],
+            "fecha_servicio": res.get("fecha_servicio"),
+            "fecha_servicio_corta": res.get("fecha_servicio_corta"),
+            "fecha_conclusion": res.get("fecha_conclusion"),
+            "fecha_conclusion_corta": res.get("fecha_conclusion_corta"),
+            "diferencia_dias_firma": res.get("diferencia_dias_firma"),
+            "es_pendiente_firma": bool(res.get("es_pendiente_firma")),
         }
 
     def _resolver_fechas_meta_lote(self, grupo_ord: list, fallback_fecha: str = "") -> dict[str, Any]:
         from services.control_recepcion_service import (
             calcular_resumen_fechas,
+            normalizar_fecha_iso,
             parsear_timestamp_mexico_naive,
         )
         cre_list = []
         fir_list = []
+        serv_list = []
+        conc_list = []
         por_list = []
+        adj_por_list = []
+        any_pend_firma = False
         desc_cands: list[tuple] = []
         tot_desc_sum = 0
         descargados_count = 0
@@ -5402,6 +5488,8 @@ class DashboardWidget(QWidget):
             fol_r = str(r[0] or "").strip()
             if not self._is_row_cancelada(r) and self._check_real_has_pdf(fol_r, r):
                 pdfs_count += 1
+            if len(r) > 34 and r[34]:
+                any_pend_firma = True
             m_r = self._fechas_meta.get(fol_r) or self._fechas_meta.get(fol_r.upper())
             if isinstance(m_r, dict):
                 dt_c = parsear_timestamp_mexico_naive(m_r.get("creado_formato_at"))
@@ -5410,8 +5498,18 @@ class DashboardWidget(QWidget):
                 dt_f = parsear_timestamp_mexico_naive(m_r.get("firmado_at"))
                 if dt_f is not None:
                     fir_list.append(dt_f)
+                fs_r = normalizar_fecha_iso(m_r.get("fecha_servicio"))
+                if fs_r:
+                    serv_list.append(fs_r)
+                dt_fc = parsear_timestamp_mexico_naive(m_r.get("fecha_conclusion") or m_r.get("firmado_at"))
+                if dt_fc is not None:
+                    conc_list.append(dt_fc)
                 if m_r.get("creado_por"):
                     por_list.append(str(m_r["creado_por"]))
+                if m_r.get("fecha_servicio_ajustada_por"):
+                    adj_por_list.append(str(m_r["fecha_servicio_ajustada_por"]))
+                if m_r.get("es_pendiente_firma"):
+                    any_pend_firma = True
                 if bool(m_r.get("fue_descargado") or m_r.get("descargado")):
                     descargados_count += 1
                     tot_desc_sum += int(m_r.get("total_descargas") or 1)
@@ -5420,7 +5518,16 @@ class DashboardWidget(QWidget):
                         desc_cands.append((dt_d, str(m_r.get("ultimo_descargado_por") or "").strip()))
         cre_eff = min(cre_list) if cre_list else (fallback_fecha or None)
         fir_eff = max(fir_list) if fir_list else None
-        res = calcular_resumen_fechas(cre_eff, fir_eff)
+        serv_eff = min(serv_list) if serv_list else normalizar_fecha_iso(fallback_fecha)
+        conc_eff = max(conc_list) if conc_list else fir_eff
+        res = calcular_resumen_fechas(
+            cre_eff,
+            fir_eff,
+            fecha_servicio=serv_eff,
+            fecha_conclusion=conc_eff,
+            pendiente_firma=(any_pend_firma and conc_eff is None),
+            fecha_servicio_ajustada_por=adj_por_list[0] if adj_por_list else None,
+        )
         ult_desc_at = None
         ult_desc_por = None
         if desc_cands:
@@ -5437,6 +5544,13 @@ class DashboardWidget(QWidget):
             "etiqueta_delta": res["etiqueta_delta"],
             "chip_corto": res["chip_corto"],
             "nivel_fecha": res["nivel"],
+            "fecha_servicio": res.get("fecha_servicio"),
+            "fecha_servicio_corta": res.get("fecha_servicio_corta"),
+            "fecha_conclusion": res.get("fecha_conclusion"),
+            "fecha_conclusion_corta": res.get("fecha_conclusion_corta"),
+            "diferencia_dias_firma": res.get("diferencia_dias_firma"),
+            "es_pendiente_firma": bool(res.get("es_pendiente_firma")),
+            "fecha_servicio_ajustada_por": res.get("fecha_servicio_ajustada_por"),
             "fue_descargado": fue_desc_lote,
             "descargado": fue_desc_lote,
             "ultimo_descargado_at": ult_desc_at,
@@ -5506,14 +5620,25 @@ class DashboardWidget(QWidget):
         item.setForeground(self._COL_FECHA, QBrush(QColor(_P["text_secondary"])))
         meta_f = dict(fechas_meta) if isinstance(fechas_meta, dict) else self._resolver_fechas_meta(folio_base, fecha_str)
         item.setData(self._COL_FECHA, FechasTrazabilidadDelegate.ROLE_FECHAS_META, meta_f)
+        serv_tt = str(meta_f.get("fecha_servicio") or fecha_str or "—")
+        conc_tt = str(meta_f.get("fecha_conclusion") or meta_f.get("firmado_at") or "").strip()
+        if not conc_tt:
+            conc_tt = "Pendiente de firma" if meta_f.get("es_pendiente_firma") else "Sin firmar"
         cre_tt = str(meta_f.get("creado_formato_at") or fecha_str or "—")
         por_tt = str(meta_f.get("creado_por") or "").strip()
-        fir_tt = str(meta_f.get("firmado_at") or "Sin firmar")
         del_tt = str(meta_f.get("etiqueta_delta") or "").strip()
-        tt_f = f"Creación formato: {cre_tt}" + (f" (por {por_tt})" if por_tt else "") + f"\nRealizado / Firmado: {fir_tt}"
+        adj_por = str(meta_f.get("fecha_servicio_ajustada_por") or "").strip()
+        adj_mot = str(meta_f.get("fecha_servicio_motivo_ajuste") or "").strip()
+        tt_lines = [
+            f"Fecha de Servicio: {serv_tt}",
+            f"Fecha de Conclusión: {conc_tt}",
+            f"Creación formato: {cre_tt}" + (f" (por {por_tt})" if por_tt else ""),
+        ]
         if del_tt:
-            tt_f += f"\nTiempo: {del_tt}"
-        item.setToolTip(self._COL_FECHA, tt_f)
+            tt_lines.append(f"Diferencia firma: {del_tt}")
+        if adj_por:
+            tt_lines.append(f"Ajustada por {adj_por}" + (f" · {adj_mot}" if adj_mot else ""))
+        item.setToolTip(self._COL_FECHA, "\n".join(tt_lines))
         item.setText(self._COL_CLIENTE,  cliente)
         item.setToolTip(self._COL_CLIENTE, cliente)
         item.setText(self._COL_SUCURSAL, suc_clean)
@@ -6606,6 +6731,12 @@ class DashboardWidget(QWidget):
 
             if self._is_admin() and os_id:
                 menu_more.addSeparator()
+                if folio and not is_canc_row:
+                    act_adj_fecha = QAction("📅 Ajustar Fecha de Servicio...", menu_more)
+                    act_adj_fecha.triggered.connect(
+                        lambda _, fl=folio, rd=row_data: self._abrir_ajustar_fecha_servicio(fl, rd)
+                    )
+                    menu_more.addAction(act_adj_fecha)
                 target_mod = "FISICO" if "DIGITAL" in modalidad_row else "DIGITAL"
                 act_mod = QAction(
                     "Cambiar a Físico" if target_mod == "FISICO" else "Cambiar a Digital",
@@ -6778,6 +6909,46 @@ class DashboardWidget(QWidget):
                 f"Asignado a {recaba_nombre} para recabar firma (responsable original {tecnico_original} intacto).",
                 level="success",
             )
+        self.refresh(force=True)
+
+    def _abrir_ajustar_fecha_servicio(self, folio: str, row_data: Any = None) -> None:
+        if not self._is_admin():
+            return
+        clean_fol = str(folio or "").strip()
+        if not clean_fol:
+            return
+        cliente = str(row_data[2] or "").strip() if row_data and len(row_data) > 2 else ""
+        fb_fecha = str(row_data[1] or "").strip() if row_data and len(row_data) > 1 else ""
+        meta = self._resolver_fechas_meta(clean_fol, fb_fecha)
+        from ui.dialogs.ajustar_fecha_servicio_dialog import AjustarFechaServicioDialog
+        dlg = AjustarFechaServicioDialog(
+            folio=clean_fol,
+            cliente=cliente,
+            fecha_servicio_actual=str(meta.get("fecha_servicio") or fb_fecha),
+            fecha_conclusion=meta.get("fecha_conclusion") or meta.get("firmado_at"),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        res = dict(dlg.result_payload or {})
+        self._limpiar_cache_temp_folio(clean_fol)
+        try:
+            from services.ui_perf import GLOBAL_PDF_RENDER_CACHE
+            GLOBAL_PDF_RENDER_CACHE.invalidate_prefix(clean_fol)
+        except Exception:
+            pass
+        if res.get("fecha_servicio"):
+            cur_m = dict(self._fechas_meta.get(clean_fol) or self._fechas_meta.get(clean_fol.upper()) or {})
+            cur_m["fecha_servicio"] = res["fecha_servicio"]
+            cur_m["fecha_servicio_origen"] = res.get("fecha_servicio_origen") or "AJUSTE_ADMIN"
+            cur_m["fecha_servicio_ajustada_por"] = res.get("fecha_servicio_ajustada_por") or "Administrador"
+            cur_m["fecha_servicio_motivo_ajuste"] = res.get("fecha_servicio_motivo_ajuste") or ""
+            self._fechas_meta[clean_fol] = cur_m
+            self._fechas_meta[clean_fol.upper()] = cur_m
+        self._cache_valid = False
+        self._swr.invalidate(drop_data=True)
+        if _show_toast:
+            _show_toast(self, f"Fecha de servicio de {clean_fol} actualizada a {res.get('fecha_servicio') or 'la nueva fecha'}.")
         self.refresh(force=True)
 
     def _limpiar_cache_temp_folio(self, folio: str) -> None:
@@ -10196,7 +10367,7 @@ class DashboardWidget(QWidget):
             if w_ctl is not None:
                 w_ctl.setFixedHeight(ctrl_h)
         if hasattr(self, "_combo_criterio_fecha") and self._combo_criterio_fecha is not None:
-            self._combo_criterio_fecha.setMinimumWidth(155 if is_compact else 196)
+            self._combo_criterio_fecha.setMinimumWidth(165 if is_compact else 212)
         for b_seg in getattr(self, "_dash_seg_btns", []):
             b_seg.setFixedHeight(24 if is_compact else 28)
 

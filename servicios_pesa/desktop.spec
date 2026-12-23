@@ -70,6 +70,7 @@ all_hidden = sorted(list(set(
         'ui.dialogs.toma_digital_dialog',
         'ui.dialogs.kpi_matriz_dialogs',
         'ui.dialogs.admin_alertas_dialog',
+        'ui.dialogs.ajustar_fecha_servicio_dialog',
         'services',
         'services.batch_pdf_generator',
         'services.folio_service',

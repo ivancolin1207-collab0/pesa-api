@@ -92,9 +92,11 @@ def formatear_timestamp_mx(raw: Any) -> Optional[str]:
 
 
 def normalizar_criterio_fecha(criterio: Any) -> str:
-    """Normaliza criterio de fecha a 'creacion' | 'firmado'."""
+    """Normaliza criterio de fecha a 'creacion' | 'firmado' | 'servicio'."""
     s = _norm_txt(criterio)
-    if s and ("firm" in s or "real" in s or "cierre" in s):
+    if s and ("serv" in s or "ejecuc" in s):
+        return "servicio"
+    if s and ("firm" in s or "real" in s or "cierre" in s or "conclus" in s):
         return "firmado"
     return "creacion"
 
@@ -450,8 +452,16 @@ DDL_FECHAS_TRAZABILIDAD_PG = (
     "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP",
     "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT",
     "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio DATE",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_conclusion TIMESTAMP",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_origen TEXT DEFAULT 'AUTO'",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_por TEXT",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_at TIMESTAMP",
+    "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_motivo_ajuste TEXT",
     "CREATE INDEX IF NOT EXISTS idx_ordenes_creado_formato_at ON ordenes_servicio (creado_formato_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_ordenes_firmado_at ON ordenes_servicio (firmado_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_servicio ON ordenes_servicio (fecha_servicio DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_conclusion ON ordenes_servicio (fecha_conclusion DESC)",
 )
 
 SQL_BACKFILL_CREADO_PG = """
@@ -482,6 +492,86 @@ WHERE firmado_at IS NULL
      OR pdf_base64 IS NOT NULL
   )
 """
+
+SQL_BACKFILL_FECHA_SERVICIO_PG = """
+UPDATE ordenes_servicio
+SET fecha_servicio = COALESCE(fecha_servicio, fecha, creado_formato_at::date, created_at::date),
+    fecha_servicio_origen = CASE
+        WHEN COALESCE(NULLIF(TRIM(fecha_servicio_origen), ''), 'AUTO') = 'AUTO' THEN 'HISTORICO'
+        ELSE fecha_servicio_origen
+    END
+WHERE fecha_servicio IS NULL
+"""
+
+SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG = """
+UPDATE ordenes_servicio
+SET fecha_servicio = COALESCE(fecha_servicio, fecha, creado_formato_at::date),
+    fecha_servicio_origen = CASE
+        WHEN COALESCE(NULLIF(TRIM(fecha_servicio_origen), ''), 'AUTO') = 'AUTO' THEN 'HISTORICO'
+        ELSE fecha_servicio_origen
+    END
+WHERE fecha_servicio IS NULL
+"""
+
+SQL_BACKFILL_FECHA_CONCLUSION_PG = """
+UPDATE ordenes_servicio
+SET fecha_conclusion = firmado_at
+WHERE fecha_conclusion IS NULL
+  AND firmado_at IS NOT NULL
+"""
+
+
+def asegurar_schema_fechas_sqlite(conn) -> None:
+    """Migración idempotente + backfill de doble fecha metrológica en SQLite (pruebas)."""
+    if conn is None:
+        return
+    cur = conn.cursor()
+    for tbl in ("ordenes_servicio", "ordenes"):
+        exists = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (tbl,),
+        ).fetchone()
+        if not exists:
+            continue
+        cols = {
+            str(r[1]).strip().lower()
+            for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()
+        }
+        for cname, cdef in (
+            ("creado_formato_at", "TEXT"),
+            ("creado_por", "TEXT"),
+            ("firmado_at", "TEXT"),
+            ("fecha_servicio", "TEXT"),
+            ("fecha_conclusion", "TEXT"),
+            ("fecha_servicio_origen", "TEXT DEFAULT 'AUTO'"),
+            ("fecha_servicio_ajustada_por", "TEXT"),
+            ("fecha_servicio_ajustada_at", "TEXT"),
+            ("fecha_servicio_motivo_ajuste", "TEXT"),
+        ):
+            if cname not in cols:
+                cur.execute(f"ALTER TABLE {tbl} ADD COLUMN {cname} {cdef}")
+        cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_fecha_servicio ON {tbl}(fecha_servicio)")
+        cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_fecha_conclusion ON {tbl}(fecha_conclusion)")
+        cur.execute(
+            f"""
+            UPDATE {tbl}
+            SET fecha_servicio = COALESCE(NULLIF(TRIM(fecha_servicio), ''), NULLIF(TRIM(fecha), ''), substr(COALESCE(creado_formato_at, ''), 1, 10)),
+                fecha_servicio_origen = COALESCE(NULLIF(TRIM(fecha_servicio_origen), ''), 'HISTORICO')
+            WHERE fecha_servicio IS NULL OR TRIM(fecha_servicio) = ''
+            """
+        )
+        cur.execute(
+            f"""
+            UPDATE {tbl}
+            SET fecha_conclusion = firmado_at
+            WHERE (fecha_conclusion IS NULL OR TRIM(fecha_conclusion) = '')
+              AND firmado_at IS NOT NULL AND TRIM(firmado_at) <> ''
+            """
+        )
+    try:
+        conn.commit()
+    except Exception:
+        pass
 
 # ── Reglas de Certificado de B&S y Etiquetas ──────────────────────────────────
 _MESES_ES = (
@@ -549,41 +639,178 @@ def formatear_fecha_hora_corta_es(raw: Any) -> str:
     return f"{fecha_corta} {dt.strftime('%H:%M')}"
 
 
+def resolver_doble_fecha_pdf(
+    data: Any,
+    *,
+    digital: bool = False,
+    modo_preview_sin_firma: bool = False,
+) -> dict[str, Any]:
+    """
+    Resuelve de forma unificada para todos los generadores PDF:
+      - `servicio_iso`: fecha real de servicio ('YYYY-MM-DD'), priorizando `fecha_servicio`
+        y sin tomar nunca `fecha_cierre` / `firmado_at`.
+      - `conclusion_iso`: fecha de conclusión ('YYYY-MM-DD') o `'Pendiente de firma'`.
+      - `conclusion_stamp`: sello `'Firmado el YYYY-MM-DD HH:MM'` cuando el cliente firmó
+        (nunca en vista previa sin firma ni en PENDIENTE_FIRMA).
+    """
+    import json as _json_rf
+
+    d = dict(data) if isinstance(data, dict) else (dict(data) if hasattr(data, "keys") else {})
+    dt_raw = d.get("datos_tecnicos_json")
+    dt: dict[str, Any] = {}
+    if isinstance(dt_raw, dict):
+        dt = dt_raw
+    elif isinstance(dt_raw, str) and dt_raw.strip().startswith("{"):
+        try:
+            dec = _json_rf.loads(dt_raw)
+            if isinstance(dec, dict):
+                dt = dec
+        except Exception:
+            dt = {}
+
+    serv_iso = ""
+    for src in (d, dt):
+        for campo in ("fecha_servicio", "fecha", "fecha_ejecucion"):
+            val = src.get(campo)
+            cand = normalizar_fecha_iso(val)
+            if cand and re.match(r"^\d{4}-\d{2}-\d{2}$", cand):
+                serv_iso = cand
+                break
+            dt_cand = parsear_timestamp_mexico_naive(val)
+            if dt_cand is not None:
+                serv_iso = dt_cand.date().isoformat()
+                break
+        if serv_iso:
+            break
+
+    if not serv_iso and digital:
+        serv_iso = now_mexico_naive().date().isoformat()
+
+    serv_dmy = ""
+    if serv_iso:
+        try:
+            serv_dmy = date.fromisoformat(serv_iso[:10]).strftime("%d / %m / %Y")
+        except ValueError:
+            serv_dmy = serv_iso
+
+    is_preview = bool(modo_preview_sin_firma or d.get("modo_preview_sin_firma"))
+    est_up = f"{d.get('estado') or ''} {d.get('estatus') or ''}".strip().upper()
+    is_pend = bool(d.get("pendiente_firma")) or ("PENDIENTE_FIRMA" in est_up) or ("PENDIENTE FIRMA" in est_up)
+
+    has_cli_sig = False
+    for src in (d, dt):
+        for ksig in ("firma_cliente", "firma_cliente_b64", "firma_cliente_base64", "firma_receptor_b64"):
+            v = str(src.get(ksig) or "").strip()
+            if len(v) >= 20:
+                has_cli_sig = True
+                break
+        if has_cli_sig:
+            break
+
+    conc_dt: Optional[datetime] = None
+    if not is_preview and not is_pend:
+        for src in (d, dt):
+            for kf in ("fecha_conclusion", "firmado_at"):
+                v = src.get(kf)
+                if v:
+                    conc_dt = parsear_timestamp_mexico_naive(v)
+                    if conc_dt is not None:
+                        break
+            if conc_dt is not None:
+                break
+        if conc_dt is None and (has_cli_sig or any(k in est_up for k in ("CERRAD", "COMPLET", "FIRMAD", "ESCANEAD", "TERMINAD"))):
+            fc = d.get("fecha_cierre") or dt.get("fecha_cierre")
+            if fc:
+                conc_dt = parsear_timestamp_mexico_naive(fc)
+
+    if conc_dt is not None:
+        conc_iso = conc_dt.date().isoformat()
+        conc_dmy = conc_dt.strftime("%d / %m / %Y")
+        conc_stamp = f"Firmado el {conc_dt.strftime('%Y-%m-%d %H:%M')}"
+        signed = True
+    else:
+        conc_iso = "Pendiente de firma"
+        conc_dmy = "Pendiente de firma"
+        conc_stamp = ""
+        signed = False
+
+    return {
+        "servicio_iso": serv_iso,
+        "servicio_dmy": serv_dmy,
+        "conclusion_iso": conc_iso,
+        "conclusion_dmy": conc_dmy,
+        "conclusion_stamp": conc_stamp,
+        "signed": signed,
+        "is_preview": is_preview,
+    }
+
+
 def calcular_resumen_fechas(
     creado_at: Any,
     firmado_at: Any,
     *,
+    fecha_servicio: Any = None,
+    fecha_conclusion: Any = None,
+    estado: Any = None,
+    pendiente_firma: Any = None,
+    fecha_servicio_origen: Any = None,
+    fecha_servicio_ajustada_por: Any = None,
+    fecha_servicio_ajustada_at: Any = None,
+    fecha_servicio_motivo_ajuste: Any = None,
     hoy_ref: Optional[date] = None,
 ) -> dict[str, Any]:
     """
-    Calcula marcas limpias en America/Mexico_City y diferencia de días entre
-    Creación del Formato vs. Realización/Firma.
+    Calcula marcas limpias en America/Mexico_City y trazabilidad de:
+      - Creación del Formato vs. Realización/Firma
+      - Doble Fecha Metrológica (`fecha_servicio` y `fecha_conclusion`)
     """
     creado_dt = parsear_timestamp_mexico_naive(creado_at)
-    firmado_dt = parsear_timestamp_mexico_naive(firmado_at)
+    conc_raw = fecha_conclusion if fecha_conclusion not in (None, "") else firmado_at
+    firmado_dt = parsear_timestamp_mexico_naive(conc_raw)
     creado_str = creado_dt.strftime("%Y-%m-%d %H:%M") if creado_dt else None
     firmado_str = firmado_dt.strftime("%Y-%m-%d %H:%M") if firmado_dt else None
 
+    serv_iso = normalizar_fecha_iso(fecha_servicio)
+    if not serv_iso and creado_dt is not None:
+        serv_iso = creado_dt.date().isoformat()
+    serv_date: Optional[date] = None
+    if serv_iso:
+        try:
+            serv_date = date.fromisoformat(serv_iso[:10])
+        except ValueError:
+            serv_date = None
+    serv_corta = formatear_fecha_corta_es(serv_iso) if serv_iso else "—"
+
+    est_up = str(estado or "").strip().upper()
+    es_pend_firma = bool(pendiente_firma) or ("PENDIENTE_FIRMA" in est_up) or ("PENDIENTE FIRMA" in est_up)
+
     if firmado_dt is not None:
         dias_diff = max(0, (firmado_dt.date() - creado_dt.date()).days) if creado_dt else 0
+        diff_serv_firma = max(0, (firmado_dt.date() - serv_date).days) if serv_date else dias_diff
         dias_pend = 0
-        if dias_diff == 0:
+        if diff_serv_firma == 0:
             etiqueta = "Mismo día"
             chip_corto = "Mismo día"
             nivel = "mismo_dia"
-        elif dias_diff == 1:
+        elif diff_serv_firma == 1:
             etiqueta = "+1 día"
             chip_corto = "+1d"
             nivel = "diferido"
         else:
-            etiqueta = f"+{dias_diff} días"
-            chip_corto = f"+{dias_diff}d"
+            etiqueta = f"+{diff_serv_firma} días"
+            chip_corto = f"+{diff_serv_firma}d"
             nivel = "diferido"
     else:
         dias_diff = None
+        diff_serv_firma = None
+        ref_dt_base = serv_date or (creado_dt.date() if creado_dt else None)
         hoy = hoy_ref or now_mexico_naive().date()
-        dias_pend = max(0, (hoy - creado_dt.date()).days) if creado_dt else 0
-        if dias_pend >= 2:
+        dias_pend = max(0, (hoy - ref_dt_base).days) if ref_dt_base else 0
+        if es_pend_firma:
+            etiqueta = "Pend. firma" if dias_pend <= 1 else f"Pend. firma · +{dias_pend}d"
+            chip_corto = "Pend. firma" if dias_pend <= 1 else f"+{dias_pend}d"
+            nivel = "pendiente_firma"
+        elif dias_pend >= 2:
             etiqueta = f"Pendiente · +{dias_pend}d"
             chip_corto = f"+{dias_pend}d"
             nivel = "retraso"
@@ -592,13 +819,52 @@ def calcular_resumen_fechas(
             chip_corto = "Sin firmar"
             nivel = "pendiente"
 
+    conc_fecha = firmado_dt.date().isoformat() if firmado_dt else ""
+    conc_hora = firmado_dt.strftime("%H:%M") if firmado_dt else ""
+    conc_corta = formatear_fecha_corta_es(conc_fecha) if conc_fecha else "—"
+
+    adj_por = str(fecha_servicio_ajustada_por or "").strip()
+    adj_at_str = formatear_timestamp_mx(fecha_servicio_ajustada_at)
+    adj_motivo = str(fecha_servicio_motivo_ajuste or "").strip()
+
+    if serv_iso and firmado_str:
+        tt_doble = f"Servicio realizado el {serv_iso} · Firmado por cliente el {firmado_str}"
+    elif serv_iso and es_pend_firma:
+        tt_doble = f"Servicio realizado el {serv_iso} · Pendiente de firma del cliente"
+    elif serv_iso:
+        tt_doble = f"Fecha de servicio: {serv_iso} · Sin firmar"
+    elif firmado_str:
+        tt_doble = f"Firmado por cliente el {firmado_str}"
+    else:
+        tt_doble = ""
+    if adj_por:
+        det_adj = f"Fecha ajustada por {adj_por}"
+        if adj_at_str:
+            det_adj += f" ({adj_at_str})"
+        if adj_motivo:
+            det_adj += f": {adj_motivo}"
+        tt_doble = f"{tt_doble}\n{det_adj}" if tt_doble else det_adj
+
     return {
         "creado_at": creado_str,
         "firmado_at": firmado_str,
         "creado_fecha": creado_dt.date().isoformat() if creado_dt else "",
         "creado_hora": creado_dt.strftime("%H:%M") if creado_dt else "",
-        "firmado_fecha": firmado_dt.date().isoformat() if firmado_dt else "",
-        "firmado_hora": firmado_dt.strftime("%H:%M") if firmado_dt else "",
+        "firmado_fecha": conc_fecha,
+        "firmado_hora": conc_hora,
+        "fecha_servicio": serv_iso,
+        "fecha_servicio_corta": serv_corta,
+        "fecha_conclusion": firmado_str,
+        "fecha_conclusion_fecha": conc_fecha,
+        "fecha_conclusion_hora": conc_hora,
+        "fecha_conclusion_corta": conc_corta,
+        "diferencia_dias_firma": diff_serv_firma,
+        "es_pendiente_firma": es_pend_firma,
+        "fecha_servicio_origen": str(fecha_servicio_origen or "").strip() or None,
+        "fecha_servicio_ajustada_por": adj_por or None,
+        "fecha_servicio_ajustada_at": adj_at_str,
+        "fecha_servicio_motivo_ajuste": adj_motivo or None,
+        "tooltip_doble_fecha": tt_doble,
         "dias_diferencia": dias_diff,
         "dias_pendiente": dias_pend,
         "etiqueta_delta": etiqueta,
@@ -953,14 +1219,38 @@ def agrupar_ordenes_control_recepcion(
         folios_detalle: list[dict[str, Any]] = []
         creados_dts: list[datetime] = []
         firmados_dts: list[datetime] = []
+        serv_dates_iso: list[str] = []
         creado_por_grp = ""
+        adj_por_grp = ""
+        adj_at_grp = None
+        adj_mot_grp = ""
 
         for x in items_sorted:
             fol_x = str(x.get("folio_os") or x.get("folio") or "").strip()
             tiene_pdf_x = _orden_tiene_escaneo_o_pdf(x)
             cre_raw_x = x.get("creado_formato_at") or x.get("created_at") or x.get("fecha")
-            fir_raw_x = x.get("firmado_at")
-            res_x = calcular_resumen_fechas(cre_raw_x, fir_raw_x, hoy_ref=hoy_ref)
+            fir_raw_x = x.get("fecha_conclusion") or x.get("firmado_at")
+            serv_raw_x = x.get("fecha_servicio") or x.get("fecha")
+            serv_iso_x = normalizar_fecha_iso(serv_raw_x)
+            if serv_iso_x:
+                serv_dates_iso.append(serv_iso_x)
+            if not adj_por_grp and x.get("fecha_servicio_ajustada_por"):
+                adj_por_grp = str(x.get("fecha_servicio_ajustada_por") or "").strip()
+                adj_at_grp = x.get("fecha_servicio_ajustada_at")
+                adj_mot_grp = str(x.get("fecha_servicio_motivo_ajuste") or "").strip()
+            res_x = calcular_resumen_fechas(
+                cre_raw_x,
+                fir_raw_x,
+                fecha_servicio=serv_raw_x,
+                fecha_conclusion=x.get("fecha_conclusion"),
+                estado=x.get("estatus") or x.get("estado"),
+                pendiente_firma=x.get("pendiente_firma"),
+                fecha_servicio_origen=x.get("fecha_servicio_origen"),
+                fecha_servicio_ajustada_por=x.get("fecha_servicio_ajustada_por"),
+                fecha_servicio_ajustada_at=x.get("fecha_servicio_ajustada_at"),
+                fecha_servicio_motivo_ajuste=x.get("fecha_servicio_motivo_ajuste"),
+                hoy_ref=hoy_ref,
+            )
             cre_dt_x = parsear_timestamp_mexico_naive(cre_raw_x)
             fir_dt_x = parsear_timestamp_mexico_naive(fir_raw_x)
             if cre_dt_x is not None:
@@ -1004,6 +1294,10 @@ def agrupar_ordenes_control_recepcion(
                 "creado_at": res_x["creado_at"],
                 "creado_por": c_por_x,
                 "firmado_at": res_x["firmado_at"],
+                "fecha_servicio": res_x["fecha_servicio"],
+                "fecha_conclusion": res_x["fecha_conclusion"],
+                "diferencia_dias_firma": res_x["diferencia_dias_firma"],
+                "fecha_servicio_ajustada_por": res_x["fecha_servicio_ajustada_por"],
                 "dias_diferencia": res_x["dias_diferencia"],
                 "etiqueta_delta": res_x["etiqueta_delta"],
                 "chip_corto": res_x["chip_corto"],
@@ -1089,10 +1383,21 @@ def agrupar_ordenes_control_recepcion(
             sum(int(d.get("total_descargas") or 0) for d in folios_detalle),
         )
 
-        # Fechas Creación vs Realizado/Firmado agregadas a nivel grupo
+        # Fechas Creación vs Servicio vs Realizado/Firmado agregadas a nivel grupo
         cre_grp_dt = min(creados_dts) if creados_dts else None
         fir_grp_dt = max(firmados_dts) if firmados_dts else None
-        res_grp = calcular_resumen_fechas(cre_grp_dt, fir_grp_dt, hoy_ref=hoy_ref)
+        serv_grp_iso = max(serv_dates_iso) if serv_dates_iso else (max(fechas_iso) if fechas_iso else "")
+        res_grp = calcular_resumen_fechas(
+            cre_grp_dt,
+            fir_grp_dt,
+            fecha_servicio=serv_grp_iso,
+            estado=first.get("estatus") or first.get("estado"),
+            pendiente_firma=(pendientes_firma > 0 and firmados_dts == []),
+            fecha_servicio_ajustada_por=adj_por_grp,
+            fecha_servicio_ajustada_at=adj_at_grp,
+            fecha_servicio_motivo_ajuste=adj_mot_grp,
+            hoy_ref=hoy_ref,
+        )
         firmados_count = len(firmados_dts)
         nivel_fecha_grp = res_grp["nivel"]
         if 0 < firmados_count < max(1, activas):
@@ -1106,7 +1411,11 @@ def agrupar_ordenes_control_recepcion(
             else:
                 firmado_rango = formatear_fecha_hora_corta_es(fir_grp_dt)
 
-        if crit == "firmado":
+        if crit == "servicio":
+            fecha_iso = serv_grp_iso or (max(fechas_iso) if fechas_iso else "")
+            fecha_corta = formatear_fecha_corta_es(fecha_iso)
+            es_pendiente_firma_grupo = False
+        elif crit == "firmado":
             if fir_grp_dt is not None:
                 fecha_iso = fir_grp_dt.date().isoformat()
                 fecha_corta = formatear_fecha_corta_es(fecha_iso)
@@ -1159,6 +1468,15 @@ def agrupar_ordenes_control_recepcion(
             "creado_at": res_grp["creado_at"],
             "creado_por": creado_por_grp,
             "firmado_at": res_grp["firmado_at"],
+            "fecha_servicio": res_grp["fecha_servicio"],
+            "fecha_servicio_corta": res_grp["fecha_servicio_corta"],
+            "fecha_conclusion": res_grp["fecha_conclusion"],
+            "fecha_conclusion_corta": res_grp["fecha_conclusion_corta"],
+            "diferencia_dias_firma": res_grp["diferencia_dias_firma"],
+            "fecha_servicio_ajustada_por": res_grp["fecha_servicio_ajustada_por"],
+            "fecha_servicio_ajustada_at": res_grp["fecha_servicio_ajustada_at"],
+            "fecha_servicio_motivo_ajuste": res_grp["fecha_servicio_motivo_ajuste"],
+            "tooltip_doble_fecha": res_grp["tooltip_doble_fecha"],
             "firmado_rango": firmado_rango,
             "firmados_count": firmados_count,
             "dias_diferencia": res_grp["dias_diferencia"],

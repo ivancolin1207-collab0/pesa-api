@@ -48,6 +48,9 @@ from services.control_recepcion_service import (  # noqa: E402
     DDL_RECEPCION_DESCARGAS_PG,
     SQL_BACKFILL_CREADO_FALLBACK_PG,
     SQL_BACKFILL_CREADO_PG,
+    SQL_BACKFILL_FECHA_CONCLUSION_PG,
+    SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG,
+    SQL_BACKFILL_FECHA_SERVICIO_PG,
     SQL_BACKFILL_FIRMADO_PG,
     SQL_BACKFILL_RECEPCION_DESCARGAS_PG,
     SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG,
@@ -153,6 +156,17 @@ async def _asegurar_tabla_control_recepcion(db) -> None:
             except Exception as exc_bf:
                 logger.debug("Backfill firmado_at omitido: %s", exc_bf)
             try:
+                await db.execute(SQL_BACKFILL_FECHA_SERVICIO_PG)
+            except Exception:
+                try:
+                    await db.execute(SQL_BACKFILL_FECHA_SERVICIO_FALLBACK_PG)
+                except Exception:
+                    pass
+            try:
+                await db.execute(SQL_BACKFILL_FECHA_CONCLUSION_PG)
+            except Exception:
+                pass
+            try:
                 await db.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_PG)
                 await db.execute(SQL_BACKFILL_RECEPCION_DESCARGAS_REST_PG)
             except Exception as exc_bd:
@@ -234,19 +248,28 @@ async def ejecutar_get_control_recepcion(
     ]
     params: list[Any] = []
     idx = 1
-    if crit == "firmado":
+    if crit == "servicio":
+        if desde_dt is not None:
+            where_parts.append(f"(COALESCE(os.fecha_servicio, os.fecha::date) >= ${idx})")
+            params.append(desde_dt)
+            idx += 1
+        if hasta_dt is not None:
+            where_parts.append(f"(COALESCE(os.fecha_servicio, os.fecha::date) <= ${idx})")
+            params.append(hasta_dt)
+            idx += 1
+    elif crit == "firmado":
         if desde_dt is not None and hasta_dt is not None:
             where_parts.append(
-                f"(os.firmado_at IS NULL OR (os.firmado_at::date >= ${idx} AND os.firmado_at::date <= ${idx + 1}))"
+                f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NULL OR (COALESCE(os.fecha_conclusion, os.firmado_at)::date >= ${idx} AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= ${idx + 1}))"
             )
             params.extend([desde_dt, hasta_dt])
             idx += 2
         elif desde_dt is not None:
-            where_parts.append(f"(os.firmado_at IS NULL OR os.firmado_at::date >= ${idx})")
+            where_parts.append(f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NULL OR COALESCE(os.fecha_conclusion, os.firmado_at)::date >= ${idx})")
             params.append(desde_dt)
             idx += 1
         elif hasta_dt is not None:
-            where_parts.append(f"(os.firmado_at IS NULL OR os.firmado_at::date <= ${idx})")
+            where_parts.append(f"(COALESCE(os.fecha_conclusion, os.firmado_at) IS NULL OR COALESCE(os.fecha_conclusion, os.firmado_at)::date <= ${idx})")
             params.append(hasta_dt)
             idx += 1
     else:
@@ -277,6 +300,12 @@ async def ejecutar_get_control_recepcion(
         SELECT sub.id,
                sub.folio_os,
                sub.fecha,
+               sub.fecha_servicio,
+               sub.fecha_conclusion,
+               sub.fecha_servicio_origen,
+               sub.fecha_servicio_ajustada_por,
+               sub.fecha_servicio_ajustada_at,
+               sub.fecha_servicio_motivo_ajuste,
                sub.creado_formato_at,
                sub.creado_por,
                sub.firmado_at,
@@ -308,6 +337,12 @@ async def ejecutar_get_control_recepcion(
                 os.folio_os,
                 os.fecha AS _fecha_sort,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 {creado_expr} AS creado_formato_at,
                 COALESCE(os.creado_por, '') AS creado_por,
                 os.firmado_at::text AS firmado_at,
@@ -1550,6 +1585,12 @@ async def ejecutar_buscar_facturas(
                 os.folio_os,
                 os.fecha AS _fecha_sort,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 {creado_expr} AS creado_formato_at,
                 COALESCE(os.creado_por, '') AS creado_por,
                 os.firmado_at::text AS firmado_at,

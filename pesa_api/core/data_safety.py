@@ -26,8 +26,15 @@ import sys
 import tempfile
 import unicodedata
 import zlib
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
+
+try:
+    from zoneinfo import ZoneInfo
+    _TZ_MX_DS = ZoneInfo("America/Mexico_City")
+except Exception:
+    _TZ_MX_DS = None
 
 logger = logging.getLogger("pesa_api.data_safety")
 
@@ -158,6 +165,75 @@ def clean_non_empty_json_text(val: Any) -> Optional[str]:
     return s
 
 
+def parse_fecha_iso_date(raw: Any) -> Optional[date]:
+    """Convierte date, datetime o texto ISO ('YYYY-MM-DD...') en datetime.date."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.split("T")[0].split(" ")[0].strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _hoy_mx_date() -> date:
+    if _TZ_MX_DS is not None:
+        return datetime.now(_TZ_MX_DS).date()
+    return date.today()
+
+
+def resolver_fecha_servicio_protegida(
+    actual_fecha_servicio: Any,
+    actual_origen: Any,
+    incoming_fecha_servicio: Any,
+    *,
+    es_firma_o_cierre: bool = False,
+    origen_entrante: Optional[str] = None,
+    fallback_hoy_si_vacio: bool = False,
+) -> tuple[Optional[date], Optional[str]]:
+    """
+    Regla inquebrantable de protección de `fecha_servicio`:
+      1. Si `actual_origen == 'AJUSTE_ADMIN'` y ya hay `actual_fecha_servicio`, NUNCA sobrescribir.
+      2. Si `es_firma_o_cierre` es True y ya existe `actual_fecha_servicio` congelada,
+         JÁMAS reemplazarla por la fecha en que firma el cliente.
+      3. Si no había `actual_fecha_servicio` (o aún está abierta y el técnico corrige
+         manualmente antes de firmar), acepta `incoming_fecha_servicio` (o hoy MX si aplica).
+    """
+    cur_dt = parse_fecha_iso_date(actual_fecha_servicio)
+    cur_orig = str(actual_origen or "").strip().upper() or None
+    inc_dt = parse_fecha_iso_date(incoming_fecha_servicio)
+    inc_orig = str(origen_entrante or "").strip().upper() or None
+
+    if cur_orig == "AJUSTE_ADMIN" and cur_dt is not None:
+        return cur_dt, "AJUSTE_ADMIN"
+
+    if es_firma_o_cierre and cur_dt is not None:
+        return cur_dt, (cur_orig if cur_orig and cur_orig != "AUTO" else "CAPTURA_TECNICO")
+
+    if cur_dt is not None:
+        if inc_dt is not None and inc_orig == "MANUAL_TECNICO" and not es_firma_o_cierre:
+            return inc_dt, "MANUAL_TECNICO"
+        return cur_dt, (cur_orig or "CAPTURA_TECNICO")
+
+    if inc_dt is not None:
+        return inc_dt, (inc_orig or "CAPTURA_TECNICO")
+
+    if fallback_hoy_si_vacio:
+        return _hoy_mx_date(), (inc_orig or "CAPTURA_TECNICO")
+
+    return None, cur_orig
+
+
 def merge_datos_json_never_wipe(existing_raw: Any, incoming_raw: Any) -> Optional[str]:
     """
     Combina `incoming_raw` sobre `existing_raw` aplicando la regla estricta NEVER-WIPE:
@@ -179,7 +255,29 @@ def merge_datos_json_never_wipe(existing_raw: Any, incoming_raw: Any) -> Optiona
 
     if isinstance(ex_parsed, dict) and isinstance(inc_parsed, dict):
         merged = copy.deepcopy(ex_parsed)
+        ex_orig = str(ex_parsed.get("fecha_servicio_origen") or "").strip().upper()
+        inc_orig = str(inc_parsed.get("fecha_servicio_origen") or "").strip().upper()
+        ex_fs = clean_non_empty_str(ex_parsed.get("fecha_servicio"))
+        ex_est_cerr = es_estado_cerrado_o_firmado(
+            ex_parsed.get("estado"),
+            ex_parsed.get("estatus"),
+            ex_parsed.get("firma_cliente") or ex_parsed.get("firma_cliente_b64"),
+            ex_parsed.get("fecha_conclusion") or ex_parsed.get("firmado_at"),
+        )
+        lock_fecha_serv = bool(ex_fs) and (
+            (ex_orig == "AJUSTE_ADMIN" and inc_orig != "AJUSTE_ADMIN")
+            or (ex_est_cerr and inc_orig not in ("AJUSTE_ADMIN", "MANUAL_TECNICO"))
+        )
         for k, v in inc_parsed.items():
+            if lock_fecha_serv and k in (
+                "fecha_servicio",
+                "fecha",
+                "fecha_servicio_origen",
+                "fecha_servicio_ajustada_por",
+                "fecha_servicio_ajustada_at",
+                "fecha_servicio_motivo_ajuste",
+            ):
+                continue
             if v is None:
                 continue
             if isinstance(v, str) and not clean_non_empty_str(v):
@@ -193,6 +291,12 @@ def merge_datos_json_never_wipe(existing_raw: Any, incoming_raw: Any) -> Optiona
                     merged[k] = sub_obj
             else:
                 merged[k] = v
+        if lock_fecha_serv and ex_fs:
+            merged["fecha_servicio"] = ex_fs
+        if clean_non_empty_str(ex_parsed.get("fecha_conclusion")) and not clean_non_empty_str(merged.get("fecha_conclusion")):
+            merged["fecha_conclusion"] = ex_parsed["fecha_conclusion"]
+        if clean_non_empty_str(ex_parsed.get("firmado_at")) and not clean_non_empty_str(merged.get("firmado_at")):
+            merged["firmado_at"] = ex_parsed["firmado_at"]
         if inc_parsed.get("es_multi_intervalo") is False and inc_parsed.get("es_multi_intervalo_clear") is True:
             merged["es_multi_intervalo"] = False
             merged["intervalos"] = []
@@ -642,6 +746,12 @@ def _build_os_data_for_regen(
             "puntos_apoyo",
             "modalidad",
             "fecha_servicio",
+            "fecha_conclusion",
+            "firmado_at",
+            "fecha_servicio_origen",
+            "fecha_servicio_ajustada_por",
+            "fecha_servicio_ajustada_at",
+            "fecha_servicio_motivo_ajuste",
             "fecha",
             "nombre_ing",
             "puesto_ing",
@@ -901,15 +1011,17 @@ async def resolver_pdf_os_digital_vigente(
     folio_up = folio.upper()
     folio_base = folio_up[4:] if folio_up.startswith("ENT-") else folio_up
     if not folio_base.startswith("OS-") or folio_base.startswith(("OSOCC-", "OSOB-", "OSOI-", "OSOCS-")):
-        return pdf_bytes_actual, "cached"
+        if not force_regenerate:
+            return pdf_bytes_actual, "cached"
 
     try:
         from services.os_pdf_generator import es_linealidad_sustitucion
     except Exception:
         def es_linealidad_sustitucion(_d, exactitud_rows=None): return False  # type: ignore
 
-    obs_sust = pdf_tiene_pie_sustitucion_obsoleto(pdf_bytes_actual)
-    es_sust_row = es_linealidad_sustitucion(row_dict)
+    is_standard_os = folio_base.startswith("OS-") and not folio_base.startswith(("OSOCC-", "OSOB-", "OSOI-", "OSOCS-"))
+    obs_sust = pdf_tiene_pie_sustitucion_obsoleto(pdf_bytes_actual) if is_standard_os else False
+    es_sust_row = es_linealidad_sustitucion(row_dict) if is_standard_os else False
     has_single_ok = False
     if pdf_bytes_actual and es_sust_row and not obs_sust:
         txt_chk = re.sub(r"\s+", " ", _extract_pdf_text_lightweight(bytes(pdf_bytes_actual))).upper()
@@ -1008,7 +1120,7 @@ async def resolver_pdf_os_digital_vigente(
 
     merged_chk, dt_rep_chk, _dt_exc_chk, dt_exac_chk = _build_os_data_for_regen(full_dict, vault_backup=vb)
     tiene_mediciones = bool(rep_ro or exac_ro or dt_rep_chk or dt_exac_chk)
-    if pdf_bytes_actual and not tiene_mediciones:
+    if pdf_bytes_actual and not force_regenerate and not tiene_mediciones:
         return pdf_bytes_actual, "cached-no-structured-rows"
 
     if pdf_bytes_actual and not force_regenerate:

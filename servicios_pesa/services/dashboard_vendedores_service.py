@@ -22,9 +22,11 @@ from typing import Any, Iterable, Mapping, Optional
 
 from services.control_recepcion_service import (
     _norm_txt,
+    calcular_resumen_fechas,
     es_admin,
     es_logistica,
     es_recepcion,
+    normalizar_criterio_fecha,
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
@@ -268,6 +270,12 @@ def asegurar_schema_vendedores_sqlite(conn: Any) -> None:
     for tbl_ord in ("ordenes_servicio", "ordenes"):
         if _table_exists(tbl_ord):
             _ensure_col(tbl_ord, "vendedor_solicitante", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio", "TEXT")
+            _ensure_col(tbl_ord, "fecha_conclusion", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_origen", "TEXT DEFAULT 'AUTO'")
+            _ensure_col(tbl_ord, "fecha_servicio_ajustada_por", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_ajustada_at", "TEXT")
+            _ensure_col(tbl_ord, "fecha_servicio_motivo_ajuste", "TEXT")
             cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl_ord}_vendedor ON {tbl_ord}(vendedor_solicitante)")
             cur.execute(
                 f"""
@@ -513,9 +521,22 @@ def construir_dashboard_vendedores_payload(
         vend_nom = normalizar_vendedor_solicitante(r.get("vendedor_solicitante"), default=VENDEDOR_DEFAULT) or VENDEDOR_DEFAULT
         pref = _doc_prefix_canonico(r, fol)
         creado_raw = r.get("creado_formato_at") or r.get("created_at") or r.get("fecha")
-        firmado_raw = r.get("firmado_at")
-        creado_dt = _parse_dt(creado_raw)
-        creado_dia = creado_dt.strftime("%Y-%m-%d") if creado_dt else str(r.get("fecha") or "")[:10]
+        firmado_raw = r.get("fecha_conclusion") or r.get("firmado_at")
+        serv_raw = r.get("fecha_servicio") or dt.get("fecha_servicio") or r.get("fecha")
+        res_f = calcular_resumen_fechas(
+            creado_raw,
+            firmado_raw,
+            fecha_servicio=serv_raw,
+            fecha_conclusion=r.get("fecha_conclusion"),
+            estado=st_lbl,
+            pendiente_firma=(st_key == "pendiente_firma"),
+            fecha_servicio_origen=r.get("fecha_servicio_origen"),
+            fecha_servicio_ajustada_por=r.get("fecha_servicio_ajustada_por"),
+            fecha_servicio_ajustada_at=r.get("fecha_servicio_ajustada_at"),
+            fecha_servicio_motivo_ajuste=r.get("fecha_servicio_motivo_ajuste"),
+        )
+        creado_dt = _parse_dt(serv_raw) or _parse_dt(creado_raw)
+        creado_dia = res_f["fecha_servicio"] or (creado_dt.strftime("%Y-%m-%d") if creado_dt else str(r.get("fecha") or "")[:10])
 
         cli_nom = str(r.get("cliente") or dt.get("cliente") or "Sin cliente").strip() or "Sin cliente"
         suc_nom = str(r.get("sucursal") or dt.get("sucursal") or "").strip()
@@ -553,6 +574,16 @@ def construir_dashboard_vendedores_payload(
                 "creado_fecha_dia": creado_dia,
                 "firmado_at": _fmt_dt_corta(firmado_raw),
                 "firmado_label": _fmt_fecha_corta_mx(firmado_raw) if firmado_raw else "Sin firmar",
+                "fecha_servicio": res_f["fecha_servicio"],
+                "fecha_servicio_corta": res_f["fecha_servicio_corta"],
+                "fecha_conclusion": res_f["fecha_conclusion"],
+                "fecha_conclusion_fecha": res_f["fecha_conclusion_fecha"],
+                "fecha_conclusion_corta": res_f["fecha_conclusion_corta"],
+                "diferencia_dias_firma": res_f["diferencia_dias_firma"],
+                "fecha_servicio_ajustada_por": res_f["fecha_servicio_ajustada_por"],
+                "fecha_servicio_ajustada_at": res_f["fecha_servicio_ajustada_at"],
+                "fecha_servicio_motivo_ajuste": res_f["fecha_servicio_motivo_ajuste"],
+                "tooltip_doble_fecha": res_f["tooltip_doble_fecha"],
                 "marca": str(r.get("marca") or dt.get("marca") or "").strip(),
                 "modelo": str(r.get("modelo") or dt.get("modelo") or "").strip(),
                 "serie": str(r.get("serie") or r.get("ns") or dt.get("serie") or "").strip(),
@@ -624,6 +655,19 @@ def construir_dashboard_vendedores_payload(
         firmado_vals = [m["firmado_at"] for m in mems_ord if m.get("firmado_at")]
         firmado_g = max(firmado_vals) if firmado_vals else ""
         firmado_lbl_g = _fmt_fecha_corta_mx(firmado_g) if firmado_g else "Sin firmar"
+        serv_vals = [m["fecha_servicio"] for m in mems_ord if m.get("fecha_servicio")]
+        serv_g = max(serv_vals) if serv_vals else ""
+        adj_m = next((m for m in mems_ord if m.get("fecha_servicio_ajustada_por")), None)
+        res_grp_v = calcular_resumen_fechas(
+            creado_g,
+            firmado_g,
+            fecha_servicio=serv_g,
+            estado=grp_st_lbl,
+            pendiente_firma=(grp_st_key == "pendiente_firma"),
+            fecha_servicio_ajustada_por=(adj_m or {}).get("fecha_servicio_ajustada_por"),
+            fecha_servicio_ajustada_at=(adj_m or {}).get("fecha_servicio_ajustada_at"),
+            fecha_servicio_motivo_ajuste=(adj_m or {}).get("fecha_servicio_motivo_ajuste"),
+        )
 
         sort_dt = max((m["_sort_dt"] for m in mems_ord), default=datetime(2000, 1, 1))
         for m in mems_ord:
@@ -661,6 +705,16 @@ def construir_dashboard_vendedores_payload(
                 "creado_fecha_dia_label": _fmt_dia_label(creado_dia_g),
                 "firmado_at": firmado_g,
                 "firmado_label": firmado_lbl_g,
+                "fecha_servicio": res_grp_v["fecha_servicio"],
+                "fecha_servicio_corta": res_grp_v["fecha_servicio_corta"],
+                "fecha_conclusion": res_grp_v["fecha_conclusion"],
+                "fecha_conclusion_fecha": res_grp_v["fecha_conclusion_fecha"],
+                "fecha_conclusion_corta": res_grp_v["fecha_conclusion_corta"],
+                "diferencia_dias_firma": res_grp_v["diferencia_dias_firma"],
+                "fecha_servicio_ajustada_por": res_grp_v["fecha_servicio_ajustada_por"],
+                "fecha_servicio_ajustada_at": res_grp_v["fecha_servicio_ajustada_at"],
+                "fecha_servicio_motivo_ajuste": res_grp_v["fecha_servicio_motivo_ajuste"],
+                "tooltip_doble_fecha": res_grp_v["tooltip_doble_fecha"],
                 "factura": fac_txt,
                 "facturada": fac_ok,
                 "fue_descargado": fue_desc_grp,
@@ -982,8 +1036,8 @@ def generar_excel_dashboard_vendedores(payload: Mapping[str, Any]) -> bytes:
         "Vendedor Solicitante",
         "Cliente / Razón Social",
         "Planta / Sucursal",
-        "Fecha Creación",
-        "Fecha Firma",
+        "Fecha Servicio",
+        "Fecha Conclusión",
         "Folio OS",
         "Lote ID",
         "Tipo Doc.",
@@ -1035,8 +1089,8 @@ def generar_excel_dashboard_vendedores(payload: Mapping[str, Any]) -> bytes:
             d.get("vendedor_solicitante") or VENDEDOR_DEFAULT,
             d.get("cliente") or "",
             d.get("sucursal") or "",
-            d.get("creado_at") or d.get("creado_fecha_dia") or "",
-            d.get("firmado_at") or "Sin firmar",
+            d.get("fecha_servicio") or d.get("creado_fecha_dia") or d.get("creado_at") or "",
+            d.get("fecha_conclusion") or d.get("firmado_at") or ("Pendiente de firma" if d.get("estatus_key") == "pendiente_firma" else "Sin firmar"),
             d.get("folio") or "",
             d.get("id_lote") or "Individual",
             d.get("tipo_documento") or "",
@@ -1182,7 +1236,7 @@ def consultar_dashboard_vendedores_pg(
 
     _asegurar_schema_pg_sync(conn)
     desde_dt, hasta_dt = _rango_fechas_filtro(periodo, desde=desde, hasta=hasta)
-    crit = "firmado" if "firm" in _norm_txt(campo_fecha) else "creacion"
+    crit = normalizar_criterio_fecha(campo_fecha)
 
     where_parts = [
         "(os.estado IS NULL OR UPPER(TRIM(os.estado)) NOT IN ('ELIMINADO', 'ELIMINADA'))",
@@ -1195,8 +1249,11 @@ def consultar_dashboard_vendedores_pg(
 
     params: list[Any] = []
     if desde_dt is not None and hasta_dt is not None:
-        if crit == "firmado":
-            where_parts.append("(os.firmado_at IS NOT NULL AND os.firmado_at::date >= %s AND os.firmado_at::date <= %s)")
+        if crit == "servicio":
+            where_parts.append("(COALESCE(os.fecha_servicio, os.fecha::date) >= %s AND COALESCE(os.fecha_servicio, os.fecha::date) <= %s)")
+            params.extend([desde_dt, hasta_dt])
+        elif crit == "firmado":
+            where_parts.append("(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= %s AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= %s)")
             params.extend([desde_dt, hasta_dt])
         else:
             where_parts.append(
@@ -1205,8 +1262,11 @@ def consultar_dashboard_vendedores_pg(
             )
             params.extend([desde_dt, hasta_dt, desde_dt, hasta_dt])
     elif desde_dt is not None:
-        if crit == "firmado":
-            where_parts.append("(os.firmado_at IS NOT NULL AND os.firmado_at::date >= %s)")
+        if crit == "servicio":
+            where_parts.append("(COALESCE(os.fecha_servicio, os.fecha::date) >= %s)")
+            params.append(desde_dt)
+        elif crit == "firmado":
+            where_parts.append("(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date >= %s)")
             params.append(desde_dt)
         else:
             where_parts.append(
@@ -1215,8 +1275,11 @@ def consultar_dashboard_vendedores_pg(
             )
             params.extend([desde_dt, desde_dt])
     elif hasta_dt is not None:
-        if crit == "firmado":
-            where_parts.append("(os.firmado_at IS NOT NULL AND os.firmado_at::date <= %s)")
+        if crit == "servicio":
+            where_parts.append("(COALESCE(os.fecha_servicio, os.fecha::date) <= %s)")
+            params.append(hasta_dt)
+        elif crit == "firmado":
+            where_parts.append("(COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL AND COALESCE(os.fecha_conclusion, os.firmado_at)::date <= %s)")
             params.append(hasta_dt)
         else:
             where_parts.append(
@@ -1252,6 +1315,12 @@ def consultar_dashboard_vendedores_pg(
                 COALESCE(os.numero_cca, '') AS numero_cca,
                 os.datos_tecnicos_json,
                 os.fecha::text AS fecha,
+                COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+                COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+                COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+                COALESCE(os.fecha_servicio_ajustada_por, '') AS fecha_servicio_ajustada_por,
+                os.fecha_servicio_ajustada_at::text AS fecha_servicio_ajustada_at,
+                COALESCE(os.fecha_servicio_motivo_ajuste, '') AS fecha_servicio_motivo_ajuste,
                 COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
                 os.firmado_at::text AS firmado_at,
                 COALESCE(os.pdf_descargado, FALSE) AS pdf_descargado,

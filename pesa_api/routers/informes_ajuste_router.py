@@ -611,7 +611,7 @@ async def precargar_desde_os(
     await asegurar_tablas_informes_async(db)
     os_row = await db.fetchrow(
         """
-        SELECT os.id, os.folio_os, os.fecha, os.id_cliente, os.id_tecnico,
+        SELECT os.id, os.folio_os, COALESCE(os.fecha_servicio, os.fecha) AS fecha_servicio, os.fecha, os.id_cliente, os.id_tecnico,
                COALESCE(c.razon_social, os.cliente, '') AS cliente_nombre,
                COALESCE(cs.nombre_sucursal, c.direccion, '') AS sucursal_nombre,
                COALESCE(cs.direccion, c.direccion, '') AS cliente_direccion,
@@ -948,7 +948,7 @@ async def listar_bandeja_informes_ajuste(
     ent_os = "" if incluir_entrenamiento else "AND COALESCE(os.es_entrenamiento, FALSE) = FALSE AND os.folio_os NOT LIKE 'ENT-%'"
     rows_os = await db.fetch(
         f"""
-        SELECT os.id AS os_id, os.folio_os, os.fecha AS fecha_servicio,
+        SELECT os.id AS os_id, os.folio_os, COALESCE(os.fecha_servicio, os.fecha) AS fecha_servicio,
                os.id_cliente AS cliente_id,
                COALESCE(c.razon_social, os.cliente, '') AS cliente_nombre,
                os.id_tecnico AS tecnico_id,

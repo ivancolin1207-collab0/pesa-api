@@ -214,7 +214,7 @@ class LvPdfGenerator:
         )
 
         folio     = os_data.get("folio_os", "LV-")
-        fecha_obj = os_data.get("fecha")
+        fecha_obj = os_data.get("fecha_servicio") or os_data.get("fecha")
         if isinstance(fecha_obj, str):
             _f_s = fecha_obj.strip()
             try:
@@ -227,10 +227,11 @@ class LvPdfGenerator:
         else:
             fecha_str = ""
 
+        _lv_lbl_fecha = f"Fecha Serv.: {fecha_str}" if fecha_str else "FECHA:  ____ / ____ / ____"
         folio_tbl = Table(
             [
                 [Paragraph(f"FOLIO: {folio}", style_folio_title)],
-                [Paragraph("FECHA:  ____ / ____ / ____", style_folio_date)],
+                [Paragraph(_lv_lbl_fecha, style_folio_date)],
             ],
             colWidths=[140],
             rowHeights=[18, 16],

@@ -327,12 +327,34 @@ class RmaPdfGenerator:
         return titulo_top - TITULO_H - 4
 
     def _draw_info_bar(self, c, y: float, rma_data: dict) -> float:
+        from services.control_recepcion_service import resolver_doble_fecha_pdf
+
         y -= 6
-        c.setFillColor(_BLACK); c.setFont("Helvetica-Bold", 8)
-        c.drawString(self.ML, y, "FECHA:")
-        c.setFont("Helvetica", 8)
-        fecha_str = str(rma_data.get("fecha") or "").strip()
-        c.drawString(self.ML + 38, y, fecha_str if fecha_str else "________________________")
+        _has_dig_rma = bool(
+            rma_data.get("firma_cliente")
+            or rma_data.get("firma_cliente_b64")
+            or rma_data.get("firma_tecnico")
+            or rma_data.get("partidas")
+            or str(rma_data.get("modalidad") or "").strip().upper() == "DIGITAL"
+        )
+        _df_rma = resolver_doble_fecha_pdf(
+            rma_data,
+            digital=_has_dig_rma,
+            modo_preview_sin_firma=bool(rma_data.get("modo_preview_sin_firma")),
+        )
+        c.setFillColor(_BLACK)
+        if _df_rma["servicio_iso"]:
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML, y, "FECHA DE SERVICIO:")
+            c.setFont("Helvetica", 7.5)
+            c.drawString(self.ML + 88, y, _df_rma["servicio_iso"])
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML + 215, y, "FECHA DE CONCLUSIÓN:")
+            c.setFont("Helvetica" if _df_rma["signed"] else "Helvetica-Oblique", 7.5)
+            c.drawString(self.ML + 317, y, _df_rma["conclusion_iso"])
+        else:
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(self.ML, y, "FECHA DE SERVICIO: ___________________     FECHA DE CONCLUSIÓN: ___________________")
         y -= 10
 
         row_h = 18
@@ -584,8 +606,19 @@ class RmaPdfGenerator:
 
         c.drawCentredString(left_x  + col_w / 2, firma_y - 22, tecnico_texto)
         c.drawCentredString(right_x + col_w / 2, firma_y - 22, recibido_lbl[:55])
+        if firma_cli_b64:
+            from services.control_recepcion_service import resolver_doble_fecha_pdf
+            _st_rma = resolver_doble_fecha_pdf(
+                rma_data,
+                digital=True,
+                modo_preview_sin_firma=bool(rma_data.get("modo_preview_sin_firma")),
+            ).get("conclusion_stamp")
+            if _st_rma:
+                c.setFillColor(colors.HexColor("#4B5563"))
+                c.setFont("Helvetica", 6.5)
+                c.drawCentredString(right_x + col_w / 2, firma_y - 31, _st_rma)
 
-        return firma_y - 30
+        return firma_y - 36
 
 
 

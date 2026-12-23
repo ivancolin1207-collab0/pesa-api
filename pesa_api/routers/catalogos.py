@@ -47,6 +47,7 @@ from pesa_api.core.data_safety import (
     guardar_respaldo_firma_inmutable,
     merge_datos_json_never_wipe,
     proteger_estado_no_downgrade,
+    resolver_fecha_servicio_protegida,
 )
 from pesa_api.core.database import get_db
 from pesa_api.core.security import (
@@ -1257,6 +1258,18 @@ async def get_ordenes(
             COALESCE(os.asignado_firma_por, '') AS asignado_firma_por,
             os.fecha_asignacion_firma::text AS fecha_asignacion_firma,
             COALESCE(os.firma_recabada_por, '') AS firma_recabada_por,
+            COALESCE(os.creado_formato_at, os.created_at, os.fecha::timestamp)::text AS creado_formato_at,
+            os.firmado_at::text AS firmado_at,
+            COALESCE(os.fecha_servicio, os.fecha::date)::text AS fecha_servicio,
+            COALESCE(os.fecha_conclusion, os.firmado_at)::text AS fecha_conclusion,
+            CASE
+                WHEN COALESCE(os.fecha_conclusion, os.firmado_at) IS NOT NULL
+                 AND COALESCE(os.fecha_servicio, os.fecha::date) IS NOT NULL
+                THEN GREATEST(0, (COALESCE(os.fecha_conclusion, os.firmado_at)::date - COALESCE(os.fecha_servicio, os.fecha::date)))
+                ELSE NULL
+            END AS diferencia_dias_firma,
+            COALESCE(os.fecha_servicio_origen, 'AUTO') AS fecha_servicio_origen,
+            NULLIF(TRIM(COALESCE(os.fecha_servicio_ajustada_por, '')), '') AS fecha_servicio_ajustada_por,
             (os.firma_tecnico IS NOT NULL OR os.firma_tecnico_b64 IS NOT NULL) AS tiene_firma_tecnico,
             (os.firma_cliente IS NOT NULL OR os.firma_cliente_b64 IS NOT NULL) AS tiene_firma_cliente,
             CASE
@@ -4099,12 +4112,12 @@ async def adjuntar_escaneo(
     row = None
     if clean_folio:
         row = await db.fetchrow(
-            "SELECT id, folio_os, id_tecnico FROM ordenes_servicio WHERE folio_os = $1",
+            "SELECT id, folio_os, id_tecnico, fecha, fecha_servicio, fecha_servicio_origen FROM ordenes_servicio WHERE folio_os = $1",
             clean_folio,
         )
     if row is None and os_id and os_id > 0:
         row = await db.fetchrow(
-            "SELECT id, folio_os, id_tecnico FROM ordenes_servicio WHERE id = $1",
+            "SELECT id, folio_os, id_tecnico, fecha, fecha_servicio, fecha_servicio_origen FROM ordenes_servicio WHERE id = $1",
             os_id,
         )
     if row is None:
@@ -4164,16 +4177,27 @@ async def adjuntar_escaneo(
             origen="adjuntar_escaneo",
             creado_por=str(current_user.get("nombre_completo") or current_user.get("username") or "").strip(),
         )
+    _fs_adj, _orig_adj = resolver_fecha_servicio_protegida(
+        row.get("fecha_servicio") or row.get("fecha"),
+        row.get("fecha_servicio_origen"),
+        None,
+        es_firma_o_cierre=True,
+        fallback_hoy_si_vacio=True,
+    )
     try:
         await db.execute(
             """
             UPDATE ordenes_servicio
-            SET firmado_at = COALESCE(firmado_at, $1),
-                fecha      = $2
-            WHERE id = $3
+            SET firmado_at            = COALESCE(firmado_at, $1),
+                fecha_conclusion      = COALESCE(fecha_conclusion, $1),
+                fecha_servicio        = COALESCE(fecha_servicio, $2),
+                fecha                 = COALESCE(fecha_servicio, $2, fecha),
+                fecha_servicio_origen = COALESCE(fecha_servicio_origen, $3)
+            WHERE id = $4
             """,
             firmado_now,
-            firmado_now.date(),
+            _fs_adj or firmado_now.date(),
+            _orig_adj,
             actual_id,
         )
     except Exception:
@@ -4312,6 +4336,7 @@ async def upload_pdf_tablet(
         """
         SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
                observaciones, datos_tecnicos_json, firmado_at,
+               fecha, fecha_servicio, fecha_conclusion, fecha_servicio_origen,
                NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
                NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
         FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1
@@ -4323,6 +4348,7 @@ async def upload_pdf_tablet(
             """
             SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
                    observaciones, datos_tecnicos_json, firmado_at,
+                   fecha, fecha_servicio, fecha_conclusion, fecha_servicio_origen,
                    NULLIF(TRIM(COALESCE(firma_tecnico, firma_tecnico_b64, '')), '') AS firma_tecnico_actual,
                    NULLIF(TRIM(COALESCE(firma_cliente, firma_cliente_b64, '')), '') AS firma_cliente_actual
             FROM ordenes_servicio WHERE id = $1
@@ -4428,19 +4454,28 @@ async def upload_pdf_tablet(
         )
 
     firmado_dt_up = parsear_timestamp_mexico_naive(firmado_at_top) or now_mexico_naive()
+    _fs_up_cat, _orig_up_cat = resolver_fecha_servicio_protegida(
+        row.get("fecha_servicio") or row.get("fecha"),
+        row.get("fecha_servicio_origen"),
+        None,
+        es_firma_o_cierre=True,
+        fallback_hoy_si_vacio=True,
+    )
     try:
-        if firmado_at_top:
-            await db.execute(
-                "UPDATE ordenes_servicio SET firmado_at = $1, fecha = $2 WHERE id = $3",
-                firmado_dt_up, firmado_dt_up.date(), actual_id,
-            )
-        else:
-            await db.execute(
-                "UPDATE ordenes_servicio SET firmado_at = COALESCE(firmado_at, $1), fecha = $2 WHERE id = $3",
-                firmado_dt_up, firmado_dt_up.date(), actual_id,
-            )
+        await db.execute(
+            """
+            UPDATE ordenes_servicio
+            SET firmado_at            = COALESCE(firmado_at, $1),
+                fecha_conclusion      = COALESCE(fecha_conclusion, $1),
+                fecha_servicio        = COALESCE(fecha_servicio, $2),
+                fecha                 = COALESCE(fecha_servicio, $2, fecha),
+                fecha_servicio_origen = COALESCE(fecha_servicio_origen, $3)
+            WHERE id = $4
+            """,
+            firmado_dt_up, _fs_up_cat, _orig_up_cat, actual_id,
+        )
     except Exception as exc_fa:
-        logger.debug("[UPLOAD-PDF] Actualización firmado_at omitida: %s", exc_fa)
+        logger.debug("[UPLOAD-PDF] Actualización firmado_at/fecha_conclusion omitida: %s", exc_fa)
 
     if data:
         # Modalidad homologada enviada por la tablet (p. ej. escaneos 'FISICO').
@@ -4590,23 +4625,21 @@ async def upload_pdf_tablet(
                     )
             except Exception as e_cel:
                 logger.debug("[UPLOAD-PDF] Celdas multi-celda omitido: %s", e_cel)
-            fecha_raw = str(p.get("fecha") or p.get("fecha_servicio") or "").strip()
-            if fecha_raw:
-                fecha_iso = fecha_raw[:10]
+            _fs_up_p2, _orig_up_p2 = resolver_fecha_servicio_protegida(
+                row.get("fecha_servicio") or row.get("fecha"),
+                row.get("fecha_servicio_origen"),
+                p.get("fecha_servicio") or p.get("fecha"),
+                es_firma_o_cierre=True,
+                fallback_hoy_si_vacio=True,
+            )
+            if _fs_up_p2 is not None:
                 try:
-                    from datetime import date as _date
                     await db.execute(
-                        "UPDATE ordenes_servicio SET fecha = $1 WHERE id = $2",
-                        _date.fromisoformat(fecha_iso), actual_id,
+                        "UPDATE ordenes_servicio SET fecha_servicio = $1, fecha = $1, fecha_servicio_origen = COALESCE(fecha_servicio_origen, $2) WHERE id = $3",
+                        _fs_up_p2, _orig_up_p2, actual_id,
                     )
-                except Exception:
-                    try:
-                        await db.execute(
-                            "UPDATE ordenes_servicio SET fecha = $1 WHERE id = $2",
-                            fecha_iso, actual_id,
-                        )
-                    except Exception as e_f:
-                        logger.warning("[UPLOAD-PDF] No se pudo actualizar fecha: %s", e_f)
+                except Exception as e_f:
+                    logger.warning("[UPLOAD-PDF] No se pudo actualizar fecha_servicio: %s", e_f)
             for idx, r in enumerate(p.get("rep_rows", [])):
                 pid = r.get("posicion_id") or (idx + 1)
                 await db.execute(
@@ -5468,6 +5501,8 @@ async def rehacer_orden(
                 enviado_cliente_at   = NULL,
                 enviado_cliente_canal = NULL,
                 fecha_cierre         = NULL,
+                firmado_at           = NULL,
+                fecha_conclusion     = NULL,
                 sync_check_status    = 'BORRADOR_LOCAL',
                 sync_status          = 'PENDIENTE',
                 pdf_version          = COALESCE(pdf_version, 1) + 1,
@@ -5493,6 +5528,7 @@ async def rehacer_orden(
                 pdf_descargado       = FALSE,
                 correo_enviado       = FALSE,
                 fecha_cierre         = NULL,
+                firmado_at           = NULL,
                 sync_check_status    = 'BORRADOR_LOCAL',
                 sync_status          = 'PENDIENTE',
                 sync_version         = COALESCE(sync_version, 0) + 1,
@@ -5588,6 +5624,8 @@ async def reset_toma_orden(
                 enviado_cliente_canal = NULL,
                 sync_check_status    = 'BORRADOR_LOCAL',
                 fecha_cierre         = NULL,
+                firmado_at           = NULL,
+                fecha_conclusion     = NULL,
                 sync_status          = 'PENDIENTE',
                 pdf_version          = COALESCE(pdf_version, 1) + 1,
                 sync_version         = COALESCE(sync_version, 0) + 1,
@@ -5621,6 +5659,8 @@ async def reset_toma_orden(
                 correo_enviado       = FALSE,
                 sync_check_status    = 'BORRADOR_LOCAL',
                 fecha_cierre         = NULL,
+                firmado_at           = NULL,
+                fecha_conclusion     = NULL,
                 sync_status          = 'PENDIENTE',
                 sync_version         = COALESCE(sync_version, 0) + 1,
                 updated_at           = NOW()
@@ -6089,6 +6129,8 @@ class PendienteFirmaBody(BaseModel):
     correo_cliente: Optional[str] = None
     correo_destino: Optional[str] = None
     fecha: Optional[str] = None
+    fecha_servicio: Optional[str] = None
+    fecha_servicio_origen: Optional[str] = None
     datos_tecnicos_json: Optional[Any] = None
     repetibilidad: Optional[List[Dict[str, Any]]] = None
     excentricidad: Optional[List[Dict[str, Any]]] = None
@@ -6121,6 +6163,7 @@ async def ejecutar_pendiente_firma(
                os.tipo_documento, os.modalidad, os.observaciones, os.marca, os.modelo, os.ns, os.id_equipo, os.ubicacion,
                os.alcance_max, os.capacidad_maxima, os.div_minima, os.division_minima,
                os.celda_a_marca, os.celda_a_modelo, os.celda_a_capacidad,
+               os.fecha, os.fecha_servicio, os.fecha_servicio_origen,
                os.datos_tecnicos_json, COALESCE(os.es_entrenamiento, FALSE) AS es_entrenamiento,
                COALESCE(tc.nombre_completo, '') AS tecnico_nombre,
                tc.firma_digital AS perfil_firma_tecnico,
@@ -6178,6 +6221,27 @@ async def ejecutar_pendiente_firma(
                 dt_src_pf = _rma_pf["datos_tecnicos_json"]
         except Exception:
             pass
+    _fs_pf_dt, _orig_pf = resolver_fecha_servicio_protegida(
+        row.get("fecha_servicio") or row.get("fecha"),
+        row.get("fecha_servicio_origen"),
+        body.fecha_servicio or body.fecha,
+        es_firma_o_cierre=False,
+        origen_entrante=body.fecha_servicio_origen,
+        fallback_hoy_si_vacio=True,
+    )
+    if _fs_pf_dt is not None:
+        _pf_dt_patch = dict(dt_src_pf) if isinstance(dt_src_pf, dict) else {}
+        if isinstance(dt_src_pf, str) and dt_src_pf.strip().startswith("{"):
+            try:
+                _pf_dt_patch = json.loads(dt_src_pf)
+            except Exception:
+                _pf_dt_patch = {}
+        if isinstance(_pf_dt_patch, dict):
+            _pf_dt_patch["fecha_servicio"] = _fs_pf_dt.isoformat()
+            _pf_dt_patch["fecha"] = _fs_pf_dt.isoformat()
+            if _orig_pf:
+                _pf_dt_patch["fecha_servicio_origen"] = _orig_pf
+            dt_src_pf = _pf_dt_patch
     dt_str: Optional[str] = merge_datos_json_never_wipe(row.get("datos_tecnicos_json"), dt_src_pf)
     _pf_dt = body.datos_tecnicos_json if isinstance(body.datos_tecnicos_json, dict) else {}
     _pf_cel_raw = _pf_dt.get("celdas") or _pf_dt.get("celdas_json")
@@ -6259,6 +6323,9 @@ async def ejecutar_pendiente_firma(
             correo_cliente             = COALESCE($23, correo_cliente),
             correo_destino             = COALESCE($23, correo_destino),
             datos_tecnicos_json        = COALESCE(NULLIF(TRIM($24), ''), datos_tecnicos_json),
+            fecha_servicio             = COALESCE($26, fecha_servicio),
+            fecha                      = COALESCE(fecha_servicio, $26, fecha),
+            fecha_servicio_origen      = COALESCE($27, fecha_servicio_origen),
             sync_status                = 'SINCRONIZADO',
             sync_check_status          = 'RECIBIDA_TABLET',
             sync_version               = COALESCE(sync_version, 0) + 1,
@@ -6291,6 +6358,8 @@ async def ejecutar_pendiente_firma(
         corr_eff,
         dt_str,
         actual_id,
+        _fs_pf_dt,
+        _orig_pf,
     )
     if _pf_n_int is not None or _pf_cel_str is not None:
         try:
@@ -6405,6 +6474,7 @@ async def ejecutar_pendiente_firma(
         "estado": "PENDIENTE_FIRMA",
         "estatus": "Pendiente de Firma",
         "pendiente_firma": True,
+        "fecha_servicio": _fs_pf_dt.isoformat() if _fs_pf_dt else None,
         "id_tecnico": row["id_tecnico"],
         "tecnico_responsable": row["tecnico_nombre"],
         "tiene_firma_tecnico": bool(firma_tec),

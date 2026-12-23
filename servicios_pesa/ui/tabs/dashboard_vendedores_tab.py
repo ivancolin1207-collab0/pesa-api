@@ -97,7 +97,7 @@ _COL_ACCIONES = 8
 _HEADERS = [
     "FOLIO / LOTE",
     "TIPO DOC. / SERVICIO",
-    "FECHAS (CREADO / FIRMADO)",
+    "FECHAS (SERVICIO / CONCLUSIÓN)",
     "CLIENTE / PLANTA",
     "TÉCNICO",
     "FACTURA",
@@ -679,6 +679,7 @@ class DashboardVendedoresTab(QWidget):
         self._populating_combos: bool = False
         self._collapsed_subgroups: set[str] = set()
         self._expanded_lotes: set[str] = set()
+        self._active_workers: set[Any] = set()
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -879,6 +880,14 @@ class DashboardVendedoresTab(QWidget):
             self._period_btns[p_key] = btn
             row_b.addWidget(btn)
 
+        self._cmb_fecha_crit = QComboBox()
+        self._cmb_fecha_crit.setFixedHeight(28)
+        self._cmb_fecha_crit.addItem("Fecha: Creación", "creacion")
+        self._cmb_fecha_crit.addItem("Fecha: Servicio", "servicio")
+        self._cmb_fecha_crit.addItem("Fecha: Conclusión", "firmado")
+        self._cmb_fecha_crit.currentIndexChanged.connect(self._on_combo_changed)
+        row_b.addWidget(self._cmb_fecha_crit)
+
         self._inp_search = QLineEdit()
         self._inp_search.setFixedHeight(28)
         self._inp_search.setClearButtonEnabled(True)
@@ -996,7 +1005,7 @@ class DashboardVendedoresTab(QWidget):
             "periodo": self._periodo,
             "desde": desde_s,
             "hasta": hasta_s,
-            "campo_fecha": "creacion",
+            "campo_fecha": str(self._cmb_fecha_crit.currentData() or "creacion"),
             "cliente": str(self._cmb_cliente.currentData() or ""),
             "planta": str(self._cmb_planta.currentData() or ""),
             "tipo_documento": str(self._cmb_tipo_doc.currentData() or ""),
@@ -1102,14 +1111,17 @@ class DashboardVendedoresTab(QWidget):
         self._err_banner.setVisible(False)
 
         worker = _FetchDashboardVendedoresWorker(req_id, filters)
+        self._active_workers.add(worker)
 
         def _done(rid: int, data: dict[str, Any]) -> None:
+            self._active_workers.discard(worker)
             if rid != self._req_counter:
                 return
             _VEND_SWR_CACHE[ckey] = (time.monotonic(), data)
             self._apply_payload(data)
 
         def _err(rid: int, msg: str) -> None:
+            self._active_workers.discard(worker)
             if rid != self._req_counter:
                 return
             self._lbl_err.setText(msg)
@@ -1317,20 +1329,32 @@ class DashboardVendedoresTab(QWidget):
         l1.addWidget(lbl_srv)
         self._tree.setItemWidget(item, _COL_DOC_SRV, c1)
 
-        # Col 2: Fechas
+        # Col 2: Fechas (Doble Fecha Metrológica)
         c2 = QWidget()
         c2.setStyleSheet("background: transparent;")
         l2 = QVBoxLayout(c2)
         l2.setContentsMargins(6, 5, 6, 5)
         l2.setSpacing(2)
-        lc = QLabel(f"Creado: {grp.get('creado_label') or '—'}")
+        serv_lbl = str(grp.get("fecha_servicio_label") or grp.get("creado_label") or "—")
+        lc = QLabel(f"Servicio: {serv_lbl}")
         lc.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11px; background: transparent;")
-        firm_lbl = str(grp.get("firmado_label") or "Sin firmar")
-        f_col = PALETTE["sem_green_fg"] if (firm_lbl and firm_lbl != "Sin firmar") else PALETTE["text_tertiary"]
-        lf = QLabel(f"Firmado: {firm_lbl}")
+        conc_lbl = str(grp.get("fecha_conclusion_label") or grp.get("firmado_label") or "Sin firmar")
+        conc_low = conc_lbl.strip().lower()
+        if conc_lbl and conc_low not in ("sin firmar", "pendiente de firma", "pendiente"):
+            f_col = PALETTE["sem_green_fg"]
+            lf_txt = f"Conclusión: {conc_lbl}"
+        elif str(grp.get("estatus_key") or "") == "pendiente_firma" or "pendiente" in conc_low:
+            f_col = PALETTE["sem_amber_fg"]
+            lf_txt = "• Pend. firma"
+        else:
+            f_col = PALETTE["text_tertiary"]
+            lf_txt = "• Sin firmar"
+        lf = QLabel(lf_txt)
         lf.setStyleSheet(f"color: {f_col}; font-size: 11px; font-weight: 600; background: transparent;")
         l2.addWidget(lc)
         l2.addWidget(lf)
+        if grp.get("tooltip_doble_fecha"):
+            c2.setToolTip(str(grp.get("tooltip_doble_fecha")))
         self._tree.setItemWidget(item, _COL_FECHAS, c2)
 
         # Col 3: Cliente / Planta
@@ -1440,8 +1464,12 @@ class DashboardVendedoresTab(QWidget):
         lbl_ds.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11px; padding: 4px 6px; background: transparent;")
         self._tree.setItemWidget(ch_item, _COL_DOC_SRV, lbl_ds)
 
-        lbl_fe = QLabel(f"{det.get('creado_label') or '—'} / {det.get('firmado_label') or 'Sin firmar'}")
+        serv_d = str(det.get("fecha_servicio_label") or det.get("creado_label") or "—")
+        conc_d = str(det.get("fecha_conclusion_label") or det.get("firmado_label") or "Sin firmar")
+        lbl_fe = QLabel(f"S: {serv_d} / C: {conc_d}")
         lbl_fe.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 10.5px; padding: 4px 6px; background: transparent;")
+        if det.get("tooltip_doble_fecha"):
+            lbl_fe.setToolTip(str(det.get("tooltip_doble_fecha")))
         self._tree.setItemWidget(ch_item, _COL_FECHAS, lbl_fe)
 
         lbl_cl = QLabel(str(det.get("sucursal") or det.get("cliente") or "—"))
@@ -1608,13 +1636,16 @@ class DashboardVendedoresTab(QWidget):
         nuevo_v = dlg.selected_vendedor()
         self._lbl_status.setText(f"Reasignando {len(folios)} formato(s) a {nuevo_v}...")
         worker = _ReasignarVendedorWorker(folios, nuevo_v)
+        self._active_workers.add(worker)
 
         def _done(_res: dict[str, Any]) -> None:
+            self._active_workers.discard(worker)
             _VEND_SWR_CACHE.clear()
             self._lbl_status.setText(f"Reasignado a {nuevo_v}")
             self.refresh(force=True)
 
         def _err(msg: str) -> None:
+            self._active_workers.discard(worker)
             QMessageBox.warning(self, "Error reasignando vendedor", msg)
             self._lbl_status.setText("Error al reasignar vendedor")
 
@@ -1639,8 +1670,10 @@ class DashboardVendedoresTab(QWidget):
         self._btn_export.setEnabled(False)
         self._lbl_status.setText("Generando Excel clasificado...")
         worker = _ExportExcelVendedoresWorker(filters)
+        self._active_workers.add(worker)
 
         def _done(xlsx_bytes: bytes) -> None:
+            self._active_workers.discard(worker)
             self._btn_export.setEnabled(True)
             try:
                 Path(out_path).write_bytes(xlsx_bytes)
@@ -1650,6 +1683,7 @@ class DashboardVendedoresTab(QWidget):
                 QMessageBox.warning(self, "Error guardando Excel", str(exc_w))
 
         def _err(msg: str) -> None:
+            self._active_workers.discard(worker)
             self._btn_export.setEnabled(True)
             QMessageBox.warning(self, "Exportar Excel", msg)
             self._lbl_status.setText("Error exportando Excel")
@@ -1663,20 +1697,22 @@ class DashboardVendedoresTab(QWidget):
             return
         self._lbl_status.setText(f"Abriendo PDF de {folio}...")
         worker = _FetchVendedorPdfWorker(folio)
+        self._active_workers.add(worker)
 
         def _done(fl: str, pdf_bytes: bytes) -> None:
+            self._active_workers.discard(worker)
             try:
-                tmp_dir = Path(tempfile.gettempdir()) / "Servicios_PESA_Vendedores_PDF"
-                tmp_dir.mkdir(parents=True, exist_ok=True)
                 safe_f = "".join(c if c.isalnum() or c in "-_." else "_" for c in fl)
-                pdf_file = tmp_dir / f"{safe_f}.pdf"
-                pdf_file.write_bytes(pdf_bytes)
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(pdf_file)))
+                fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_VEND_{safe_f}_", suffix=".pdf")
+                os.close(fd)
+                Path(tmp_path).write_bytes(pdf_bytes)
+                QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
                 self._lbl_status.setText(f"PDF abierto: {fl}")
             except Exception as exc_open:
                 QMessageBox.warning(self, "PDF", f"No se pudo abrir el PDF de {fl}: {exc_open}")
 
         def _err(fl: str, msg: str) -> None:
+            self._active_workers.discard(worker)
             QMessageBox.information(self, f"PDF — {fl}", msg)
             self._lbl_status.setText(f"Sin PDF para {fl}")
 
@@ -1709,7 +1745,7 @@ class DashboardVendedoresTab(QWidget):
         acc_w = 178 if _is_admin_active() else 72
         fixed_cols: dict[int, int] = {
             _COL_DOC_SRV: 155,
-            _COL_FECHAS: 162,
+            _COL_FECHAS: 178,
             _COL_FACTURA: 108,
             _COL_ESTATUS: 106,
             _COL_ACCIONES: acc_w,
@@ -1777,6 +1813,7 @@ class DashboardVendedoresTab(QWidget):
         for dt_w in (self._dte_desde, self._dte_hasta):
             dt_w.setStyleSheet(f"QDateEdit {{ {in_qss} }}")
         for cmb in (
+            self._cmb_fecha_crit,
             self._cmb_cliente,
             self._cmb_planta,
             self._cmb_tipo_doc,

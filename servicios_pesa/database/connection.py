@@ -284,6 +284,17 @@ class DatabasePool:
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS orden_en_lote INTEGER;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE;",
             "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS intervalos_json TEXT;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_formato_at TIMESTAMP;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS creado_por TEXT;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS firmado_at TIMESTAMP;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio DATE;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_conclusion TIMESTAMP;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_origen TEXT DEFAULT 'AUTO';",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_por TEXT;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_ajustada_at TIMESTAMP;",
+            "ALTER TABLE ordenes_servicio ADD COLUMN IF NOT EXISTS fecha_servicio_motivo_ajuste TEXT;",
+            "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_servicio ON ordenes_servicio (fecha_servicio DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_ordenes_fecha_conclusion ON ordenes_servicio (fecha_conclusion DESC);",
             "DO $$ BEGIN ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS es_multi_intervalo BOOLEAN NOT NULL DEFAULT FALSE; ALTER TABLE cliente_equipos ADD COLUMN IF NOT EXISTS intervalos_json TEXT; EXCEPTION WHEN OTHERS THEN NULL; END $$;",
             "ALTER TABLE ordenes_servicio DROP CONSTRAINT IF EXISTS chk_tipo_documento;",
             "ALTER TABLE control_folios ALTER COLUMN tipo_folio TYPE VARCHAR(16);",
@@ -306,6 +317,11 @@ class DatabasePool:
         except Exception as _cca_ddl_err:
             logger.debug("_ensure_schema DDL_DASHBOARD_CCA omitido: %s", _cca_ddl_err)
         try:
+            from services.control_recepcion_service import DDL_FECHAS_TRAZABILIDAD_PG
+            _MIGRATIONS.extend(DDL_FECHAS_TRAZABILIDAD_PG)
+        except Exception as _f_ddl_err:
+            logger.debug("_ensure_schema DDL_FECHAS omitido: %s", _f_ddl_err)
+        try:
             from services.dashboard_vendedores_service import DDL_VENDEDORES_PG
             _MIGRATIONS.extend(DDL_VENDEDORES_PG)
         except Exception as _vend_ddl_err:
@@ -326,6 +342,9 @@ class DatabasePool:
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='cca_revisado')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='vendedor_solicitante')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='intervalos_json')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='fecha_servicio')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='fecha_conclusion')
+                            AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ordenes_servicio' AND column_name='fecha_servicio_ajustada_por')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='cat_tecnicos' AND column_name='acceso_dashboard_cca')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='folio_bloqueado')
                             AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='informes_servicio' AND column_name='intervalos_json')
@@ -335,6 +354,11 @@ class DatabasePool:
                             AND NOT EXISTS (
                                 SELECT 1 FROM ordenes_servicio
                                 WHERE vendedor_solicitante IS NULL OR TRIM(vendedor_solicitante) = ''
+                                LIMIT 1
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM ordenes_servicio
+                                WHERE fecha_servicio IS NULL
                                 LIMIT 1
                             )
                         """

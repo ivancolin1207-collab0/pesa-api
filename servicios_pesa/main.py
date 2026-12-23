@@ -461,6 +461,7 @@ def _run_self_test_imports() -> int:
         ("ui.widgets.organigrama_canvas", None),
         ("ui.dialogs.kpi_matriz_dialogs", "EvidenciaFoliosErpDialog"),
         ("ui.dialogs.admin_alertas_dialog", "AdminAlertasEnvioDialog"),
+        ("ui.dialogs.ajustar_fecha_servicio_dialog", "AjustarFechaServicioDialog"),
         ("ui.dialogs.login_dialog", "LoginDialog"),
         ("services.metrology", "decimals_from_d"),
         ("services.api_client", "api_client"),

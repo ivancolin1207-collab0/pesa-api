@@ -2805,11 +2805,12 @@ class ControlRecepcionTab(QWidget):
         self._combo_criterio_fecha = QComboBox()
         self._combo_criterio_fecha.setObjectName("cmb_criterio_fecha_recep")
         self._combo_criterio_fecha.setFixedHeight(32)
-        self._combo_criterio_fecha.setMinimumWidth(168)
+        self._combo_criterio_fecha.setMinimumWidth(186)
         self._combo_criterio_fecha.addItem("Fecha: Creación", "creacion")
-        self._combo_criterio_fecha.addItem("Fecha: Realizado/Firma", "firmado")
+        self._combo_criterio_fecha.addItem("Fecha: Servicio", "servicio")
+        self._combo_criterio_fecha.addItem("Fecha: Conclusión / Firma", "firmado")
         self._combo_criterio_fecha.setToolTip(
-            "Define si el filtro de período y la agrupación usan la fecha de creación del formato o la fecha de realización/firma"
+            "Define si el filtro de período y la agrupación usan Fecha de Creación, Fecha de Servicio o Fecha de Conclusión / Firma"
         )
         self._combo_criterio_fecha.currentIndexChanged.connect(self._on_criterio_fecha_changed)
         fb.addWidget(self._combo_criterio_fecha)
@@ -3791,7 +3792,8 @@ class ControlRecepcionTab(QWidget):
         self._apply_local_filters()
 
     def _on_criterio_fecha_changed(self) -> None:
-        self._criterio_fecha = str(self._combo_criterio_fecha.currentData() or "creacion")
+        from services.control_recepcion_service import normalizar_criterio_fecha
+        self._criterio_fecha = normalizar_criterio_fecha(self._combo_criterio_fecha.currentData())
         self._current_page = 1
         self.refresh()
 
@@ -5730,7 +5732,7 @@ class ControlRecepcionTab(QWidget):
             self._fb_lay.setContentsMargins(8 if is_compact else 12, 6 if is_compact else 8, 8 if is_compact else 12, 6 if is_compact else 8)
             self._fb_lay.setSpacing(6 if is_compact else 8)
         if hasattr(self, "_combo_criterio_fecha"):
-            self._combo_criterio_fecha.setMinimumWidth(140 if is_compact else 168)
+            self._combo_criterio_fecha.setMinimumWidth(152 if is_compact else 186)
         if hasattr(self, "_combo_tecnico"):
             self._combo_tecnico.setMinimumWidth(135 if is_compact else 165)
 
