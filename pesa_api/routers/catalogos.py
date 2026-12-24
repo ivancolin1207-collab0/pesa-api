@@ -30,6 +30,7 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 from services.dashboard_vendedores_service import (  # noqa: E402
     DDL_VENDEDORES_PG,
     VENDEDOR_DEFAULT,
@@ -3488,6 +3489,9 @@ async def _crear_orden_en_transaccion(
             "correo_destino": correo_in or "",
             "correo_cliente": correo_in or "",
             "es_entrenamiento": es_entrenamiento_val,
+            "es_multi_intervalo": f_es_multi,
+            "intervalos": f_iv_list,
+            "intervalos_json": f_iv_json,
             "datos_tecnicos_json": f_dt,
             "observaciones": obs_doc_final,
             "partidas": rma_partidas_list if pref == "RMA" else None,

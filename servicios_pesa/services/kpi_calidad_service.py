@@ -862,8 +862,8 @@ class KpiCalidadDesktopRepo:
                     raw = Path(p_disk).read_bytes()
                     if raw.startswith(b"%PDF"):
                         return raw
-                from services.pdf_router import PdfRouter
-                gen_path = PdfRouter.regenerar_pdf(os_id, fol_clean, force=True)
+                from services.pdf_router import regenerar_pdf
+                gen_path = regenerar_pdf(os_id, fol_clean, force=True)
                 if gen_path and os.path.exists(gen_path):
                     return Path(gen_path).read_bytes()
                 raise FileNotFoundError(f"No se encontró o pudo generar el PDF para {fol_clean}.")

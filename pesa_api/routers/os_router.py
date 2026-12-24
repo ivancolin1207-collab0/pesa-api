@@ -17,7 +17,7 @@ import logging
 import functools
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 _SERVICIOS_DIR_OS = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
 if _SERVICIOS_DIR_OS not in sys.path:
@@ -37,6 +37,7 @@ from pesa_api.core.data_safety import (
     clean_non_empty_b64,
     es_downgrade_estado_prohibido,
     es_estado_cerrado_o_firmado,
+    merge_datos_json_never_wipe,
     recuperar_respaldo_desde_boveda,
     regenerar_pdf_en_memoria_solo_lectura,
     resolver_fecha_servicio_protegida,
@@ -531,6 +532,8 @@ async def download_pdf(
                 pass
         return True
 
+    bd_path = str(row_dict.get("pdf_path") or "").strip()
+    pdf_url = str(row_dict.get("pdf_url") or "").strip()
     for _disk_cand in (
         Path(bd_path) if bd_path else None,
         candidate,
