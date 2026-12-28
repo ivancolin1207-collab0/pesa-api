@@ -89,7 +89,8 @@ class BatchPdfGenerator:
 
         if output_path is None:
             import tempfile
-            fn = f"LOTE_{tipo}_{folios[0]}_al_{folios[-1]}.pdf"
+            from services.folio_2027_service import sanitizar_folio_archivo
+            fn = f"LOTE_{tipo}_{sanitizar_folio_archivo(folios[0])}_al_{sanitizar_folio_archivo(folios[-1])}.pdf"
             output_path = str(Path(tempfile.gettempdir()) / fn)
 
         c = rl_canvas.Canvas(output_path, pagesize=letter)
@@ -262,8 +263,11 @@ class BatchPdfGenerator:
         c.rect(fx, ty - 18, 148, 16, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 8)
         c.drawCentredString(fx + 74, ty - 13, "FOLIO / OS")
-        c.setFillColor(_RED); c.setFont("Helvetica-Bold", 18)
-        c.drawCentredString(fx + 74, ty - 40, folio)
+        fsz_folio = 18.0
+        while fsz_folio > 8.5 and c.stringWidth(str(folio), "Helvetica-Bold", fsz_folio) > 138:
+            fsz_folio -= 0.5
+        c.setFillColor(_RED); c.setFont("Helvetica-Bold", fsz_folio)
+        c.drawCentredString(fx + 74, ty - 34 - fsz_folio / 4, str(folio))
 
         y = ty - 58
 
@@ -490,8 +494,12 @@ class BatchPdfGenerator:
         c.rect(fx, top - 18, 148, 16, fill=1, stroke=0)
         c.setFillColor(_WHITE); c.setFont("Helvetica-Bold", 8)
         c.drawCentredString(fx + 74, top - 13, "FOLIO / RMA")
-        c.setFillColor(folio_clr); c.setFont("Helvetica-Bold", 16 if len(str(folio)) <= 11 else 13)
-        c.drawCentredString(fx + 74, top - 40, folio)
+        fol_str = str(folio or "")
+        fol_fs = 16.0
+        while fol_fs > 8.0 and c.stringWidth(fol_str, "Helvetica-Bold", fol_fs) > 138.0:
+            fol_fs -= 0.5
+        c.setFillColor(folio_clr); c.setFont("Helvetica-Bold", fol_fs)
+        c.drawCentredString(fx + 74, top - 40, fol_str)
 
         c.setStrokeColor(_GRAY); c.setLineWidth(0.5)
         c.line(self.ML, top - 42, self.ML + self.CW, top - 42)
@@ -713,7 +721,8 @@ class BatchPdfGenerator:
             raise ValueError("No hay documentos para generar el PDF de Lote Mixto.")
 
         if output_path is None:
-            f0 = str(items_sorted[0].get("folio_os") or items_sorted[0].get("folio") or "LOTE_MIXTO").strip()
+            from services.folio_2027_service import sanitizar_folio_archivo
+            f0 = sanitizar_folio_archivo(items_sorted[0].get("folio_os") or items_sorted[0].get("folio") or "LOTE_MIXTO") or "LOTE_MIXTO"
             output_path = str(Path(tempfile.gettempdir()) / f"LOTE_MIXTO_{f0}.pdf")
 
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -758,7 +767,8 @@ class BatchPdfGenerator:
                 tec_nom = str(item.get("tecnico_nombre") or item.get("tecnico") or "").strip()
                 item.setdefault("tecnico_nombre", tec_nom)
 
-                tmp_i = str(Path(tmpdir) / f"{idx_item:03d}_{folio}.pdf")
+                from services.folio_2027_service import sanitizar_folio_archivo
+                tmp_i = str(Path(tmpdir) / f"{idx_item:03d}_{sanitizar_folio_archivo(folio)}.pdf")
 
                 if pref == "RMA":
                     from services.rma_pdf_generator import rma_pdf_generator

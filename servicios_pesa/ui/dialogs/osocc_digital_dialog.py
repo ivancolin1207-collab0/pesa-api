@@ -846,7 +846,8 @@ class OsoccDigitalDialog(QDialog):
             payload = self._build_payload(modo_preview_sin_firma=True)
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            preview_path = str(tmp_dir / f"{self._folio}_PREVIEW_SIN_FIRMA.pdf")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            preview_path = str(tmp_dir / f"{sanitizar_folio_archivo(self._folio)}_PREVIEW_SIN_FIRMA.pdf")
             from services.os_pdf_generator import osocc_pdf_generator
 
             out_path = osocc_pdf_generator.generate(

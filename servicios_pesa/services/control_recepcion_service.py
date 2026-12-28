@@ -997,7 +997,7 @@ def formatear_tipo_servicio_recepcion(tipo_servicio: Any, folio_os: str = "") ->
 
 
 def _extraer_consecutivo_num(folio: str) -> int:
-    m = re.search(r"-(\d+)$", str(folio or "").strip())
+    m = re.search(r"[/\-](\d+)$", str(folio or "").strip())
     return int(m.group(1)) if m else 0
 
 
@@ -1014,10 +1014,11 @@ def formatear_folios_asignados(folios: list[str], modalidad: Any = "Digital") ->
     """
     Formatea los folios únicos del grupo respetando Lotes Homogéneos y Mixtos:
       - 1 folio (o inicio == fin): 'OS-26-887 Físico'
-      - Homogéneo N folios:        'OS-26-892 a OS-26-893 Digital'
+      - Homogéneo 2027 OS dual:    'OS-27-001/01-03 Digital'
+      - Homogéneo clásico N folios: 'OS-26-892 a OS-26-893 Digital'
       - Lote Mixto:                'OS-26-956 + RMA-26-653 Digital'
     """
-    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+    from services.lote_format import _es_mismo_lote_dual, formatear_resumen_lote, ordenar_folios_lote
 
     seen: dict[str, str] = {}
     for f in folios:
@@ -1033,6 +1034,9 @@ def formatear_folios_asignados(folios: list[str], modalidad: Any = "Digital") ->
         return f"{res['folios_resumen']} {mod}"
     if len(limpios) == 1 or limpios[0].upper() == limpios[-1].upper():
         return f"{limpios[0]} {mod}"
+    dual_res = _es_mismo_lote_dual(limpios)
+    if dual_res:
+        return f"{dual_res} {mod}"
     return f"{limpios[0]} a {limpios[-1]} {mod}"
 
 
@@ -1862,13 +1866,16 @@ def _es_factura_asignada(val: Any) -> bool:
 
 
 def _formatear_resumen_folios_facturas(folios: list[str]) -> str:
-    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+    from services.lote_format import _es_mismo_lote_dual, formatear_resumen_lote, ordenar_folios_lote
 
     limpios = ordenar_folios_lote(list({str(f or "").strip() for f in folios if str(f or "").strip()}))
     if not limpios:
         return "—"
     if len(limpios) == 1:
         return limpios[0]
+    dual_res = _es_mismo_lote_dual(limpios)
+    if dual_res:
+        return f"{dual_res} ({len(limpios)})"
     res = formatear_resumen_lote(limpios)
     if res.get("es_lote_mixto"):
         return f"{res['folios_resumen']} ({len(limpios)})"
@@ -2417,10 +2424,13 @@ def _formatear_folios_resumen_hist(
         if folios_lista:
             if len(folios_lista) == 1:
                 return f"{folios_lista[0]} (1 PDF)"
-            from services.lote_format import formatear_resumen_lote
+            from services.lote_format import _es_mismo_lote_dual, formatear_resumen_lote
             res = formatear_resumen_lote(folios_lista)
             if res.get("es_lote_mixto"):
                 return f"{res['folios_resumen']} ({len(folios_lista)} PDFs)"
+            dual_res = _es_mismo_lote_dual(res.get("folios_ordenados") or folios_lista)
+            if dual_res:
+                return f"{dual_res} ({len(folios_lista)} PDFs)"
             return f"{folios_lista[0]} a {folios_lista[-1]} ({len(folios_lista)} PDFs)"
         return resumen_guardado or f"Lote ZIP ({max(1, cant_archivos)} PDFs)"
     return (folios_lista[0] if folios_lista else "") or resumen_guardado or ""
@@ -2555,7 +2565,8 @@ def agrupar_y_filtrar_historial_descargas(
             ev["tipo_descarga"], f_list, raw_res, ev["cantidad_archivos"]
         )
         if not ev["nombre_archivo"] and f_list and ev["tipo_descarga"] == "PDF":
-            ev["nombre_archivo"] = f"{f_list[0]}.pdf"
+            from services.folio_2027_service import sanitizar_folio_archivo
+            ev["nombre_archivo"] = f"{sanitizar_folio_archivo(f_list[0])}.pdf"
         if not ev["empresa"] and ev["tipo_descarga"] == "EXCEL":
             ev["empresa"] = "Control de Recepción"
         ev["_dt"] = dt_obj or datetime.min

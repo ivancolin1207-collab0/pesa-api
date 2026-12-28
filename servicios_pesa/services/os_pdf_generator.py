@@ -749,7 +749,9 @@ class OsPdfGenerator:
         exactitud     = exactitud     or os_data.get("exactitud",     []) or []
 
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
             folio = os_data.get("folio_os", "OS")
+            folio_fs = sanitizar_folio_archivo(folio) or "OS"
             output_dir = Path(r"C:\PesaServidorCentral\PDF_OS")
             try:
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -757,7 +759,7 @@ class OsPdfGenerator:
                 from pathlib import Path as _P
                 output_dir = _P.home() / "PesaServidorLocal" / "PDF_OS"
                 output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(output_dir / f"{folio}.pdf")
+            output_path = str(output_dir / f"{folio_fs}.pdf")
 
         # Guard anti-duplicado: si el PDF ya existe y no se fuerza, retornar sin regenerar
         if not force and Path(output_path).exists():
@@ -926,10 +928,13 @@ class OsPdfGenerator:
         c.setFont("Helvetica-Bold", 7.5)
         c.drawCentredString(folio_x + folio_w / 2, folio_y + folio_h - band_h + 4, "FOLIO / OS")
 
-        # Número de folio centrado en el área blanca inferior
+        # Número de folio centrado en el área blanca inferior (auto-fit para 2027 dual OS-27-001/01 y ENT-)
         folio_raw  = str(os_data.get('folio') or os_data.get('folio_os') or os_data.get('folio_base') or 'OS-26-547').strip()
         folio_text = folio_raw.replace("[DEMO]", "").strip()
-        font_size  = 15 if len(folio_text) <= 10 else 12
+        font_size = 15.0 if len(folio_text) <= 10 else 13.0
+        max_text_w = folio_w - 10
+        while font_size > 8.5 and c.stringWidth(folio_text, "Helvetica-Bold", font_size) > max_text_w:
+            font_size -= 0.5
         c.setFillColor(_RED)
         c.setFont("Helvetica-Bold", font_size)
         body_center_y = folio_y + (folio_h - band_h) / 2 - font_size / 4
@@ -3784,6 +3789,8 @@ class OsobPdfGenerator:
             digital = (mod == "DIGITAL") or has_cap
 
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(folio) or "OSOB"
             try:
                 from config import PDF_OS_DIR
                 out_dir = Path(PDF_OS_DIR)
@@ -3791,7 +3798,7 @@ class OsobPdfGenerator:
             except Exception:
                 out_dir = Path.home() / "PesaServidorLocal" / "PDF_OS"
                 out_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(out_dir / f"{folio}.pdf")
+            output_path = str(out_dir / f"{folio_fs}.pdf")
 
         if not force and Path(output_path).exists():
             return output_path
@@ -4739,6 +4746,8 @@ class OsoccPdfGenerator(OsobPdfGenerator):
             d["es_entrenamiento"] = True
 
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(folio) or "OSOCC"
             try:
                 from config import PDFS_DIR as _cfg_pdfs_dir
                 output_dir = Path(_cfg_pdfs_dir)
@@ -4746,7 +4755,7 @@ class OsoccPdfGenerator(OsobPdfGenerator):
                 import tempfile
                 output_dir = Path(tempfile.gettempdir())
             output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(output_dir / f"{folio}.pdf")
+            output_path = str(output_dir / f"{folio_fs}.pdf")
         else:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -4798,7 +4807,10 @@ class OsoccPdfGenerator(OsobPdfGenerator):
 
         if output_path is None:
             import tempfile
-            fn = f"LOTE_OSOCC_{folios[0]}_al_{folios[-1]}.pdf" if len(folios) > 1 else f"{folios[0]}.pdf"
+            from services.folio_2027_service import sanitizar_folio_archivo
+            f0_s = sanitizar_folio_archivo(folios[0])
+            f1_s = sanitizar_folio_archivo(folios[-1])
+            fn = f"LOTE_OSOCC_{f0_s}_al_{f1_s}.pdf" if len(folios) > 1 else f"{f0_s}.pdf"
             output_path = str(Path(tempfile.gettempdir()) / fn)
         else:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)

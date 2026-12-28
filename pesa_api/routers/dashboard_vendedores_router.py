@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
@@ -26,8 +26,10 @@ if _SERVICIOS_DIR not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR)
 
 from services.control_recepcion_service import (  # noqa: E402
+    DDL_CONTROL_RECEPCION_PG,
     _norm_txt,
     normalizar_criterio_fecha,
+    normalizar_factura_estatus,
     now_mexico_naive,
 )
 from services.dashboard_vendedores_service import (  # noqa: E402
@@ -39,6 +41,7 @@ from services.dashboard_vendedores_service import (  # noqa: E402
     normalizar_vendedor_solicitante,
 )
 from services.file_naming import construir_content_disposition, construir_nombre_archivo_pdf  # noqa: E402
+from services.folio_2027_service import normalizar_folio_param  # noqa: E402
 
 logger = logging.getLogger("pesa_api.dashboard_vendedores")
 router = APIRouter()
@@ -64,6 +67,12 @@ async def _asegurar_schema_vendedores(db) -> None:
 class ReasignarVendedorBody(BaseModel):
     folios: list[str]
     vendedor_solicitante: str
+
+
+class ActualizarFacturaVendedoresBody(BaseModel):
+    folios: list[str] = []
+    factura: Optional[str] = None
+    grupo_key: Optional[str] = None
 
 
 async def _consultar_payload_vendedores(
@@ -338,6 +347,104 @@ async def reasignar_vendedor_ordenes(
     }
 
 
+@router.put(
+    "/factura",
+    summary="Asignar o editar factura desde Dashboard Vendedores sincronizada con Control de Recepción (Exclusivo ADMIN · NEVER-WIPE)",
+)
+async def actualizar_factura_vendedores(
+    body: ActualizarFacturaVendedoresBody,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+) -> dict[str, Any]:
+    if not es_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo el Administrador puede capturar o editar facturas desde Dashboard Vendedores.",
+        )
+
+    raw_folios = [str(f or "").strip() for f in (body.folios or []) if str(f or "").strip()]
+    gkey_in = str(body.grupo_key or "").strip()
+    if not raw_folios and not gkey_in:
+        raise HTTPException(status_code=400, detail="Debes indicar al menos un folio o grupo_key.")
+
+    await _asegurar_schema_vendedores(db)
+    try:
+        await db.execute(DDL_CONTROL_RECEPCION_PG)
+    except Exception:
+        pass
+
+    factura_norm = normalizar_factura_estatus(body.factura)
+    facturada = factura_norm.upper() not in ("PENDIENTE", "N/A")
+    actor = str(
+        current_user.get("nombre_completo")
+        or current_user.get("nombre")
+        or current_user.get("username")
+        or "Administrador"
+    ).strip() or "Administrador"
+    now_mx = now_mexico_naive()
+
+    target_keys: list[str] = []
+    if gkey_in:
+        target_keys.append(gkey_in)
+
+    folios_upper = [f.upper() for f in raw_folios]
+    if folios_upper:
+        try:
+            ord_rows = await db.fetch(
+                """
+                SELECT folio_os, id_lote
+                FROM ordenes_servicio
+                WHERE UPPER(TRIM(folio_os)) = ANY($1::text[])
+                """,
+                folios_upper,
+            )
+            for rr in (ord_rows or []):
+                f_os = str(rr.get("folio_os") or "").strip()
+                lid = str(rr.get("id_lote") or "").strip()
+                if lid.lower() in ("none", "null", "0"):
+                    lid = ""
+                gk = lid or f_os
+                if gk and gk not in target_keys:
+                    target_keys.append(gk)
+        except Exception as exc_q:
+            logger.debug("[FACTURA VENDEDORES] Lookup ordenes omitido: %s", exc_q)
+
+    if not target_keys:
+        for f in raw_folios:
+            if f and f not in target_keys:
+                target_keys.append(f)
+
+    async with db.transaction():
+        for gk in target_keys:
+            await db.execute(
+                """
+                INSERT INTO control_recepcion (
+                    grupo_key, factura_estatus, updated_at, updated_by
+                ) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (grupo_key) DO UPDATE SET
+                    factura_estatus = EXCLUDED.factura_estatus,
+                    updated_at      = EXCLUDED.updated_at,
+                    updated_by      = EXCLUDED.updated_by
+                """,
+                gk,
+                factura_norm,
+                now_mx,
+                actor,
+            )
+
+    return {
+        "ok": True,
+        "grupo_keys": target_keys,
+        "grupo_key": target_keys[0] if target_keys else "",
+        "folios": raw_folios,
+        "factura": "Pendiente" if factura_norm.upper() == "PENDIENTE" else factura_norm,
+        "factura_estatus": factura_norm,
+        "facturada": facturada,
+        "updated_at": now_mx.isoformat(timespec="seconds"),
+        "updated_by": actor,
+    }
+
+
 @router.get(
     "/export/excel",
     summary="Exportar Excel corporativo (.xlsx) de Dashboard Vendedores",
@@ -392,7 +499,7 @@ async def exportar_excel_dashboard_vendedores(
 
 
 @router.get(
-    "/{folio}/pdf",
+    "/{folio:path}/pdf",
     summary="Descargar PDF oficial en solo lectura desde Dashboard Vendedores",
 )
 async def descargar_pdf_dashboard_vendedores(
@@ -402,7 +509,8 @@ async def descargar_pdf_dashboard_vendedores(
 ) -> Response:
     from pesa_api.routers.control_recepcion import _resolver_pdf_y_meta_folio, _safe_header_ascii
 
-    actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(db, folio)
+    folio_clean = normalizar_folio_param(folio)
+    actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(db, folio_clean)
     if actual_folio is None:
         raise HTTPException(status_code=404, detail=f"Orden '{folio}' no encontrada.")
     if not pdf_bytes:

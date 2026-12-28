@@ -94,18 +94,20 @@ def _get_output_path(folio: str, subfolder: str = "PDF_OS") -> str:
     cae a la carpeta local del usuario.
     """
     import sys
+    from services.folio_2027_service import sanitizar_folio_archivo
+    folio_fs = sanitizar_folio_archivo(folio) or "ORDEN"
     if sys.platform == "win32":
         server_dir = Path(r"C:\PesaServidorCentral") / subfolder
         try:
             server_dir.mkdir(parents=True, exist_ok=True)
-            return str(server_dir / f"{folio}.pdf")
+            return str(server_dir / f"{folio_fs}.pdf")
         except (PermissionError, OSError):
             pass
     # macOS / Linux (o Windows sin permisos): carpeta local del usuario.
     # Antes se creaba una carpeta literal "C:\PesaServidorCentral" en el CWD.
     local_dir = Path.home() / "PesaServidorLocal" / subfolder
     local_dir.mkdir(parents=True, exist_ok=True)
-    return str(local_dir / f"{folio}.pdf")
+    return str(local_dir / f"{folio_fs}.pdf")
 
 
 def _actualizar_bd_pdf(os_id: int, pdf_path: str) -> None:
@@ -586,8 +588,14 @@ def abrir_pdf(os_id: int, folio: str) -> Optional[str]:
         Path(r"C:\PesaServidorCentral\PDF_OS"),
         Path.home() / "PesaServidorLocal" / "PDF_OS",
     ]
+    from services.folio_2027_service import sanitizar_folio_archivo
+    folio_fs = sanitizar_folio_archivo(folio) or "ORDEN"
     for pdf_dir in _PDF_DIRS:
-        candidate = pdf_dir / f"{folio}.pdf"
+        candidate = pdf_dir / f"{folio_fs}.pdf"
+        if not candidate.exists() and folio_fs != str(folio or "").strip():
+            legacy_c = pdf_dir / f"{folio}.pdf"
+            if legacy_c.exists():
+                candidate = legacy_c
         if candidate.exists():
             logger.info("abrir_pdf: PDF encontrado en carpeta predeterminada: %s", candidate)
             # Registrar en BD para la próxima vez

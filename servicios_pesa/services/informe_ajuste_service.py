@@ -3520,8 +3520,10 @@ def enviar_correo_informe_sync(
     alt.attach(MIMEText(construir_cuerpo_correo_informe_html(informe), "html", "utf-8"))
     msg.attach(alt)
 
+    from services.folio_2027_service import sanitizar_folio_archivo
     adj = MIMEApplication(pdf_bytes, _subtype="pdf")
-    adj.add_header("Content-Disposition", "attachment", filename=f"Informe_Ajuste_{num}_{folio}.pdf".replace(" ", "_"))
+    adj_name = f"Informe_Ajuste_{sanitizar_folio_archivo(num)}_{sanitizar_folio_archivo(folio)}.pdf".replace(" ", "_")
+    adj.add_header("Content-Disposition", "attachment", filename=adj_name)
     msg.attach(adj)
 
     destinos_smtp = [d.strip() for d in re.split(r"[;,]", dest) if "@" in d] + cc_parts
@@ -4946,8 +4948,9 @@ class InformeAjusteDesktopRepo:
         if not inf:
             raise ValueError("Informe no encontrado.")
         pdf_bytes = generar_pdf_informe_ajuste(inf)
+        from services.folio_2027_service import sanitizar_folio_archivo
         num_lbl = inf.get("numero_informe") or "BORRADOR"
-        fname = f"Informe_Ajuste_{num_lbl}_{inf['folio_os']}.pdf".replace(" ", "_")
+        fname = f"Informe_Ajuste_{sanitizar_folio_archivo(num_lbl)}_{sanitizar_folio_archivo(inf.get('folio_os'))}.pdf".replace(" ", "_")
         return pdf_bytes, fname
 
     def enviar_informe_por_correo(self, informe_id: int, correo_destino: str, cc_adicional: str = "") -> Dict[str, Any]:

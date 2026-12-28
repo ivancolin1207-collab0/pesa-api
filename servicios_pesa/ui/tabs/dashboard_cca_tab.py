@@ -453,7 +453,9 @@ class _FetchCcaPdfWorker(QRunnable):
                     _safe_emit(self.signals.finished, self.folio, resp.content)
                     return
                 # Fallback a endpoints estándar de PDF de OS
-                for alt in (f"/api/v1/os/{self.folio}/pdf", f"/api/v1/ordenes/{self.folio}/pdf"):
+                from urllib.parse import quote
+                q_fol = quote(str(self.folio or "").strip(), safe="")
+                for alt in (f"/api/v1/os/{q_fol}/pdf", f"/api/v1/ordenes/{q_fol}/pdf"):
                     r2 = api_client.get(alt, headers={"Accept": "application/pdf"}, timeout=(10.0, 30.0))
                     if getattr(r2, "status_code", 0) == 200 and r2.content and r2.content[:4] == b"%PDF":
                         _safe_emit(self.signals.finished, self.folio, r2.content)
@@ -1864,7 +1866,8 @@ class DashboardCcaTab(QWidget):
 
         def _ok(fol: str, pdf_bytes: bytes) -> None:
             self._active_workers.discard(worker)
-            fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_CCA_{fol}_", suffix=".pdf")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_CCA_{sanitizar_folio_archivo(fol)}_", suffix=".pdf")
             os.close(fd)
             with open(tmp_path, "wb") as fh:
                 fh.write(pdf_bytes)

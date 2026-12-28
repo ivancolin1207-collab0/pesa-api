@@ -134,13 +134,15 @@ class RmaPdfGenerator:
                 data["datos_tecnicos_json"] = norm["datos_tecnicos_json"]
 
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(folio) or "RMA"
             output_dir = Path(r"C:\PesaServidorCentral\PDF_OS")
             try:
                 output_dir.mkdir(parents=True, exist_ok=True)
             except (PermissionError, OSError):
                 output_dir = Path.home() / "PesaServidorLocal" / "PDF_OS"
                 output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(output_dir / f"{folio}.pdf")
+            output_path = str(output_dir / f"{folio_fs}.pdf")
 
         if not force and Path(output_path).exists():
             logger.info("PDF RMA ya existe, omitiendo: %s", output_path)
@@ -310,7 +312,9 @@ class RmaPdfGenerator:
             or "-"
         )
         folio_text = str(folio_raw).replace("[DEMO]", "").strip() or "-"
-        font_size  = 15 if len(folio_text) <= 10 else 12
+        font_size = 15.0 if len(folio_text) <= 10 else 13.0
+        while font_size > 8.5 and c.stringWidth(folio_text, "Helvetica-Bold", font_size) > folio_w - 10:
+            font_size -= 0.5
         c.setFillColor(_RED); c.setFont("Helvetica-Bold", font_size)
         body_center_y = folio_y + (folio_h - band_h) / 2 - font_size / 4
         c.drawCentredString(folio_x + folio_w / 2, body_center_y, folio_text)

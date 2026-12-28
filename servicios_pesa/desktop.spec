@@ -74,6 +74,7 @@ all_hidden = sorted(list(set(
         'services',
         'services.batch_pdf_generator',
         'services.folio_service',
+        'services.folio_2027_service',
         'services.lote_format',
         'services.rma_utils',
         'services.lp_pdf_generator',

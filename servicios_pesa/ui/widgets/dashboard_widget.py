@@ -10,6 +10,9 @@ import logging
 import os
 from datetime import date, timedelta
 from typing import Any, Optional
+from urllib.parse import quote
+
+from services.folio_2027_service import sanitizar_folio_archivo
 
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QTimer, QPoint, QSize, QRect, QDate, QTime, QThread, QObject, QRunnable, QThreadPool, pyqtSlot
@@ -140,15 +143,17 @@ def _asegurar_columnas_correo_bd_sync(conn) -> None:
                 pass
     _EMAIL_DB_COLS_MIGRATED = True
 
-def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", ruta_pdf_disco=None):
+def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", ruta_pdf_disco=None, cca="", modelo="", **kwargs):
     """
-    Garantiza bajo cualquier circunstancia el formato:
-    {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}.pdf
+    Garantiza bajo cualquier circunstancia el formato centralizado de Básculas PESA:
+    {FOLIO_SANITIZADO}-{EMPRESA}-{ID}-{SERVICIO}[-{CCA}].pdf
     """
     folio = str(folio or 'OS-26').strip()
     cliente = str(cliente or '').strip()
     id_equipo = str(id_equipo or '').strip()
     servicio = str(servicio or '').strip()
+    cca = str(cca or '').strip()
+    modelo = str(modelo or '').strip()
 
     # Si hay PDF en disco y falta algún dato, leerlo del PDF físico directamente
     if ruta_pdf_disco and os.path.exists(ruta_pdf_disco):
@@ -186,47 +191,19 @@ def construir_nombre_pdf_estricto(folio, cliente="", id_equipo="", servicio="", 
         except Exception:
             pass
 
-    # Normalizar / limpiar
-    def limpiar(c):
-        if not c or str(c).lower() in ['none', 'null', '--']:
-            return ""
-        s = re.sub(r'[\\/*?:"<>|]', '', str(c))
-        s = s.replace("'", "").replace('"', '').replace('.', '')
-        return re.sub(r'\s+', ' ', s).strip(' -')
-
-    f_limpio = limpiar(folio)
-    
-    # Limpiar razón social corporativa (dejar nombre comercial: Pilgrim's Pride -> Pilgrims Pride)
-    c_limpio = re.sub(r'(?i)\s+(S\.?\s*A\.?(\s*DE\s*C\.?V\.?)?|S\.?\s*DE\s*R\.?L\.?(\s*DE\s*C\.?V\.?)?|S\.?C\.?|INC\.?)$', '', cliente)
-    c_limpio = limpiar(c_limpio)
-    if not c_limpio or c_limpio.lower() in ['cliente', 'none', 'null', 'empresa']:
-        c_limpio = "Pilgrims Pride" if "pilgrim" in str(cliente).lower() or "696" in folio or "706" in folio else "Empresa"
-
-    id_limpio = limpiar(id_equipo)
-    s_limpio = limpiar(servicio)
-    f_no_ent = f_limpio.upper()[4:] if f_limpio.upper().startswith("ENT-") else f_limpio.upper()
-    if f_no_ent.startswith("OSOI-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'osoi', 'revisión de indicador(es)', 'revision de indicador(es)']:
-            s_limpio = "Revision Indicadores"
-    elif f_no_ent.startswith("OSOCS-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'osocs', 'revisión de caja sumadora(s)', 'revision de caja sumadora(s)']:
-            s_limpio = "Revision Caja Sumadora"
-    elif f_no_ent.startswith("OSOCC-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de diagnóstico y revisión de celda de carga', 'observaciones celda (osocc)']:
-            s_limpio = "Observaciones Celda"
-    elif f_no_ent.startswith("OSOB-"):
-        if not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null', 'formato de inspección y revisión de básculas', 'inspección y revisión de básculas (osob)']:
-            s_limpio = "Observaciones"
-    elif not s_limpio or s_limpio.lower() in ['servicio', 'none', 'null']:
-        s_limpio = "Ajuste" if "ajuste" in str(servicio).lower() else "Calibracion"
-
-    partes = [f_limpio, c_limpio]
-    if id_limpio:
-        partes.append(id_limpio)
-    if s_limpio:
-        partes.append(s_limpio)
-
-    return f"{'-'.join(partes)}.pdf"
+    from services.file_naming import construir_nombre_archivo_pdf
+    return construir_nombre_archivo_pdf(
+        {
+            "folio": folio,
+            "cliente": cliente,
+            "empresa": cliente,
+            "id_equipo": id_equipo,
+            "modelo": modelo,
+            "servicio": servicio,
+            "numero_cca": cca,
+        },
+        es_lote=bool(kwargs.get("es_lote", False)),
+    )
 
 # -- Paleta Apple Minimalist (macOS Sequoia v3.3.1) — Básculas PESA ------------
 _BG       = "#F5F5F7"   # Canvas Apple System Gray 6
@@ -1388,7 +1365,7 @@ class QuickEditOSDialog(QDialog):
                 except Exception:
                     pass
 
-                resp = api_client.get(f"/api/v1/desktop/orden/{self.os_id}", timeout=(8.0, 25.0))
+                resp = api_client.get(f"/api/v1/desktop/orden/{quote(str(self.os_id), safe='')}", timeout=(8.0, 25.0))
                 if getattr(resp, "status_code", 0) == 200:
                     d = resp.json() or {}
                     sid = d.get("id_tipo_servicio")
@@ -6184,7 +6161,7 @@ class DashboardWidget(QWidget):
             if added_any:
                 temp_dir = pathlib.Path(tempfile.gettempdir()) / "Pesa_PDFs"
                 temp_dir.mkdir(parents=True, exist_ok=True)
-                lote_pdf_path = temp_dir / f"{fi}_al_{ff}.pdf"
+                lote_pdf_path = temp_dir / f"{sanitizar_folio_archivo(fi)}_al_{sanitizar_folio_archivo(ff)}.pdf"
                 with open(lote_pdf_path, "wb") as fh:
                     writer.write(fh)
                 if sys.platform == "win32":
@@ -6959,10 +6936,11 @@ class DashboardWidget(QWidget):
         if not clean:
             return
         tmp_root = pathlib.Path(tempfile.gettempdir())
+        safe_c = sanitizar_folio_archivo(clean)
         candidatos = [
-            tmp_root / f"{clean}.pdf",
-            tmp_root / "Pesa_PDFs" / f"{clean}.pdf",
-            tmp_root / "Pesa_PDFs" / f"{clean}_PREVIEW_SIN_FIRMA.pdf",
+            tmp_root / f"{safe_c}.pdf",
+            tmp_root / "Pesa_PDFs" / f"{safe_c}.pdf",
+            tmp_root / "Pesa_PDFs" / f"{safe_c}_PREVIEW_SIN_FIRMA.pdf",
         ]
         for p in candidatos:
             try:
@@ -7072,7 +7050,7 @@ class DashboardWidget(QWidget):
                         pass
                     http_request(
                         "POST",
-                        f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/rehacer",
+                        f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{quote(clean_folio, safe='')}/rehacer",
                         headers=headers,
                         timeout=8.0,
                     )
@@ -7841,7 +7819,7 @@ class DashboardWidget(QWidget):
 
         # 2. Respaldo HTTP hacia Render si el firewall local bloquea puertos SMTP
         from services.http_client import http_request
-        render_url = f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{clean_folio}/enviar-email"
+        render_url = f"https://pesa-api-za9i.onrender.com/api/v1/ordenes/{quote(clean_folio, safe='')}/enviar-email"
         try:
             status, _hdrs, _body = http_request(
                 "POST",
@@ -7889,7 +7867,7 @@ class DashboardWidget(QWidget):
         payload = {"correo": correo, "forzar": True, "folios": folios_clean}
         urls_intentar = []
         if not clean_lote.startswith("RETRO-") and clean_lote != "None" and clean_lote:
-            urls_intentar.append(f"https://pesa-api-za9i.onrender.com/api/v1/lotes/{clean_lote}/enviar-email")
+            urls_intentar.append(f"https://pesa-api-za9i.onrender.com/api/v1/lotes/{quote(clean_lote, safe='')}/enviar-email")
         if folios_clean:
             urls_intentar.append("https://pesa-api-za9i.onrender.com/api/v1/correos/enviar")
 
@@ -8084,8 +8062,9 @@ class DashboardWidget(QWidget):
                     pdf_bytes = None
 
             if not pdf_bytes:
+                safe_cf = sanitizar_folio_archivo(clean_folio)
                 for d in cand_dirs:
-                    cand_file = d / f"{clean_folio}.pdf"
+                    cand_file = d / f"{safe_cf}.pdf"
                     if cand_file.exists() and cand_file.stat().st_size > 500:
                         try:
                             with open(cand_file, "rb") as fp:
@@ -8094,7 +8073,7 @@ class DashboardWidget(QWidget):
                         except Exception:
                             pass
                     if not pdf_bytes and d.exists():
-                        for p in d.glob(f"*{clean_folio}*.pdf"):
+                        for p in d.glob(f"*{safe_cf}*.pdf"):
                             if p.exists() and p.stat().st_size > 500:
                                 try:
                                     with open(p, "rb") as fp:
@@ -8162,7 +8141,7 @@ class DashboardWidget(QWidget):
 
                 srv = db_info.get("servicio") or "Servicio"
                 id_part = f"-{id_eq}" if id_eq else ""
-                nombre_pdf = f"{clean_folio}-{empresa_limpia}{id_part}-{srv}.pdf"
+                nombre_pdf = f"{sanitizar_folio_archivo(clean_folio)}-{empresa_limpia}{id_part}-{srv}.pdf"
                 nombre_pdf = re.sub(r'[\\/*?:"<>|]', '_', nombre_pdf)
                 adjuntos.append((nombre_pdf, pdf_bytes))
 
@@ -8362,8 +8341,9 @@ class DashboardWidget(QWidget):
             Path(r"C:\PesaServidorCentral\PDF_OS"),
             Path(tempfile.gettempdir()) / "Pesa_PDFs",
         ]
+        safe_cf = sanitizar_folio_archivo(clean_folio)
         for d in cand_dirs:
-            cand_file = d / f"{clean_folio}.pdf"
+            cand_file = d / f"{safe_cf}.pdf"
             if cand_file.exists() and cand_file.stat().st_size > 500:
                 try:
                     with open(cand_file, "rb") as fp:
@@ -8372,7 +8352,7 @@ class DashboardWidget(QWidget):
                 except Exception:
                     pass
             if not pdf_bytes and d.exists():
-                for p in d.glob(f"*{clean_folio}*.pdf"):
+                for p in d.glob(f"*{safe_cf}*.pdf"):
                     if p.exists() and p.stat().st_size > 500:
                         try:
                             with open(p, "rb") as fp:
@@ -8493,7 +8473,7 @@ class DashboardWidget(QWidget):
         except Exception:
             empresa_limpia = "Empresa"
         id_part = f"-{id_eq}" if id_eq else ""
-        nombre_adj = f"{clean_folio}-{empresa_limpia}{id_part}-{srv}.pdf"
+        nombre_adj = f"{sanitizar_folio_archivo(clean_folio)}-{empresa_limpia}{id_part}-{srv}.pdf"
         nombre_adj = re.sub(r'[\\/*?:"<>|]', '_', nombre_adj)
 
         destinatario_to = str(correo_dest or "").strip()
@@ -8629,7 +8609,7 @@ class DashboardWidget(QWidget):
                     import tempfile
                     temp_dir = _os.path.join(tempfile.gettempdir(), "Pesa_PDFs")
                     _os.makedirs(temp_dir, exist_ok=True)
-                    temp_pdf = _os.path.join(temp_dir, f"{clean_folio}.pdf")
+                    temp_pdf = _os.path.join(temp_dir, f"{sanitizar_folio_archivo(clean_folio)}.pdf")
                     temp_tmp = temp_pdf + ".tmp"
                     with open(temp_tmp, "wb") as f_out:
                         f_out.write(base64.b64decode(pdf_b64))
@@ -8643,10 +8623,11 @@ class DashboardWidget(QWidget):
             import tempfile
             import time as _time
             ts_bust = int(_time.time() * 1000)
+            q_fol = quote(clean_folio, safe="")
             render_paths = [
-                f"/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
-                f"/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
-                f"/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
+                f"/api/v1/ordenes/{q_fol}/download-pdf?t={ts_bust}",
+                f"/api/v1/ordenes/{q_fol}/pdf?t={ts_bust}",
+                f"/api/v1/os/{q_fol}/pdf?t={ts_bust}",
             ]
             for render_path in render_paths:
                 try:
@@ -8664,7 +8645,7 @@ class DashboardWidget(QWidget):
                     if resp.status_code == 200 and len(content) > 500 and (content.startswith(b"%PDF") or b"%PDF" in content[:1024]):
                         temp_dir = _os.path.join(tempfile.gettempdir(), "Pesa_PDFs")
                         _os.makedirs(temp_dir, exist_ok=True)
-                        temp_pdf = _os.path.join(temp_dir, f"{clean_folio}.pdf")
+                        temp_pdf = _os.path.join(temp_dir, f"{sanitizar_folio_archivo(clean_folio)}.pdf")
                         temp_tmp = temp_pdf + ".tmp"
                         with open(temp_tmp, "wb") as f_out:
                             f_out.write(content)
@@ -9316,7 +9297,7 @@ class DashboardWidget(QWidget):
             r"C:\PesaServidorCentral\PDF_OS",
             _os.path.join(_os.path.expanduser('~'), 'PesaServidorLocal', 'PDF_OS'),
         ]:
-            cand = Path(search_dir) / f"{clean_folio}.pdf"
+            cand = Path(search_dir) / f"{sanitizar_folio_archivo(clean_folio)}.pdf"
             if cand.exists() and cand.stat().st_size > 0:
                 try:
                     with open(cand, "rb") as f:
@@ -9352,7 +9333,7 @@ class DashboardWidget(QWidget):
         # 3. HTTP GET desde Render API (pool persistente)
         try:
             from services.http_client import http_request
-            render_url = f"https://pesa-api-za9i.onrender.com/api/v1/os/{clean_folio}/pdf"
+            render_url = f"https://pesa-api-za9i.onrender.com/api/v1/os/{quote(clean_folio, safe='')}/pdf"
             status, _hdrs, raw = http_request("GET", render_url, headers={"User-Agent": "PesaDesktop/1.0"}, timeout=12.0)
             if status == 200 and len(raw) > 100:
                 return raw
@@ -9491,7 +9472,7 @@ class DashboardWidget(QWidget):
                     id_row_r = str(row_r[26] or "").strip() if row_r and len(row_r) > 26 else ""
                     cca_r = str(row_r[28] or "").strip() if row_r and len(row_r) > 28 else ""
                     id_ind = id_row_r or self._get_id_indicador_for_os(os_id, folio)
-                    raw_tmp = _os.path.join(temp_dir, f"_raw_{idx}_{folio}.pdf")
+                    raw_tmp = _os.path.join(temp_dir, f"_raw_{idx}_{sanitizar_folio_archivo(folio)}.pdf")
                     with open(raw_tmp, "wb") as f_out:
                         f_out.write(pdf_bytes)
 
@@ -9802,8 +9783,9 @@ class DashboardWidget(QWidget):
             pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS",
         ]
         for folio in folios:
+            safe_fol = sanitizar_folio_archivo(folio)
             for pdf_dir in _PDF_DIRS:
-                pdf_path = pdf_dir / f"{folio}.pdf"
+                pdf_path = pdf_dir / f"{safe_fol}.pdf"
                 try:
                     if pdf_path.exists():
                         pdf_path.unlink()
@@ -9949,7 +9931,7 @@ class DashboardWidget(QWidget):
             # Notificar al endpoint de auditoría de Render
             try:
                 from services.http_client import http_request
-                url = f"https://pesa-api-za9i.onrender.com/api/v1/os/{clean_folio}/auditar"
+                url = f"https://pesa-api-za9i.onrender.com/api/v1/os/{quote(clean_folio, safe='')}/auditar"
                 http_request(
                     "POST",
                     url,
@@ -10021,7 +10003,8 @@ class DashboardWidget(QWidget):
         # Directorio temporal especificado: %TEMP%/Pesa_PDFs
         temp_dir = pathlib.Path(tempfile.gettempdir()) / "Pesa_PDFs"
         temp_dir.mkdir(parents=True, exist_ok=True)
-        target_path = temp_dir / f"{clean_folio}.pdf"
+        safe_cf = sanitizar_folio_archivo(clean_folio)
+        target_path = temp_dir / f"{safe_cf}.pdf"
 
         from services.api_client import api_client
         use_api_only = api_client.should_use_api()
@@ -10065,11 +10048,12 @@ class DashboardWidget(QWidget):
         # 2. Estrategia: Descarga HTTP GET autenticada desde la API de Render sin caché (tls certifi)
         import time as _time
         ts_bust = int(_time.time() * 1000)
+        q_fol = quote(clean_folio, safe="")
         render_paths = [
-            f"/api/v1/ordenes/{clean_folio}/download-pdf?t={ts_bust}",
-            f"/api/v1/os/{clean_folio}/pdf?t={ts_bust}",
-            f"/api/v1/ordenes/{clean_folio}/pdf?t={ts_bust}",
-            f"/api/v1/os/{clean_folio}/download-pdf?t={ts_bust}",
+            f"/api/v1/ordenes/{q_fol}/download-pdf?t={ts_bust}",
+            f"/api/v1/os/{q_fol}/pdf?t={ts_bust}",
+            f"/api/v1/ordenes/{q_fol}/pdf?t={ts_bust}",
+            f"/api/v1/os/{q_fol}/download-pdf?t={ts_bust}",
         ]
         for r_path in render_paths:
             try:
@@ -10132,7 +10116,7 @@ class DashboardWidget(QWidget):
             pathlib.Path(tempfile.gettempdir()) / "Pesa_PDFs",
         ]
         for pdir in _pdf_dirs:
-            cand = pdir / f"{clean_folio}.pdf"
+            cand = pdir / f"{safe_cf}.pdf"
             if cand.exists() and cand.stat().st_size > 500:
                 logger.info("PDF encontrado en disco local: %s", cand)
                 _open_file(str(cand))
@@ -10291,9 +10275,10 @@ class DashboardWidget(QWidget):
         else:
             try:
                 import pathlib
+                safe_fol = sanitizar_folio_archivo(folio)
                 candidates = [
-                    pathlib.Path(r"C:\PesaServidorCentral\PDF_OS") / f"{folio}.pdf",
-                    pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS" / f"{folio}.pdf",
+                    pathlib.Path(r"C:\PesaServidorCentral\PDF_OS") / f"{safe_fol}.pdf",
+                    pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS" / f"{safe_fol}.pdf",
                 ]
                 pdf_path = next((p for p in candidates if p.exists()), None)
                 if pdf_path:

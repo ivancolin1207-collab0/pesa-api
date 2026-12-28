@@ -98,7 +98,8 @@ def _abrir_pdf_historial(item: dict[str, Any], parent: Optional[QWidget] = None)
             if pdf_bytes and pdf_bytes.startswith(b"%PDF"):
                 tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
                 tmp_dir.mkdir(parents=True, exist_ok=True)
-                out_file = tmp_dir / f"{folio}.pdf"
+                from services.folio_2027_service import sanitizar_folio_archivo
+                out_file = tmp_dir / f"{sanitizar_folio_archivo(folio)}.pdf"
                 out_file.write_bytes(pdf_bytes)
                 target = str(out_file)
         except Exception as exc:

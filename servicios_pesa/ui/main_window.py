@@ -903,6 +903,8 @@ class MainWindow(QMainWindow):
     - Monitor de conexión BD cada 30s
     """
 
+    factura_actualizada = pyqtSignal(dict)
+
     def __init__(self, restored_session: Optional[dict] = None) -> None:
         t0 = time.perf_counter()
         super().__init__()
@@ -1906,7 +1908,12 @@ class MainWindow(QMainWindow):
                     logger.warning("Intento no autorizado de abrir Dashboard Vendedores.")
                     return None
                 from ui.tabs.dashboard_vendedores_tab import DashboardVendedoresTab
-                return DashboardVendedoresTab()
+                w = DashboardVendedoresTab()
+                if hasattr(w, "factura_actualizada"):
+                    w.factura_actualizada.connect(
+                        lambda info: self._broadcast_factura_actualizada(info, source="dashboard_vendedores")
+                    )
+                return w
 
             elif key == "mi_firma":
                 from ui.tabs.mi_firma_tab import MiFirmaTab
@@ -2015,6 +2022,8 @@ class MainWindow(QMainWindow):
                     w.goto_escaneos.connect(self._on_goto_escaneos)
                 if hasattr(w, "descarga_registrada"):
                     w.descarga_registrada.connect(lambda info: self._broadcast_descarga_registrada(info, source="control_recepcion"))
+                if hasattr(w, "factura_actualizada"):
+                    w.factura_actualizada.connect(lambda info: self._broadcast_factura_actualizada(info, source="control_recepcion"))
                 return w
 
             elif key == "recepcion_os":
@@ -2181,6 +2190,31 @@ class MainWindow(QMainWindow):
                     page.notificar_descarga_externa(info)
                 except Exception as exc_bc:
                     logger.debug("Sync descarga_registrada(%s) omitido: %s", key, exc_bc)
+
+    def _broadcast_factura_actualizada(self, info: dict, *, source: str = "") -> None:
+        """Sincroniza actualizaciones de Factura entre Dashboard Vendedores y Control de Recepción."""
+        payload = dict(info or {}) if isinstance(info, dict) else {}
+        try:
+            self.factura_actualizada.emit(payload)
+        except Exception:
+            pass
+        if source != "dashboard_vendedores":
+            try:
+                from ui.tabs.dashboard_vendedores_tab import _VEND_SWR_CACHE
+                _VEND_SWR_CACHE.clear()
+            except Exception:
+                pass
+        if not hasattr(self, "_pages"):
+            return
+        for key in ("control_recepcion", "dashboard_vendedores", "dashboard", "buscar_os"):
+            if key == source:
+                continue
+            page = self._pages.get(key)
+            if page is not None and hasattr(page, "notificar_factura_externa"):
+                try:
+                    page.notificar_factura_externa(payload)
+                except Exception as exc_fc:
+                    logger.debug("Sync factura_actualizada(%s) omitido: %s", key, exc_fc)
 
     def ir_a_informe_ajuste(self, folio_os: str) -> None:
         self._navigate("informes_ajuste")

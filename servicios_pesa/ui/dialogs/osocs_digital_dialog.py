@@ -615,7 +615,8 @@ class OsocsDigitalDialog(QDialog):
             payload = self._build_payload(preview_sin_firma=True)
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            out_p = str(tmp_dir / f"{self._folio}_PREVIEW_SIN_FIRMA.pdf")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            out_p = str(tmp_dir / f"{sanitizar_folio_archivo(self._folio)}_PREVIEW_SIN_FIRMA.pdf")
             from services.osocs_pdf_generator import osocs_pdf_generator
             res = osocs_pdf_generator.generate(payload, output_path=out_p, force=True, digital=True, modo_preview_sin_firma=True)
             if res and Path(res).exists():
@@ -703,8 +704,10 @@ class OsocsDigitalDialog(QDialog):
         try:
             from services.api_client import api_client
             if api_client.should_use_api() and pdf_b64:
+                from urllib.parse import quote
+                q_fol = quote(str(self._folio or "").strip(), safe="")
                 api_client.post(
-                    f"/api/v1/ordenes/{self._folio}/upload-pdf",
+                    f"/api/v1/ordenes/{q_fol}/upload-pdf",
                     json_body={"folio_os": self._folio, "pdf_base64": pdf_b64, "data": payload},
                     timeout=(10.0, 45.0),
                 )

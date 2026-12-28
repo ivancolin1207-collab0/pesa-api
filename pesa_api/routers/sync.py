@@ -38,6 +38,10 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from services.folio_2027_service import (  # noqa: E402
+    normalizar_folio_param,
+    sanitizar_folio_archivo,
+)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -965,9 +969,17 @@ async def sync_pull(
                     d.get("has_pdf_db") or
                     (d.get("pdf_b64") and len(str(d["pdf_b64"]).strip()) > 100)
                 )
+                _folio_fs_chk = sanitizar_folio_archivo(folio)
                 has_pdf_binary = bool(
                     _tiene_pdf_bd or
-                    (not _es_abierta and folio and os.path.exists(os.path.join(upload_dir, f"{folio}.pdf")))
+                    (
+                        not _es_abierta
+                        and folio
+                        and (
+                            os.path.exists(os.path.join(upload_dir, f"{_folio_fs_chk}.pdf"))
+                            or os.path.exists(os.path.join(upload_dir, f"{folio}.pdf"))
+                        )
+                    )
                 )
 
                 # Comprobar si cuenta con captura finalizada (firmas, dictamen, pruebas metrologicas, o datos tecnicos)
@@ -2132,7 +2144,7 @@ async def sync_push(
                 import base64
                 upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
                 os.makedirs(upload_dir, exist_ok=True)
-                p_filename = f"{payload.folio_os}.pdf"
+                p_filename = f"{sanitizar_folio_archivo(payload.folio_os) or 'ORDEN'}.pdf"
                 p_filepath = os.path.join(upload_dir, p_filename)
                 p_tmp = p_filepath + ".tmp"
                 p_bytes = base64.b64decode(pdf_b64_eff)
@@ -2343,7 +2355,7 @@ async def _upsert_pruebas(db, os_id: int, payload: PushPayload) -> None:
 
 
 @router.post(
-    "/firmas/{folio_os}",
+    "/firmas/{folio_os:path}",
     summary = "Subir firmas digitales PNG base64 de una OS",
 )
 async def upload_firmas(
@@ -2360,6 +2372,7 @@ async def upload_firmas(
     Al recibir las firmas, el estado de la OS avanza automáticamente a FIRMADA.
     """
     try:
+        folio_os = normalizar_folio_param(folio_os)
         id_tecnico = current_user.get("id_tecnico")
 
         row = await db.fetchrow(
@@ -2559,8 +2572,8 @@ async def folio_lock(
     return FolioLockResponse(folio=folio, tipo=tipo)
 
 
-@router.patch("/{folio_os}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma (alias)")
-@router.post("/{folio_os}/pendiente-firma", include_in_schema=False)
+@router.patch("/{folio_os:path}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma (alias)")
+@router.post("/{folio_os:path}/pendiente-firma", include_in_schema=False)
 async def sync_pendiente_firma_alias(
     folio_os: str,
     body: Optional[dict] = None,
@@ -2569,11 +2582,11 @@ async def sync_pendiente_firma_alias(
 ):
     from pesa_api.routers.catalogos import PendienteFirmaBody, ejecutar_pendiente_firma
     parsed = PendienteFirmaBody(**(body or {}))
-    return await ejecutar_pendiente_firma(folio_os, parsed, db, current_user)
+    return await ejecutar_pendiente_firma(normalizar_folio_param(folio_os), parsed, db, current_user)
 
 
-@router.patch("/{folio_os}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (alias Admin)")
-@router.post("/{folio_os}/asignar-firma", include_in_schema=False)
+@router.patch("/{folio_os:path}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (alias Admin)")
+@router.post("/{folio_os:path}/asignar-firma", include_in_schema=False)
 async def sync_asignar_firma_alias(
     folio_os: str,
     body: dict,
@@ -2582,7 +2595,7 @@ async def sync_asignar_firma_alias(
 ):
     from pesa_api.routers.catalogos import AsignarFirmaBody, ejecutar_asignar_firma_orden
     parsed = AsignarFirmaBody(**body)
-    return await ejecutar_asignar_firma_orden(folio_os, parsed, db, current_user)
+    return await ejecutar_asignar_firma_orden(normalizar_folio_param(folio_os), parsed, db, current_user)
 
 
 @router.get("/equipos", summary="Sincronización ligera del catálogo autónomo de básculas y su historial (Offline-First)")

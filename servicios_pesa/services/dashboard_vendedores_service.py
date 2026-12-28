@@ -21,12 +21,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping, Optional
 
 from services.control_recepcion_service import (
+    DDL_CONTROL_RECEPCION_PG,
     _norm_txt,
     calcular_resumen_fechas,
     es_admin,
     es_logistica,
     es_recepcion,
     normalizar_criterio_fecha,
+    normalizar_factura_estatus,
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
@@ -545,6 +547,8 @@ def construir_dashboard_vendedores_payload(
         cca_val = extraer_cca_anotado({**dict(r), **dt})
 
         lid = str(r.get("id_lote") or "").strip()
+        if lid.lower() in ("none", "null", "0"):
+            lid = ""
         raw_fac = recep_by_key.get(lid.upper()) if lid else ""
         if not raw_fac:
             raw_fac = recep_by_key.get(fol.upper()) or ""
@@ -1417,4 +1421,84 @@ def reasignar_vendedor_pg(
         "vendedor_solicitante": vendedor_norm,
         "folios_actualizados": updated,
         "total_actualizados": len(updated),
+    }
+
+
+def actualizar_factura_vendedores_pg(
+    conn: Any,
+    *,
+    folios: Iterable[str],
+    factura: Optional[str],
+    updated_by: str,
+    grupo_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Actualiza el número/estatus de factura en `control_recepcion` para 1 folio
+    o lote completo desde Dashboard Vendedores (sincronizado 1:1 con Control de Recepción).
+    Conserva intactas firmas, PDFs, lecturas y demás campos de control_recepcion (NEVER-WIPE).
+    """
+    _asegurar_schema_pg_sync(conn)
+    clean_folios = [str(f or "").strip().upper() for f in (folios or []) if str(f or "").strip()]
+    gkey_in = str(grupo_key or "").strip()
+    if not clean_folios and not gkey_in:
+        raise ValueError("Debes indicar al menos un folio o grupo_key para actualizar la factura.")
+
+    factura_norm = normalizar_factura_estatus(factura)
+    facturada = factura_norm.upper() not in ("PENDIENTE", "N/A")
+    now_mx = now_mexico_naive()
+    actor = str(updated_by or "Administrador").strip() or "Administrador"
+
+    target_keys: list[str] = []
+    if gkey_in:
+        target_keys.append(gkey_in)
+
+    with conn.cursor() as cur:
+        cur.execute(DDL_CONTROL_RECEPCION_PG)
+        if clean_folios:
+            cur.execute(
+                """
+                SELECT folio_os, id_lote
+                FROM ordenes_servicio
+                WHERE UPPER(TRIM(folio_os)) = ANY(%s)
+                """,
+                (clean_folios,),
+            )
+            for row in cur.fetchall() or []:
+                f_os = str(row[0] or "").strip()
+                lid = str(row[1] or "").strip()
+                if lid.lower() in ("none", "null", "0"):
+                    lid = ""
+                gk = lid or f_os
+                if gk and gk not in target_keys:
+                    target_keys.append(gk)
+        if not target_keys:
+            for f in (folios or []):
+                s = str(f or "").strip()
+                if s and s not in target_keys:
+                    target_keys.append(s)
+
+        for gk in target_keys:
+            cur.execute(
+                """
+                INSERT INTO control_recepcion (
+                    grupo_key, factura_estatus, updated_at, updated_by
+                ) VALUES (%s, %s, %s, %s)
+                ON CONFLICT (grupo_key) DO UPDATE SET
+                    factura_estatus = EXCLUDED.factura_estatus,
+                    updated_at      = EXCLUDED.updated_at,
+                    updated_by      = EXCLUDED.updated_by
+                """,
+                (gk, factura_norm, now_mx, actor),
+            )
+    conn.commit()
+    return {
+        "ok": True,
+        "grupo_keys": target_keys,
+        "grupo_key": target_keys[0] if target_keys else "",
+        "folios": [str(f or "").strip() for f in (folios or []) if str(f or "").strip()],
+        "factura": "Pendiente" if factura_norm.upper() == "PENDIENTE" else factura_norm,
+        "factura_estatus": factura_norm,
+        "facturada": facturada,
+        "updated_at": now_mx.isoformat(timespec="seconds"),
+        "updated_by": actor,
     }

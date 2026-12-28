@@ -1045,13 +1045,19 @@ def _candidatos_pdf_disco(r, folio: str) -> List[str]:
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     folio_l = (folio or "").strip().lower()
-    if folio_l and os.path.isdir(upload_dir):
+    from services.folio_2027_service import sanitizar_folio_archivo
+    folio_fs_l = sanitizar_folio_archivo(folio).lower()
+    prefixes_l = [p for p in dict.fromkeys((folio_fs_l, folio_l)) if p]
+    if prefixes_l and os.path.isdir(upload_dir):
         try:
             for nombre in os.listdir(upload_dir):
                 n_l = nombre.lower()
-                if not n_l.endswith(".pdf") or not n_l.startswith(folio_l):
+                if not n_l.endswith(".pdf"):
                     continue
-                resto = n_l[len(folio_l):]
+                matched_pref = next((p for p in prefixes_l if n_l.startswith(p)), None)
+                if not matched_pref:
+                    continue
+                resto = n_l[len(matched_pref):]
                 # Evitar que 'RMA-26-64' coincida con 'RMA-26-640'
                 if resto and resto[0] not in "._- (":
                     continue
@@ -1154,9 +1160,10 @@ def _unir_folios(folios: List[str]) -> str:
 def limpiar_texto(c) -> str:
     if not c or str(c).lower() in ["none", "null", "--"]:
         return ""
-    s = re.sub(r'[\\/*?:"<>|]', "", str(c))
+    s = re.sub(r'[\\/*?:"<>|]', "_", str(c))
+    s = re.sub(r"_+", "_", s)
     s = s.replace("'", "").replace('"', "").replace(".", "")
-    return re.sub(r"\s+", " ", s).strip(" -")
+    return re.sub(r"\s+", " ", s).strip(" -_")
 
 
 def sanear_nombre_cliente(cliente: str) -> str:
@@ -1335,7 +1342,8 @@ def _consolidar_orden_correo(orden_row: Dict[str, Any], content_pdf: Optional[by
 
 def construir_nombre_pdf(folio: str, cliente: str = "", id_equipo: str = "", servicio: str = "") -> str:
     """Construye la nomenclatura formal obligatoria: {FOLIO}-{EMPRESA}-{ID}-{SERVICIO}.pdf"""
-    f_limpio = limpiar_texto(folio)
+    from services.folio_2027_service import sanitizar_folio_archivo
+    f_limpio = sanitizar_folio_archivo(folio) or limpiar_texto(folio)
     c_limpio = sanear_nombre_cliente(cliente)
     if not c_limpio or c_limpio.lower() in ["cliente", "none", "null", "empresa"]:
         c_limpio = "Pilgrims Pride" if ("pilgrim" in str(cliente).lower() or "696" in folio or "706" in folio) else "Empresa"

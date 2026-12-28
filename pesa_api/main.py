@@ -266,6 +266,12 @@ async def lifespan(app: FastAPI):
                 logger.warning("[STARTUP] No se pudo inicializar Vendedores Solicitantes: %s", exc_vend)
 
             try:
+                from services.folio_2027_service import DDL_SECUENCIAS_FOLIOS_PG
+                await conn.execute(DDL_SECUENCIAS_FOLIOS_PG)
+            except Exception as exc_f27:
+                logger.warning("[STARTUP] No se pudo inicializar secuencias_folios: %s", exc_f27)
+
+            try:
                 from pesa_api.core.data_safety import ensure_ordenes_respaldo_firmas
                 await ensure_ordenes_respaldo_firmas(conn)
             except Exception as exc_boveda:

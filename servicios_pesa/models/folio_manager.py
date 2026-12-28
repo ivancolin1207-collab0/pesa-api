@@ -122,15 +122,27 @@ class FolioManager:
     @staticmethod
     def parse_folio(folio: str) -> dict:
         """
-        Descompone un folio en sus partes.
+        Descompone un folio en sus partes (clásico o 2027 dual OS-27-001/01).
 
         Args:
-            folio: Ej. 'OS-26-443'
+            folio: Ej. 'OS-26-443', 'OS-27-001/01', 'ENT-OS-27-001/01'
 
         Returns:
-            {'tipo': 'OS', 'anio_corto': '26', 'consecutivo': 443}
+            {'tipo': 'OS', 'anio_corto': '27', 'consecutivo': 1, 'individual': 1, 'lote': 1}
         """
-        parts = folio.split("-")
+        from services.folio_2027_service import parsear_folio_anual
+        parsed = parsear_folio_anual(folio)
+        if parsed:
+            return {
+                "tipo": parsed["tipo"],
+                "anio_corto": parsed["anio2"],
+                "consecutivo": int(parsed["individual"]),
+                "lote": int(parsed["lote"]),
+                "individual": int(parsed["individual"]),
+                "is_dual": bool(parsed["is_dual"]),
+                "es_entrenamiento": bool(parsed["es_entrenamiento"]),
+            }
+        parts = str(folio or "").split("-")
         if len(parts) != 3:
             raise ValueError(f"Formato de folio inválido: '{folio}'")
         return {

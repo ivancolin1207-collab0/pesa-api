@@ -72,6 +72,7 @@ from services.control_recepcion_service import (
     formatear_fecha_hora_corta_es,
     now_mexico_naive,
 )
+from services.folio_2027_service import sanitizar_folio_archivo
 
 logger = logging.getLogger(__name__)
 
@@ -2573,6 +2574,7 @@ class ControlRecepcionTab(QWidget):
 
     goto_escaneos = pyqtSignal(str)
     descarga_registrada = pyqtSignal(dict)
+    factura_actualizada = pyqtSignal(dict)
 
     PAGE_SIZE = 35
 
@@ -4479,6 +4481,50 @@ class ControlRecepcionTab(QWidget):
         if touched:
             self._apply_local_filters(preserve_page=True)
 
+    def notificar_factura_externa(self, info: dict[str, Any]) -> None:
+        """Sincroniza actualizaciones de factura realizadas desde Dashboard Vendedores."""
+        if not isinstance(info, dict):
+            return
+        folios_up = {str(f or "").strip().upper() for f in (info.get("folios") or []) if str(f or "").strip()}
+        gkey_target = str(info.get("grupo_key") or "").strip().upper()
+        if not folios_up and not gkey_target:
+            return
+        fac_raw = str(info.get("factura") or "").strip()
+        if not fac_raw or fac_raw.upper() == "PENDIENTE":
+            fac_val = "PENDIENTE"
+            fac_pend = True
+        else:
+            fac_val = fac_raw
+            fac_pend = False
+
+        seen_objs: set[int] = set()
+        touched = False
+        for row_dict in (self._all_filas + self._filtered_filas):
+            if not isinstance(row_dict, dict) or id(row_dict) in seen_objs:
+                continue
+            fls = {str(x).strip().upper() for x in (row_dict.get("folios_lista") or []) if str(x).strip()}
+            dets = {
+                str(d.get("folio") or "").strip().upper()
+                for d in (row_dict.get("folios_detalle") or [])
+                if isinstance(d, dict) and str(d.get("folio") or "").strip()
+            }
+            gkey_row = str(row_dict.get("grupo_key") or "").strip().upper()
+            if (fls & folios_up) or (dets & folios_up) or (gkey_target and gkey_row == gkey_target):
+                seen_objs.add(id(row_dict))
+                row_dict["factura"] = fac_val
+                row_dict["factura_pendiente"] = fac_pend
+                touched = True
+
+        self._swr_cache.clear()
+        self._last_cache_key = None
+        self._fact_swr_cache.clear()
+        kpis_act = calcular_kpis_control_recepcion(self._all_filas)
+        self._update_kpis(kpis_act)
+        if touched:
+            self._apply_local_filters(preserve_page=True)
+        if getattr(self, "_active_view", "") == "facturas":
+            self.refresh_facturas(page=self._fact_page, force_network=True)
+
     def _on_descarga_trace_updated(
         self,
         fila: dict[str, Any],
@@ -4535,12 +4581,14 @@ class ControlRecepcionTab(QWidget):
         gkey = str(fila.get("grupo_key") or "").strip()
         user_name = self._current_user_name()
         cert_changed = "certificado_bs" in updates
+        factura_changed = "factura_estatus" in updates
 
         # Actualización optimista inmediata en memoria (respuesta instantánea en UI)
-        if "factura_estatus" in updates:
+        if factura_changed:
             val = str(updates["factura_estatus"]).strip() or "PENDIENTE"
             fila["factura"] = val
             fila["factura_pendiente"] = val.upper() == "PENDIENTE"
+            self._fact_swr_cache.clear()
         if cert_changed:
             val = str(updates["certificado_bs"]).strip() or ("PENDIENTE" if fila.get("certificado_bs_aplica") else "N/A")
             fila["certificado_bs"] = val
@@ -4557,7 +4605,7 @@ class ControlRecepcionTab(QWidget):
             fila["notas_recepcion"] = str(updates["notas_recepcion"] or "")
 
         kpis_act = calcular_kpis_control_recepcion(self._all_filas)
-        if not cert_changed and self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
+        if not (cert_changed or factura_changed) and self._last_cache_key in self._swr_cache and isinstance(self._swr_cache[self._last_cache_key], dict):
             self._swr_cache[self._last_cache_key]["filas"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["items"] = list(self._all_filas)
             self._swr_cache[self._last_cache_key]["kpis"] = dict(kpis_act)
@@ -4567,10 +4615,31 @@ class ControlRecepcionTab(QWidget):
 
         task = _PatchControlTask(gkey, updates, user_name)
 
-        def _on_patch_done(_res, k=gkey, inv_swr=cert_changed):
+        def _on_patch_done(
+            _res,
+            k=gkey,
+            inv_swr=(cert_changed or factura_changed),
+            f_chg=factura_changed,
+            fls=list(fila.get("folios_lista") or []),
+            fac_now=str(fila.get("factura") or "PENDIENTE"),
+            fac_pend=bool(fila.get("factura_pendiente")),
+        ):
             if inv_swr:
                 self._swr_cache.clear()
+                self._fact_swr_cache.clear()
             self._lbl_status.setText(f"Guardado ({k})")
+            if f_chg:
+                try:
+                    self.factura_actualizada.emit({
+                        "grupo_key": k,
+                        "folios": fls,
+                        "factura": fac_now,
+                        "facturada": not fac_pend and fac_now.upper() != "PENDIENTE",
+                    })
+                except Exception:
+                    pass
+                if self._active_view == "facturas":
+                    self.refresh_facturas(page=self._fact_page, force_network=True)
 
         task.signals.finished.connect(_on_patch_done)
         task.signals.error.connect(self._on_patch_err)
@@ -5577,7 +5646,9 @@ class ControlRecepcionTab(QWidget):
         folio = str(det.get("folio") or "").strip()
         if not folio:
             return
-        sug_name = str(det.get("nombre_archivo_sugerido") or "").strip() or f"{folio}.pdf"
+        safe_fol = sanitizar_folio_archivo(folio)
+        sug_raw = str(det.get("nombre_archivo_sugerido") or "").strip() or f"{safe_fol}.pdf"
+        sug_name = sanitizar_folio_archivo(sug_raw) or f"{safe_fol}.pdf"
         if not sug_name.lower().endswith(".pdf"):
             sug_name += ".pdf"
         dest_path, _ = QFileDialog.getSaveFileName(
@@ -5628,14 +5699,15 @@ class ControlRecepcionTab(QWidget):
         )
 
         def _ok(res: dict[str, Any], fol=folio):
-            fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_FACT_{fol}_", suffix=".pdf")
+            safe_fol = sanitizar_folio_archivo(fol)
+            fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_FACT_{safe_fol}_", suffix=".pdf")
             os.close(fd)
             Path(tmp_path).write_bytes(res["bytes"])
             QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
             meta = dict(res.get("meta") or {})
             dl_at = str(meta.get("descargado_at") or now_mexico_naive().strftime("%Y-%m-%d %H:%M"))
             dl_por = str(meta.get("descargado_por") or self._current_user_name())
-            self._lbl_status.setText(f"Abierto {fol}.pdf")
+            self._lbl_status.setText(f"Abierto PDF: {fol}")
             self._mark_fact_download(folios=[fol], descargado_at=dl_at, descargado_por=dl_por)
 
         task.signals.finished.connect(_ok)

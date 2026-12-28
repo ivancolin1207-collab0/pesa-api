@@ -74,10 +74,12 @@ class ScannerService:
 
         # 2. En modo API Render, subir archivo directamente via multipart/form-data
         from services.api_client import api_client
+        from services.folio_2027_service import sanitizar_folio_archivo
+        folio_fs = sanitizar_folio_archivo(folio_os) or "ORDEN"
         if api_client.should_use_api():
             md5 = self._calculate_md5(source)
             tamano = source.stat().st_size
-            nombre_destino = f"{folio_os}-ESCANEADO{ext}"
+            nombre_destino = f"{folio_fs}-ESCANEADO{ext}"
             raw_bytes = source.read_bytes()
             resp = api_client.post(
                 f"/api/ordenes/{int(os_id or 0)}/adjunto",
@@ -104,7 +106,7 @@ class ScannerService:
             }
 
         # 2. Construir nombre y ruta de destino
-        nombre_destino = f"{folio_os}-ESCANEADO{ext}"
+        nombre_destino = f"{folio_fs}-ESCANEADO{ext}"
         dest_dir = self._ensure_dest_dir()
         dest_path = dest_dir / nombre_destino
 

@@ -935,7 +935,8 @@ def regenerar_pdf_en_memoria_solo_lectura(
         merged["modalidad"] = "Digital"
 
     with tempfile.TemporaryDirectory(prefix="pesa_ro_pdf_") as tmpdir:
-        out_path = os.path.join(tmpdir, f"{folio}.pdf")
+        from services.folio_2027_service import sanitizar_folio_archivo
+        out_path = os.path.join(tmpdir, f"{sanitizar_folio_archivo(folio) or 'OS-SIN-FOLIO'}.pdf")
         try:
             gen_path: Optional[str] = None
             if folio_base.startswith("LP-"):

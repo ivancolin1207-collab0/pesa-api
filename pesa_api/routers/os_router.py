@@ -27,6 +27,10 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from services.folio_2027_service import (  # noqa: E402
+    normalizar_folio_param,
+    sanitizar_folio_archivo,
+)
 from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 
 from fastapi import APIRouter, Depends, HTTPException, Query, File, Form, UploadFile, Request, status
@@ -275,56 +279,8 @@ async def list_os(
     return [dict(r) for r in rows]
 
 
-@router.get(
-    "/{folio_os}",
-    summary = "Obtener OS completa por folio",
-)
-@_safe_endpoint("OS GET")
-async def get_os(
-    folio_os:     str,
-    db            = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
-):
-    """Retorna todos los datos de una OS, con control de acceso por rol."""
-    try:
-        row = await db.fetchrow(
-            "SELECT * FROM v_ordenes_servicio WHERE folio_os = $1", folio_os
-        )
-    except Exception as e_view:
-        # La vista no existe en todas las instalaciones (p. ej. Render):
-        # se consulta la tabla base con los JOINs mínimos.
-        logger.warning("[OS GET] v_ordenes_servicio no disponible (%s); usando tabla base", e_view)
-        row = await db.fetchrow(
-            """
-            SELECT os.*, cl.razon_social AS cliente_nombre,
-                   tc.nombre_completo AS tecnico_nombre
-            FROM ordenes_servicio os
-            LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
-            LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
-            WHERE os.folio_os = $1
-            """,
-            folio_os,
-        )
-    if row is None:
-        raise HTTPException(status_code=404, detail="OS no encontrada")
-
-    role_raw   = current_user.get("role", "")
-    norm_role  = _normalizar_rol(role_raw)
-    _ADMIN_ROLES = {"admin", "administrador", "superadmin", "direccion", "gerencia", "logistica", "recepcion"}
-    is_admin = norm_role in _ADMIN_ROLES or any(ar in norm_role for ar in {"admin", "superadmin", "gerencia"})
-
-    # Técnicos solo pueden ver sus propias OS o las asignadas para recabar firma
-    rd = dict(row)
-    if not is_admin:
-        mi_id_g = current_user.get("id_tecnico")
-        if rd.get("id_tecnico") != mi_id_g and rd.get("tecnico_recaba_firma_id") != mi_id_g:
-            raise HTTPException(status_code=403, detail="Acceso denegado a esta OS")
-
-    return rd
-
-
 @router.patch(
-    "/{folio_os}/estado",
+    "/{folio_os:path}/estado",
     summary = "Actualizar estado de una OS (solo admin/logistica)",
 )
 @_safe_endpoint("OS ESTADO")
@@ -338,6 +294,7 @@ async def update_estado(
     Permite a admin y logística cambiar el estado de una OS.
     Por ejemplo: FIRMADA → COMPLETADA, o cualquier OS → CANCELADA.
     """
+    folio_os = normalizar_folio_param(folio_os)
     _ESTADOS_VALIDOS = [
         "PROCESO", "CANCELADA", "ESCANEADA",
         "ASIGNADA", "EN_CAMPO", "SYNC_PENDIENTE", "PENDIENTE_FIRMA", "FIRMADA", "COMPLETADA",
@@ -373,11 +330,11 @@ async def update_estado(
 
 
 @router.get(
-    "/{folio_os}/pdf",
+    "/{folio_os:path}/pdf",
     summary = "Descargar PDF de una OS (si fue subido al servidor o guardado en BD)",
 )
 @router.get(
-    "/{folio_os}/download-pdf",
+    "/{folio_os:path}/download-pdf",
     summary = "Descargar PDF de una OS (alias download-pdf)",
 )
 @_safe_endpoint("PDF DOWNLOAD")
@@ -398,7 +355,7 @@ async def download_pdf(
     """
     if not isinstance(current_user, dict):
         current_user = None
-    clean_folio = folio_os.strip()
+    clean_folio = normalizar_folio_param(folio_os)
     row = None
     try:
         row = await db.fetchrow(
@@ -434,8 +391,10 @@ async def download_pdf(
         verificar_acceso_os(current_user, row_dict.get("id_tecnico"), row_dict.get("tecnico_recaba_firma_id"))
 
     actual_folio = row_dict.get("folio_os") or clean_folio
+    folio_fs = sanitizar_folio_archivo(actual_folio) or "ORDEN"
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
-    candidate  = Path(upload_dir) / f"{actual_folio}.pdf"
+    candidate  = Path(upload_dir) / f"{folio_fs}.pdf"
+    candidate_raw = Path(upload_dir) / f"{actual_folio}.pdf"
     pdf_ver    = str(row_dict.get("pdf_version") or 1)
     _no_cache  = {
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
@@ -461,7 +420,7 @@ async def download_pdf(
                     content=pdf_bytes,
                     media_type="application/pdf",
                     headers={
-                        "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                        "Content-Disposition": f'inline; filename="{folio_fs}.pdf"',
                         "X-PDF-Source": ("database" if src_lbl == "cached" else src_lbl),
                         **_no_cache,
                     },
@@ -487,7 +446,7 @@ async def download_pdf(
                     content=vault_bytes,
                     media_type="application/pdf",
                     headers={
-                        "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                        "Content-Disposition": f'inline; filename="{folio_fs}.pdf"',
                         "X-PDF-Source": ("vault" if src_lbl == "cached" else src_lbl),
                         **_no_cache,
                     },
@@ -537,6 +496,7 @@ async def download_pdf(
     for _disk_cand in (
         Path(bd_path) if bd_path else None,
         candidate,
+        candidate_raw if candidate_raw != candidate else None,
         (Path(upload_dir) / Path(pdf_url).name) if pdf_url.startswith("/uploads/") else None,
     ):
         if _disk_cand is not None and _disco_fresco(_disk_cand):
@@ -556,7 +516,7 @@ async def download_pdf(
                             content=_disk_res,
                             media_type="application/pdf",
                             headers={
-                                "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                                "Content-Disposition": f'inline; filename="{folio_fs}.pdf"',
                                 "X-PDF-Source": _disk_src,
                                 **_no_cache,
                             },
@@ -564,7 +524,7 @@ async def download_pdf(
             except Exception:
                 pass
             return FileResponse(path=str(_disk_cand), media_type="application/pdf",
-                                filename=f"{actual_folio}.pdf", headers=_no_cache)
+                                filename=f"{folio_fs}.pdf", headers=_no_cache)
 
     # Estrategia 4 (solo lectura en memoria): si el archivo efímero desapareció del disco
     # pero la orden ya estaba cerrada/firmada o tiene mediciones/bóveda, reconstruir sin mutar BD.
@@ -589,7 +549,7 @@ async def download_pdf(
                 content=regen_bytes,
                 media_type="application/pdf",
                 headers={
-                    "Content-Disposition": f'inline; filename="{actual_folio}.pdf"',
+                    "Content-Disposition": f'inline; filename="{folio_fs}.pdf"',
                     "X-PDF-Source": "regenerated-readonly",
                     **_no_cache,
                 },
@@ -603,7 +563,7 @@ async def download_pdf(
 
 
 @router.post(
-    "/{folio_os}/auditar",
+    "/{folio_os:path}/auditar",
     summary="Marcar orden como auditada/abierta por administracion (Doble check verde)",
 )
 @_safe_endpoint("OS AUDITAR")
@@ -616,7 +576,7 @@ async def auditar_orden_endpoint(
     Registra que un usuario del ERP en Windows abrió o confirmó la OS / PDF.
     Actualiza sync_check_status a 'AUDITADA_ADMIN' y fecha_apertura_admin = NOW().
     """
-    clean_folio = folio_os.strip()
+    clean_folio = normalizar_folio_param(folio_os)
     res = await db.execute(
         """
         UPDATE ordenes_servicio
@@ -758,7 +718,7 @@ async def _persistir_det_excentricidad_y_secciones(
 
 
 @router.post(
-    "/{folio_os}/upload-pdf",
+    "/{folio_os:path}/upload-pdf",
     summary="Subir PDF generado por la tablet a Render",
 )
 @_safe_endpoint("PDF UPLOAD")
@@ -823,7 +783,7 @@ async def upload_pdf_tablet_os(
     if not content:
         raise HTTPException(status_code=400, detail="No se proporcionó ningún archivo o base64 de PDF")
 
-    clean_folio = (folio_val or folio_os).strip()
+    clean_folio = normalizar_folio_param(folio_val or folio_os)
     row = await db.fetchrow(
         """
         SELECT id, folio_os, estado, id_tecnico, tecnico_recaba_firma_id,
@@ -883,7 +843,8 @@ async def upload_pdf_tablet_os(
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     os.makedirs(upload_dir, exist_ok=True)
-    filename = f"{actual_folio}.pdf"
+    folio_fs = sanitizar_folio_archivo(actual_folio) or "ORDEN"
+    filename = f"{folio_fs}.pdf"
     filepath = os.path.join(upload_dir, filename)
 
     tmp_filepath = f"{filepath}.tmp"
@@ -1230,7 +1191,7 @@ async def upload_pdf_tablet_os(
 
 
 @router.post(
-    "/{folio_os}/sync-data",
+    "/{folio_os:path}/sync-data",
     summary="Subir payload JSON con mediciones y firmas a Render",
 )
 @_safe_endpoint("SYNC DATA")
@@ -1240,7 +1201,7 @@ async def sync_data_os(
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    clean_folio = folio_os.strip()
+    clean_folio = normalizar_folio_param(folio_os)
     row = await db.fetchrow(
         """
         SELECT id, folio_os, id_tecnico, tecnico_recaba_firma_id,
@@ -1521,8 +1482,8 @@ async def sync_data_os(
     }
 
 
-@router.post("/{folio_os}/rehacer", summary="Reabrir orden cerrada/enviada para corrección e invalidar PDF anterior")
-@router.patch("/{folio_os}/rehacer", include_in_schema=False)
+@router.post("/{folio_os:path}/rehacer", summary="Reabrir orden cerrada/enviada para corrección e invalidar PDF anterior")
+@router.patch("/{folio_os:path}/rehacer", include_in_schema=False)
 @_safe_endpoint("REHACER OS")
 async def rehacer_os_endpoint(
     folio_os: str,
@@ -1530,11 +1491,11 @@ async def rehacer_os_endpoint(
     current_user: dict = Depends(get_current_user),
 ):
     from pesa_api.routers.catalogos import rehacer_orden
-    return await rehacer_orden(folio=folio_os, db=db, current_user=current_user)
+    return await rehacer_orden(folio=normalizar_folio_param(folio_os), db=db, current_user=current_user)
 
 
-@router.delete("/{folio_os}/toma", summary="Eliminar toma metrológica desde cero")
-@router.post("/{folio_os}/reset-toma", summary="Alias POST para reiniciar toma metrológica")
+@router.delete("/{folio_os:path}/toma", summary="Eliminar toma metrológica desde cero")
+@router.post("/{folio_os:path}/reset-toma", summary="Alias POST para reiniciar toma metrológica")
 @_safe_endpoint("RESET TOMA")
 async def reset_toma_endpoint(
     folio_os: str,
@@ -1542,13 +1503,13 @@ async def reset_toma_endpoint(
     current_user: dict = Depends(get_current_user),
 ):
     from pesa_api.routers.catalogos import reset_toma_orden
-    return await reset_toma_orden(folio=folio_os, db=db, current_user=current_user)
+    return await reset_toma_orden(folio=normalizar_folio_param(folio_os), db=db, current_user=current_user)
 
 
-@router.patch("/{folio_os}/cancelar", summary="Cancelar / descartar orden sobrante de un lote")
-@router.post("/{folio_os}/cancelar", include_in_schema=False)
-@router.patch("/{folio_os}/no-utilizada", summary="Marcar orden sobrante como no utilizada")
-@router.post("/{folio_os}/no-utilizada", include_in_schema=False)
+@router.patch("/{folio_os:path}/cancelar", summary="Cancelar / descartar orden sobrante de un lote")
+@router.post("/{folio_os:path}/cancelar", include_in_schema=False)
+@router.patch("/{folio_os:path}/no-utilizada", summary="Marcar orden sobrante como no utilizada")
+@router.post("/{folio_os:path}/no-utilizada", include_in_schema=False)
 @_safe_endpoint("CANCELAR OS")
 async def cancelar_os_alias(
     folio_os: str,
@@ -1558,11 +1519,11 @@ async def cancelar_os_alias(
 ):
     from pesa_api.routers.catalogos import CancelarOrdenBody, ejecutar_cancelar_orden
     parsed = CancelarOrdenBody(**body) if isinstance(body, dict) else None
-    return await ejecutar_cancelar_orden(folio_os, parsed, db, current_user)
+    return await ejecutar_cancelar_orden(normalizar_folio_param(folio_os), parsed, db, current_user)
 
 
-@router.patch("/{folio_os}/reactivar", summary="Reactivar orden cancelada (Solo Admin)")
-@router.post("/{folio_os}/reactivar", include_in_schema=False)
+@router.patch("/{folio_os:path}/reactivar", summary="Reactivar orden cancelada (Solo Admin)")
+@router.post("/{folio_os:path}/reactivar", include_in_schema=False)
 @_safe_endpoint("REACTIVAR OS")
 async def reactivar_os_alias(
     folio_os: str,
@@ -1570,11 +1531,11 @@ async def reactivar_os_alias(
     current_user: dict = Depends(get_current_user),
 ):
     from pesa_api.routers.catalogos import ejecutar_reactivar_orden
-    return await ejecutar_reactivar_orden(folio_os, db, current_user)
+    return await ejecutar_reactivar_orden(normalizar_folio_param(folio_os), db, current_user)
 
 
-@router.patch("/{folio_os}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma")
-@router.post("/{folio_os}/pendiente-firma", include_in_schema=False)
+@router.patch("/{folio_os:path}/pendiente-firma", summary="Guardar OS terminada como Pendiente de Firma")
+@router.post("/{folio_os:path}/pendiente-firma", include_in_schema=False)
 @_safe_endpoint("PENDIENTE FIRMA OS")
 async def pendiente_firma_os_alias(
     folio_os: str,
@@ -1583,11 +1544,11 @@ async def pendiente_firma_os_alias(
     current_user: dict = Depends(get_current_user),
 ):
     from pesa_api.routers.catalogos import PendienteFirmaBody, ejecutar_pendiente_firma
-    return await ejecutar_pendiente_firma(folio_os, PendienteFirmaBody(**(body or {})), db, current_user)
+    return await ejecutar_pendiente_firma(normalizar_folio_param(folio_os), PendienteFirmaBody(**(body or {})), db, current_user)
 
 
-@router.patch("/{folio_os}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (Admin)")
-@router.post("/{folio_os}/asignar-firma", include_in_schema=False)
+@router.patch("/{folio_os:path}/asignar-firma", summary="Asignar técnico para recabar firma sin cambiar responsable (Admin)")
+@router.post("/{folio_os:path}/asignar-firma", include_in_schema=False)
 @_safe_endpoint("ASIGNAR FIRMA OS")
 async def asignar_firma_os_alias(
     folio_os: str,
@@ -1596,10 +1557,10 @@ async def asignar_firma_os_alias(
     current_user: dict = Depends(require_roles("admin", "administrador", "superadmin", "jefe", "gerente", "logistica")),
 ):
     from pesa_api.routers.catalogos import AsignarFirmaBody, ejecutar_asignar_firma_orden
-    return await ejecutar_asignar_firma_orden(folio_os, AsignarFirmaBody(**body), db, current_user)
+    return await ejecutar_asignar_firma_orden(normalizar_folio_param(folio_os), AsignarFirmaBody(**body), db, current_user)
 
 
-@router.get("/{folio_os}/firma-tecnico", summary="Obtener firma del técnico responsable original bajo demanda")
+@router.get("/{folio_os:path}/firma-tecnico", summary="Obtener firma del técnico responsable original bajo demanda")
 @_safe_endpoint("FIRMA TECNICO OS")
 async def firma_tecnico_os_alias(
     folio_os: str,
@@ -1607,7 +1568,56 @@ async def firma_tecnico_os_alias(
     current_user: dict = Depends(get_current_user),
 ):
     from pesa_api.routers.catalogos import obtener_firma_tecnico_orden
-    return await obtener_firma_tecnico_orden(folio_os, db, current_user)
+    return await obtener_firma_tecnico_orden(normalizar_folio_param(folio_os), db, current_user)
+
+
+@router.get(
+    "/{folio_os:path}",
+    summary = "Obtener OS completa por folio",
+)
+@_safe_endpoint("OS GET")
+async def get_os(
+    folio_os:     str,
+    db            = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Retorna todos los datos de una OS, con control de acceso por rol."""
+    folio_os = normalizar_folio_param(folio_os)
+    try:
+        row = await db.fetchrow(
+            "SELECT * FROM v_ordenes_servicio WHERE folio_os = $1", folio_os
+        )
+    except Exception as e_view:
+        # La vista no existe en todas las instalaciones (p. ej. Render):
+        # se consulta la tabla base con los JOINs mínimos.
+        logger.warning("[OS GET] v_ordenes_servicio no disponible (%s); usando tabla base", e_view)
+        row = await db.fetchrow(
+            """
+            SELECT os.*, cl.razon_social AS cliente_nombre,
+                   tc.nombre_completo AS tecnico_nombre
+            FROM ordenes_servicio os
+            LEFT JOIN cat_clientes cl ON os.id_cliente = cl.id
+            LEFT JOIN cat_tecnicos tc ON os.id_tecnico = tc.id
+            WHERE os.folio_os = $1
+            """,
+            folio_os,
+        )
+    if row is None:
+        raise HTTPException(status_code=404, detail="OS no encontrada")
+
+    role_raw   = current_user.get("role", "")
+    norm_role  = _normalizar_rol(role_raw)
+    _ADMIN_ROLES = {"admin", "administrador", "superadmin", "direccion", "gerencia", "logistica", "recepcion"}
+    is_admin = norm_role in _ADMIN_ROLES or any(ar in norm_role for ar in {"admin", "superadmin", "gerencia"})
+
+    # Técnicos solo pueden ver sus propias OS o las asignadas para recabar firma
+    rd = dict(row)
+    if not is_admin:
+        mi_id_g = current_user.get("id_tecnico")
+        if rd.get("id_tecnico") != mi_id_g and rd.get("tecnico_recaba_firma_id") != mi_id_g:
+            raise HTTPException(status_code=403, detail="Acceso denegado a esta OS")
+
+    return rd
 
 
 

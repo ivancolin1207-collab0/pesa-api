@@ -125,8 +125,10 @@ class RePdfGenerator:
 
         if output_path is None:
             import tempfile
+            from services.folio_2027_service import sanitizar_folio_archivo
             folio = rv_data.get("folio_re") or rv_data.get("folio_os", "RE")
-            output_path = str(Path(tempfile.gettempdir()) / f"{folio}.pdf")
+            folio_fs = sanitizar_folio_archivo(folio) or "RE"
+            output_path = str(Path(tempfile.gettempdir()) / f"{folio_fs}.pdf")
 
         if not force and Path(output_path).exists():
             logger.info("PDF RE ya existe, omitiendo regeneración: %s", output_path)

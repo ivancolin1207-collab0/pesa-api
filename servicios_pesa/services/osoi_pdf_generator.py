@@ -694,6 +694,8 @@ class OsoiPdfGenerator:
             digital = (not calca) and ((mod == "DIGITAL" and has_cap) or has_cap)
 
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(folio) or "OSOI"
             try:
                 from config import PDF_OS_DIR
                 out_dir = Path(PDF_OS_DIR)
@@ -701,7 +703,7 @@ class OsoiPdfGenerator:
                 import tempfile
                 out_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             out_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(out_dir / f"{folio}.pdf")
+            output_path = str(out_dir / f"{folio_fs}.pdf")
         else:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -748,7 +750,10 @@ class OsoiPdfGenerator:
             raise ValueError("Lista de folios vacía para lote OSOI.")
         if output_path is None:
             import tempfile
-            fn = f"LOTE_OSOI_{folios[0]}_al_{folios[-1]}.pdf" if len(folios) > 1 else f"{folios[0]}.pdf"
+            from services.folio_2027_service import sanitizar_folio_archivo
+            f0_s = sanitizar_folio_archivo(folios[0])
+            f1_s = sanitizar_folio_archivo(folios[-1])
+            fn = f"LOTE_OSOI_{f0_s}_al_{f1_s}.pdf" if len(folios) > 1 else f"{f0_s}.pdf"
             output_path = str(Path(tempfile.gettempdir()) / fn)
         else:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)

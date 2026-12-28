@@ -965,7 +965,8 @@ class KpiCalidadTab(QWidget):
         if not self._last_pdf_bytes:
             return
         fol = (self._selected_doc or {}).get("folio") or "documento"
-        fd, path = tempfile.mkstemp(prefix=f"PESA_KPI_{fol}_", suffix=".pdf")
+        from services.folio_2027_service import sanitizar_folio_archivo
+        fd, path = tempfile.mkstemp(prefix=f"PESA_KPI_{sanitizar_folio_archivo(fol)}_", suffix=".pdf")
         os.close(fd)
         with open(path, "wb") as f:
             f.write(self._last_pdf_bytes)

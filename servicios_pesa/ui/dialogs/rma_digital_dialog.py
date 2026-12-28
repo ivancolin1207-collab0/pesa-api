@@ -65,7 +65,9 @@ class _RmaLoadRunnable(QRunnable):
         try:
             from services.api_client import api_client
             if api_client.should_use_api() and self.folio:
-                resp = api_client.get(f"/api/v1/desktop/orden/{self.folio}", timeout=(8.0, 20.0), retries=1)
+                from urllib.parse import quote
+                q_fol = quote(str(self.folio or "").strip(), safe="")
+                resp = api_client.get(f"/api/v1/desktop/orden/{q_fol}", timeout=(8.0, 20.0), retries=1)
                 if getattr(resp, "status_code", 0) == 200:
                     payload = resp.json()
                     if isinstance(payload, dict):
@@ -177,9 +179,11 @@ class _RmaSaveRunnable(QRunnable):
                     "nuevo_estado": "COMPLETADA_DIGITAL",
                     "estatus": "Cerrado",
                 }
+                from urllib.parse import quote
+                q_fol = quote(str(self.folio or "").strip(), safe="")
                 if pdf_b64:
                     resp_up = api_client.post(
-                        f"/api/v1/ordenes/{self.folio}/upload-pdf",
+                        f"/api/v1/ordenes/{q_fol}/upload-pdf",
                         json_body={
                             "folio_os": self.folio,
                             "pdf_base64": pdf_b64,
@@ -198,7 +202,7 @@ class _RmaSaveRunnable(QRunnable):
                         raise RuntimeError(f"Error API Render (HTTP {getattr(resp_up, 'status_code', '?')}): {detail}")
                 else:
                     api_client.post(
-                        f"/api/v1/os/{self.folio}/sync-data",
+                        f"/api/v1/os/{q_fol}/sync-data",
                         json_body=body_sync,
                         timeout=(10.0, 30.0),
                         retries=0,
@@ -666,7 +670,8 @@ class RmaDigitalDialog(QDialog):
             payload = self._build_payload(preview=True)
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            out_p = str(tmp_dir / f"{self._folio}_PREVIEW_RMA.pdf")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            out_p = str(tmp_dir / f"{sanitizar_folio_archivo(self._folio)}_PREVIEW_RMA.pdf")
             from services.rma_pdf_generator import rma_pdf_generator
             res = rma_pdf_generator.generate(rma_data=payload, output_path=out_p, force=True)
             if res and Path(res).exists():

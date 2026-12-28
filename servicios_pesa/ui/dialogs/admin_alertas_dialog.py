@@ -109,16 +109,19 @@ def _download_pdf_temp_sync(folio: str) -> str:
     clean = str(folio or "").strip()
     if not clean:
         raise RuntimeError("Folio inválido.")
+    from urllib.parse import quote
     from services.api_client import api_client
+    from services.folio_2027_service import sanitizar_folio_archivo
 
     temp_dir = pathlib.Path(tempfile.gettempdir()) / "Pesa_PDFs"
     temp_dir.mkdir(parents=True, exist_ok=True)
-    target = temp_dir / f"{clean}.pdf"
+    target = temp_dir / f"{sanitizar_folio_archivo(clean)}.pdf"
+    q_clean = quote(clean, safe="")
 
     for r_path in (
-        f"/api/v1/os/{clean}/pdf",
-        f"/api/v1/ordenes/{clean}/pdf",
-        f"/api/recepcion/descargar/pdf/{clean}",
+        f"/api/v1/os/{q_clean}/pdf",
+        f"/api/v1/ordenes/{q_clean}/pdf",
+        f"/api/recepcion/descargar/pdf/{q_clean}",
     ):
         try:
             resp = api_client.get(

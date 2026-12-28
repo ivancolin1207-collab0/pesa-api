@@ -1687,7 +1687,8 @@ class TomDigitalDialog(QDialog):
             form_data = self._collect_form_data(draft=True)
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            preview_path = str(tmp_dir / f"{self._folio_os}_PREVIEW_SIN_FIRMA.pdf")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            preview_path = str(tmp_dir / f"{sanitizar_folio_archivo(self._folio_os)}_PREVIEW_SIN_FIRMA.pdf")
             os_dict = {**self._os_data, **form_data}
             os_dict["folio_os"] = self._folio_os
             os_dict["marca"] = form_data.get("equipo_marca", "")
@@ -1730,7 +1731,8 @@ class TomDigitalDialog(QDialog):
 
         pdf_dir = Path(TABLET_PDF_DIR)
         pdf_dir.mkdir(parents=True, exist_ok=True)
-        pdf_path = str(pdf_dir / f"{self._folio_os}.pdf")
+        from services.folio_2027_service import sanitizar_folio_archivo
+        pdf_path = str(pdf_dir / f"{sanitizar_folio_archivo(self._folio_os)}.pdf")
 
         try:
             gen = OsPdfGenerator()

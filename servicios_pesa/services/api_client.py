@@ -864,7 +864,8 @@ class ApiClient:
         nota: Optional[str] = None,
         timeout: tuple[float, float] = (8.0, 20.0),
     ):
-        clean = str(folio or "").strip()
+        from urllib.parse import quote
+        clean = quote(str(folio or "").strip(), safe="")
         body: dict[str, Any] = {"revisado": bool(revisado)}
         if nota is not None:
             body["nota"] = str(nota)
@@ -894,7 +895,8 @@ class ApiClient:
         folio: str,
         timeout: tuple[float, float] = (10.0, 35.0),
     ):
-        clean = str(folio or "").strip()
+        from urllib.parse import quote
+        clean = quote(str(folio or "").strip(), safe="")
         hdrs = {"Accept": "application/pdf", "Cache-Control": "no-cache, no-store"}
         resp = self.get(f"/api/dashboard-cca/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
         if getattr(resp, "status_code", 0) == 404:
@@ -1004,12 +1006,58 @@ class ApiClient:
             resp = self.get("/api/v1/dashboard-vendedores/export/excel", params=params, timeout=timeout, retries=1)
         return resp
 
+    def get_siguiente_folio(
+        self,
+        tipo: str = "OS",
+        *,
+        cantidad: int = 1,
+        fecha: Optional[str] = None,
+        anio: Optional[int] = None,
+        entrenamiento: bool = False,
+        timeout: tuple[float, float] = (5.0, 12.0),
+    ):
+        params: dict[str, Any] = {
+            "tipo": str(tipo or "OS").strip().upper(),
+            "cantidad": max(1, int(cantidad or 1)),
+            "entrenamiento": "true" if entrenamiento else "false",
+        }
+        if fecha:
+            params["fecha"] = str(fecha).strip()
+        if anio is not None:
+            params["anio"] = int(anio)
+        resp = self.get("/api/ordenes/siguiente-folio", params=params, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/v1/ordenes/siguiente-folio", params=params, timeout=timeout, retries=1)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.get("/api/folios/siguiente", params=params, timeout=timeout, retries=1)
+        return resp
+
+    def actualizar_factura_vendedores(
+        self,
+        folios: list[str],
+        factura: Optional[str],
+        *,
+        grupo_key: Optional[str] = None,
+        timeout: tuple[float, float] = (8.0, 20.0),
+    ):
+        body: dict[str, Any] = {
+            "folios": [str(f).strip() for f in (folios or []) if str(f).strip()],
+            "factura": str(factura).strip() if factura is not None else "",
+        }
+        if grupo_key:
+            body["grupo_key"] = str(grupo_key).strip()
+        resp = self.put("/api/dashboard-vendedores/factura", json_body=body, timeout=timeout, retries=0)
+        if getattr(resp, "status_code", 0) == 404:
+            resp = self.put("/api/v1/dashboard-vendedores/factura", json_body=body, timeout=timeout, retries=0)
+        return resp
+
     def descargar_pdf_dashboard_vendedores(
         self,
         folio: str,
         timeout: tuple[float, float] = (10.0, 35.0),
     ):
-        clean = str(folio or "").strip()
+        from urllib.parse import quote
+        clean = quote(str(folio or "").strip(), safe="")
         hdrs = {"Accept": "application/pdf", "Cache-Control": "no-cache, no-store"}
         resp = self.get(f"/api/dashboard-vendedores/{clean}/pdf", headers=hdrs, timeout=timeout, retries=1)
         if getattr(resp, "status_code", 0) == 404:
@@ -1026,7 +1074,8 @@ class ApiClient:
         timeout: tuple[float, float] = (10.0, 45.0),
     ) -> dict[str, Any]:
         """Actualiza Fecha de Servicio (exclusivo ADMIN) sin tocar firmas ni Fecha de Conclusión."""
-        clean = str(folio or "").strip()
+        from urllib.parse import quote
+        clean = quote(str(folio or "").strip(), safe="")
         body: dict[str, Any] = {
             "fecha_servicio": str(fecha_servicio or "").strip()[:10],
             "motivo": str(motivo or "").strip(),

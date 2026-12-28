@@ -20,22 +20,44 @@ DOC_PREFIX_ORDER: tuple[str, ...] = (
 )
 _PREFIX_RANK = {pref: idx for idx, pref in enumerate(DOC_PREFIX_ORDER)}
 
+_FOLIO_DUAL_RE = re.compile(
+    r"^(ENT-)?(OS)-(\d{2,4})-(\d+)/(\d+)$",
+    re.IGNORECASE,
+)
 _FOLIO_RE = re.compile(
     r"^(ENT-)?([A-Z]+)-(\d{2,4})-(\d+)$",
     re.IGNORECASE,
 )
 
 
-def extraer_prefijo_folio(folio: str) -> tuple[str, bool, Optional[str], Optional[int]]:
+def extraer_componentes_folio(
+    folio: str,
+) -> tuple[str, bool, Optional[str], Optional[int], Optional[int], bool, str, str]:
     """
-    Extrae componentes de un folio PESA:
-      'OS-26-956' -> ('OS', False, '26', 956)
-      'ENT-RMA-26-12' -> ('RMA', True, '26', 12)
-    Si no coincide con el patrón estándar, devuelve ('', False, None, None).
+    Extrae componentes extendidos de un folio PESA (soporta 2027 dual OS-27-001/01 y clásico):
+      (pref, es_ent, anio, lote_num, ind_num, is_dual, base_lote, ind_raw)
     """
     raw = str(folio or "").strip().upper()
     if not raw:
-        return ("", False, None, None)
+        return ("", False, None, None, None, False, "", "")
+
+    md = _FOLIO_DUAL_RE.match(raw)
+    if md:
+        es_ent = bool(md.group(1))
+        pref = md.group(2).upper()
+        anio = md.group(3)
+        try:
+            lote_num = int(md.group(4))
+        except ValueError:
+            lote_num = None
+        try:
+            ind_num = int(md.group(5))
+        except ValueError:
+            ind_num = None
+        prefix_ent = "ENT-" if es_ent else ""
+        base_lote = f"{prefix_ent}{pref}-{anio}-{md.group(4)}"
+        return (pref, es_ent, anio, lote_num, ind_num, True, base_lote, md.group(5))
+
     m = _FOLIO_RE.match(raw)
     if m:
         es_ent = bool(m.group(1))
@@ -45,8 +67,9 @@ def extraer_prefijo_folio(folio: str) -> tuple[str, bool, Optional[str], Optiona
             num = int(m.group(4))
         except ValueError:
             num = None
-        return (pref, es_ent, anio, num)
-    # Fallback tolerante por guiones
+        base = f"{'ENT-' if es_ent else ''}{pref}-{anio}"
+        return (pref, es_ent, anio, num, num, False, base, m.group(4))
+
     es_ent = raw.startswith("ENT-")
     body = raw[4:] if es_ent else raw
     parts = body.split("-")
@@ -54,32 +77,46 @@ def extraer_prefijo_folio(folio: str) -> tuple[str, bool, Optional[str], Optiona
     anio = parts[1] if len(parts) >= 2 else None
     num = None
     if len(parts) >= 3:
-        m_num = re.search(r"(\d+)", parts[-1])
+        m_num = re.search(r"(\d+)$", parts[-1])
         if m_num:
             try:
                 num = int(m_num.group(1))
             except ValueError:
                 num = None
-    return (pref, es_ent, anio, num)
+    base = f"{'ENT-' if es_ent else ''}{pref}-{anio or ''}"
+    return (pref, es_ent, anio, num, num, False, base, parts[-1] if len(parts) >= 3 else "")
+
+
+def extraer_prefijo_folio(folio: str) -> tuple[str, bool, Optional[str], Optional[int]]:
+    """
+    Extrae componentes de un folio PESA:
+      'OS-26-956' -> ('OS', False, '26', 956)
+      'OS-27-001/02' -> ('OS', False, '27', 2)
+      'ENT-RMA-26-12' -> ('RMA', True, '26', 12)
+    Si no coincide con el patrón estándar, devuelve ('', False, None, None).
+    """
+    pref, es_ent, anio, _lote_num, ind_num, _is_dual, _base, _ind_raw = extraer_componentes_folio(folio)
+    return (pref, es_ent, anio, ind_num)
 
 
 def _rank_prefijo(pref: str) -> int:
     return _PREFIX_RANK.get(str(pref or "").upper(), len(DOC_PREFIX_ORDER))
 
 
-def _sort_key_folio(folio: str, orden_en_lote: Any = None) -> tuple[int, int, int, str, int, str]:
+def _sort_key_folio(folio: str, orden_en_lote: Any = None) -> tuple[int, int, int, str, int, int, str]:
     try:
         ord_int = int(orden_en_lote) if orden_en_lote is not None else 0
     except (TypeError, ValueError):
         ord_int = 0
     has_ord = 0 if ord_int > 0 else 1
-    pref, es_ent, anio, num = extraer_prefijo_folio(folio)
+    pref, _es_ent, anio, lote_num, ind_num, _is_dual, _base, _ind_raw = extraer_componentes_folio(folio)
     return (
         has_ord,
         ord_int if ord_int > 0 else 999999,
         _rank_prefijo(pref),
         str(anio or ""),
-        num if num is not None else 999999,
+        lote_num if lote_num is not None else 999999,
+        ind_num if ind_num is not None else 999999,
         str(folio or "").upper(),
     )
 
@@ -111,20 +148,52 @@ def ordenar_folios_lote(items: Iterable[Any]) -> list[Any]:
     return sorted(seq, key=_key)
 
 
+def _es_mismo_lote_dual(folios_list: list[str]) -> Optional[str]:
+    """
+    Si `folios_list` (>= 2) corresponde a folios duales 2027 compartiendo
+    exactamente el mismo `base_lote` (ej. 'OS-27-001/01', 'OS-27-001/02', 'OS-27-001/03'),
+    retorna 'OS-27-001/01-03'. Caso contrario retorna None.
+    """
+    if len(folios_list) < 2:
+        return None
+    parsed = [extraer_componentes_folio(f) for f in folios_list]
+    if not all(p[5] and p[3] is not None and p[4] is not None for p in parsed):
+        return None
+    bases = {p[6] for p in parsed}
+    if len(bases) != 1:
+        return None
+    base_lote = parsed[0][6]
+    ind_ini = parsed[0][7] or f"{int(parsed[0][4]):02d}"
+    ind_fin = parsed[-1][7] or f"{int(parsed[-1][4]):02d}"
+    return f"{base_lote}/{ind_ini}-{ind_fin}"
+
+
 def _compactar_mismo_prefijo(folios_pref: list[str]) -> str:
-    """Formatea una lista de folios del MISMO prefijo para resumen mixto."""
+    """Formatea una lista de folios del MISMO prefijo para resumen mixto y 2027 dual."""
     if not folios_pref:
         return ""
     if len(folios_pref) == 1:
         return folios_pref[0]
+
+    dual_range = _es_mismo_lote_dual(folios_pref)
+    if dual_range:
+        return dual_range
 
     parsed = [(f, *extraer_prefijo_folio(f)) for f in folios_pref]
     # Agrupar corridas consecutivas si tienen prefijo/ent/año válido y consecutivo numérico
     runs: list[list[tuple[str, str, bool, Optional[str], Optional[int]]]] = []
     for entry in parsed:
         fol, pref, es_ent, anio, num = entry
+        comp = extraer_componentes_folio(fol)
+        is_dual = comp[5]
+        prev_is_dual = bool(runs and extraer_componentes_folio(runs[-1][-1][0])[5])
+        same_dual_lote = (
+            (not is_dual and not prev_is_dual)
+            or (is_dual and prev_is_dual and comp[6] == extraer_componentes_folio(runs[-1][-1][0])[6])
+        )
         if (
             runs
+            and same_dual_lote
             and num is not None
             and runs[-1][-1][4] is not None
             and runs[-1][-1][1] == pref
@@ -141,11 +210,15 @@ def _compactar_mismo_prefijo(folios_pref: list[str]) -> str:
     for idx_r, run in enumerate(runs):
         first_f, pref, es_ent, anio, num_ini = run[0]
         if len(run) == 1:
-            if idx_r > 0 and (pref, es_ent, anio) == first_ctx and num_ini is not None:
+            if idx_r > 0 and (pref, es_ent, anio) == first_ctx and not extraer_componentes_folio(first_f)[5] and num_ini is not None:
                 partes.append(str(num_ini))
             else:
                 partes.append(first_f)
         else:
+            dual_run = _es_mismo_lote_dual([x[0] for x in run])
+            if dual_run:
+                partes.append(dual_run)
+                continue
             last_num = run[-1][4]
             if idx_r == 0 and last_num is not None:
                 partes.append(f"{first_f}..{last_num}")
@@ -238,7 +311,11 @@ def formatear_resumen_lote(
             etiqueta_lote = folios_ord[0]
             rango_lote = folios_ord[0][:100]
         else:
-            folios_resumen = f"{folios_ord[0]} al {folios_ord[-1]}"
+            dual_res = _es_mismo_lote_dual(folios_ord)
+            if dual_res:
+                folios_resumen = dual_res
+            else:
+                folios_resumen = f"{folios_ord[0]} al {folios_ord[-1]}"
             etiqueta_lote = f"LOTE {folios_resumen}"
             rango_lote = folios_resumen[:100]
     else:

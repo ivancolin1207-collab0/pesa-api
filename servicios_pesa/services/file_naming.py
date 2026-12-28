@@ -15,6 +15,8 @@ import unicodedata
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
+from services.folio_2027_service import sanitizar_folio_archivo
+
 MAX_FILENAME_LEN = 155
 
 _ILLEGAL_WIN_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
@@ -387,7 +389,8 @@ def construir_nombre_archivo_pdf(
     dt = _parse_dt_json(o.get("datos_tecnicos_json"))
 
     folio_raw = o.get("folio_os") or o.get("folio") or dt.get("folio_os") or "OS-26"
-    folio = sanitizar_segmento_archivo(folio_raw, max_len=28, conservar_puntos=True) or "OS-26"
+    folio_fs = sanitizar_folio_archivo(folio_raw) or "OS-26"
+    folio = sanitizar_segmento_archivo(folio_fs, max_len=36, conservar_puntos=True) or "OS-26"
 
     empresa_raw = (
         o.get("empresa")
@@ -416,27 +419,32 @@ def construir_nombre_archivo_lote_zip(
     """
     Construye el nombre estandarizado del archivo comprimido .zip para lotes:
       {FOLIO_INI}_a_{FOLIO_FIN}-{EMPRESA}-{TIPO_SERVICIO}[-{CCA_UNICO}].zip
+      o para OS dual 2027: {OS-27-001_01-03}-{EMPRESA}-{TIPO_SERVICIO}[-{CCA_UNICO}].zip
     """
-    from services.lote_format import formatear_resumen_lote, ordenar_folios_lote
+    from services.lote_format import _es_mismo_lote_dual, formatear_resumen_lote, ordenar_folios_lote
 
     clean_folios = ordenar_folios_lote([
-        sanitizar_segmento_archivo(f, max_len=28, conservar_puntos=True)
+        str(f or "").strip()
         for f in (folios or [])
-        if sanitizar_segmento_archivo(f, max_len=28, conservar_puntos=True)
+        if str(f or "").strip()
     ])
     res_lote = formatear_resumen_lote(clean_folios)
     if not clean_folios:
         prefix = "Lote_PESA"
         folio_ref = ""
     elif len(clean_folios) == 1 or clean_folios[0] == clean_folios[-1]:
-        prefix = clean_folios[0]
+        prefix = sanitizar_folio_archivo(clean_folios[0])
         folio_ref = clean_folios[0]
     elif res_lote.get("es_lote_mixto"):
-        seg_mix = res_lote.get("folios_resumen", "").replace(" + ", "_").replace("..", "-")
-        prefix = sanitizar_segmento_archivo(f"LOTE_MIXTO_{seg_mix}", max_len=58, conservar_puntos=True) or f"LOTE_MIXTO_{clean_folios[0]}"
+        seg_mix = res_lote.get("folios_resumen", "").replace(" + ", "_").replace("..", "-").replace("/", "_")
+        prefix = sanitizar_segmento_archivo(f"LOTE_MIXTO_{seg_mix}", max_len=58, conservar_puntos=True) or f"LOTE_MIXTO_{sanitizar_folio_archivo(clean_folios[0])}"
         folio_ref = clean_folios[0]
     else:
-        prefix = f"{clean_folios[0]}_a_{clean_folios[-1]}"
+        dual_res = _es_mismo_lote_dual(clean_folios)
+        if dual_res:
+            prefix = sanitizar_folio_archivo(dual_res)
+        else:
+            prefix = f"{sanitizar_folio_archivo(clean_folios[0])}_a_{sanitizar_folio_archivo(clean_folios[-1])}"
         folio_ref = clean_folios[0]
 
     srv_clean = _normalizar_servicio_archivo(servicio, folio_ref)
@@ -471,6 +479,7 @@ def desambiguar_nombre_en_zip(nombre_pdf: str, usados: dict[str, int]) -> str:
 
 def construir_content_disposition(filename: str) -> str:
     """Genera header Content-Disposition seguro con filename ASCII y filename* UTF-8."""
-    clean = sanitizar_segmento_archivo(filename, conservar_puntos=True) or "documento"
+    fs_safe = sanitizar_folio_archivo(filename) or "documento"
+    clean = sanitizar_segmento_archivo(fs_safe, conservar_puntos=True) or "documento"
     ascii_safe = clean.replace('"', "").replace("'", "")
     return f'attachment; filename="{ascii_safe}"; filename*=UTF-8\'\'{quote(clean)}'

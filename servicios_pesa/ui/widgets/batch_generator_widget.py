@@ -2138,8 +2138,9 @@ class BatchGeneratorWidget(QWidget):
             p: 0 for p in ("OS", "RMA", "RE", "LP", "LV", "OSOB", "OSOCC", "OSOI", "OSOCS")
         }
         self._mixed_doc_cards: dict[str, MixedDocCard] = {}
-        self._mixed_folios_cache: dict[tuple[str, bool], str] = {}
+        self._mixed_folios_cache: dict[tuple[str, bool, int], str] = {}
         self._mixed_prefetch_inflight: bool = False
+        self._folio_preview_seq: int = 0
         self._ultimo_lote_hermanos_digital: list[dict] = []
         self._ultimo_resultado_lote_mixto: dict = {}
         self._clientes:   list[str] = []
@@ -3227,6 +3228,7 @@ class BatchGeneratorWidget(QWidget):
         self.dte_fecha.setDisplayFormat("dd / MM / yyyy")
         self.dte_fecha.setFixedWidth(180)
         self.dte_fecha.dateChanged.connect(self._on_params_changed)
+        self.dte_fecha.dateChanged.connect(self._on_fecha_changed)
         col_fecha.addWidget(self.dte_fecha)
         row2.addLayout(col_fecha)
 
@@ -4277,31 +4279,127 @@ class BatchGeneratorWidget(QWidget):
 
     on_params_changed = _on_params_changed
 
+    def _get_selected_fecha_date(self):
+        import datetime as _dt
+        try:
+            if hasattr(self, "dte_fecha") and self.dte_fecha is not None:
+                qd = self.dte_fecha.date()
+                return _dt.date(int(qd.year()), int(qd.month()), int(qd.day()))
+        except Exception:
+            pass
+        return _dt.date.today()
+
+    def _on_fecha_changed(self, *args, **kwargs) -> None:
+        self._mixed_folios_cache.clear()
+        sel_d = self._get_selected_fecha_date()
+        anio = sel_d.year
+        anio2 = str(anio)[2:]
+        tipo_doc = str(getattr(self, "_tipo_doc", "") or "OS").strip().upper()
+        es_ent = self._es_modo_entrenamiento()
+        from services.folio_2027_service import es_os_dual
+
+        if hasattr(self, "input_folio_inicial"):
+            self.input_folio_inicial.blockSignals(True)
+            self.input_folio_inicial.clear()
+            if es_os_dual(tipo_doc, anio):
+                ph = f"ENT-OS-{anio2}-001/01" if es_ent else f"OS-{anio2}-001/01"
+            else:
+                ph = f"ENT-{tipo_doc}-{anio2}-001" if es_ent else f"{tipo_doc}-{anio2}-001"
+            self.input_folio_inicial.setPlaceholderText(f"Ej: {ph}")
+            self.input_folio_inicial.blockSignals(False)
+
+        if getattr(self, "_lote_mixto_activo", False):
+            self._prefetch_mixed_folios_async()
+            self._actualizar_resumen()
+        elif getattr(self, "_tipo_doc", ""):
+            self._refresh_folio_preview_async()
+            self._actualizar_resumen()
+
+    def _refresh_folio_preview_async(self) -> None:
+        tipo_doc = str(getattr(self, "_tipo_doc", "") or "OS").strip().upper()
+        try:
+            from services.api_client import api_client
+            if not api_client.should_use_api():
+                self.actualizar_consecutivo()
+                return
+        except Exception:
+            self.actualizar_consecutivo()
+            return
+
+        self._folio_preview_seq += 1
+        seq_id = self._folio_preview_seq
+        parent_ref = self
+
+        class _PrevSig(QObject):
+            done = pyqtSignal(int, str)
+
+        sig = _PrevSig(self)
+
+        def _on_ready(rid: int, folio_val: str) -> None:
+            if rid != parent_ref._folio_preview_seq or getattr(parent_ref, "_lote_mixto_activo", False):
+                return
+            cur_tipo = str(getattr(parent_ref, "_tipo_doc", "") or "OS").strip().upper()
+            if cur_tipo != tipo_doc:
+                return
+            if hasattr(parent_ref, "input_folio_inicial") and folio_val:
+                parent_ref.input_folio_inicial.blockSignals(True)
+                parent_ref.input_folio_inicial.setText(str(folio_val))
+                parent_ref.input_folio_inicial.blockSignals(False)
+            parent_ref._actualizar_resumen()
+
+        sig.done.connect(_on_ready)
+
+        class _PrevTask(QRunnable):
+            def run(self):
+                fol = ""
+                try:
+                    fol = parent_ref._obtener_siguiente_folio(tipo_doc)
+                except Exception:
+                    fol = ""
+                try:
+                    sig.done.emit(seq_id, str(fol or ""))
+                except RuntimeError:
+                    pass
+
+        QThreadPool.globalInstance().start(_PrevTask())
+
     def _obtener_siguiente_folio(self, tipo_doc="OS") -> str:
         """Consulta el siguiente folio disponible SIN consumirlo (solo para previsualizar).
 
-        - Si Modo Entrenamiento está activo (solo Admin): devuelve la serie aislada
-          `ENT-{TIPO}-{AA}-{NNN}` sin leer ni modificar `control_folios`.
-        - En operación normal: toma el mayor entre `control_folios` y `ordenes_servicio`
-          excluyendo estrictamente registros `es_entrenamiento = TRUE` y folios `ENT-%`.
+        - Soporta reinicio anual automático 2027+ y nomenclatura dual para OS (`OS-27-001/01`).
+        - En Modo Entrenamiento (solo Admin): serie aislada `ENT-...`.
         """
+        from services.folio_2027_service import (
+            es_os_dual,
+            formatear_folio_anual,
+            formatear_folio_os_dual,
+            previsualizar_folios_2027_pg_sync,
+        )
+
         es_ent = self._es_modo_entrenamiento()
         tipo_clean = str(tipo_doc or "OS").strip().upper()
         if tipo_clean.startswith("ENT-"):
             tipo_clean = tipo_clean[4:]
-        anio = QDate.currentDate().year()
+        sel_d = self._get_selected_fecha_date()
+        anio = sel_d.year
+        fecha_iso = sel_d.isoformat()
         anio2 = str(anio)[2:]
+        cant_req = 1
+        try:
+            if not getattr(self, "_lote_mixto_activo", False) and str(getattr(self, "_tipo_doc", "") or "").upper() == tipo_clean:
+                cant_req = max(1, int(getattr(self.spn_cantidad, "value", lambda: 1)() or 1))
+        except Exception:
+            cant_req = 1
 
         try:
             from services.api_client import api_client
             if api_client.should_use_api():
-                resp = api_client.get(
-                    "/api/v1/folios/siguiente",
-                    params={
-                        "tipo": tipo_clean,
-                        "anio": anio,
-                        "entrenamiento": "true" if es_ent else "false",
-                    },
+                resp = api_client.get_siguiente_folio(
+                    tipo_clean,
+                    cantidad=cant_req,
+                    fecha=fecha_iso,
+                    anio=anio,
+                    entrenamiento=es_ent,
                     timeout=(8.0, 20.0),
                 )
                 if getattr(resp, "status_code", 0) == 200:
@@ -4311,7 +4409,30 @@ class BatchGeneratorWidget(QWidget):
                         if fol_api:
                             return fol_api
         except Exception as exc_api_f:
-            logger.warning("API /folios/siguiente fallback local: %s", exc_api_f)
+            logger.warning("API /ordenes/siguiente-folio fallback local: %s", exc_api_f)
+
+        if anio >= 2027:
+            try:
+                if _HAS_DB and _db_pool:
+                    conn = _db_pool.get_connection()
+                    try:
+                        pv = previsualizar_folios_2027_pg_sync(
+                            conn,
+                            tipo=tipo_clean,
+                            cantidad=cant_req,
+                            anio=anio,
+                            entrenamiento=es_ent,
+                        )
+                        conn.commit()
+                        if pv and pv.get("folio_inicial"):
+                            return str(pv["folio_inicial"])
+                    finally:
+                        _db_pool.release_connection(conn)
+            except Exception as exc_27:
+                logger.warning("Preview 2027 PG fallback: %s", exc_27)
+            if es_os_dual(tipo_clean, anio):
+                return formatear_folio_os_dual(anio, 1, 1, entrenamiento=es_ent)
+            return formatear_folio_anual(tipo_clean, anio, 1, entrenamiento=es_ent)
 
         if es_ent:
             max_ent = 0
@@ -4653,9 +4774,10 @@ class BatchGeneratorWidget(QWidget):
         if not getattr(self, "_lote_mixto_activo", False) or getattr(self, "_mixed_prefetch_inflight", False):
             return
         es_ent = self._es_modo_entrenamiento()
+        anio_sel = self._get_selected_fecha_date().year
         needed = [
             k for k, v in self._lote_mixto_counts.items()
-            if int(v or 0) > 0 and (k, es_ent) not in self._mixed_folios_cache
+            if int(v or 0) > 0 and (k, es_ent, anio_sel) not in self._mixed_folios_cache
         ]
         if not needed:
             return
@@ -4673,7 +4795,7 @@ class BatchGeneratorWidget(QWidget):
                 out = {}
                 try:
                     for pref_t in needed:
-                        out[(pref_t, es_ent)] = parent_ref._obtener_siguiente_folio(pref_t)
+                        out[(pref_t, es_ent, anio_sel)] = parent_ref._obtener_siguiente_folio(pref_t)
                 except Exception:
                     pass
                 sig.done.emit(out)
@@ -4689,14 +4811,22 @@ class BatchGeneratorWidget(QWidget):
 
     def _actualizar_resumen(self):
         """Actualiza el bloque 4 (Confirmar y Ejecutar) con el resumen y el folio."""
+        from services.folio_2027_service import (
+            formatear_folio_anual,
+            formatear_folio_os_dual,
+            parsear_folio_anual,
+            parsear_folio_dual,
+        )
+        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
+
         cliente  = self.cmb_cliente.currentText().strip()       if hasattr(self, 'cmb_cliente')       else ""
         sucursal = self.cmb_sucursal.currentText().strip()      if hasattr(self, 'cmb_sucursal')      else ""
         tecnico  = self.cmb_tecnico.currentText().strip()       if hasattr(self, 'cmb_tecnico')       else ""
         servicio = self.cmb_tipo_servicio.currentText().strip() if hasattr(self, 'cmb_tipo_servicio') else ""
         cant     = getattr(self.spn_cantidad, 'value', lambda: 1)() if hasattr(self, 'spn_cantidad') else 1
+        anio_sel = self._get_selected_fecha_date().year
 
         if getattr(self, "_lote_mixto_activo", False):
-            from services.lote_format import DOC_PREFIX_ORDER
             es_ent = self._es_modo_entrenamiento()
             parts_cnt = []
             folios_est = []
@@ -4706,10 +4836,32 @@ class BatchGeneratorWidget(QWidget):
                 if q_k > 0:
                     total_m += q_k
                     parts_cnt.append(f"{q_k} {p_k}")
-                    base_f = self._mixed_folios_cache.get((p_k, es_ent))
+                    base_f = self._mixed_folios_cache.get((p_k, es_ent, anio_sel))
                     if base_f:
+                        d_info = parsear_folio_dual(base_f)
+                        a_info = parsear_folio_anual(base_f) if d_info is None else None
                         if q_k == 1:
                             folios_est.append(base_f)
+                        elif d_info is not None:
+                            lst_k = [
+                                formatear_folio_os_dual(
+                                    2000 + int(d_info["anio2"]),
+                                    int(d_info["lote"]),
+                                    int(d_info["individual"]) + idx_k,
+                                    entrenamiento=bool(d_info["es_entrenamiento"]),
+                                )
+                                for idx_k in range(q_k)
+                            ]
+                            res_k = formatear_resumen_lote(lst_k, modalidad=getattr(self, "_modalidad", ""))
+                            folios_est.append(str(res_k.get("etiqueta_lote") or f"{lst_k[0]}–{lst_k[-1]}"))
+                        elif a_info is not None:
+                            f_end = formatear_folio_anual(
+                                a_info["tipo"],
+                                2000 + int(a_info["anio2"]),
+                                int(a_info["individual"]) + q_k - 1,
+                                entrenamiento=bool(a_info["es_entrenamiento"]),
+                            )
+                            folios_est.append(f"{base_f}–{f_end}")
                         else:
                             fp = base_f.split("-")
                             if len(fp) >= 2 and fp[-1].isdigit():
@@ -4760,7 +4912,7 @@ class BatchGeneratorWidget(QWidget):
         # 2. Auto-poblar el folio si el campo está vacío
         if hasattr(self, 'input_folio_inicial') and not self.input_folio_inicial.text().strip():
             tipo_doc  = getattr(self, '_tipo_doc', 'OS') or "OS"
-            nxt_folio = self._obtener_siguiente_folio(tipo_doc) if hasattr(self, '_obtener_siguiente_folio') else f"{tipo_doc}-26-1"
+            nxt_folio = self._obtener_siguiente_folio(tipo_doc) if hasattr(self, '_obtener_siguiente_folio') else f"{tipo_doc}-{str(anio_sel)[2:]}-1"
             self.input_folio_inicial.blockSignals(True)
             self.input_folio_inicial.setText(str(nxt_folio))
             self.input_folio_inicial.setEnabled(True)
@@ -4771,27 +4923,68 @@ class BatchGeneratorWidget(QWidget):
         if hasattr(self, 'lbl_folio_rango'):
             folio_base = self.input_folio_inicial.text().strip() if hasattr(self, 'input_folio_inicial') else ""
             if folio_base:
-                parts = folio_base.split("-")
-                if len(parts) >= 2 and parts[-1].isdigit():
-                    num_inicio = int(parts[-1])
-                    prefix     = "-".join(parts[:-1])
-                    if cant == 1:
+                d_info = parsear_folio_dual(folio_base)
+                a_info = parsear_folio_anual(folio_base) if d_info is None else None
+                if d_info is not None:
+                    if cant <= 1:
                         self.lbl_folio_rango.setText(
-                            f"▶  Se generará el folio: "
-                            f"<b>{folio_base}</b>"
+                            f"▶  Se generará el folio: <b>{folio_base}</b>"
                         )
                     else:
-                        num_fin    = num_inicio + cant - 1
-                        folio_fin  = f"{prefix}-{num_fin:03d}" if prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS")) else f"{prefix}-{num_fin}"
+                        lst = [
+                            formatear_folio_os_dual(
+                                2000 + int(d_info["anio2"]),
+                                int(d_info["lote"]),
+                                int(d_info["individual"]) + idx_f,
+                                entrenamiento=bool(d_info["es_entrenamiento"]),
+                            )
+                            for idx_f in range(cant)
+                        ]
+                        res_l = formatear_resumen_lote(lst, modalidad=getattr(self, "_modalidad", ""))
+                        etiqueta = str(res_l.get("etiqueta_lote") or f"{lst[0]} al {lst[-1]}")
+                        detalle_lst = ", ".join(lst) if len(lst) <= 8 else f"{lst[0]} … {lst[-1]}"
+                        self.lbl_folio_rango.setText(
+                            f"▶  Se generará el lote de <b>{cant} folios</b>: "
+                            f"<b>{etiqueta}</b> <span style='opacity:0.8'>({detalle_lst})</span>"
+                        )
+                elif a_info is not None:
+                    if cant <= 1:
+                        self.lbl_folio_rango.setText(
+                            f"▶  Se generará el folio: <b>{folio_base}</b>"
+                        )
+                    else:
+                        folio_fin = formatear_folio_anual(
+                            a_info["tipo"],
+                            2000 + int(a_info["anio2"]),
+                            int(a_info["individual"]) + cant - 1,
+                            entrenamiento=bool(a_info["es_entrenamiento"]),
+                        )
                         self.lbl_folio_rango.setText(
                             f"▶  Se generará el lote de <b>{cant} folios</b>: "
                             f"<b>{folio_base}</b> al <b>{folio_fin}</b>"
                         )
                 else:
-                    # Folio sin número al final (formato libre)
-                    self.lbl_folio_rango.setText(
-                        f"▶  Se generarán <b>{cant}</b> folio(s) a partir de <b>{folio_base}</b>"
-                    )
+                    parts = folio_base.split("-")
+                    if len(parts) >= 2 and parts[-1].isdigit():
+                        num_inicio = int(parts[-1])
+                        prefix     = "-".join(parts[:-1])
+                        if cant == 1:
+                            self.lbl_folio_rango.setText(
+                                f"▶  Se generará el folio: "
+                                f"<b>{folio_base}</b>"
+                            )
+                        else:
+                            num_fin    = num_inicio + cant - 1
+                            folio_fin  = f"{prefix}-{num_fin:03d}" if prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS")) else f"{prefix}-{num_fin}"
+                            self.lbl_folio_rango.setText(
+                                f"▶  Se generará el lote de <b>{cant} folios</b>: "
+                                f"<b>{folio_base}</b> al <b>{folio_fin}</b>"
+                            )
+                    else:
+                        # Folio sin número al final (formato libre)
+                        self.lbl_folio_rango.setText(
+                            f"▶  Se generarán <b>{cant}</b> folio(s) a partir de <b>{folio_base}</b>"
+                        )
             else:
                 self.lbl_folio_rango.setText("")
 
@@ -5114,9 +5307,16 @@ class BatchGeneratorWidget(QWidget):
         if hasattr(self, 'input_folio_inicial'):
             self.input_folio_inicial.blockSignals(True)
             self.input_folio_inicial.clear()   # forzar recarga con prefijo correcto
-            # Actualizar placeholder dinamicamente con el prefijo del tipo seleccionado
-            anio2 = str(__import__('datetime').date.today().year)[2:]
-            self.input_folio_inicial.setPlaceholderText(f"Ej: {tipo}-{anio2}-001")
+            # Actualizar placeholder dinamicamente con el prefijo y año seleccionados
+            from services.folio_2027_service import es_os_dual
+            sel_d = self._get_selected_fecha_date()
+            anio2 = str(sel_d.year)[2:]
+            es_ent_p = self._es_modo_entrenamiento()
+            if es_os_dual(tipo, sel_d.year):
+                ph_p = f"ENT-OS-{anio2}-001/01" if es_ent_p else f"OS-{anio2}-001/01"
+            else:
+                ph_p = f"ENT-{tipo}-{anio2}-001" if es_ent_p else f"{tipo}-{anio2}-001"
+            self.input_folio_inicial.setPlaceholderText(f"Ej: {ph_p}")
             self.input_folio_inicial.blockSignals(False)
 
         self._mostrar_pasos_3_y_4()
@@ -6667,321 +6867,6 @@ class BatchGeneratorWidget(QWidget):
                 self._invalidate_sibling_swr_caches()
             return folios
 
-    def _reservar_lote_mixto_pg(self, datos: dict, estado: str = "PROCESO") -> list[str]:
-        """Fallback transaccional directo a PostgreSQL para Lote Mixto cuando no se usa API."""
-        import uuid
-        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
-        from services.rma_utils import normalizar_datos_rma
-
-        items_mix = list(datos.get("lote_mixto_items") or [])
-        es_ent = bool(datos.get("es_entrenamiento"))
-        anio = datos["fecha"].year
-        anio2 = str(anio)[2:]
-        pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
-        id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:10].upper()}"
-        self.id_lote_actual = id_lote
-
-        if not (_HAS_DB and _db_pool):
-            folios_demo = []
-            for it_d in items_mix:
-                p_d = str(it_d.get("tipo_documento") or "OS").upper()
-                q_d = int(it_d.get("cantidad") or 1)
-                for n_d in range(1, q_d + 1):
-                    folios_demo.append(f"{'ENT-' if es_ent else ''}{p_d}-{anio2}-{n_d:03d}  [DEMO]")
-            return folios_demo
-
-        expanded = []
-        for it_m in items_mix:
-            p_m = str(it_m.get("tipo_documento") or "OS").upper()
-            q_m = int(it_m.get("cantidad") or 1)
-            for idx_q in range(q_m):
-                expanded.append((p_m, it_m, idx_q))
-
-        rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
-        expanded.sort(key=lambda x: rank_map.get(x[0], 99))
-
-        folios_out: list[str] = []
-        ordenes_out: list[dict] = []
-        conn = _db_pool.get_connection()
-        try:
-            with conn.cursor() as cur:
-                unique_prefixes = sorted({p for p, _, _ in expanded})
-                next_seq: dict[str, int] = {}
-                for p_u in unique_prefixes:
-                    cur.execute(
-                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
-                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
-                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
-                        (p_u, anio, es_ent),
-                    )
-                    row_s = cur.fetchone()
-                    max_o = int(row_s[0] or 0) if row_s else 0
-                    max_c = 0
-                    if not es_ent:
-                        cur.execute(
-                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
-                            (p_u, anio),
-                        )
-                        rc = cur.fetchone()
-                        max_c = int(rc[0] or 0) if rc else 0
-                    next_seq[p_u] = max(max_o, max_c) + 1
-
-                offsets = {p: 0 for p in unique_prefixes}
-                planned = []
-                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
-                    c_num = next_seq[p_i] + offsets[p_i]
-                    offsets[p_i] += 1
-                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
-                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
-                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
-                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
-
-                res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
-                rango_lote_safe = res_sum.get("rango_lote") or None
-
-                for ord_idx, p_i, c_num, fol, it_i, sub_i in planned:
-                    obs_i = str(it_i.get("observaciones") or datos.get("observaciones") or "").strip()
-                    if p_i == "RMA":
-                        rn = normalizar_datos_rma({
-                            "partidas": it_i.get("partidas") or datos.get("partidas") or [],
-                            "observaciones": obs_i,
-                        })
-                        dt_obj = {
-                            "folio_os": fol,
-                            "folio_rma": fol,
-                            "partidas": rn.get("partidas", []),
-                            "refacciones": rn.get("refacciones", []),
-                            "items": rn.get("items", []),
-                            "observaciones": rn.get("observaciones", ""),
-                            "observaciones_tecnico": rn.get("observaciones", ""),
-                            "id_lote": id_lote,
-                            "rango_lote": rango_lote_safe,
-                            "orden_en_lote": ord_idx,
-                        }
-                    else:
-                        dt_obj = {
-                            **{k: v for k, v in it_i.items() if k not in ("equipos",)},
-                            "folio_os": fol,
-                            "observaciones": obs_i,
-                            "id_lote": id_lote,
-                            "rango_lote": rango_lote_safe,
-                            "orden_en_lote": ord_idx,
-                        }
-                    cur.execute(
-                        """
-                        INSERT INTO ordenes_servicio (
-                            folio_os, consecutivo, tipo_documento, modalidad, fecha,
-                            tipo_servicio, id_cliente, id_tecnico, observaciones,
-                            estado, id_lote, rango_lote, orden_en_lote, sucursal_id,
-                            datos_tecnicos_json, sync_status, es_entrenamiento, updated_at
-                        ) VALUES (
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, NOW()
-                        )
-                        """,
-                        (
-                            fol, c_num, p_i, datos.get("modalidad", "FISICO"), datos["fecha"],
-                            it_i.get("tipo_servicio") or p_i, datos.get("id_cliente"), datos.get("id_tecnico"),
-                            obs_i or None, estado, id_lote, rango_lote_safe, ord_idx, datos.get("sucursal_id"),
-                            json.dumps(dt_obj, ensure_ascii=False, default=str),
-                            datos.get("sync_status", "PENDIENTE"), es_ent,
-                        ),
-                    )
-                    folios_out.append(fol)
-                    ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
-                    if p_i != "RMA" and bool(it_i.get("es_multi_intervalo")):
-                        try:
-                            cur.execute("SAVEPOINT sp_lm_mi")
-                            cur.execute(
-                                "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE folio_os = %s",
-                                (True, it_i.get("intervalos_json"), fol),
-                            )
-                            cur.execute("RELEASE SAVEPOINT sp_lm_mi")
-                        except Exception:
-                            try:
-                                cur.execute("ROLLBACK TO SAVEPOINT sp_lm_mi")
-                            except Exception:
-                                pass
-
-                if not es_ent:
-                    for p_u in unique_prefixes:
-                        ult = next_seq[p_u] + offsets[p_u] - 1
-                        cur.execute(
-                            "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
-                            (ult, p_u, anio),
-                        )
-                conn.commit()
-            self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
-            return folios_out
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            _db_pool.release_connection(conn)
-
-        if not (_HAS_DB and _db_pool):
-            # Modo demo: folios ficticios sin tocar la BD
-            base = {"OS": 40, "RMA": 10, "RE": 5}.get(tipo, 1)
-            for i in range(cant):
-                folios.append(f"{tipo}-{anio2}-{base + i:04d}  [DEMO]")
-            return folios
-
-    def _reservar_lote_mixto_pg(self, datos: dict, estado: str = "PROCESO") -> list[str]:
-        """Fallback transaccional directo a PostgreSQL para Lote Mixto cuando no se usa API."""
-        import uuid
-        from services.lote_format import DOC_PREFIX_ORDER, formatear_resumen_lote
-        from services.rma_utils import normalizar_datos_rma
-
-        items_mix = list(datos.get("lote_mixto_items") or [])
-        es_ent = bool(datos.get("es_entrenamiento"))
-        anio = datos["fecha"].year
-        anio2 = str(anio)[2:]
-        pref_lote = "ENT-LOTE-" if es_ent else "LOTE-"
-        id_lote = datos.get("id_lote") or f"{pref_lote}{uuid.uuid4().hex[:10].upper()}"
-        self.id_lote_actual = id_lote
-
-        if not (_HAS_DB and _db_pool):
-            folios_demo = []
-            for it_d in items_mix:
-                p_d = str(it_d.get("tipo_documento") or "OS").upper()
-                q_d = int(it_d.get("cantidad") or 1)
-                for n_d in range(1, q_d + 1):
-                    folios_demo.append(f"{'ENT-' if es_ent else ''}{p_d}-{anio2}-{n_d:03d}  [DEMO]")
-            return folios_demo
-
-        expanded = []
-        for it_m in items_mix:
-            p_m = str(it_m.get("tipo_documento") or "OS").upper()
-            q_m = int(it_m.get("cantidad") or 1)
-            for idx_q in range(q_m):
-                expanded.append((p_m, it_m, idx_q))
-
-        rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
-        expanded.sort(key=lambda x: rank_map.get(x[0], 99))
-
-        folios_out: list[str] = []
-        ordenes_out: list[dict] = []
-        conn = _db_pool.get_connection()
-        try:
-            with conn.cursor() as cur:
-                unique_prefixes = sorted({p for p, _, _ in expanded})
-                next_seq: dict[str, int] = {}
-                for p_u in unique_prefixes:
-                    cur.execute(
-                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
-                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
-                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
-                        (p_u, anio, es_ent),
-                    )
-                    row_s = cur.fetchone()
-                    max_o = int(row_s[0] or 0) if row_s else 0
-                    max_c = 0
-                    if not es_ent:
-                        cur.execute(
-                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
-                            (p_u, anio),
-                        )
-                        rc = cur.fetchone()
-                        max_c = int(rc[0] or 0) if rc else 0
-                    next_seq[p_u] = max(max_o, max_c) + 1
-
-                offsets = {p: 0 for p in unique_prefixes}
-                planned = []
-                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
-                    c_num = next_seq[p_i] + offsets[p_i]
-                    offsets[p_i] += 1
-                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
-                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
-                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
-                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
-
-                res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
-                rango_lote_safe = res_sum.get("rango_lote") or None
-
-                for ord_idx, p_i, c_num, fol, it_i, sub_i in planned:
-                    obs_i = str(it_i.get("observaciones") or datos.get("observaciones") or "").strip()
-                    if p_i == "RMA":
-                        rn = normalizar_datos_rma({
-                            "partidas": it_i.get("partidas") or datos.get("partidas") or [],
-                            "observaciones": obs_i,
-                        })
-                        dt_obj = {
-                            "folio_os": fol,
-                            "folio_rma": fol,
-                            "partidas": rn.get("partidas", []),
-                            "refacciones": rn.get("refacciones", []),
-                            "items": rn.get("items", []),
-                            "observaciones": rn.get("observaciones", ""),
-                            "observaciones_tecnico": rn.get("observaciones", ""),
-                            "id_lote": id_lote,
-                            "rango_lote": rango_lote_safe,
-                            "orden_en_lote": ord_idx,
-                        }
-                    else:
-                        dt_obj = {
-                            **{k: v for k, v in it_i.items() if k not in ("equipos",)},
-                            "folio_os": fol,
-                            "observaciones": obs_i,
-                            "id_lote": id_lote,
-                            "rango_lote": rango_lote_safe,
-                            "orden_en_lote": ord_idx,
-                        }
-                    cur.execute(
-                        """
-                        INSERT INTO ordenes_servicio (
-                            folio_os, consecutivo, tipo_documento, modalidad, fecha,
-                            tipo_servicio, id_cliente, id_tecnico, observaciones,
-                            estado, id_lote, rango_lote, orden_en_lote, sucursal_id,
-                            datos_tecnicos_json, sync_status, es_entrenamiento, updated_at
-                        ) VALUES (
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s,
-                            %s, %s, %s, NOW()
-                        )
-                        """,
-                        (
-                            fol, c_num, p_i, datos.get("modalidad", "FISICO"), datos["fecha"],
-                            it_i.get("tipo_servicio") or p_i, datos.get("id_cliente"), datos.get("id_tecnico"),
-                            obs_i or None, estado, id_lote, rango_lote_safe, ord_idx, datos.get("sucursal_id"),
-                            json.dumps(dt_obj, ensure_ascii=False, default=str),
-                            datos.get("sync_status", "PENDIENTE"), es_ent,
-                        ),
-                    )
-                    folios_out.append(fol)
-                    ordenes_out.append({"folio_os": fol, "tipo_documento": p_i, "orden_en_lote": ord_idx, **dt_obj})
-                    if p_i != "RMA" and bool(it_i.get("es_multi_intervalo")):
-                        try:
-                            cur.execute("SAVEPOINT sp_lm_mi")
-                            cur.execute(
-                                "UPDATE ordenes_servicio SET es_multi_intervalo = %s, intervalos_json = %s WHERE folio_os = %s",
-                                (True, it_i.get("intervalos_json"), fol),
-                            )
-                            cur.execute("RELEASE SAVEPOINT sp_lm_mi")
-                        except Exception:
-                            try:
-                                cur.execute("ROLLBACK TO SAVEPOINT sp_lm_mi")
-                            except Exception:
-                                pass
-
-                if not es_ent:
-                    for p_u in unique_prefixes:
-                        ult = next_seq[p_u] + offsets[p_u] - 1
-                        cur.execute(
-                            "UPDATE control_folios SET ultimo_consecutivo = GREATEST(ultimo_consecutivo, %s), updated_at = NOW() WHERE tipo_folio = %s AND anio = %s",
-                            (ult, p_u, anio),
-                        )
-                conn.commit()
-            self._ultimo_resultado_lote_mixto = {"id_lote": id_lote, "folios": folios_out, "ordenes": ordenes_out}
-            return folios_out
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            _db_pool.release_connection(conn)
-
         import uuid
         if cant > 1:
             pref_lote = "ENT-LOTE-" if es_ent_res else "LOTE-"
@@ -7020,43 +6905,56 @@ class BatchGeneratorWidget(QWidget):
                             pass
                     else:
                         _id_lote_db = None
-                    # Determinar prefijo y base a partir del folio manual proveído por el usuario.
-                    # El campo input_folio_inicial siempre tiene prioridad sobre cualquier valor
-                    # calculado automáticamente. Si folio_base está vacío (caso defensivo),
-                    # se usa el consecutivo actual de control_folios + 1.
-                    folio_base = datos.get("folio_base", "").strip()
-                    logger.info("[RESERVAR] folio_base recibido: %r (tipo=%s, cant=%d)",
-                                folio_base, tipo, cant)
-                    parts = folio_base.split("-")
-                    if len(parts) >= 2 and parts[-1].isdigit():
-                        consec_base = int(parts[-1])
-                        prefix = "-".join(parts[:-1])
-                        logger.info("[RESERVAR] Usando folio del usuario: prefix=%r, consec_base=%d",
-                                    prefix, consec_base)
-                    else:
-                        # Folio_base mal formado o vacío: consultar consecutivo actual de BD
-                        try:
-                            from models.folio_manager import FolioManager
-                            consec_base = FolioManager.get_current_consecutivo(tipo, anio) + 1
-                        except Exception:
-                            consec_base = 1
-                        prefix = f"{tipo}-{anio2}"
-                        logger.warning("[RESERVAR] folio_base inválido %r, usando consecutivo BD: %s-%d",
-                                       folio_base, prefix, consec_base)
 
-                    # Calcular rango_lote una sola vez (antes del loop)
-                    _is_osob_fmt = (
-                        es_ent_res
-                        or (str(tipo).upper() in ("OSOB", "OSOCC", "OSOI", "OSOCS"))
-                        or prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
-                    )
-                    if es_ent_res and not prefix.upper().startswith("ENT-"):
-                        prefix = f"ENT-{prefix}"
-                    if cant > 1:
-                        folio_ini = f"{prefix}-{consec_base:03d}" if _is_osob_fmt else f"{prefix}-{consec_base}"
-                        folio_fin = f"{prefix}-{consec_base + cant - 1:03d}" if _is_osob_fmt else f"{prefix}-{consec_base + cant - 1}"
-                        _rango_lote = f"{folio_ini} al {folio_fin}"
-                        logger.info("[RESERVAR] rango_lote=%r  id_lote=%s", _rango_lote, id_lote)
+                    folio_base = datos.get("folio_base", "").strip()
+                    logger.info("[RESERVAR] folio_base recibido: %r (tipo=%s, cant=%d, anio=%d)",
+                                folio_base, tipo, cant, anio)
+
+                    folios_plan_27: Optional[list[str]] = None
+                    if anio >= 2027:
+                        from services.folio_2027_service import reservar_folios_2027_pg_sync
+                        res_27 = reservar_folios_2027_pg_sync(
+                            conn,
+                            tipo=tipo,
+                            cantidad=cant,
+                            anio=anio,
+                            entrenamiento=es_ent_res,
+                            folio_inicial_manual=folio_base or None,
+                        )
+                        folios_plan_27 = list(res_27.get("folios") or [])
+                        consec_base = int(res_27.get("inicio_individual") or 1)
+                        _rango_lote = res_27.get("rango_lote")
+                        prefix = f"{'ENT-' if es_ent_res else ''}{tipo}-{anio2}"
+                        _is_osob_fmt = False
+                    else:
+                        parts = folio_base.split("-")
+                        if len(parts) >= 2 and parts[-1].isdigit():
+                            consec_base = int(parts[-1])
+                            prefix = "-".join(parts[:-1])
+                            logger.info("[RESERVAR] Usando folio del usuario: prefix=%r, consec_base=%d",
+                                        prefix, consec_base)
+                        else:
+                            try:
+                                from models.folio_manager import FolioManager
+                                consec_base = FolioManager.get_current_consecutivo(tipo, anio) + 1
+                            except Exception:
+                                consec_base = 1
+                            prefix = f"{tipo}-{anio2}"
+                            logger.warning("[RESERVAR] folio_base inválido %r, usando consecutivo BD: %s-%d",
+                                           folio_base, prefix, consec_base)
+
+                        _is_osob_fmt = (
+                            es_ent_res
+                            or (str(tipo).upper() in ("OSOB", "OSOCC", "OSOI", "OSOCS"))
+                            or prefix.upper().startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
+                        )
+                        if es_ent_res and not prefix.upper().startswith("ENT-"):
+                            prefix = f"ENT-{prefix}"
+                        if cant > 1:
+                            folio_ini = f"{prefix}-{consec_base:03d}" if _is_osob_fmt else f"{prefix}-{consec_base}"
+                            folio_fin = f"{prefix}-{consec_base + cant - 1:03d}" if _is_osob_fmt else f"{prefix}-{consec_base + cant - 1}"
+                            _rango_lote = f"{folio_ini} al {folio_fin}"
+                            logger.info("[RESERVAR] rango_lote=%r  id_lote=%s", _rango_lote, id_lote)
 
                     # ── Extraer lista de paneles de instrumentos (_equipos) antes del bucle ──
                     _equipos = list(_equipos_pre) or [datos]
@@ -7064,7 +6962,10 @@ class BatchGeneratorWidget(QWidget):
                     for idx in range(cant):
                         i = idx
                         consec = consec_base + idx
-                        folio = f"{prefix}-{consec:03d}" if _is_osob_fmt else f"{prefix}-{consec}"
+                        if folios_plan_27 is not None and idx < len(folios_plan_27):
+                            folio = folios_plan_27[idx]
+                        else:
+                            folio = f"{prefix}-{consec:03d}" if _is_osob_fmt else f"{prefix}-{consec}"
 
                         # ── Obtener diccionario exclusivo del instrumento idx (NUNCA compartir referencia al primero) ──
                         datos_eq = copy.deepcopy(_equipos[idx]) if idx < len(_equipos) else {}
@@ -7504,8 +7405,8 @@ class BatchGeneratorWidget(QWidget):
                                     except Exception:
                                         pass
 
-                    # Actualizar control_folios ÚNICAMENTE para producción (jamás en Modo Entrenamiento)
-                    if not es_ent_res:
+                    # Actualizar control_folios ÚNICAMENTE para producción < 2027 (2027+ lo actualiza reservar_folios_2027_pg_sync)
+                    if not es_ent_res and anio < 2027:
                         ultimo_consec_usado = consec_base + cant - 1
                         cur.execute(
                             "SELECT id FROM control_folios WHERE tipo_folio = %s AND anio = %s",
@@ -7600,35 +7501,61 @@ class BatchGeneratorWidget(QWidget):
         try:
             with conn.cursor() as cur:
                 unique_prefixes = sorted({p for p, _, _ in expanded})
-                next_seq: dict[str, int] = {}
-                for p_u in unique_prefixes:
-                    cur.execute(
-                        "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
-                        "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
-                        "AND COALESCE(es_entrenamiento, FALSE) = %s",
-                        (p_u, anio, es_ent),
-                    )
-                    row_s = cur.fetchone()
-                    max_o = int(row_s[0] or 0) if row_s else 0
-                    max_c = 0
-                    if not es_ent:
-                        cur.execute(
-                            "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
-                            (p_u, anio),
-                        )
-                        rc = cur.fetchone()
-                        max_c = int(rc[0] or 0) if rc else 0
-                    next_seq[p_u] = max(max_o, max_c) + 1
-
-                offsets = {p: 0 for p in unique_prefixes}
                 planned = []
-                for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
-                    c_num = next_seq[p_i] + offsets[p_i]
-                    offsets[p_i] += 1
-                    is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
-                    pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
-                    fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
-                    planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
+                if anio >= 2027:
+                    from services.folio_2027_service import (
+                        parsear_folio_anual,
+                        parsear_folio_dual,
+                        reservar_folios_2027_pg_sync,
+                    )
+                    counts_by_p: dict[str, int] = {}
+                    for p_i, _, _ in expanded:
+                        counts_by_p[p_i] = counts_by_p.get(p_i, 0) + 1
+                    reserved_queues: dict[str, list[str]] = {}
+                    for p_u in unique_prefixes:
+                        res_u = reservar_folios_2027_pg_sync(
+                            conn,
+                            tipo=p_u,
+                            cantidad=counts_by_p[p_u],
+                            anio=anio,
+                            entrenamiento=es_ent,
+                        )
+                        reserved_queues[p_u] = list(res_u.get("folios") or [])
+                    for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
+                        fol = reserved_queues[p_i].pop(0)
+                        d_i = parsear_folio_dual(fol)
+                        a_i = parsear_folio_anual(fol) if d_i is None else None
+                        c_num = int(d_i["individual"]) if d_i is not None else (int(a_i["individual"]) if a_i is not None else ord_idx)
+                        planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
+                else:
+                    next_seq: dict[str, int] = {}
+                    for p_u in unique_prefixes:
+                        cur.execute(
+                            "SELECT COALESCE(MAX(consecutivo), 0) FROM ordenes_servicio "
+                            "WHERE UPPER(TRIM(COALESCE(tipo_documento, ''))) = %s AND EXTRACT(YEAR FROM fecha) = %s "
+                            "AND COALESCE(es_entrenamiento, FALSE) = %s",
+                            (p_u, anio, es_ent),
+                        )
+                        row_s = cur.fetchone()
+                        max_o = int(row_s[0] or 0) if row_s else 0
+                        max_c = 0
+                        if not es_ent:
+                            cur.execute(
+                                "SELECT COALESCE(ultimo_consecutivo, 0) FROM control_folios WHERE tipo_folio = %s AND anio = %s",
+                                (p_u, anio),
+                            )
+                            rc = cur.fetchone()
+                            max_c = int(rc[0] or 0) if rc else 0
+                        next_seq[p_u] = max(max_o, max_c) + 1
+
+                    offsets = {p: 0 for p in unique_prefixes}
+                    for ord_idx, (p_i, it_i, sub_i) in enumerate(expanded, start=1):
+                        c_num = next_seq[p_i] + offsets[p_i]
+                        offsets[p_i] += 1
+                        is_p3 = es_ent or p_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+                        pfx = f"ENT-{p_i}-{anio2}" if es_ent else f"{p_i}-{anio2}"
+                        fol = f"{pfx}-{c_num:03d}" if is_p3 else f"{pfx}-{c_num}"
+                        planned.append((ord_idx, p_i, c_num, fol, it_i, sub_i))
 
                 res_sum = formatear_resumen_lote([x[3] for x in planned], modalidad=datos.get("modalidad", ""))
                 rango_lote_safe = res_sum.get("rango_lote") or None
@@ -7699,7 +7626,7 @@ class BatchGeneratorWidget(QWidget):
                             except Exception:
                                 pass
 
-                if not es_ent:
+                if not es_ent and anio < 2027:
                     for p_u in unique_prefixes:
                         ult = next_seq[p_u] + offsets[p_u] - 1
                         cur.execute(
@@ -7744,15 +7671,20 @@ class BatchGeneratorWidget(QWidget):
             output_dir = pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS"
             output_dir.mkdir(parents=True, exist_ok=True)
 
+        from services.folio_2027_service import sanitizar_folio_archivo
         es_mixto_pdf = bool(datos.get("es_lote_mixto")) or (
             len({extraer_prefijo_folio(f)[0] for f in folios if f}) > 1
         )
         if es_mixto_pdf:
             res_f = formatear_resumen_lote(folios, modalidad=datos.get("modalidad", ""))
-            raw_name = f"LOTE_MIXTO_{folios[0]}_a_{folios[-1]}" if len(folios) > 1 else (folios[0] if folios else "LOTE_MIXTO")
+            f0_s = sanitizar_folio_archivo(folios[0]) if folios else "LOTE_MIXTO"
+            f1_s = sanitizar_folio_archivo(folios[-1]) if folios else "LOTE_MIXTO"
+            raw_name = f"LOTE_MIXTO_{f0_s}_a_{f1_s}" if len(folios) > 1 else f0_s
             nombre = "".join(c if (c.isalnum() or c in "-_") else "_" for c in raw_name)
         else:
-            nombre = folios[0] if len(folios) == 1 else f"{folios[0]}_a_{folios[-1]}"
+            f0_s = sanitizar_folio_archivo(folios[0])
+            f1_s = sanitizar_folio_archivo(folios[-1])
+            nombre = f0_s if len(folios) == 1 else f"{f0_s}_a_{f1_s}"
 
         pdf_path_obj = output_dir / f"{nombre}.pdf"
         counter = 1
@@ -7853,7 +7785,7 @@ class BatchGeneratorWidget(QWidget):
                     "es_entrenamiento": bool(datos.get("es_entrenamiento")),
                     **eq_d,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _osoi_gen.generate(osoi_data, output_path=tmp, calca=is_calca_osoi, digital=False if is_calca_osoi else None, force=True)
                 tmp_paths_osoi.append(tmp)
             if len(tmp_paths_osoi) == 1:
@@ -7900,7 +7832,7 @@ class BatchGeneratorWidget(QWidget):
                     "es_entrenamiento": bool(datos.get("es_entrenamiento")),
                     **eq_d,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _osocs_gen.generate(osocs_data, output_path=tmp, calca=is_calca_osocs, digital=False if is_calca_osocs else None, force=True)
                 tmp_paths_osocs.append(tmp)
             if len(tmp_paths_osocs) == 1:
@@ -7952,7 +7884,7 @@ class BatchGeneratorWidget(QWidget):
                     "es_entrenamiento":   bool(datos.get("es_entrenamiento")),
                     **equipo_data,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _osocc_gen.generate(osocc_data, output_path=tmp, calca=is_calca_osocc, force=True)
                 tmp_paths_osocc.append(tmp)
             if len(tmp_paths_osocc) == 1:
@@ -7999,7 +7931,7 @@ class BatchGeneratorWidget(QWidget):
                     "observaciones":      datos.get("observaciones_tecnico", ""),
                     **equipo_data,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _osob_gen.generate(osob_data, output_path=tmp, calca=is_calca_osob, force=True, digital=(self._modalidad == "DIGITAL"))
                 tmp_paths_osob.append(tmp)
             if len(tmp_paths_osob) == 1:
@@ -8045,7 +7977,7 @@ class BatchGeneratorWidget(QWidget):
                     "tecnico_nombre":      datos.get("tecnico_nombre", ""),
                     **equipo_data,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _re_gen.generate(re_data, output_path=tmp)
                 tmp_paths.append(tmp)
             if len(tmp_paths) == 1:
@@ -8101,7 +8033,7 @@ class BatchGeneratorWidget(QWidget):
                     "observaciones":       _rma_norm_l.get("observaciones", ""),
                     "fecha":               datos.get("fecha"),
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 _rma_gen.generate(rma_data=rma_data, output_path=tmp, calca=is_calca_rma, force=True)
                 tmp_paths_rma.append(tmp)
             if len(tmp_paths_rma) == 1:
@@ -8150,7 +8082,7 @@ class BatchGeneratorWidget(QWidget):
                     "observaciones":         datos.get("observaciones_tecnico", ""),
                     **equipo_data,
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 gen = LPPdfGenerator()
                 gen.generate(lp_data, output_path=tmp, force=True)
                 tmp_paths.append(tmp)
@@ -8201,7 +8133,7 @@ class BatchGeneratorWidget(QWidget):
                         "observaciones_generales": datos.get("observaciones_tecnico", ""),
                     },
                 }
-                tmp = str(output_dir / f"{folio}_tmp.pdf")
+                tmp = str(output_dir / f"{sanitizar_folio_archivo(folio)}_tmp.pdf")
                 gen = LvPdfGenerator()
                 gen.generate(lv_data, output_path=tmp, force=True)
                 tmp_paths_lv.append(tmp)
@@ -8365,7 +8297,9 @@ class BatchGeneratorWidget(QWidget):
             output_dir = pathlib.Path.home() / "PesaServidorLocal" / "PDF_OS"
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        pdf_path_obj = output_dir / f"{folio}.pdf"
+        from services.folio_2027_service import sanitizar_folio_archivo
+        safe_fol_real = sanitizar_folio_archivo(folio)
+        pdf_path_obj = output_dir / f"{safe_fol_real}.pdf"
         counter = 1
         while pdf_path_obj.exists():
             try:
@@ -8373,7 +8307,7 @@ class BatchGeneratorWidget(QWidget):
                     pass
                 break
             except (PermissionError, OSError):
-                pdf_path_obj = output_dir / f"{folio}_{counter}.pdf"
+                pdf_path_obj = output_dir / f"{safe_fol_real}_{counter}.pdf"
                 counter += 1
         pdf_path = str(pdf_path_obj)
 

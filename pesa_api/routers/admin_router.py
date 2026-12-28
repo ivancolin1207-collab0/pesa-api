@@ -35,6 +35,7 @@ from pesa_api.core.data_safety import (
 )
 from pesa_api.core.database import get_db
 from pesa_api.core.security import es_admin, get_current_user, require_roles
+from services.folio_2027_service import normalizar_folio_param, sanitizar_folio_archivo  # noqa: E402
 
 router = APIRouter()
 logger = logging.getLogger("pesa_api.admin")
@@ -485,6 +486,7 @@ async def ejecutar_limpiar_entrenamiento(db, current_user: dict) -> dict:
             continue
         for cand in [
             Path(str(r.get("pdf_path") or "")),
+            upload_dir / f"{sanitizar_folio_archivo(folio_r)}.pdf",
             upload_dir / f"{folio_r}.pdf",
         ]:
             try:
@@ -817,7 +819,7 @@ async def ejecutar_ajustar_fecha_servicio_admin(
         except Exception:
             pass
 
-    clean_folio = str(folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         """
         SELECT o.*,
@@ -958,7 +960,7 @@ async def ejecutar_ajustar_fecha_servicio_admin(
                 try:
                     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
                     os.makedirs(upload_dir, exist_ok=True)
-                    p_file = os.path.join(upload_dir, f"{actual_folio}.pdf")
+                    p_file = os.path.join(upload_dir, f"{sanitizar_folio_archivo(actual_folio) or 'ORDEN'}.pdf")
                     p_tmp = p_file + ".tmp"
                     with open(p_tmp, "wb") as f_out:
                         f_out.write(new_pdf_bytes)
@@ -1049,7 +1051,7 @@ async def ejecutar_ajustar_fecha_servicio_admin(
 
 
 @router.put(
-    "/ordenes/{folio}/fecha-servicio",
+    "/ordenes/{folio:path}/fecha-servicio",
     summary="Ajustar Fecha de Servicio de una OS sin perder firmas (Solo Admin)",
 )
 async def ajustar_fecha_servicio_admin(
@@ -1059,7 +1061,7 @@ async def ajustar_fecha_servicio_admin(
     current_user: dict = Depends(get_current_user),
 ):
     return await ejecutar_ajustar_fecha_servicio_admin(
-        folio=folio,
+        folio=normalizar_folio_param(folio),
         body=body,
         db=db,
         current_user=current_user,

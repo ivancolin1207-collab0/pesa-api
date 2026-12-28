@@ -32,6 +32,7 @@ from services.dashboard_cca_service import (  # noqa: E402
 )
 from services.control_recepcion_service import now_mexico_naive  # noqa: E402
 from services.file_naming import construir_content_disposition, construir_nombre_archivo_pdf  # noqa: E402
+from services.folio_2027_service import normalizar_folio_param  # noqa: E402
 
 logger = logging.getLogger("pesa_api.dashboard_cca")
 router = APIRouter()
@@ -354,7 +355,7 @@ async def revisar_lote_dashboard_cca(
 
 
 @router.put(
-    "/{folio}/revisar",
+    "/{folio:path}/revisar",
     summary="Confirmar o desmarcar revisión CCA de una orden individual (NEVER-WIPE)",
 )
 async def revisar_folio_dashboard_cca(
@@ -364,7 +365,7 @@ async def revisar_folio_dashboard_cca(
     current_user: dict = Depends(require_dashboard_cca),
 ) -> dict[str, Any]:
     await _asegurar_schema_dashboard_cca(db)
-    clean_folio = str(folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     if not clean_folio:
         raise HTTPException(status_code=400, detail="Folio requerido.")
 
@@ -464,7 +465,7 @@ async def revisar_folio_dashboard_cca(
 
 
 @router.get(
-    "/{folio}/pdf",
+    "/{folio:path}/pdf",
     summary="Obtener PDF oficial en solo lectura para revisión en Dashboard CCA",
 )
 async def descargar_pdf_dashboard_cca(
@@ -474,7 +475,8 @@ async def descargar_pdf_dashboard_cca(
 ) -> Response:
     from pesa_api.routers.control_recepcion import _resolver_pdf_y_meta_folio, _safe_header_ascii
 
-    actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(db, folio)
+    folio_clean = normalizar_folio_param(folio)
+    actual_folio, pdf_bytes, ord_meta, recep_meta = await _resolver_pdf_y_meta_folio(db, folio_clean)
     if actual_folio is None:
         raise HTTPException(status_code=404, detail=f"Orden '{folio}' no encontrada.")
     if not pdf_bytes:

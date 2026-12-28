@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pesa_api.core.database import get_db
 from pesa_api.core.security import get_current_user, id_tecnico_de
 from pesa_api.routers.kpi_calidad_router import resolver_pdf_auditoria_async
+from services.folio_2027_service import normalizar_folio_param  # noqa: E402
 
 _SERVICIOS_DIR = str(Path(__file__).resolve().parents[2] / "servicios_pesa")
 if _SERVICIOS_DIR not in sys.path:
@@ -239,7 +240,7 @@ async def post_marcar_todas_leidas(
 
 
 @router.get(
-    "/pdf/{origen}/{folio}",
+    "/pdf/{origen}/{folio:path}",
     summary="Descargar PDF en solo lectura de un documento auditado del técnico actual",
 )
 async def get_pdf_solo_lectura_tecnico(
@@ -250,7 +251,7 @@ async def get_pdf_solo_lectura_tecnico(
 ):
     await asegurar_tabla_auditoria_kpi_async(db)
     orig_norm = str(origen or "ORDEN").strip().upper()
-    fol_clean = str(folio or "").strip()
+    fol_clean = normalizar_folio_param(folio)
     if not fol_clean:
         raise HTTPException(status_code=400, detail="Folio obligatorio.")
 

@@ -5160,8 +5160,9 @@ class InformesAjusteTab(QWidget):
                 pdf_bytes, _fn = self._repo.obtener_pdf_bytes(int(self._current_id), no_store=True)
             else:
                 pdf_bytes = generar_pdf_informe_ajuste(self._recolectar_payload())
-            num = str(self._current_data.get("numero_informe") or "BORRADOR")
-            fol = str(self._current_data.get("folio_os") or "OS")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            num = sanitizar_folio_archivo(self._current_data.get("numero_informe") or "BORRADOR")
+            fol = sanitizar_folio_archivo(self._current_data.get("folio_os") or "OS")
             out_dir = os.path.join(tempfile.gettempdir(), "Pesa_Informes")
             os.makedirs(out_dir, exist_ok=True)
             fname = f"Informe_Ajuste_{num}_{fol}.pdf".replace(" ", "_")
@@ -5177,8 +5178,10 @@ class InformesAjusteTab(QWidget):
             if self._current_id:
                 pdf_bytes, fname = self._repo.obtener_pdf_bytes(int(self._current_id))
             else:
+                from services.folio_2027_service import sanitizar_folio_archivo
                 pdf_bytes = generar_pdf_informe_ajuste(self._recolectar_payload())
-                fname = f"Informe_Ajuste_{self._current_data.get('numero_informe', 'P')}.pdf"
+                num_s = sanitizar_folio_archivo(self._current_data.get("numero_informe", "P"))
+                fname = f"Informe_Ajuste_{num_s}.pdf"
             dest, _ = QFileDialog.getSaveFileName(self, "Guardar PDF Aprobado", fname, "PDF (*.pdf)")
             if not dest:
                 return

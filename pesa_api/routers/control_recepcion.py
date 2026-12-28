@@ -74,6 +74,7 @@ from services.file_naming import (  # noqa: E402
     extraer_cca_anotado,
     extraer_id_instrumento,
 )
+from services.folio_2027_service import normalizar_folio_param, sanitizar_folio_archivo  # noqa: E402
 
 from pesa_api.core.data_safety import (
     clean_non_empty_b64,
@@ -504,7 +505,7 @@ async def ejecutar_patch_control_recepcion(
             detail="Acceso denegado: Control de Recepción es exclusivo para Administrador y Recepción.",
         )
 
-    gkey = str(grupo_key or "").strip()
+    gkey = normalizar_folio_param(grupo_key)
     if not gkey:
         raise HTTPException(status_code=400, detail="grupo_key requerido")
 
@@ -712,6 +713,9 @@ async def _resolver_pdf_y_meta_folio(
         pdf_url = str(r.get("pdf_url") or "").strip()
         if pdf_url.startswith("/uploads/"):
             cands.append(upload_dir / Path(pdf_url).name)
+        folio_fs = sanitizar_folio_archivo(actual_folio)
+        if folio_fs:
+            cands.append(upload_dir / f"{folio_fs}.pdf")
         cands.append(upload_dir / f"{actual_folio}.pdf")
 
         for p_cand in cands:
@@ -1026,6 +1030,7 @@ async def ejecutar_descargar_lote_zip_recepcion(
 
 
 @router.get("/control", summary="Listado operativo agrupado de Control de Recepción (ADMIN / RECEPCION)")
+@router.get("/seguimiento", include_in_schema=False)
 async def get_control_recepcion(
     desde: Optional[str] = Query(default=None, description="Fecha inicial YYYY-MM-DD"),
     hasta: Optional[str] = Query(default=None, description="Fecha final YYYY-MM-DD"),
@@ -1310,7 +1315,7 @@ async def registrar_export_excel_recepcion(
 
 
 @router.get(
-    "/descargar/pdf/{folio}",
+    "/descargar/pdf/{folio:path}",
     summary="Descargar PDF oficial con registro de trazabilidad (ADMIN / RECEPCION / LOGISTICA)",
 )
 async def descargar_pdf_recepcion(
@@ -1320,7 +1325,7 @@ async def descargar_pdf_recepcion(
     current_user: dict = Depends(require_descarga_recepcion),
 ):
     return await ejecutar_descargar_pdf_recepcion(
-        folio=folio,
+        folio=normalizar_folio_param(folio),
         db=db,
         current_user=current_user,
         grupo_key=grupo_key,
@@ -1669,6 +1674,7 @@ async def ejecutar_buscar_facturas(
     "/buscar-facturas",
     summary="Buscador de Facturas agrupado por (factura, cliente, planta) con cascada Cliente -> Planta (ADMIN / RECEPCION / LOGISTICA)",
 )
+@router.get("/buscador-facturas", include_in_schema=False)
 async def buscar_facturas_recepcion(
     factura: str = Query(default="", description="Búsqueda parcial por número de factura"),
     cliente_id: Optional[int] = Query(default=None),

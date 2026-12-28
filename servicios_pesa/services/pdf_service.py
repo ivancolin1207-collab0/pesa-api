@@ -69,8 +69,10 @@ class PdfService:
 
         if output_path is None:
             import tempfile
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(os_data.get('folio_os', 'OS')) or 'OS'
             output_path = str(
-                Path(tempfile.gettempdir()) / f"{os_data.get('folio_os', 'OS')}.pdf"
+                Path(tempfile.gettempdir()) / f"{folio_fs}.pdf"
             )
 
         doc = SimpleDocTemplate(

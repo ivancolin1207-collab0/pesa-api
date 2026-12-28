@@ -23,6 +23,7 @@ import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from PyQt6.QtCore import (
     QDate,
@@ -61,11 +62,13 @@ from services.control_recepcion_service import _norm_txt, now_mexico_naive
 from services.dashboard_vendedores_service import (
     VENDEDOR_DEFAULT,
     VENDEDORES_NOMBRES,
+    actualizar_factura_vendedores_pg,
     consultar_dashboard_vendedores_pg,
     generar_excel_dashboard_vendedores,
     normalizar_vendedor_solicitante,
     reasignar_vendedor_pg,
 )
+from services.folio_2027_service import sanitizar_folio_archivo
 from services.lote_format import DOC_PREFIX_ORDER
 from ui.responsive import ResponsiveProfile, fit_dialog_to_screen, responsive_manager
 from ui.theme import PALETTE, theme_manager
@@ -527,7 +530,8 @@ class _FetchVendedorPdfWorker(QRunnable):
                 if resp.status_code == 200 and resp.content and resp.content[:4] == b"%PDF":
                     _safe_emit(self.signals.finished, self.folio, resp.content)
                     return
-                for alt in (f"/api/v1/os/{self.folio}/pdf", f"/api/v1/ordenes/{self.folio}/pdf"):
+                clean_f = quote(str(self.folio or "").strip(), safe="")
+                for alt in (f"/api/v1/os/{clean_f}/pdf", f"/api/v1/ordenes/{clean_f}/pdf"):
                     r2 = api_client.get(alt, headers={"Accept": "application/pdf"}, timeout=(10.0, 30.0))
                     if getattr(r2, "status_code", 0) == 200 and r2.content and r2.content[:4] == b"%PDF":
                         _safe_emit(self.signals.finished, self.folio, r2.content)
@@ -658,10 +662,181 @@ class _ReasignarVendedorDialog(QDialog):
         return str(self._cmb_vendedor.currentData() or self._cmb_vendedor.currentText() or VENDEDOR_DEFAULT).strip()
 
 
+# ── Captura / Edición de Factura (ADMIN ONLY) ─────────────────────────────────
+
+class _GuardarFacturaVendedoresWorker(QRunnable):
+    def __init__(
+        self,
+        folios: list[str],
+        factura: Optional[str],
+        *,
+        grupo_key: Optional[str] = None,
+        updated_by: str = "ADMIN",
+    ) -> None:
+        super().__init__()
+        self.folios = list(folios)
+        self.factura = factura
+        self.grupo_key = grupo_key
+        self.updated_by = updated_by
+        self.signals = _ReasignarSignals()
+
+    def run(self) -> None:
+        try:
+            from services.api_client import api_client
+
+            if api_client.should_use_api():
+                resp = api_client.actualizar_factura_vendedores(
+                    self.folios,
+                    self.factura,
+                    grupo_key=self.grupo_key,
+                )
+                if resp.status_code == 200:
+                    _safe_emit(self.signals.finished, resp.json())
+                    return
+                detail = ""
+                try:
+                    detail = str((resp.json() or {}).get("detail") or "")
+                except Exception:
+                    detail = (resp.text or "")[:180]
+                _safe_emit(
+                    self.signals.error,
+                    f"HTTP {resp.status_code}: {detail or 'No se pudo actualizar la factura.'}",
+                )
+                return
+
+            from database.connection import db_pool
+
+            db_pool.initialize()
+            conn = db_pool.get_connection()
+            try:
+                res = actualizar_factura_vendedores_pg(
+                    conn,
+                    folios=self.folios,
+                    factura=self.factura,
+                    updated_by=self.updated_by,
+                    grupo_key=self.grupo_key,
+                )
+                _safe_emit(self.signals.finished, res)
+            finally:
+                db_pool.release_connection(conn)
+        except Exception as exc:
+            logger.exception("Error en _GuardarFacturaVendedoresWorker")
+            _safe_emit(self.signals.error, str(exc))
+
+
+class _EditarFacturaVendedoresDialog(QDialog):
+    """Modal limpio para capturar/editar Factura desde Dashboard Vendedores (ADMIN)."""
+
+    def __init__(
+        self,
+        etiqueta: str,
+        folios: list[str],
+        factura_actual: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Capturar / Editar Factura")
+        self.setModal(True)
+        self._result_factura: str = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        lbl_h = QLabel(f"<b>{etiqueta}</b>")
+        lbl_h.setStyleSheet(f"color: {PALETTE['text_primary']}; font-size: 13px;")
+        lbl_h.setWordWrap(True)
+        lay.addWidget(lbl_h)
+
+        lbl_sub = QLabel(
+            f"Aplica a <b>{len(folios) or 1}</b> formato(s) y se sincroniza en tiempo real con "
+            f"<b>Control de Recepción</b> y <b>Buscador de Facturas</b> (sin alterar firmas ni PDFs)."
+        )
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11.5px;")
+        lay.addWidget(lbl_sub)
+
+        lbl_in = QLabel("Número de Factura *")
+        lbl_in.setStyleSheet(f"color: {PALETTE['text_primary']}; font-size: 12px; font-weight: 600;")
+        lay.addWidget(lbl_in)
+
+        self._inp_factura = QLineEdit()
+        self._inp_factura.setFixedHeight(34)
+        self._inp_factura.setPlaceholderText("Ej: F-12485")
+        val_act = str(factura_actual or "").strip()
+        if val_act and val_act.upper() != "PENDIENTE":
+            self._inp_factura.setText(val_act)
+            self._inp_factura.selectAll()
+        self._inp_factura.setStyleSheet(
+            f"QLineEdit {{ background-color: {PALETTE['surface_elevated']}; color: {PALETTE['text_primary']};"
+            f" border: 1px solid {PALETTE['border_strong']}; border-radius: 7px; padding: 0 10px; font-size: 12.5px; }}"
+        )
+        lay.addWidget(self._inp_factura)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btn_quitar = QPushButton("Quitar factura (volver a Pendiente)")
+        btn_quitar.setFixedHeight(32)
+        btn_quitar.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_quitar.setStyleSheet(
+            f"QPushButton {{ background: {PALETTE['surface_elevated']}; color: {PALETTE['sem_amber_fg']};"
+            f" border: 1px solid {PALETTE['border_strong']}; border-radius: 8px; padding: 0 11px; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {PALETTE['surface_hover']}; }}"
+        )
+        btn_quitar.clicked.connect(self._on_quitar)
+        btns.addWidget(btn_quitar)
+        btns.addStretch(1)
+
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setFixedHeight(32)
+        btn_cancel.clicked.connect(self.reject)
+        btn_cancel.setStyleSheet(
+            f"QPushButton {{ background: {PALETTE['surface']}; color: {PALETTE['text_primary']};"
+            f" border: 1px solid {PALETTE['border_strong']}; border-radius: 8px; padding: 0 14px; font-weight: 600; }}"
+        )
+        btn_ok = QPushButton("Guardar Factura")
+        btn_ok.setFixedHeight(32)
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ok.clicked.connect(self._on_guardar)
+        btn_ok.setStyleSheet(
+            f"QPushButton {{ background: {PALETTE['brand']}; color: #FFFFFF; border: none;"
+            f" border-radius: 8px; padding: 0 14px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {PALETTE['brand_hover']}; }}"
+        )
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+        self.setStyleSheet(f"QDialog {{ background-color: {PALETTE['surface']}; }}")
+        self._inp_factura.returnPressed.connect(self._on_guardar)
+        fit_dialog_to_screen(self, 490, 245)
+
+    def _on_guardar(self) -> None:
+        txt = self._inp_factura.text().strip()
+        if not txt:
+            QMessageBox.information(
+                self,
+                "Número de Factura",
+                "Ingresa el número de factura o usa 'Quitar factura (volver a Pendiente)'.",
+            )
+            self._inp_factura.setFocus()
+            return
+        self._result_factura = txt
+        self.accept()
+
+    def _on_quitar(self) -> None:
+        self._result_factura = ""
+        self.accept()
+
+    def factura_value(self) -> str:
+        return self._result_factura
+
+
 # ── Widget Principal Dashboard Vendedores ─────────────────────────────────────
 
 class DashboardVendedoresTab(QWidget):
     """Módulo Dashboard Vendedores con selector de 5 tarjetas y subclasificación multinivel."""
+
+    factura_actualizada = pyqtSignal(dict)
 
     def __init__(self, parent: Optional[QWidget] = None, auto_load: bool = True) -> None:
         super().__init__(parent)
@@ -1382,20 +1557,29 @@ class DashboardVendedoresTab(QWidget):
         l4.addWidget(l_tec)
         self._tree.setItemWidget(item, _COL_TECNICO, c4)
 
-        # Col 5: Factura
+        # Col 5: Factura (clicable solo para ADMIN)
         c5 = QWidget()
         c5.setStyleSheet("background: transparent;")
         l5 = QHBoxLayout(c5)
         l5.setContentsMargins(6, 4, 6, 4)
         fac_ok = bool(grp.get("facturada"))
         fac_txt = str(grp.get("factura") or "Pendiente")
-        l5.addWidget(
-            self._make_pill(
-                fac_txt,
-                PALETTE["sem_green_bg"] if fac_ok else PALETTE["sem_amber_bg"],
-                PALETTE["sem_green_fg"] if fac_ok else PALETTE["sem_amber_fg"],
+        bg_f = PALETTE["sem_green_bg"] if fac_ok else PALETTE["sem_amber_bg"]
+        fg_f = PALETTE["sem_green_fg"] if fac_ok else PALETTE["sem_amber_fg"]
+        if _is_admin_active():
+            btn_fac = QPushButton(f"✎ {fac_txt}" if fac_ok else fac_txt)
+            btn_fac.setFixedHeight(23)
+            btn_fac.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_fac.setToolTip("Clic para capturar o editar número de factura (ADMIN)")
+            btn_fac.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_f}; color: {fg_f}; border: 1px solid transparent;"
+                f" border-radius: 6px; padding: 1px 8px; font-size: 10.5px; font-weight: 700; }}"
+                f"QPushButton:hover {{ border: 1px solid {PALETTE['brand_accent']}; }}"
             )
-        )
+            btn_fac.clicked.connect(lambda _=False, g_cp=dict(grp): self._abrir_editar_factura(g_cp))
+            l5.addWidget(btn_fac)
+        else:
+            l5.addWidget(self._make_pill(fac_txt, bg_f, fg_f))
         l5.addStretch(1)
         self._tree.setItemWidget(item, _COL_FACTURA, c5)
 
@@ -1653,6 +1837,95 @@ class DashboardVendedoresTab(QWidget):
         worker.signals.error.connect(_err)
         QThreadPool.globalInstance().start(worker)
 
+    def _abrir_editar_factura(self, grp: dict[str, Any]) -> None:
+        if not _is_admin_active():
+            return
+        gkey = str(grp.get("grupo_key") or "").strip()
+        etiqueta = str(grp.get("etiqueta_lote") or gkey or "Formato")
+        folios = [str(f).strip() for f in (grp.get("folios_lista") or []) if str(f).strip()]
+        if not folios:
+            for det in (grp.get("ordenes_detalle") or []):
+                fd = str((det or {}).get("folio") or "").strip()
+                if fd:
+                    folios.append(fd)
+        if not folios and gkey:
+            folios = [gkey]
+        if not folios:
+            return
+        fac_act = str(grp.get("factura") or "Pendiente")
+        dlg = _EditarFacturaVendedoresDialog(etiqueta, folios, fac_act, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        nueva_fac = dlg.factura_value()
+        usr = str(
+            getattr(_session, "full_name", "")
+            or getattr(_session, "nombre", "")
+            or getattr(_session, "username", "")
+            or "ADMIN"
+        ).strip() or "ADMIN"
+        lbl_msg = f"Actualizando factura {nueva_fac}" if nueva_fac else "Quitando factura (Pendiente)"
+        self._lbl_status.setText(f"{lbl_msg} en {len(folios)} formato(s)...")
+        worker = _GuardarFacturaVendedoresWorker(folios, nueva_fac, grupo_key=gkey or None, updated_by=usr)
+        self._active_workers.add(worker)
+
+        def _done(res: dict[str, Any]) -> None:
+            self._active_workers.discard(worker)
+            _VEND_SWR_CACHE.clear()
+            fac_res = str((res or {}).get("factura") or "PENDIENTE")
+            fac_ok_res = bool((res or {}).get("facturada"))
+            self._lbl_status.setText(
+                f"✓ Factura guardada: {fac_res}" if fac_ok_res else "✓ Factura marcada como Pendiente"
+            )
+            try:
+                self.factura_actualizada.emit({
+                    "grupo_key": gkey,
+                    "folios": list((res or {}).get("folios") or folios),
+                    "factura": fac_res if fac_ok_res else "PENDIENTE",
+                    "facturada": fac_ok_res,
+                })
+            except Exception:
+                pass
+            self.refresh(force=True)
+
+        def _err(msg: str) -> None:
+            self._active_workers.discard(worker)
+            QMessageBox.warning(self, "Error guardando factura", msg)
+            self._lbl_status.setText("Error al guardar factura")
+
+        worker.signals.finished.connect(_done)
+        worker.signals.error.connect(_err)
+        QThreadPool.globalInstance().start(worker)
+
+    def notificar_factura_externa(self, info: dict[str, Any]) -> None:
+        """Sincroniza actualizaciones de factura realizadas desde Control de Recepción."""
+        _VEND_SWR_CACHE.clear()
+        if not isinstance(info, dict):
+            return
+        folios_up = {str(f or "").strip().upper() for f in (info.get("folios") or []) if str(f or "").strip()}
+        gkey_target = str(info.get("grupo_key") or "").strip().upper()
+        fac_raw = str(info.get("factura") or "").strip()
+        is_ok = bool(fac_raw and fac_raw.upper() != "PENDIENTE")
+        fac_disp = fac_raw if is_ok else "Pendiente"
+        touched = False
+        for grp in (self._items_raw or []):
+            if not isinstance(grp, dict):
+                continue
+            fls = {str(x).strip().upper() for x in (grp.get("folios_lista") or []) if str(x).strip()}
+            dets = {
+                str(d.get("folio") or "").strip().upper()
+                for d in (grp.get("ordenes_detalle") or [])
+                if isinstance(d, dict) and str(d.get("folio") or "").strip()
+            }
+            gk = str(grp.get("grupo_key") or "").strip().upper()
+            if (fls & folios_up) or (dets & folios_up) or (gkey_target and gk == gkey_target):
+                grp["factura"] = fac_disp
+                grp["facturada"] = is_ok
+                touched = True
+        if touched:
+            self._render_tree()
+        elif self.isVisible():
+            self.refresh(force=True)
+
     def _exportar_excel(self) -> None:
         filters = self._current_filters()
         ts_lbl = now_mexico_naive().strftime("%Y%m%d_%H%M")
@@ -1702,7 +1975,7 @@ class DashboardVendedoresTab(QWidget):
         def _done(fl: str, pdf_bytes: bytes) -> None:
             self._active_workers.discard(worker)
             try:
-                safe_f = "".join(c if c.isalnum() or c in "-_." else "_" for c in fl)
+                safe_f = sanitizar_folio_archivo(fl)
                 fd, tmp_path = tempfile.mkstemp(prefix=f"PESA_VEND_{safe_f}_", suffix=".pdf")
                 os.close(fd)
                 Path(tmp_path).write_bytes(pdf_bytes)

@@ -326,6 +326,11 @@ class DatabasePool:
             _MIGRATIONS.extend(DDL_VENDEDORES_PG)
         except Exception as _vend_ddl_err:
             logger.debug("_ensure_schema DDL_VENDEDORES omitido: %s", _vend_ddl_err)
+        try:
+            from services.folio_2027_service import DDL_SECUENCIAS_FOLIOS_PG
+            _MIGRATIONS.append(DDL_SECUENCIAS_FOLIOS_PG)
+        except Exception as _f27_ddl_err:
+            logger.debug("_ensure_schema DDL_SECUENCIAS_FOLIOS omitido: %s", _f27_ddl_err)
 
         conn = None
         try:
@@ -351,6 +356,7 @@ class DatabasePool:
                             AND to_regclass('public.auditoria_pdf_kpi') IS NOT NULL
                             AND to_regclass('public.kpi_global_areas') IS NOT NULL
                             AND to_regclass('public.vendedores_solicitantes') IS NOT NULL
+                            AND to_regclass('public.secuencias_folios') IS NOT NULL
                             AND NOT EXISTS (
                                 SELECT 1 FROM ordenes_servicio
                                 WHERE vendedor_solicitante IS NULL OR TRIM(vendedor_solicitante) = ''

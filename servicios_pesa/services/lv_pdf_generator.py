@@ -111,13 +111,15 @@ class LvPdfGenerator:
 
         folio = os_data.get("folio_os", "LV-XXX")
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
+            folio_fs = sanitizar_folio_archivo(folio) or "LV-XXX"
             output_dir = Path(r"C:\PesaServidorCentral\PDF_OS")
             try:
                 output_dir.mkdir(parents=True, exist_ok=True)
             except (PermissionError, OSError):
                 output_dir = Path.home() / "PesaServidorLocal" / "PDF_OS"
                 output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(output_dir / f"{folio}.pdf")
+            output_path = str(output_dir / f"{folio_fs}.pdf")
 
         if not force and Path(output_path).exists():
             logger.info("PDF LV ya existe, omitiendo: %s", output_path)

@@ -35,6 +35,7 @@ if _SERVICIOS_DIR_DESK not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR_DESK)
 
 from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
+from services.folio_2027_service import normalizar_folio_param  # noqa: E402
 
 from services.control_recepcion_service import (  # noqa: E402
     DDL_CONTROL_RECEPCION_PG,
@@ -608,13 +609,13 @@ async def get_desktop_dashboard(
 # ---------------------------------------------------------------------------
 # 2. Detalle de orden (para ScannerWidget / OrdenServicioRepository)
 # ---------------------------------------------------------------------------
-@router.get("/orden/{ref}", summary="Obtener orden por ID o folio para cliente Windows")
+@router.get("/orden/{ref:path}", summary="Obtener orden por ID o folio para cliente Windows")
 async def get_desktop_orden(
     ref: str,
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    ref_clean = str(ref or "").strip()
+    ref_clean = normalizar_folio_param(ref)
     if not ref_clean:
         raise HTTPException(status_code=400, detail="Referencia vacía.")
 

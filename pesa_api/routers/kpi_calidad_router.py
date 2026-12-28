@@ -21,6 +21,7 @@ if _SERVICIOS_DIR not in sys.path:
     sys.path.insert(0, _SERVICIOS_DIR)
 
 from services.informe_ajuste_service import _hidrata_row_informe  # noqa: E402
+from services.folio_2027_service import normalizar_folio_param, sanitizar_folio_archivo  # noqa: E402
 from services.kpi_calidad_service import (  # noqa: E402
     ahora_mexico_naive,
     asegurar_tabla_auditoria_kpi_async,
@@ -200,7 +201,7 @@ async def post_evaluar_pdf_kpi(
 async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
     """Resuelve los bytes de un PDF de ORDEN o INFORME desde BD, disco o regeneración."""
     orig_norm = str(origen or "ORDEN").strip().upper()
-    fol_clean = str(folio or "").strip()
+    fol_clean = normalizar_folio_param(folio)
 
     if orig_norm == "INFORME" or fol_clean.upper().startswith("INF-") or (fol_clean.upper().startswith("P") and fol_clean[1:].isdigit()):
         row = await db.fetchrow(
@@ -240,7 +241,11 @@ async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
             return raw_vig or raw
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
-    for candidate in (Path(str(row_d.get("pdf_path") or "")), Path(upload_dir) / f"{actual_fol}.pdf"):
+    for candidate in (
+        Path(str(row_d.get("pdf_path") or "")),
+        Path(upload_dir) / f"{sanitizar_folio_archivo(actual_fol)}.pdf",
+        Path(upload_dir) / f"{actual_fol}.pdf",
+    ):
         if str(candidate) and candidate.is_file():
             raw = candidate.read_bytes()
             if raw.startswith(b"%PDF"):
@@ -255,7 +260,7 @@ async def resolver_pdf_auditoria_async(db, origen: str, folio: str) -> bytes:
     raise HTTPException(status_code=404, detail=f"PDF aún no disponible para '{fol_clean}'.")
 
 
-@router.get("/pdf/{origen}/{folio}", summary="Obtener PDF directo para visor KPI (Admin)")
+@router.get("/pdf/{origen}/{folio:path}", summary="Obtener PDF directo para visor KPI (Admin)")
 async def get_pdf_kpi_calidad(
     origen: str,
     folio: str,
@@ -263,5 +268,5 @@ async def get_pdf_kpi_calidad(
     current_user: dict = _ADMIN_ONLY,
 ):
     no_cache = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"}
-    pdf_bytes = await resolver_pdf_auditoria_async(db, origen, folio)
+    pdf_bytes = await resolver_pdf_auditoria_async(db, origen, normalizar_folio_param(folio))
     return Response(content=pdf_bytes, media_type="application/pdf", headers=no_cache)

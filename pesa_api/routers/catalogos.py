@@ -30,6 +30,15 @@ from services.control_recepcion_service import (  # noqa: E402
     now_mexico_naive,
     parsear_timestamp_mexico_naive,
 )
+from services.folio_2027_service import (  # noqa: E402
+    asegurar_secuencias_folios_pg_async,
+    normalizar_folio_param,
+    previsualizar_folios_2027_async,
+    reservar_folios_2027_async,
+    resolver_anio_folio,
+    sanitizar_folio_archivo,
+)
+from services.lote_format import formatear_resumen_lote  # noqa: E402
 from nom010_engine import normalizar_intervalos, parse_intervalos_lista  # noqa: E402
 from services.dashboard_vendedores_service import (  # noqa: E402
     DDL_VENDEDORES_PG,
@@ -1681,20 +1690,63 @@ async def _calcular_siguiente_folio(
     summary="Obtener el siguiente folio consecutivo real desde PostgreSQL sin consumirlo",
     tags=["Catálogos", "Folios"],
 )
+@router.get(
+    "/ordenes/siguiente-folio",
+    summary="Previsualizar el siguiente folio consecutivo (2026 clásico o 2027 dual OS)",
+    tags=["Catálogos", "Folios", "Órdenes de Servicio"],
+)
 async def get_siguiente_folio(
-    tipo: str = "OS",
+    tipo: Optional[str] = None,
+    tipo_documento: Optional[str] = None,
+    cantidad: int = 1,
+    fecha: Optional[str] = None,
     anio: Optional[int] = None,
     entrenamiento: bool = False,
+    es_entrenamiento: Optional[bool] = None,
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Devuelve el folio inicial consecutivo real desde PostgreSQL para cualquier
-    tipo de formato (OS, RMA, RE, LP, LV, OSOB, OSOCC) con paridad 1:1 con Windows.
-    Si `entrenamiento=true` y el usuario es Administrador, devuelve la serie aislada `ENT-*`.
+    Devuelve el folio inicial consecutivo real desde PostgreSQL sin consumirlo.
+    - Para `anio >= 2027`: `OS` usa formato dual (`OS-27-001/01`, lote `OS-27-001/01-03`),
+      y los demás formatos (`RMA`, `RE`, `LP`, `LV`, `OSOB`, `OSOCC`, `OSOI`, `OSOCS`)
+      reinician en `-27-001`.
+    - Para `anio <= 2026`: conserva las secuencias `-26-` sin alterar históricos.
     """
-    ent_ok = bool(entrenamiento) and es_admin(current_user)
-    return await _calcular_siguiente_folio(db, tipo=tipo, anio=anio, entrenamiento=ent_ok)
+    pref = (tipo_documento or tipo or "OS").strip().upper()
+    if pref.startswith("ENT-"):
+        pref = pref[4:]
+    if pref not in _VALID_TIPOS_FOLIO:
+        pref = "OS"
+    anio_eff = resolver_anio_folio(fecha=fecha, anio=anio)
+    cant_eff = max(1, min(100, int(cantidad or 1)))
+    ent_ok = bool(entrenamiento or es_entrenamiento) and es_admin(current_user)
+
+    if anio_eff >= 2027:
+        return await previsualizar_folios_2027_async(
+            db,
+            tipo=pref,
+            cantidad=cant_eff,
+            anio=anio_eff,
+            entrenamiento=ent_ok,
+        )
+
+    res26 = await _calcular_siguiente_folio(db, tipo=pref, anio=anio_eff, entrenamiento=ent_ok)
+    anio2 = str(anio_eff)[-2:]
+    sig = int(res26["consecutivo"])
+    folios_p = [
+        _formatear_folio_consecutivo(pref, anio2, sig + i, entrenamiento=ent_ok)
+        for i in range(cant_eff)
+    ]
+    resumen_p = folios_p[0] if cant_eff == 1 else f"{folios_p[0]} al {folios_p[-1]}"
+    return {
+        **res26,
+        "tipo_documento": pref,
+        "cantidad": cant_eff,
+        "es_dual": False,
+        "folios_preview": folios_p,
+        "resumen_preview": resumen_p,
+    }
 
 
 # ── Crear Orden de Servicio ────────────────────────────────────────────────────
@@ -1912,7 +1964,7 @@ async def _crear_lote_mixto_en_transaccion(
             detail=f"Total de documentos en lote mixto fuera de rango (1..50): {total_solicitadas}.",
         )
 
-    today = date.today()
+    today = now_mexico_naive().date()
     fecha_orden = today
     if body.fecha and str(body.fecha).strip():
         try:
@@ -1942,13 +1994,6 @@ async def _crear_lote_mixto_en_transaccion(
                 f"folio:{pref_lk}:{year_full}:{int(es_entrenamiento_val)}",
             )
 
-    siguiente_por_pref: dict[str, int] = {}
-    for pref_q in unique_prefixes:
-        seq_info = await _calcular_siguiente_folio(
-            db, tipo=pref_q, anio=year_full, entrenamiento=es_entrenamiento_val
-        )
-        siguiente_por_pref[pref_q] = int(seq_info["consecutivo"])
-
     # Ordenar ítems en orden lógico de documento preservando la agrupación del usuario dentro de cada prefijo
     rank_map = {p: i for i, p in enumerate(DOC_PREFIX_ORDER)}
     ordered_expanded = sorted(
@@ -1956,24 +2001,67 @@ async def _crear_lote_mixto_en_transaccion(
         key=lambda pair: (rank_map.get(pair[1][0], 99), pair[0]),
     )
 
+    siguiente_por_pref: dict[str, int] = {}
     offsets_pref: dict[str, int] = {p: 0 for p in unique_prefixes}
     plan_docs: list[dict[str, Any]] = []
-    for orden_idx, (_orig_i, (pref_i, item_obj, sub_idx)) in enumerate(ordered_expanded, start=1):
-        consec_num = siguiente_por_pref[pref_i] + offsets_pref[pref_i]
-        offsets_pref[pref_i] += 1
-        prefix_eff = f"ENT-{pref_i}-{year_short}" if es_entrenamiento_val else f"{pref_i}-{year_short}"
-        is_padded_3 = es_entrenamiento_val or pref_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
-        folio = f"{prefix_eff}-{consec_num:03d}" if is_padded_3 else f"{prefix_eff}-{consec_num}"
-        plan_docs.append(
-            {
-                "orden_en_lote": orden_idx,
-                "pref": pref_i,
-                "consec": consec_num,
-                "folio": folio,
-                "item": item_obj,
-                "sub_idx": sub_idx,
-            }
-        )
+
+    if year_full >= 2027:
+        counts_pref: dict[str, int] = {p: 0 for p in unique_prefixes}
+        for _orig_i, (pref_i, _item_obj, _sub_idx) in ordered_expanded:
+            counts_pref[pref_i] += 1
+        reserved_lists: dict[str, list[str]] = {}
+        reserved_consecs: dict[str, list[int]] = {}
+        for pref_q in unique_prefixes:
+            res_mix = await reservar_folios_2027_async(
+                db,
+                tipo=pref_q,
+                cantidad=counts_pref[pref_q],
+                anio=year_full,
+                entrenamiento=es_entrenamiento_val,
+            )
+            reserved_lists[pref_q] = list(res_mix["folios"])
+            ini_q = int(res_mix["inicio_individual"])
+            reserved_consecs[pref_q] = [ini_q + j for j in range(counts_pref[pref_q])]
+            siguiente_por_pref[pref_q] = ini_q
+
+        for orden_idx, (_orig_i, (pref_i, item_obj, sub_idx)) in enumerate(ordered_expanded, start=1):
+            pos = offsets_pref[pref_i]
+            offsets_pref[pref_i] += 1
+            folio = reserved_lists[pref_i][pos]
+            consec_num = reserved_consecs[pref_i][pos]
+            plan_docs.append(
+                {
+                    "orden_en_lote": orden_idx,
+                    "pref": pref_i,
+                    "consec": consec_num,
+                    "folio": folio,
+                    "item": item_obj,
+                    "sub_idx": sub_idx,
+                }
+            )
+    else:
+        for pref_q in unique_prefixes:
+            seq_info = await _calcular_siguiente_folio(
+                db, tipo=pref_q, anio=year_full, entrenamiento=es_entrenamiento_val
+            )
+            siguiente_por_pref[pref_q] = int(seq_info["consecutivo"])
+
+        for orden_idx, (_orig_i, (pref_i, item_obj, sub_idx)) in enumerate(ordered_expanded, start=1):
+            consec_num = siguiente_por_pref[pref_i] + offsets_pref[pref_i]
+            offsets_pref[pref_i] += 1
+            prefix_eff = f"ENT-{pref_i}-{year_short}" if es_entrenamiento_val else f"{pref_i}-{year_short}"
+            is_padded_3 = es_entrenamiento_val or pref_i in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+            folio = f"{prefix_eff}-{consec_num:03d}" if is_padded_3 else f"{prefix_eff}-{consec_num}"
+            plan_docs.append(
+                {
+                    "orden_en_lote": orden_idx,
+                    "pref": pref_i,
+                    "consec": consec_num,
+                    "folio": folio,
+                    "item": item_obj,
+                    "sub_idx": sub_idx,
+                }
+            )
 
     folios_creados = [d["folio"] for d in plan_docs]
     if hasattr(db, "fetch"):
@@ -2454,7 +2542,7 @@ async def _crear_lote_mixto_en_transaccion(
             detail=f"Integridad de lote mixto violada: solicitadas={total_solicitadas}, creadas={len(ordenes_creadas)}.",
         )
 
-    if not es_entrenamiento_val:
+    if not es_entrenamiento_val and year_full < 2027:
         for pref_u, used_cnt in offsets_pref.items():
             if used_cnt <= 0:
                 continue
@@ -2549,7 +2637,7 @@ async def _crear_orden_en_transaccion(
     if body.id_tecnico is None and body.tecnico_id is not None:
         body.id_tecnico = body.tecnico_id
 
-    today = date.today()
+    today = now_mexico_naive().date()
     fecha_orden = today
     if body.fecha and str(body.fecha).strip():
         try:
@@ -2573,25 +2661,7 @@ async def _crear_orden_en_transaccion(
     if pref not in _VALID_TIPOS_FOLIO:
         pref = "OS"
 
-    # Determinar folio inicial: respetar folio_inicial/folio_base manual o calcular vivo desde PostgreSQL
     folio_req = str(body.folio_inicial or body.folio_base or "").strip()
-    if es_entrenamiento_val:
-        prefix_eff = f"ENT-{pref}-{year_short}"
-    else:
-        prefix_eff = f"{pref}-{year_short}"
-    siguiente: Optional[int] = None
-    if folio_req:
-        parts = folio_req.upper().split("-")
-        if len(parts) >= 2 and parts[-1].isdigit():
-            cand_prefix = "-".join(parts[:-1]).upper()
-            if es_entrenamiento_val:
-                if not cand_prefix.startswith("ENT-"):
-                    cand_prefix = f"ENT-{cand_prefix}"
-                siguiente = int(parts[-1])
-                prefix_eff = cand_prefix
-            elif not cand_prefix.startswith("ENT-"):
-                siguiente = int(parts[-1])
-                prefix_eff = cand_prefix
 
     # Lock transaccional por tipo/año para serializar reserva atómica de lotes
     if hasattr(db, "execute"):
@@ -2604,30 +2674,61 @@ async def _crear_orden_en_transaccion(
         except Exception:
             pass
 
-    if siguiente is None:
-        seq_info = await _calcular_siguiente_folio(
-            db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
-        )
-        siguiente = int(seq_info["consecutivo"])
-        prefix_eff = f"ENT-{pref}-{year_short}" if es_entrenamiento_val else f"{pref}-{year_short}"
-
     cantidad = max(1, min(100, int(body.cantidad or 1)))
     if str(body.tipo or "").strip().lower() == "individual" and not (body.equipos and len(body.equipos) > 1):
         cantidad = max(1, cantidad)
 
-    is_padded_3 = (
-        es_entrenamiento_val
-        or pref in ("OSOB", "OSOCC", "OSOI", "OSOCS")
-        or prefix_eff.startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
-    )
-    folios_creados = [
-        f"{prefix_eff}-{siguiente + i:03d}" if is_padded_3 else f"{prefix_eff}-{siguiente + i}"
-        for i in range(cantidad)
-    ]
-
     lote_prefix = "ENT-LOTE-" if es_entrenamiento_val else "LOTE-"
     id_lote_val = f"{lote_prefix}{uuid.uuid4().hex[:10].upper()}" if cantidad > 1 else None
-    rango_lote_val = f"{folios_creados[0]} al {folios_creados[-1]}" if cantidad > 1 else None
+
+    if year_full >= 2027:
+        res_27 = await reservar_folios_2027_async(
+            db,
+            tipo=pref,
+            cantidad=cantidad,
+            anio=year_full,
+            entrenamiento=es_entrenamiento_val,
+            folio_inicial_manual=folio_req,
+        )
+        siguiente = int(res_27["inicio_individual"])
+        folios_creados = list(res_27["folios"])
+        rango_lote_val = res_27["rango_lote"]
+    else:
+        if es_entrenamiento_val:
+            prefix_eff = f"ENT-{pref}-{year_short}"
+        else:
+            prefix_eff = f"{pref}-{year_short}"
+        siguiente: Optional[int] = None
+        if folio_req:
+            parts = folio_req.upper().split("-")
+            if len(parts) >= 2 and parts[-1].isdigit():
+                cand_prefix = "-".join(parts[:-1]).upper()
+                if es_entrenamiento_val:
+                    if not cand_prefix.startswith("ENT-"):
+                        cand_prefix = f"ENT-{cand_prefix}"
+                    siguiente = int(parts[-1])
+                    prefix_eff = cand_prefix
+                elif not cand_prefix.startswith("ENT-"):
+                    siguiente = int(parts[-1])
+                    prefix_eff = cand_prefix
+
+        if siguiente is None:
+            seq_info = await _calcular_siguiente_folio(
+                db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
+            )
+            siguiente = int(seq_info["consecutivo"])
+            prefix_eff = f"ENT-{pref}-{year_short}" if es_entrenamiento_val else f"{pref}-{year_short}"
+
+        is_padded_3 = (
+            es_entrenamiento_val
+            or pref in ("OSOB", "OSOCC", "OSOI", "OSOCS")
+            or prefix_eff.startswith(("OSOB", "OSOCC", "OSOI", "OSOCS", "ENT-"))
+        )
+        folios_creados = [
+            f"{prefix_eff}-{siguiente + i:03d}" if is_padded_3 else f"{prefix_eff}-{siguiente + i}"
+            for i in range(cantidad)
+        ]
+        rango_lote_val = f"{folios_creados[0]} al {folios_creados[-1]}" if cantidad > 1 else None
 
     modalidad_norm = _normalizar_modalidad(body.modalidad) or "DIGITAL"
 
@@ -2780,9 +2881,14 @@ async def _crear_orden_en_transaccion(
 
     async def _raise_folio_conflict(folio_dup: str) -> None:
         try:
-            seq_sug = await _calcular_siguiente_folio(
-                db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
-            )
+            if year_full >= 2027:
+                seq_sug = await previsualizar_folios_2027_async(
+                    db, tipo=pref, cantidad=1, anio=year_full, entrenamiento=es_entrenamiento_val
+                )
+            else:
+                seq_sug = await _calcular_siguiente_folio(
+                    db, tipo=pref, anio=year_full, entrenamiento=es_entrenamiento_val
+                )
             sug_str = str(seq_sug.get("folio_inicial") or "").strip()
         except Exception:
             sug_str = ""
@@ -3537,7 +3643,7 @@ async def _crear_orden_en_transaccion(
         except Exception as _exc_eq_crea:
             logger.warning("[CREAR ORDEN] Auto-sync equipo omitido: %s", _exc_eq_crea)
 
-    if not es_entrenamiento_val:
+    if not es_entrenamiento_val and year_full < 2027:
         ultimo_usado = siguiente + len(folios_creados) - 1
         try:
             async with _db_tx(db):
@@ -3565,8 +3671,11 @@ async def _crear_orden_en_transaccion(
         except Exception as e_cf_up:
             logger.debug("[CREAR ORDEN] No se pudo actualizar control_folios: %s", e_cf_up)
 
+    res_f27_lbl = formatear_resumen_lote(folios_creados)
     folio_resumen = (
-        f"{folios_creados[0]} al {folios_creados[-1]}" if len(folios_creados) > 1 else folios_creados[0]
+        rango_lote_val
+        or res_f27_lbl.get("folios_resumen")
+        or (f"{folios_creados[0]} al {folios_creados[-1]}" if len(folios_creados) > 1 else folios_creados[0])
     )
     return {
         "ok": True,
@@ -3588,12 +3697,12 @@ async def _crear_orden_en_transaccion(
 # ── Guardado Parcial de Datos de Instrumento (sin cerrar la orden) ────────────
 
 @router.patch(
-    "/ordenes/{folio}/instrumento",
+    "/ordenes/{folio:path}/instrumento",
     summary="Guardar y sincronizar datos parciales del instrumento sin finalizar la orden",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
 @router.post(
-    "/ordenes/{folio}/instrumento",
+    "/ordenes/{folio:path}/instrumento",
     summary="Alias POST para guardar datos parciales del instrumento sin finalizar la orden",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
@@ -3607,7 +3716,7 @@ async def actualizar_instrumento_parcial(
     Actualiza únicamente los datos del instrumento y números regulatorios (CCA / DVE)
     manteniendo la orden en estado 'EN_PROCESO' o 'ASIGNADA' (NUNCA la cierra).
     """
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         """
         SELECT id, folio_os, id_tecnico, sucursal_id, estado, estatus,
@@ -4136,7 +4245,8 @@ async def adjuntar_escaneo(
     os.makedirs(upload_dir, exist_ok=True)
 
     ext        = os.path.splitext(archivo.filename or "scan.jpg")[1] or ".jpg"
-    filename   = f"{folio}-ESCANEADO-{uuid.uuid4().hex[:8]}{ext}"
+    folio_fs   = sanitizar_folio_archivo(folio) or "ORDEN"
+    filename   = f"{folio_fs}-ESCANEADO-{uuid.uuid4().hex[:8]}{ext}"
     filepath   = os.path.join(upload_dir, filename)
 
     content    = await archivo.read()
@@ -4220,17 +4330,17 @@ async def adjuntar_escaneo(
 # ── Descarga de PDF de la OS ──────────────────────────────────────────────────
 
 @router.get(
-    "/ordenes/{folio}/pdf",
+    "/ordenes/{folio:path}/pdf",
     summary="Descargar PDF de una OS",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
 @router.get(
-    "/ordenes/{folio}/download-pdf",
+    "/ordenes/{folio:path}/download-pdf",
     summary="Descargar PDF de una OS (alias download-pdf)",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
 @router.get(
-    "/pdf/{folio}",
+    "/pdf/{folio:path}",
     summary="Descargar PDF vigente de una OS (alias corto, sin caché)",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
@@ -4240,7 +4350,7 @@ async def download_pdf_orden(
     current_user: Optional[dict] = Depends(get_optional_user),
 ):
     from pesa_api.routers.os_router import download_pdf
-    resp = await download_pdf(folio_os=folio, db=db, current_user=current_user)
+    resp = await download_pdf(folio_os=normalizar_folio_param(folio), db=db, current_user=current_user)
     # Siempre la versión vigente (p. ej. tras re-estampar la firma del técnico)
     try:
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -4253,7 +4363,7 @@ async def download_pdf_orden(
 # ── Subida directa de PDF generado desde la tablet ───────────────────────────
 
 @router.post(
-    "/ordenes/{folio}/upload-pdf",
+    "/ordenes/{folio:path}/upload-pdf",
     summary="Subir PDF generado por la tablet a Render",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
@@ -4335,7 +4445,7 @@ async def upload_pdf_tablet(
     if not content:
         raise HTTPException(status_code=400, detail="No se proporcionó ningún archivo o base64 de PDF")
 
-    clean_folio = str(folio_os or folio).strip()
+    clean_folio = normalizar_folio_param(folio_os or folio)
     row = await db.fetchrow(
         """
         SELECT id, folio_os, estado, estatus, id_tecnico, tecnico_recaba_firma_id,
@@ -4381,7 +4491,8 @@ async def upload_pdf_tablet(
 
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     os.makedirs(upload_dir, exist_ok=True)
-    filename = f"{actual_folio}.pdf"
+    folio_fs = sanitizar_folio_archivo(actual_folio) or "ORDEN"
+    filename = f"{folio_fs}.pdf"
     filepath = os.path.join(upload_dir, filename)
 
     # Escritura atómica sobrescribiendo siempre la versión anterior del folio
@@ -4805,11 +4916,11 @@ async def _resolver_correo_usuario_actual(db, current_user: Optional[dict]) -> O
 
 
 @router.post(
-    "/ordenes/{folio}/enviar-email",
+    "/ordenes/{folio:path}/enviar-email",
     summary="Enviar o reintentar el envío por correo del PDF de la orden",
     tags=["Email", "Órdenes de Servicio"],
 )
-@router.post("/ordenes/{folio}/enviar-correo", include_in_schema=True, tags=["Email"])
+@router.post("/ordenes/{folio:path}/enviar-correo", include_in_schema=True, tags=["Email"])
 async def api_enviar_email_orden(
     folio: str,
     body: Optional[EnviarEmailBody] = Body(default=None),
@@ -4817,6 +4928,7 @@ async def api_enviar_email_orden(
     current_user: dict = Depends(get_optional_user),
 ):
     from pesa_api.core.email_service import enviar_email_orden
+    folio = normalizar_folio_param(folio)
     if body and body.ordenes_meta:
         await _aplicar_ordenes_meta_previo_correo(db, body.ordenes_meta)
     override = body.correo if body else None
@@ -5075,7 +5187,7 @@ async def ejecutar_cancelar_orden(
     )
     await _ensure_email_columns(db)
 
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         """
         SELECT id, folio_os, id_lote, id_tecnico,
@@ -5325,7 +5437,7 @@ async def ejecutar_reactivar_orden(
             detail="Solo un usuario Administrador o Logística puede reactivar una orden cancelada.",
         )
 
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         "SELECT id, folio_os FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1 LIMIT 1",
         clean_folio,
@@ -5366,21 +5478,21 @@ async def ejecutar_reactivar_orden(
 
 
 @router.patch(
-    "/ordenes/{folio}/cancelar",
+    "/ordenes/{folio:path}/cancelar",
     summary="Marcar orden sobrante no utilizada como CANCELADA con motivo obligatorio",
     tags=["Órdenes de Servicio", "Lotes"],
 )
 @router.post(
-    "/ordenes/{folio}/cancelar",
+    "/ordenes/{folio:path}/cancelar",
     include_in_schema=False,
 )
 @router.patch(
-    "/ordenes/{folio}/no-utilizada",
+    "/ordenes/{folio:path}/no-utilizada",
     summary="Marcar orden sobrante como no utilizada con motivo obligatorio",
     tags=["Órdenes de Servicio", "Lotes"],
 )
 @router.post(
-    "/ordenes/{folio}/no-utilizada",
+    "/ordenes/{folio:path}/no-utilizada",
     include_in_schema=False,
 )
 async def cancelar_orden_endpoint(
@@ -5389,7 +5501,7 @@ async def cancelar_orden_endpoint(
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    return await ejecutar_cancelar_orden(folio, body, db, current_user)
+    return await ejecutar_cancelar_orden(normalizar_folio_param(folio), body, db, current_user)
 
 
 @router.post(
@@ -5407,12 +5519,12 @@ async def descartar_sobrantes_lote_endpoint(
 
 
 @router.patch(
-    "/ordenes/{folio}/reactivar",
+    "/ordenes/{folio:path}/reactivar",
     summary="Reactivar orden CANCELADA devolviéndola a EN_PROCESO (Solo Admin)",
     tags=["Órdenes de Servicio", "Admin"],
 )
 @router.post(
-    "/ordenes/{folio}/reactivar",
+    "/ordenes/{folio:path}/reactivar",
     include_in_schema=False,
 )
 async def reactivar_orden_endpoint(
@@ -5420,7 +5532,7 @@ async def reactivar_orden_endpoint(
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    return await ejecutar_reactivar_orden(folio, db, current_user)
+    return await ejecutar_reactivar_orden(normalizar_folio_param(folio), db, current_user)
 
 
 def _eliminar_pdfs_folio_disco(folio: str, extra_path: Optional[str] = None) -> int:
@@ -5429,15 +5541,23 @@ def _eliminar_pdfs_folio_disco(folio: str, extra_path: Optional[str] = None) -> 
     clean = str(folio or "").strip()
     if not clean:
         return 0
+    clean_fs = sanitizar_folio_archivo(clean)
     upload_dir = os.environ.get("UPLOAD_DIR", "uploads")
     candidatos = {
-        os.path.join(upload_dir, f"{clean}.pdf"),
-        os.path.join(upload_dir, f"OS-{clean}.pdf"),
-        os.path.join(upload_dir, f"{clean}_firmado.pdf"),
+        os.path.join(upload_dir, f"{clean_fs}.pdf"),
+        os.path.join(upload_dir, f"OS-{clean_fs}.pdf"),
+        os.path.join(upload_dir, f"{clean_fs}_firmado.pdf"),
     }
+    if clean_fs != clean:
+        candidatos.update({
+            os.path.join(upload_dir, f"{clean}.pdf"),
+            os.path.join(upload_dir, f"OS-{clean}.pdf"),
+            os.path.join(upload_dir, f"{clean}_firmado.pdf"),
+        })
     if extra_path and str(extra_path).strip():
         p_ext = str(extra_path).strip()
-        if clean.lower() in os.path.basename(p_ext).lower():
+        b_ext = os.path.basename(p_ext).lower()
+        if clean.lower() in b_ext or clean_fs.lower() in b_ext:
             candidatos.add(p_ext)
     for fp in candidatos:
         try:
@@ -5450,12 +5570,12 @@ def _eliminar_pdfs_folio_disco(folio: str, extra_path: Optional[str] = None) -> 
 
 
 @router.post(
-    "/ordenes/{folio}/rehacer",
+    "/ordenes/{folio:path}/rehacer",
     summary="Reabrir una orden cerrada/enviada para corregir pruebas, limpiar firma previa del cliente e invalidar PDF anterior",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
 @router.patch(
-    "/ordenes/{folio}/rehacer",
+    "/ordenes/{folio:path}/rehacer",
     summary="Alias PATCH para rehacer una orden cerrada/enviada",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
@@ -5473,7 +5593,7 @@ async def rehacer_orden(
       - Incrementa pdf_version y updated_at para romper cualquier caché HTTP
       - Marca correo_enviado = FALSE / email_enviado = FALSE sin borrar historial previo
     """
-    clean_folio = folio.strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         "SELECT id, folio_os, estado, id_tecnico, pdf_path FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
         clean_folio,
@@ -5566,12 +5686,12 @@ async def rehacer_orden(
 # ── Reset / Eliminar toma metrológica desde cero ──────────────────────────────
 
 @router.delete(
-    "/ordenes/{folio}/toma",
+    "/ordenes/{folio:path}/toma",
     summary="Eliminar lecturas metrológicas, dictamen y firmas para reiniciar orden",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
 @router.post(
-    "/ordenes/{folio}/reset-toma",
+    "/ordenes/{folio:path}/reset-toma",
     summary="Alias POST para reiniciar orden metrológica desde cero",
     tags=["Catálogos", "Órdenes de Servicio"],
 )
@@ -5580,7 +5700,7 @@ async def reset_toma_orden(
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    clean_folio = folio.strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         "SELECT id, folio_os, estado, id_tecnico, pdf_path FROM ordenes_servicio WHERE folio_os = $1 OR id::text = $1",
         clean_folio,
@@ -6016,12 +6136,12 @@ async def actualizar_sucursal_cliente(
 
 
 @router.patch(
-    "/ordenes/{folio}/asignar",
+    "/ordenes/{folio:path}/asignar",
     summary="Reasignar orden de servicio a técnico y/o modalidad (Admin)",
     tags=["Catálogos", "Admin", "Órdenes de Servicio"],
 )
 @router.post(
-    "/ordenes/{folio}/asignar",
+    "/ordenes/{folio:path}/asignar",
     summary="Reasignar orden de servicio a técnico y/o modalidad (Admin alias POST)",
     tags=["Catálogos", "Admin", "Órdenes de Servicio"],
 )
@@ -6031,7 +6151,7 @@ async def asignar_orden_admin(
     db=Depends(get_db),
     _=Depends(require_roles("admin", "administrador", "superadmin", "jefe", "gerente", "logistica")),
 ):
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     trow = await db.fetchrow(
         "SELECT id, nombre_completo FROM cat_tecnicos WHERE id = $1",
         body.id_tecnico,
@@ -6160,7 +6280,7 @@ async def ejecutar_pendiente_firma(
     Guarda datos del equipo, mediciones y la firma del técnico responsable original,
     marcando la OS como PENDIENTE_FIRMA (pendiente_firma = TRUE) en PostgreSQL.
     """
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         """
         SELECT os.id, os.folio_os, os.id_tecnico, os.estado, os.tecnico_recaba_firma_id,
@@ -6496,7 +6616,7 @@ async def ejecutar_asignar_firma_orden(
     Asigna únicamente el técnico que recabará la firma del cliente en planta.
     REGLA INQUEBRANTABLE: JAMÁS modifica id_tecnico, tecnico ni firma_tecnico original.
     """
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     trow = await db.fetchrow(
         "SELECT id, nombre_completo FROM cat_tecnicos WHERE id = $1",
         int(body.tecnico_recaba_firma_id),
@@ -6668,33 +6788,33 @@ async def ejecutar_asignar_firma_lote(
 
 
 @router.patch(
-    "/ordenes/{folio}/pendiente-firma",
+    "/ordenes/{folio:path}/pendiente-firma",
     summary="Guardar OS terminada como Pendiente de Firma (preservando firma del técnico responsable)",
     tags=["Órdenes de Servicio", "Firmas"],
 )
-@router.post("/ordenes/{folio}/pendiente-firma", include_in_schema=False)
+@router.post("/ordenes/{folio:path}/pendiente-firma", include_in_schema=False)
 async def pendiente_firma_endpoint(
     folio: str,
     body: Optional[PendienteFirmaBody] = None,
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    return await ejecutar_pendiente_firma(folio, body or PendienteFirmaBody(), db, current_user)
+    return await ejecutar_pendiente_firma(normalizar_folio_param(folio), body or PendienteFirmaBody(), db, current_user)
 
 
 @router.patch(
-    "/ordenes/{folio}/asignar-firma",
+    "/ordenes/{folio:path}/asignar-firma",
     summary="Asignar técnico para recabar firma del cliente sin alterar técnico responsable (Admin)",
     tags=["Órdenes de Servicio", "Admin", "Firmas"],
 )
-@router.post("/ordenes/{folio}/asignar-firma", include_in_schema=False)
+@router.post("/ordenes/{folio:path}/asignar-firma", include_in_schema=False)
 async def asignar_firma_orden_endpoint(
     folio: str,
     body: AsignarFirmaBody,
     db=Depends(get_db),
     current_user: dict = Depends(require_roles("admin", "administrador", "superadmin", "jefe", "gerente", "logistica")),
 ):
-    return await ejecutar_asignar_firma_orden(folio, body, db, current_user)
+    return await ejecutar_asignar_firma_orden(normalizar_folio_param(folio), body, db, current_user)
 
 
 @router.patch(
@@ -6713,7 +6833,7 @@ async def asignar_firma_lote_endpoint(
 
 
 @router.get(
-    "/ordenes/{folio}/firma-tecnico",
+    "/ordenes/{folio:path}/firma-tecnico",
     summary="Obtener bajo demanda la firma del técnico responsable original de una OS",
     tags=["Órdenes de Servicio", "Firmas"],
 )
@@ -6722,7 +6842,7 @@ async def obtener_firma_tecnico_orden(
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    clean_folio = (folio or "").strip()
+    clean_folio = normalizar_folio_param(folio)
     row = await db.fetchrow(
         """
         SELECT os.id, os.folio_os, os.id_tecnico, os.tecnico_recaba_firma_id,

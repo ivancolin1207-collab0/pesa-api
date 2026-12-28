@@ -1865,12 +1865,14 @@ class DigitalServiceDialog(QDialog):
             data = self._collect_form_data()
             tmp_dir = Path(tempfile.gettempdir()) / "Pesa_PDFs"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            firma_tec_path = str(tmp_dir / f"{self._folio_os}_preview_firma_tec.png")
+            from services.folio_2027_service import sanitizar_folio_archivo
+            safe_fol_p = sanitizar_folio_archivo(self._folio_os)
+            firma_tec_path = str(tmp_dir / f"{safe_fol_p}_preview_firma_tec.png")
             if not self._canvas_tecnico.is_empty():
                 self._canvas_tecnico.to_pixmap(400, 140).save(firma_tec_path, "PNG")
             else:
                 firma_tec_path = ""
-            preview_pdf = str(tmp_dir / f"{self._folio_os}_PREVIEW_SIN_FIRMA.pdf")
+            preview_pdf = str(tmp_dir / f"{safe_fol_p}_PREVIEW_SIN_FIRMA.pdf")
             os_data_pdf = {
                 "folio_os":               data["folio_os"],
                 "cliente":                data["cliente"],
@@ -1932,7 +1934,9 @@ class DigitalServiceDialog(QDialog):
             output_dir = Path.home() / "PesaServidorLocal" / "PDF_OS"
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        pdf_path = str(output_dir / f"{self._folio_os}_DIGITAL.pdf")
+        from services.folio_2027_service import sanitizar_folio_archivo
+        safe_fol_d = sanitizar_folio_archivo(self._folio_os)
+        pdf_path = str(output_dir / f"{safe_fol_d}_DIGITAL.pdf")
 
         if _HAS_PDF:
             # Pixmaps de firmas (para incrustar en PDF)
@@ -1942,8 +1946,8 @@ class DigitalServiceDialog(QDialog):
             # Guardar firmas como PNG temporales
             tmp_dir = Path.home() / "PesaServidorLocal" / "tmp_firmas"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            firma_tec_path = str(tmp_dir / f"{self._folio_os}_firma_tec.png")
-            firma_cli_path = str(tmp_dir / f"{self._folio_os}_firma_cli.png")
+            firma_tec_path = str(tmp_dir / f"{safe_fol_d}_firma_tec.png")
+            firma_cli_path = str(tmp_dir / f"{safe_fol_d}_firma_cli.png")
             firma_tec_pix.save(firma_tec_path, "PNG")
             firma_cli_pix.save(firma_cli_path, "PNG")
 

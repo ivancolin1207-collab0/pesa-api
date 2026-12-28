@@ -149,10 +149,16 @@ class PdfGenerator:
 
         # Ruta de salida
         if output_path is None:
+            from services.folio_2027_service import sanitizar_folio_archivo
             folio = os_data.get("folio_os", "OS")
+            folio_fs = sanitizar_folio_archivo(folio) or "OS"
             output_dir = Path(r"C:\PesaServidorCentral\PDF_OS")
-            output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(output_dir / f"{folio}.pdf")
+            try:
+                output_dir.mkdir(parents=True, exist_ok=True)
+            except (PermissionError, OSError):
+                output_dir = Path.home() / "PesaServidorLocal" / "PDF_OS"
+                output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = str(output_dir / f"{folio_fs}.pdf")
 
         c = rl_canvas.Canvas(output_path, pagesize=letter)
         c.setTitle(f"Toma de Datos — {os_data.get('folio_os', '')}")
@@ -258,10 +264,13 @@ class PdfGenerator:
         c.drawCentredString(folio_x + folio_w / 2, folio_y + folio_h - 11, "FOLIO / OS")
 
         # Número de folio
-        folio_text = os_data.get("folio_os", "—")
+        folio_text = str(os_data.get("folio_os", "—") or "—")
+        fsz_fg = 18.0
+        while fsz_fg > 8.5 and c.stringWidth(folio_text, "Helvetica-Bold", fsz_fg) > folio_w - 10:
+            fsz_fg -= 0.5
         c.setFillColor(_RED)
-        c.setFont("Helvetica-Bold", 18)
-        c.drawCentredString(folio_x + folio_w / 2, folio_y + 9, folio_text)
+        c.setFont("Helvetica-Bold", fsz_fg)
+        c.drawCentredString(folio_x + folio_w / 2, folio_y + 14 - fsz_fg / 4, folio_text)
 
         return titulo_y - 52   # Nueva posición Y después del encabezado
 

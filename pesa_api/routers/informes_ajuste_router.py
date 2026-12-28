@@ -68,6 +68,7 @@ from services.informe_ajuste_service import (  # noqa: E402
     sanear_firma_png_b64,
     validar_patrones_para_estado,
 )
+from services.folio_2027_service import normalizar_folio_param, sanitizar_folio_archivo  # noqa: E402
 from informe_ajuste_pdf import generar_pdf_informe_ajuste  # noqa: E402
 
 router = APIRouter()
@@ -602,13 +603,14 @@ async def desactivar_patron(
 
 
 # ─── Informes de Servicio (Ajuste) ────────────────────────────────────────────
-@router.get("/informes-ajuste/desde-os/{folio_os}", summary="Precargar borrador de Informe de Ajuste desde una OS")
+@router.get("/informes-ajuste/desde-os/{folio_os:path}", summary="Precargar borrador de Informe de Ajuste desde una OS")
 async def precargar_desde_os(
     folio_os: str,
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     await asegurar_tablas_informes_async(db)
+    folio_os = normalizar_folio_param(folio_os)
     os_row = await db.fetchrow(
         """
         SELECT os.id, os.folio_os, COALESCE(os.fecha_servicio, os.fecha) AS fecha_servicio, os.fecha, os.id_cliente, os.id_tecnico,
@@ -1583,7 +1585,8 @@ async def descargar_pdf_informe_ajuste(
     inf = await _fetch_informe_full(db, informe_id)
     pdf_bytes = generar_pdf_informe_ajuste(inf)
     num_lbl = inf.get("numero_informe") or "BORRADOR"
-    fname = f"Informe_Ajuste_{num_lbl}_{inf['folio_os']}.pdf".replace(" ", "_")
+    fol_safe = sanitizar_folio_archivo(inf.get("folio_os") or "OS") or "OS"
+    fname = f"Informe_Ajuste_{sanitizar_folio_archivo(num_lbl)}_{fol_safe}.pdf".replace(" ", "_")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -1604,7 +1607,8 @@ async def ejecutar_enviar_informe_ajuste(informe_id: int, correo_destino: str, c
     es_ent = bool(inf.get("es_entrenamiento")) or str(inf.get("numero_informe") or "").startswith("ENT-")
     pdf_bytes = generar_pdf_informe_ajuste(inf)
     num_lbl = inf.get("numero_informe") or "BORRADOR"
-    fname = f"Informe_Ajuste_{num_lbl}_{inf['folio_os']}.pdf".replace(" ", "_")
+    fol_safe = sanitizar_folio_archivo(inf.get("folio_os") or "OS") or "OS"
+    fname = f"Informe_Ajuste_{sanitizar_folio_archivo(num_lbl)}_{fol_safe}.pdf".replace(" ", "_")
     asunto = f"Informe de Servicio {inf['numero_informe']} — OS {inf['folio_os']} — {inf['cliente_nombre']}"
     if es_ent:
         asunto = f"[ENTRENAMIENTO] {asunto}"
