@@ -21,6 +21,7 @@ import '../theme/pesa_theme.dart';
 import '../widgets/cliente_correo_poka_yoke.dart';
 import '../widgets/signature_shield.dart';
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 import '../utils/rma_helper.dart';
 import '../utils/signature_png_exporter.dart';
 import 'observaciones_bascula_screen.dart';
@@ -602,7 +603,7 @@ class _RemisionCapturaScreenState extends State<RemisionCapturaScreen>
       final dir = await getApplicationDocumentsDirectory();
       final pdfDir = Directory('${dir.path}/pdfs');
       if (!await pdfDir.exists()) await pdfDir.create(recursive: true);
-      final pdfPath = '${pdfDir.path}/$folio.pdf';
+      final pdfPath = '${pdfDir.path}/${sanitizarFolioArchivo(folio)}.pdf';
       final file = File(pdfPath);
       await file.writeAsBytes(pdfBytes, flush: true);
 

@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'metrology_helper.dart';
 import 'tipo_servicio_rules.dart' as tsr;
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 import '../utils/osocc_helper.dart';
 import '../utils/signature_png_exporter.dart';
 import 'osoi_pdf_builder.dart' as osoi_pdf;
@@ -538,10 +539,21 @@ class PdfService {
                       fontWeight: pw.FontWeight.bold))),
             ),
             pw.Expanded(child: pw.Center(
-              child: pw.Text(folio,
-                  style: pw.TextStyle(color: _redBright,
-                      fontSize: folio.length <= 10 ? 13 : 9,
-                      fontWeight: pw.FontWeight.bold)),
+              child: pw.Padding(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 4),
+                child: pw.FittedBox(
+                  fit: pw.BoxFit.scaleDown,
+                  child: pw.Text(
+                    folio,
+                    maxLines: 1,
+                    style: pw.TextStyle(
+                      color: _redBright,
+                      fontSize: folio.length <= 10 ? 13 : 11,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
             )),
           ]),
         ),
@@ -2186,8 +2198,10 @@ class PdfService {
     }
 
     final folio = _s(osData, 'folio_os', _s(osData, 'folio', 'OS')).trim();
-    final safeFolio = folio.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    final fileName = safeFolio.startsWith('OS-') ? '$safeFolio.pdf' : 'OS-$safeFolio.pdf';
+    final safeFolio = sanitizarFolioArchivo(folio);
+    final parsed = extraerPrefijoFolio(folio);
+    final hasKnownPrefix = parsed.prefix.isNotEmpty || safeFolio.toUpperCase().startsWith('ENT-');
+    final fileName = hasKnownPrefix ? '$safeFolio.pdf' : (safeFolio.toUpperCase().startsWith('OS-') ? '$safeFolio.pdf' : 'OS-$safeFolio.pdf');
     final filePath = '${pdfDir.path}/$fileName';
     final file = File(filePath);
     await _writeAtomic(file, bytes);
@@ -2209,8 +2223,10 @@ class PdfService {
     if (!await pdfDir.exists()) {
       await pdfDir.create(recursive: true);
     }
-    final safeFolio = folio.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    final fileName = safeFolio.startsWith('OS-') ? '$safeFolio.pdf' : 'OS-$safeFolio.pdf';
+    final safeFolio = sanitizarFolioArchivo(folio);
+    final parsed = extraerPrefijoFolio(folio);
+    final hasKnownPrefix = parsed.prefix.isNotEmpty || safeFolio.toUpperCase().startsWith('ENT-');
+    final fileName = hasKnownPrefix ? '$safeFolio.pdf' : (safeFolio.toUpperCase().startsWith('OS-') ? '$safeFolio.pdf' : 'OS-$safeFolio.pdf');
     final file = File('${pdfDir.path}/$fileName');
     await file.writeAsBytes(bytes, flush: true, mode: FileMode.write);
     return file.path;

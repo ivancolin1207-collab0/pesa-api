@@ -14,6 +14,7 @@ import 'config_service.dart';
 import 'local_db_service.dart';
 import 'metrology_helper.dart';
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 
 enum SyncErrorKind { networkOffline, unauthorized, forbidden, serverError, localDbError, other }
 
@@ -868,25 +869,40 @@ class ApiService {
   Future<String> downloadPdf(String url, {String? targetFileName}) async {
     final urlsToTry = <String>[];
     final fullUrl = url.startsWith('http') ? url : '$_baseUrl$url';
-    urlsToTry.add(fullUrl);
 
     String? folioFromUrl;
-    // Si la URL es de tipo ordenes u os, agregar endpoints alternativos y /uploads
     try {
       final uri = Uri.parse(fullUrl);
-      final segments = uri.pathSegments;
-      if (segments.contains('ordenes') || segments.contains('os')) {
-        final folio = segments.lastWhere((s) => s != 'pdf' && s != 'download-pdf', orElse: () => '');
-        if (folio.isNotEmpty) {
-          folioFromUrl = folio;
-          urlsToTry.add('$_baseUrl/api/v1/ordenes/$folio/download-pdf');
-          urlsToTry.add('$_baseUrl/api/v1/ordenes/$folio/pdf');
-          urlsToTry.add('$_baseUrl/api/v1/os/$folio/download-pdf');
-          urlsToTry.add('$_baseUrl/api/v1/os/$folio/pdf');
-          urlsToTry.add('$_baseUrl/uploads/$folio.pdf');
+      final rawPath = uri.path;
+      final m = RegExp(r'^/(?:api(?:/v1)?/(?:ordenes|os))/(.+?)/(?:download-pdf|pdf)/?$')
+          .firstMatch(rawPath);
+      if (m != null && (m.group(1) ?? '').trim().isNotEmpty) {
+        folioFromUrl = Uri.decodeComponent(m.group(1)!.trim());
+      } else {
+        final segments = uri.pathSegments;
+        final idx = segments.indexWhere((s) => s == 'ordenes' || s == 'os');
+        if (idx >= 0 && idx + 1 < segments.length) {
+          final tail = segments
+              .sublist(idx + 1)
+              .takeWhile((s) => s != 'pdf' && s != 'download-pdf')
+              .map(Uri.decodeComponent)
+              .join('/');
+          if (tail.isNotEmpty) folioFromUrl = tail;
         }
       }
+      if (folioFromUrl != null && folioFromUrl.isNotEmpty) {
+        final encFolio = Uri.encodeComponent(folioFromUrl);
+        final safeFolio = sanitizarFolioArchivo(folioFromUrl);
+        urlsToTry.add('$_baseUrl/api/v1/ordenes/$encFolio/download-pdf');
+        urlsToTry.add('$_baseUrl/api/v1/ordenes/$encFolio/pdf');
+        urlsToTry.add('$_baseUrl/api/v1/os/$encFolio/download-pdf');
+        urlsToTry.add('$_baseUrl/api/v1/os/$encFolio/pdf');
+        urlsToTry.add('$_baseUrl/uploads/$safeFolio.pdf');
+      }
     } catch (_) {}
+    if (!urlsToTry.contains(fullUrl)) {
+      urlsToTry.add(fullUrl);
+    }
 
     http.Response? lastResp;
     for (final tryUrl in urlsToTry.toSet()) {
@@ -903,8 +919,20 @@ class ApiService {
           final pdfDir = Directory('${docDir.path}/pdfs');
           if (!await pdfDir.exists()) await pdfDir.create(recursive: true);
 
-          final cleanFolio = (folioFromUrl != null && folioFromUrl.isNotEmpty ? folioFromUrl : '').replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-          final cleanName = targetFileName ?? (cleanFolio.isNotEmpty ? (cleanFolio.startsWith('OS-') ? '$cleanFolio.pdf' : 'OS-$cleanFolio.pdf') : 'pesa_pdf_${DateTime.now().millisecondsSinceEpoch}.pdf');
+          final cleanFolio = sanitizarFolioArchivo(folioFromUrl ?? '');
+          String defaultPdfName() {
+            if (cleanFolio.isEmpty) {
+              return 'pesa_pdf_${DateTime.now().millisecondsSinceEpoch}.pdf';
+            }
+            final parsed = extraerPrefijoFolio(folioFromUrl);
+            if (parsed.prefix.isNotEmpty || cleanFolio.toUpperCase().startsWith('ENT-')) {
+              return '$cleanFolio.pdf';
+            }
+            return cleanFolio.toUpperCase().startsWith('OS-') ? '$cleanFolio.pdf' : 'OS-$cleanFolio.pdf';
+          }
+          final cleanName = (targetFileName != null && targetFileName.trim().isNotEmpty)
+              ? sanitizarFolioArchivo(targetFileName)
+              : defaultPdfName();
           final localPath = '${pdfDir.path}/$cleanName';
           final file = File(localPath);
           await file.writeAsBytes(resp.bodyBytes, flush: true, mode: FileMode.write);
@@ -934,12 +962,13 @@ class ApiService {
   Future<Uint8List?> fetchPdfFresco(String folio) async {
     final f = folio.trim();
     if (f.isEmpty) return null;
+    final encF = Uri.encodeComponent(f);
     final t = DateTime.now().millisecondsSinceEpoch;
     final urls = <String>[
-      '$_baseUrl/api/v1/ordenes/$f/download-pdf?t=$t',
-      '$_baseUrl/api/v1/pdf/$f?t=$t',
-      '$_baseUrl/api/v1/os/$f/download-pdf?t=$t',
-      '$_baseUrl/api/v1/ordenes/$f/pdf?t=$t',
+      '$_baseUrl/api/v1/ordenes/$encF/download-pdf?t=$t',
+      '$_baseUrl/api/v1/pdf/$encF?t=$t',
+      '$_baseUrl/api/v1/os/$encF/download-pdf?t=$t',
+      '$_baseUrl/api/v1/ordenes/$encF/pdf?t=$t',
     ];
     final headers = <String, String>{
       ..._authHeaders,
@@ -1064,7 +1093,9 @@ class ApiService {
       debugPrint('[API] uploadPdf meta enrich fallback ($folio): $e');
     }
 
-    final uri = Uri.parse('$_baseUrl/api/v1/ordenes/$folio/upload-pdf');
+    final encFolio = Uri.encodeComponent(folio.trim());
+    final safeFolio = sanitizarFolioArchivo(folio);
+    final uri = Uri.parse('$_baseUrl/api/v1/ordenes/$encFolio/upload-pdf');
     debugPrint('[API] uploadPdf → $uri (folio: $folio, size: ${file.lengthSync()} bytes)');
 
     Future<http.StreamedResponse> sendMultipart(Uri targetUri, {Duration timeout = const Duration(seconds: 45)}) async {
@@ -1093,7 +1124,7 @@ class ApiService {
       }
       request.files.add(await http.MultipartFile.fromPath(
         'file', file.path,
-        filename: '$folio.pdf',
+        filename: '$safeFolio.pdf',
       ));
       return request.send().timeout(timeout);
     }
@@ -1109,8 +1140,8 @@ class ApiService {
         debugPrint('[API] ✅ PDF subido exitosamente a Render para $folio');
         return true;
       } else {
-        // Fallback a /api/v1/os/$folio/upload-pdf si el primero no responde 200
-        final fallbackUri = Uri.parse('$_baseUrl/api/v1/os/$folio/upload-pdf');
+        // Fallback a /api/v1/os/$encFolio/upload-pdf si el primero no responde 200
+        final fallbackUri = Uri.parse('$_baseUrl/api/v1/os/$encFolio/upload-pdf');
         var streamed2 = await sendMultipart(fallbackUri, timeout: const Duration(seconds: 30));
         if (streamed2.statusCode == 401) {
           final ok = await _renovarSesionSilenciosa();
@@ -1142,7 +1173,7 @@ class ApiService {
         if (effectiveData.isNotEmpty) 'data': effectiveData,
       };
 
-      for (final u in [uri, Uri.parse('$_baseUrl/api/v1/os/$folio/upload-pdf')]) {
+      for (final u in [uri, Uri.parse('$_baseUrl/api/v1/os/$encFolio/upload-pdf')]) {
         final resJson = await postJsonWithAuthRetry(
           u,
           jsonPayload,
@@ -1165,7 +1196,8 @@ class ApiService {
   Future<bool> resetTomaEnServidor(String folio) async {
     final cleanFolio = folio.trim();
     if (cleanFolio.isEmpty) return false;
-    final uri = Uri.parse('$_baseUrl/api/v1/ordenes/$cleanFolio/toma');
+    final encF = Uri.encodeComponent(cleanFolio);
+    final uri = Uri.parse('$_baseUrl/api/v1/ordenes/$encF/toma');
     debugPrint('[API] resetTomaEnServidor → DELETE $uri');
     try {
       var response = await http.delete(uri, headers: _authHeaders).timeout(const Duration(seconds: 15));
@@ -1179,8 +1211,8 @@ class ApiService {
         debugPrint('[API] ✅ Toma metrológica reseteada en servidor para $cleanFolio');
         return true;
       }
-      // Fallback a POST /api/v1/ordenes/$cleanFolio/reset-toma
-      final fbUri = Uri.parse('$_baseUrl/api/v1/ordenes/$cleanFolio/reset-toma');
+      // Fallback a POST /api/v1/ordenes/$encF/reset-toma
+      final fbUri = Uri.parse('$_baseUrl/api/v1/ordenes/$encF/reset-toma');
       final fbRes = await _postWithRetry(fbUri, '{}', timeout: const Duration(seconds: 15));
       if (fbRes.statusCode == 200 || fbRes.statusCode == 204) {
         debugPrint('[API] ✅ Toma metrológica reseteada en servidor (vía POST) para $cleanFolio');
@@ -1956,12 +1988,22 @@ class ApiService {
   Future<Map<String, dynamic>?> getSiguienteFolio(
     String tipo, {
     bool entrenamiento = false,
+    int cantidad = 1,
+    String? fecha,
+    int? anio,
   }) async {
     final t = Uri.encodeQueryComponent(tipo.trim().toUpperCase());
     final entQ = entrenamiento ? '&entrenamiento=true' : '';
+    final cantQ = '&cantidad=${cantidad < 1 ? 1 : cantidad}';
+    final fClean = (fecha ?? '').trim();
+    final fechaQ = fClean.isNotEmpty ? '&fecha=${Uri.encodeQueryComponent(fClean)}' : '';
+    final anioQ = anio != null ? '&anio=$anio' : '';
+    final qStr = 'tipo=$t$cantQ$fechaQ$anioQ$entQ';
     final paths = <String>[
-      '/api/folios/siguiente?tipo=$t$entQ',
-      '/api/v1/folios/siguiente?tipo=$t$entQ',
+      '/api/ordenes/siguiente-folio?$qStr',
+      '/api/v1/ordenes/siguiente-folio?$qStr',
+      '/api/folios/siguiente?$qStr',
+      '/api/v1/folios/siguiente?$qStr',
     ];
     for (final path in paths) {
       try {

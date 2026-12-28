@@ -159,7 +159,7 @@ class _CalibracionesRepositorioViewState extends State<CalibracionesRepositorioV
     }
 
     final path = await ApiService.instance.downloadPdf(
-      '/api/v1/ordenes/$folio/download-pdf',
+      '/api/v1/ordenes/${Uri.encodeComponent(folio)}/download-pdf',
       targetFileName: '$safe.pdf',
     );
     if (valido(path)) {

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import '../services/pdf_storage_service.dart';
+import '../utils/lote_format_helper.dart';
 import '../widgets/zoomable_pdf_preview.dart';
 
 class PdfViewerScreen extends StatelessWidget {
@@ -51,7 +52,7 @@ class PdfViewerScreen extends StatelessWidget {
             onPressed: () async {
               final bytes = await _resolvePdfBytes();
               if (bytes != null) {
-                await Printing.sharePdf(bytes: bytes, filename: '$folio.pdf');
+                await Printing.sharePdf(bytes: bytes, filename: '${sanitizarFolioArchivo(folio)}.pdf');
               }
             },
           ),
@@ -61,7 +62,7 @@ class PdfViewerScreen extends StatelessWidget {
             onPressed: () async {
               final bytes = await _resolvePdfBytes();
               if (bytes != null) {
-                await Printing.layoutPdf(onLayout: (_) async => bytes, name: '$folio.pdf');
+                await Printing.layoutPdf(onLayout: (_) async => bytes, name: '${sanitizarFolioArchivo(folio)}.pdf');
               }
             },
           ),

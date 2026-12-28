@@ -1,4 +1,13 @@
-// lib/utils/lote_format_helper.dart — Utilidad central de formato/agrupamiento para Lotes Mixtos
+// lib/utils/lote_format_helper.dart — Utilidad central de formato/agrupamiento para Lotes Mixtos y Folios 2027
+
+String sanitizarFolioArchivo(String? folio) {
+  final raw = (folio ?? '').trim();
+  if (raw.isEmpty) return '';
+  return raw
+      .replaceAll('/', '_')
+      .replaceAll(r'\', '_')
+      .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+}
 
 const List<String> kDocPrefixOrder = <String>[
   'OS',
@@ -33,6 +42,10 @@ class FolioParsed {
   final bool isEntrenamiento;
   final String year;
   final int num;
+  final int? loteNum;
+  final int? individualNum;
+  final bool isDual;
+  final String baseLote;
   final String raw;
 
   const FolioParsed({
@@ -40,6 +53,10 @@ class FolioParsed {
     required this.isEntrenamiento,
     required this.year,
     required this.num,
+    this.loteNum,
+    this.individualNum,
+    this.isDual = false,
+    this.baseLote = '',
     required this.raw,
   });
 }
@@ -56,12 +73,35 @@ FolioParsed extraerPrefijoFolio(String? folio) {
     );
   }
   final upper = raw.toUpperCase();
-  var parts = upper.split('-');
-  bool isEnt = false;
-  if (parts.isNotEmpty && parts.first == 'ENT') {
+  var isEnt = false;
+  var cleanBody = upper;
+  if (cleanBody.startsWith('ENT-')) {
     isEnt = true;
-    parts = parts.sublist(1);
+    cleanBody = cleanBody.substring(4);
   }
+
+  final mDual = RegExp(r'^([A-Z]+)-(\d{2})-(\d+)/(\d+)$').firstMatch(cleanBody);
+  if (mDual != null) {
+    final prefix = mDual.group(1)!;
+    final year = mDual.group(2)!;
+    final loteRaw = mDual.group(3)!;
+    final indRaw = mDual.group(4)!;
+    final loteVal = int.tryParse(loteRaw) ?? 0;
+    final indVal = int.tryParse(indRaw) ?? 0;
+    return FolioParsed(
+      prefix: prefix,
+      isEntrenamiento: isEnt,
+      year: year,
+      num: indVal,
+      loteNum: loteVal,
+      individualNum: indVal,
+      isDual: true,
+      baseLote: isEnt ? 'ENT-$prefix-$year-$loteRaw' : '$prefix-$year-$loteRaw',
+      raw: raw,
+    );
+  }
+
+  final parts = cleanBody.split('-');
   final prefix = parts.isNotEmpty ? parts.first.trim() : '';
   final year = parts.length >= 2 ? parts[1].trim() : '';
   int numVal = 0;
@@ -76,6 +116,9 @@ FolioParsed extraerPrefijoFolio(String? folio) {
     isEntrenamiento: isEnt,
     year: year,
     num: numVal,
+    loteNum: numVal,
+    individualNum: numVal,
+    isDual: false,
     raw: raw,
   );
 }
@@ -115,15 +158,39 @@ List<T> ordenarFoliosLote<T>(
     final rB = _kPrefixRank[pB.prefix] ?? 99;
     if (rA != rB) return rA.compareTo(rB);
     if (pA.year != pB.year) return pA.year.compareTo(pB.year);
+    if (pA.isDual && pB.isDual) {
+      final lc = (pA.loteNum ?? 0).compareTo(pB.loteNum ?? 0);
+      if (lc != 0) return lc;
+      final ic = (pA.individualNum ?? pA.num).compareTo(pB.individualNum ?? pB.num);
+      if (ic != 0) return ic;
+    }
     if (pA.num != pB.num) return pA.num.compareTo(pB.num);
     return a.key.compareTo(b.key);
   });
   return indexed.map((e) => e.value).toList();
 }
 
+String? _formatearMismoLoteDual(List<String> foliosGrupo) {
+  if (foliosGrupo.length < 2) return null;
+  final parsed = foliosGrupo.map(extraerPrefijoFolio).toList();
+  if (parsed.any((p) => !p.isDual || p.baseLote.isEmpty)) return null;
+  final base = parsed.first.baseLote;
+  if (parsed.any((p) => p.baseLote != base)) return null;
+  var minInd = parsed.first.individualNum ?? parsed.first.num;
+  var maxInd = minInd;
+  for (final p in parsed.skip(1)) {
+    final v = p.individualNum ?? p.num;
+    if (v < minInd) minInd = v;
+    if (v > maxInd) maxInd = v;
+  }
+  return '$base/${minInd.toString().padLeft(2, '0')}-${maxInd.toString().padLeft(2, '0')}';
+}
+
 String _joinConPrefixSeguro(List<String> foliosGrupo) {
   if (foliosGrupo.isEmpty) return '';
   if (foliosGrupo.length == 1) return foliosGrupo.first;
+  final dualCompact = _formatearMismoLoteDual(foliosGrupo);
+  if (dualCompact != null) return dualCompact;
   if (foliosGrupo.length == 2) return '${foliosGrupo.first} + ${foliosGrupo.last}';
   return '${foliosGrupo.first} al ${foliosGrupo.last}';
 }
@@ -218,7 +285,8 @@ class LoteFormatHelper {
       foliosResumen = foliosSorted.first;
       etiqueta = foliosResumen;
     } else {
-      foliosResumen = '${foliosSorted.first} al ${foliosSorted.last}';
+      final dualCompact = _formatearMismoLoteDual(foliosSorted);
+      foliosResumen = dualCompact ?? '${foliosSorted.first} al ${foliosSorted.last}';
       etiqueta = 'LOTE $foliosResumen';
     }
 

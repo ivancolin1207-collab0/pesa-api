@@ -1191,7 +1191,8 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
               final docDir = await getApplicationDocumentsDirectory();
               final pdfDir = Directory('${docDir.path}/pdfs');
               if (!await pdfDir.exists()) await pdfDir.create(recursive: true);
-              final restored = File('${pdfDir.path}/OS-$folio.pdf');
+              final sf = sanitizarFolioArchivo(folio);
+              final restored = File('${pdfDir.path}/$sf.pdf');
               await restored.writeAsBytes(base64Decode(b64.trim()), flush: true, mode: FileMode.write);
               if (restored.existsSync() && restored.lengthSync() > 500) {
                 pathToOpen = restored.path;
@@ -1274,9 +1275,10 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
         );
       }
 
+      final safeFolDl = sanitizarFolioArchivo(folio);
       final downloadedPath = await ApiService.instance.downloadPdf(
-        '/api/v1/ordenes/$folio/download-pdf',
-        targetFileName: '$folio.pdf',
+        '/api/v1/ordenes/${Uri.encodeComponent(folio)}/download-pdf',
+        targetFileName: '$safeFolDl.pdf',
       );
 
       await LocalDbService.instance.updatePdfPathLocal(folio, downloadedPath);
@@ -1388,7 +1390,8 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
             final docDir = await getApplicationDocumentsDirectory();
             final pdfDir = Directory('${docDir.path}/pdfs');
             if (!await pdfDir.exists()) await pdfDir.create(recursive: true);
-            final restored = File('${pdfDir.path}/OS-$folio.pdf');
+            final sf2 = sanitizarFolioArchivo(folio);
+            final restored = File('${pdfDir.path}/$sf2.pdf');
             await restored.writeAsBytes(base64Decode(b64), flush: true, mode: FileMode.write);
             if (restored.existsSync() && restored.lengthSync() > 500) {
               localPath = restored.path;
@@ -1497,9 +1500,10 @@ class _OsListScreenState extends State<OsListScreen> with WidgetsBindingObserver
     String? sourcePath = fresco ?? (memLocalPath.isNotEmpty ? memLocalPath : null);
     if (sourcePath == null || sourcePath.isEmpty || !File(sourcePath).existsSync() || File(sourcePath).lengthSync() < 100) {
       try {
+        final safeFol2 = sanitizarFolioArchivo(folio);
         final downloaded = await ApiService.instance.downloadPdf(
-          '/api/v1/ordenes/$folio/download-pdf',
-          targetFileName: '$folio.pdf',
+          '/api/v1/ordenes/${Uri.encodeComponent(folio)}/download-pdf',
+          targetFileName: '$safeFol2.pdf',
         );
         if (File(downloaded).existsSync() && File(downloaded).lengthSync() > 100) {
           sourcePath = downloaded;
@@ -5769,9 +5773,10 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
         group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
         modalidad: (first['modalidad'] ?? '').toString(),
       );
+      final rangoRawM = (first['rango_lote'] ?? '').toString().trim();
       final rango = resLoteM.esLoteMixto
           ? resLoteM.foliosResumen
-          : ((first['rango_lote'] ?? resLoteM.foliosResumen).toString().trim());
+          : (rangoRawM.isNotEmpty ? rangoRawM : resLoteM.foliosResumen);
       final estLote = estadoCorreoLote(group.items);
 
       return InkWell(
@@ -6599,9 +6604,10 @@ class _FoldableMasterDetailDashboard extends StatelessWidget {
       group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
       modalidad: (first['modalidad'] ?? '').toString(),
     );
+    final rangoRawD = (first['rango_lote'] ?? '').toString().trim();
     final rango = resLoteD.esLoteMixto
         ? resLoteD.foliosResumen
-        : ((first['rango_lote'] ?? resLoteD.foliosResumen).toString().trim());
+        : (rangoRawD.isNotEmpty ? rangoRawD : resLoteD.foliosResumen);
     final estLote = estadoCorreoLote(group.items);
     final infoLote = formatearInfoEnvioCorreoLote(group.items);
     final enviando = state._estaEnviandoEmail;
@@ -8333,9 +8339,10 @@ class _LoteRowState extends State<_LoteRow> {
                         widget.group.items.map((m) => (m['folio_os'] ?? m['folio'] ?? '').toString()).toList(),
                         modalidad: (first['modalidad'] ?? '').toString(),
                       );
+                      final rangoRawRow = (first['rango_lote'] ?? '').toString().trim();
                       final rangoRow = resRow.esLoteMixto
                           ? resRow.foliosResumen
-                          : ((first['rango_lote'] ?? resRow.foliosResumen).toString().trim());
+                          : (rangoRawRow.isNotEmpty ? rangoRawRow : resRow.foliosResumen);
                       return SizedBox(
                         width: 335,
                         child: Row(

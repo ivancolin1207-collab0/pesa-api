@@ -543,13 +543,27 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       });
     }
     Map<String, dynamic>? resp;
+    final String fechaTxt = _fechaCtrl.text.trim();
+    final int? anioSel = DateTime.tryParse(fechaTxt)?.year;
+    final int cantReq = _modoLoteMixto ? 1 : _cantidad;
     try {
-      resp = await ApiService.instance.getSiguienteFolio(tipo, entrenamiento: entActivo);
+      resp = await ApiService.instance.getSiguienteFolio(
+        tipo,
+        entrenamiento: entActivo,
+        cantidad: cantReq,
+        fecha: fechaTxt.isNotEmpty ? fechaTxt : null,
+        anio: anioSel,
+      );
     } catch (_) {}
 
     if (resp == null || (resp['folio_inicial'] ?? '').toString().trim().isEmpty) {
       try {
-        resp = await LocalDbService.instance.calcularSiguienteFolioLocal(tipo, entrenamiento: entActivo);
+        resp = await LocalDbService.instance.calcularSiguienteFolioLocal(
+          tipo,
+          entrenamiento: entActivo,
+          anio: anioSel,
+          cantidad: cantReq,
+        );
       } catch (_) {}
     }
 
@@ -562,9 +576,14 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
       if (folioStr.isNotEmpty) {
         _folioInicialCtrl.text = folioStr;
       } else {
-        final yy = (DateTime.now().year % 100).toString().padLeft(2, '0');
-        final suffix = (entActivo || const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(tipo)) ? '001' : '1';
-        _folioInicialCtrl.text = entActivo ? 'ENT-$tipo-$yy-$suffix' : '$tipo-$yy-$suffix';
+        final int yDef = anioSel ?? DateTime.now().year;
+        final yy = (yDef % 100).toString().padLeft(2, '0');
+        if (tipo == 'OS' && yDef >= 2027) {
+          _folioInicialCtrl.text = entActivo ? 'ENT-OS-$yy-001/01' : 'OS-$yy-001/01';
+        } else {
+          final suffix = (yDef >= 2027 || entActivo || const {'OSOB', 'OSOCC', 'OSOI', 'OSOCS'}.contains(tipo)) ? '001' : '1';
+          _folioInicialCtrl.text = entActivo ? 'ENT-$tipo-$yy-$suffix' : '$tipo-$yy-$suffix';
+        }
       }
       _folioOrigen = origen;
       _loadingFolio = false;
@@ -574,6 +593,12 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
   String? _calcularRangoPreview() {
     if (_cantidad <= 1) return null;
     final raw = _folioInicialCtrl.text.trim().toUpperCase();
+    final parsed = extraerPrefijoFolio(raw);
+    if (parsed.isDual && parsed.baseLote.isNotEmpty && parsed.individualNum != null) {
+      final startInd = parsed.individualNum!;
+      final endInd = startInd + _cantidad - 1;
+      return '${parsed.baseLote}/${startInd.toString().padLeft(2, '0')}-${endInd.toString().padLeft(2, '0')} ($_cantidad formatos)';
+    }
     final parts = raw.split('-');
     if (parts.length < 3) return null;
     final numPart = parts.last;
@@ -2402,6 +2427,9 @@ class _NuevoDocScreenState extends State<NuevoDocScreen> {
                         setState(() {
                           _fechaCtrl.text = picked.toIso8601String().split('T')[0];
                         });
+                        if (!_modoLoteMixto) {
+                          _cargarSiguienteFolio(_tipoDoc);
+                        }
                       }
                     },
                   ),

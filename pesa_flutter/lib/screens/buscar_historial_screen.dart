@@ -12,6 +12,7 @@ import '../services/metrology_helper.dart';
 import '../services/sync_service.dart';
 import '../theme/foldable_layout.dart';
 import '../theme/pesa_theme.dart';
+import '../utils/lote_format_helper.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/pesa_components.dart';
 import 'os_list_screen.dart';
@@ -167,9 +168,10 @@ class _BuscarHistorialScreenState extends State<BuscarHistorialScreen> {
     }
     if (path == null || !File(path).existsSync()) {
       try {
+        final safeFol = sanitizarFolioArchivo(folio);
         path = await ApiService.instance.downloadPdf(
-          '/api/v1/ordenes/$folio/download-pdf',
-          targetFileName: '$folio.pdf',
+          '/api/v1/ordenes/${Uri.encodeComponent(folio)}/download-pdf',
+          targetFileName: '$safeFol.pdf',
         );
       } catch (e) {
         if (mounted) {

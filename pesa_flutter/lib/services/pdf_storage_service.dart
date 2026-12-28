@@ -12,6 +12,7 @@ import 'package:provider/provider.dart';
 import 'api_service.dart';
 import 'local_db_service.dart';
 import 'sync_service.dart';
+import '../utils/lote_format_helper.dart';
 
 class PdfStorageService {
   static final PdfStorageService instance = PdfStorageService._();
@@ -24,7 +25,7 @@ class PdfStorageService {
     if (!await pdfsFolder.exists()) {
       await pdfsFolder.create(recursive: true);
     }
-    return File('${pdfsFolder.path}/$folio.pdf');
+    return File('${pdfsFolder.path}/${sanitizarFolioArchivo(folio)}.pdf');
   }
 
   /// Extrae el ID del indicador/equipo probando todas las posibles claves en cascada
@@ -254,7 +255,7 @@ class PdfStorageService {
               );
             }
             final downloadedPath = await ApiService.instance.downloadPdf(
-              '/api/v1/ordenes/$folio/download-pdf',
+              '/api/v1/ordenes/${Uri.encodeComponent(folio.trim())}/download-pdf',
               targetFileName: '$safeFolio.pdf',
             );
             if (File(downloadedPath).existsSync()) {

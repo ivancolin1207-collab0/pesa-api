@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 import '../utils/rma_helper.dart';
 import 'metrology_helper.dart';
 
@@ -4367,7 +4368,7 @@ class LocalDbService {
         'is_dirty': 0,
         'sync_status': 'SINCRONIZADO',
         'sync_check_status': 'SUBIDA_SERVIDOR',
-        if (folio != null && folio.isNotEmpty) 'pdf_url': '/uploads/$folio.pdf',
+        if (folio != null && folio.isNotEmpty) 'pdf_url': '/uploads/${sanitizarFolioArchivo(folio)}.pdf',
       },
       where: whereClause,
       whereArgs: [whereArg],
@@ -6415,16 +6416,23 @@ class LocalDbService {
   }
 
   /// Fallback offline: calcula el siguiente folio consecutivo revisando SQLite local.
+  /// Soporta reinicio anual automático 2027+ y nomenclatura dual para OS (`OS-27-001/01`).
   Future<Map<String, dynamic>> calcularSiguienteFolioLocal(
     String tipo, {
     bool entrenamiento = false,
+    int? anio,
+    int cantidad = 1,
   }) async {
     var t = tipo.trim().toUpperCase().isEmpty ? 'OS' : tipo.trim().toUpperCase();
     if (t.startsWith('ENT-')) t = t.substring(4);
-    final anio = DateTime.now().year;
-    final yy = (anio % 100).toString().padLeft(2, '0');
+    final int anioEff = anio ?? DateTime.now().year;
+    final int cantEff = cantidad < 1 ? 1 : cantidad;
+    final yy = (anioEff % 100).toString().padLeft(2, '0');
     final prefix = entrenamiento ? 'ENT-$t-$yy-' : '$t-$yy-';
+    final bool isDualOs = (t == 'OS' && anioEff >= 2027);
     int maxNum = 0;
+    int maxLote = 0;
+    int maxInd = 0;
     try {
       final db = await _ensureInit();
       final rows = await db.rawQuery(
@@ -6436,26 +6444,88 @@ class LocalDbService {
       for (final r in rows) {
         final f = (r['folio_os'] ?? '').toString().trim().toUpperCase();
         if (!f.startsWith(prefix)) continue;
+        final p = extraerPrefijoFolio(f);
+        if (p.prefix == t && p.year == yy && p.isEntrenamiento == entrenamiento) {
+          if (isDualOs) {
+            final lVal = p.isDual ? (p.loteNum ?? 0) : p.num;
+            final iVal = p.isDual ? (p.individualNum ?? p.num) : p.num;
+            if (lVal > maxLote) maxLote = lVal;
+            if (iVal > maxInd) maxInd = iVal;
+          } else {
+            if (p.num > maxNum) maxNum = p.num;
+          }
+          continue;
+        }
         final tail = f.substring(prefix.length);
         final match = RegExp(r'^(\d+)').firstMatch(tail);
         if (match != null) {
           final n = int.tryParse(match.group(1)!) ?? 0;
-          if (n > maxNum) maxNum = n;
+          if (isDualOs) {
+            if (n > maxLote) maxLote = n;
+            if (n > maxInd) maxInd = n;
+          } else if (n > maxNum) {
+            maxNum = n;
+          }
         }
       }
     } catch (e) {
       debugPrint('[LocalDB] calcularSiguienteFolioLocal error: $e');
     }
+
+    if (isDualOs) {
+      final int nextLote = maxLote + 1;
+      final int startInd = maxInd + 1;
+      final int endInd = startInd + cantEff - 1;
+      final String loteStr = nextLote.toString().padLeft(3, '0');
+      final List<String> foliosPreview = List<String>.generate(
+        cantEff,
+        (i) => '$prefix$loteStr/${(startInd + i).toString().padLeft(2, '0')}',
+      );
+      final String resumenPreview = cantEff > 1
+          ? '$prefix$loteStr/${startInd.toString().padLeft(2, '0')}-${endInd.toString().padLeft(2, '0')}'
+          : foliosPreview.first;
+      return {
+        'tipo': t,
+        'anio': anioEff,
+        'entrenamiento': entrenamiento,
+        'es_entrenamiento': entrenamiento,
+        'es_dual': true,
+        'lote_numero': nextLote,
+        'inicio_individual': startInd,
+        'fin_individual': endInd,
+        'folio_inicial': foliosPreview.first,
+        'folios_preview': foliosPreview,
+        'resumen_preview': resumenPreview,
+        'consecutivo': startInd,
+        'ultimo_consecutivo': maxInd,
+        'origen': 'offline_sqlite',
+      };
+    }
+
     final nextNum = maxNum + 1;
-    final numStr = (entrenamiento || t == 'OSOB' || t == 'OSOCC' || t == 'OSOI' || t == 'OSOCS')
-        ? nextNum.toString().padLeft(3, '0')
-        : nextNum.toString();
+    final bool pad3 = anioEff >= 2027 ||
+        entrenamiento ||
+        t == 'OSOB' ||
+        t == 'OSOCC' ||
+        t == 'OSOI' ||
+        t == 'OSOCS';
+    final List<String> foliosPreview = List<String>.generate(cantEff, (i) {
+      final v = nextNum + i;
+      final numStr = pad3 ? v.toString().padLeft(3, '0') : v.toString();
+      return '$prefix$numStr';
+    });
+    final String resumenPreview = cantEff > 1
+        ? '${foliosPreview.first} al ${foliosPreview.last}'
+        : foliosPreview.first;
     return {
       'tipo': t,
-      'anio': anio,
+      'anio': anioEff,
       'entrenamiento': entrenamiento,
       'es_entrenamiento': entrenamiento,
-      'folio_inicial': '$prefix$numStr',
+      'es_dual': false,
+      'folio_inicial': foliosPreview.first,
+      'folios_preview': foliosPreview,
+      'resumen_preview': resumenPreview,
       'consecutivo': nextNum,
       'ultimo_consecutivo': maxNum,
       'origen': 'offline_sqlite',

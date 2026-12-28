@@ -17,6 +17,7 @@ import 'firma_tecnico_service.dart';
 import 'metrology_helper.dart';
 export 'metrology_helper.dart' show formatearLineaCorreoOrden, extraerMetaCorreoOrden;
 import '../utils/fechas_trazabilidad.dart';
+import '../utils/lote_format_helper.dart';
 import '../utils/rma_helper.dart';
 import 'package:intl/intl.dart';
 
@@ -1988,7 +1989,7 @@ class SyncService extends ChangeNotifier {
         final appDocDir = await getApplicationDocumentsDirectory();
         final dir = Directory('${appDocDir.path}/PESA_Tablet/PDF_OS');
         await dir.create(recursive: true);
-        final restored = File('${dir.path}/$folio.pdf');
+        final restored = File('${dir.path}/${sanitizarFolioArchivo(folio)}.pdf');
         await restored.writeAsBytes(base64Decode(b64.trim()));
         debugPrint('[Sync] PDF reconstruido desde Base64 local para $folio (${await restored.length()} bytes)');
         return restored;
@@ -2093,15 +2094,21 @@ class SyncService extends ChangeNotifier {
     }
 
     final folioL = folio.toLowerCase();
+    final safeFolioL = sanitizarFolioArchivo(folio).toLowerCase();
+    final prefsMatch = <String>{
+      folioL,
+      safeFolioL,
+      'os-$folioL',
+      'os-$safeFolioL',
+    };
     bool coincide(String nombre) {
       final n = nombre.toLowerCase();
       if (!n.endsWith('.pdf')) return false;
-      for (final pref in [folioL, 'os-$folioL']) {
-        if (n.startsWith(pref)) {
-          final resto = n.substring(pref.length);
-          // Evita que 'RMA-26-64' coincida con 'RMA-26-640'
-          if (resto.isEmpty || '._- ('.contains(resto[0])) return true;
-        }
+      for (final pref in prefsMatch) {
+        if (pref.isEmpty || !n.startsWith(pref)) continue;
+        final resto = n.substring(pref.length);
+        // Evita que 'RMA-26-64' coincida con 'RMA-26-640'
+        if (resto.isEmpty || '._- ('.contains(resto[0])) return true;
       }
       return false;
     }
